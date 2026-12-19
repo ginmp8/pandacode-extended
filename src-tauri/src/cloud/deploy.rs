@@ -25,7 +25,18 @@ const OUTPUT: usize = 128 * 1024;
 
 /// Approval tools that ask on every call, even in full-access mode. Scheduled messages to
 /// other tasks are approval tools only while Settings asks first (`schedules::tools`).
-pub const ALWAYS_ASK: &[&str] = &["pandacode_cloud_cli", "pandacode_schedule_message"];
+/// Colab runtimes spend paid compute units, so managing them always asks too.
+pub const ALWAYS_ASK: &[&str] = &["pandacode_cloud_cli", "pandacode_schedule_message", "pandacode_colab_manage"];
+
+/// The always-ask tool a call counts as, if any: its own name, or `pandacode_colab_manage`
+/// for a Python run that may create a paid Colab runtime (`autoCreate`). Tool hosts ask (and
+/// refuse a team worker) by this, so full access never creates a runtime unasked.
+pub fn always_ask_as(name: &str, args: &Value) -> Option<&'static str> {
+    if name == "pandacode_colab_run_python" && args["autoCreate"] == true {
+        return Some("pandacode_colab_manage");
+    }
+    ALWAYS_ASK.iter().find(|tool| **tool == name).copied()
+}
 
 /// AWS global options that take a value, so the value is not mistaken for the service.
 const AWS_VALUE_FLAGS: &[&str] = &["--region", "--profile", "--output", "--endpoint-url", "--query", "--color", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format"];
@@ -413,6 +424,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paid_colab_runtimes_always_ask() {
+        assert_eq!(always_ask_as("pandacode_colab_manage", &json!({"action":"create"})), Some("pandacode_colab_manage"));
+        assert_eq!(always_ask_as("pandacode_colab_manage", &json!({"action":"stop"})), Some("pandacode_colab_manage"));
+        assert_eq!(always_ask_as("pandacode_colab_run_python", &json!({"code":"1","autoCreate":true})), Some("pandacode_colab_manage"));
+        assert_eq!(always_ask_as("pandacode_colab_run_python", &json!({"code":"1"})), None);
+        assert_eq!(always_ask_as("pandacode_colab_run_python", &json!({"code":"1","autoCreate":false})), None);
+        assert_eq!(always_ask_as("pandacode_colab_exec", &json!({"command":"ls"})), None);
+        assert_eq!(always_ask_as("pandacode_cloud_cli", &json!({})), Some("pandacode_cloud_cli"));
+    }
+
+    #[test]
     fn stays_inside_the_checkout() {
         let root = std::env::temp_dir().join(format!("pandacode-deploy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("web/dist")).unwrap();
@@ -510,9 +532,10 @@ mod tests {
         let token = "netlify-test-token";
         let site = "12345678-1234-4234-8234-123456789abc";
         super::super::set_secret("netlify_token", token).unwrap();
-        let mut settings = super::super::settings();
-        settings.providers.entry("netlify".into()).or_default().insert("siteId".into(), site.into());
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.providers.entry("netlify".into()).or_default().insert("siteId".into(), site.into());
+            Ok(())
+        }).unwrap();
         let (command, secrets) = prepare("netlify", &["deploy".into()]).unwrap();
         assert!(!command.get_args().any(|arg| arg.to_string_lossy().contains(token)));
         let env = |key: &str| command.get_envs().find(|(k, _)| *k == key).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
@@ -522,8 +545,10 @@ mod tests {
         assert_eq!(env("DO_NOT_TRACK"), Some(Some("1".into())));
         assert_eq!(env("DEBUG"), Some(None));
         assert_eq!(scrub(token, &secrets), "[redacted]");
-        settings.providers.remove("netlify");
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.providers.remove("netlify");
+            Ok(())
+        }).unwrap();
         let (command, _) = prepare("netlify", &["deploy".into()]).unwrap();
         assert!(command.get_envs().any(|(key, value)| key == "NETLIFY_SITE_ID" && value.is_none()));
     }
@@ -586,9 +611,10 @@ mod tests {
     #[test]
     fn wrangler_gets_the_token_in_its_environment_only() {
         super::super::set_secret("cloudflare_token", "cf_token_for_tests").unwrap();
-        let mut settings = super::super::settings();
-        settings.cloudflare_account = Some("0123456789abcdef0123456789abcdef".into());
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.cloudflare_account = Some("0123456789abcdef0123456789abcdef".into());
+            Ok(())
+        }).unwrap();
         let Ok((command, secrets)) = prepare("wrangler", &["deploy".into()]) else { return };
         let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!args.iter().any(|a| a.contains("cf_token_for_tests")), "{args:?}");

@@ -1,14 +1,171 @@
 import { showHarness } from './model-picker-helper';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 // Settings is a full page (a region over the workspace) with a vertical list of groups.
 const dialog = (page: Page) => page.getByRole('region', { name: 'Settings', exact: true });
 const tab = (page: Page, name: string) => dialog(page).getByRole('tab', { name, exact: true });
 const panel = (page: Page, name: string) => dialog(page).getByRole('tabpanel', { name, exact: true });
 const back = (page: Page) => dialog(page).getByRole('button', { name: 'Back to the workspace', exact: true });
-const GROUPS = ['Recommended', 'General', 'Appearance', 'Voice', 'Agents', 'Schedules', 'Tools', 'Feature controls', 'Connections', 'About'];
+const GROUPS = ['Recommended', 'General', 'Notifications', 'Appearance', 'Voice', 'Agents', 'Schedules', 'Tools', 'Feature controls', 'Git', 'Connections', 'About'];
 const FIRST: Record<string,string> = { Agents: 'Harnesses', Tools: 'Add-ons', Connections: 'Cloud sandboxes' };
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
+const tokenColor = (target: Locator, token: string) => target.evaluate((node, token) => {
+  const probe = document.createElement('span');
+  probe.style.color = `var(${token})`;
+  node.append(probe);
+  const color = getComputedStyle(probe).color;
+  probe.remove();
+  return color;
+}, token);
+
+test('reading width and still sky preferences survive reloads', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const appearance = panel(page, 'Appearance');
+  const wide = appearance.getByRole('button', { name: 'Wide', exact: true });
+  const still = appearance.getByRole('checkbox', { name: 'Still sky', exact: true });
+  await wide.click();
+  await expect(wide).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('html')).toHaveAttribute('data-reading-width', 'wide');
+  await still.check();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.sky.still'))).toBe('1');
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-reading-width', 'wide');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  await expect(wide).toHaveAttribute('aria-pressed', 'true');
+  await expect(still).toBeChecked();
+  await appearance.getByRole('button', { name: 'Comfortable', exact: true }).click();
+  await still.uncheck();
+  await expect(page.locator('html')).not.toHaveAttribute('data-reading-width', /.+/);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.sky.still'))).toBeNull();
+});
+
+test('solid surfaces stops the sky, removes menu glass, and persists across reloads', async ({ page }, testInfo) => {
+  await page.goto('/');
+  const workspace = page.locator('.workspace');
+  const sky = page.locator('.main-pane > .thread-sky');
+  await expect(workspace).toHaveAttribute('data-scene', 'sky');
+  await expect(sky).toBeVisible();
+
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    initializeNativeAppearance(async ({ reducedTransparency }) => ({
+      platform: 'macos', material: reducedTransparency ? 'solid' : 'liquidGlass',
+    }));
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'liquidGlass');
+  const openAppearance = async () => {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await tab(page, 'Appearance').click();
+  };
+  await openAppearance();
+  const solid = panel(page, 'Appearance').getByRole('checkbox', { name: 'Solid surfaces', exact: true });
+  await expect(solid).not.toBeChecked();
+  await solid.focus();
+  await page.keyboard.press('Space');
+  await expect(solid).toBeChecked();
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
+  await expect(workspace).not.toHaveAttribute('data-scene', /.+/);
+  await expect(sky).toBeHidden();
+  await page.screenshot({ path: testInfo.outputPath('solid-surfaces.png'), animations: 'disabled' });
+  await back(page).click();
+
+  await page.getByRole('button', { name: 'Filter projects', exact: true }).click();
+  const menu = page.getByRole('dialog', { name: 'Filter projects', exact: true });
+  await expect(menu).toHaveCSS('backdrop-filter', 'none');
+  await expect(menu).toHaveCSS('background-color', await tokenColor(menu, '--panel'));
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 640, height: 900 });
+  const dock = page.locator('#action-dock');
+  await expect(dock).toBeVisible();
+  await expect(dock).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await page.emulateMedia({ contrast: 'more' });
+  await expect(dock).toHaveCSS('background-color', await tokenColor(dock, '--bg'));
+  await page.emulateMedia({ contrast: null });
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.reload();
+  await expect(sky).toBeHidden();
+  await expect(workspace).not.toHaveAttribute('data-scene', /.+/);
+  await openAppearance();
+  await expect(solid).toBeChecked();
+  await solid.uncheck();
+  await expect(workspace).toHaveAttribute('data-scene', 'sky');
+});
+
+test('reduce animations stops CSS motion, persists across reloads, and turns back off', async ({ page }) => {
+  await page.goto('/');
+  // Its own animation and transition: the switch's rules are !important, so they have to win.
+  const probe = () => page.evaluate(() => {
+    if (!document.querySelector('#motion-probe')) {
+      const style = document.createElement('style');
+      style.textContent = '@keyframes motion-probe{to{transform:rotate(360deg)}}#motion-probe{animation:motion-probe 1s linear infinite;transition:opacity 200ms}';
+      document.head.append(style);
+      const node = document.createElement('div');
+      node.id = 'motion-probe';
+      document.body.append(node);
+    }
+    const computed = getComputedStyle(document.querySelector('#motion-probe')!);
+    return [computed.animationName, computed.transitionDuration];
+  });
+  expect(await probe()).toEqual(['motion-probe', '0.2s']);
+
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const reduce = panel(page, 'Appearance').getByRole('checkbox', { name: 'Reduce animations', exact: true });
+  await expect(reduce).not.toBeChecked();
+  await reduce.check();
+  await expect(page.locator('html')).toHaveAttribute('data-reduce-motion', '');
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.reduceMotion'))).toBe('1');
+  expect(await probe()).toEqual(['none', '0s']);
+
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-reduce-motion', '');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const saved = panel(page, 'Appearance').getByRole('checkbox', { name: 'Reduce animations', exact: true });
+  await expect(saved).toBeChecked();
+  await saved.uncheck();
+  await expect(page.locator('html')).not.toHaveAttribute('data-reduce-motion');
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.reduceMotion'))).toBeNull();
+  expect(await probe()).toEqual(['motion-probe', '0.2s']);
+});
+
+test('solid surfaces: the app menu checkbox turns it off, clears the saved key, and tells the native window', async ({ page }) => {
+  await page.addInitScript(() => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('pandacode.solidSurfaces', '1'); sessionStorage.setItem('seeded', '1'); } });
+  await page.goto('/');
+  const html = page.locator('html'), sky = page.locator('.main-pane > .thread-sky');
+  await expect(html).toHaveAttribute('data-solid-surfaces', '');
+  await expect(sky).toBeHidden();
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    const w = window as any;
+    w.__nativeSolid = [];
+    initializeNativeAppearance(async ({ reducedTransparency, solidSurfaces }) => {
+      w.__nativeSolid.push(solidSurfaces);
+      return { platform: 'macos', material: reducedTransparency ? 'solid' : 'liquidGlass' };
+    });
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__nativeSolid.at(-1))).toBe(true);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const solid = panel(page, 'Appearance').getByRole('checkbox', { name: 'Solid surfaces', exact: true });
+  await expect(solid).toBeChecked();
+  await expect(panel(page, 'Appearance')).toContainText('Faster on slower computers');
+
+  // app_menu.rs emits this when the checkbox is clicked, even while the page cannot be read (#556).
+  await page.evaluate(() => (window as any).__previewEmit('app-menu://solid-surfaces', { enabled: false }));
+  await expect(html).not.toHaveAttribute('data-solid-surfaces');
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.solidSurfaces'))).toBeNull();
+  await expect(solid).not.toBeChecked();
+  await expect(html).toHaveAttribute('data-native-material', 'liquidGlass');
+  await expect.poll(() => page.evaluate(() => (window as any).__nativeSolid.at(-1))).toBe(false);
+  await page.reload();
+  await expect(html).not.toHaveAttribute('data-solid-surfaces');
+  await expect(page.locator('.workspace')).toHaveAttribute('data-scene', 'sky');
+});
+
 const providerCalls = (page: Page) => page.evaluate(() => (window as any).__settingsProviders.calls);
 
 for (const theme of ['dark', 'light']) for (const { width, scale } of [{ width: 460, scale: 1.4 }, { width: 540, scale: 1.6 }, { width: 1100, scale: 1 }]) {
@@ -106,6 +263,8 @@ test('settings organization keeps long default model names clear of labels', asy
 });
 
 test('settings organization selects the default provider and model without changing the current task', async ({ page }) => {
+  // Multi-stage functional scenario (including reload/catalog discovery); retain the default per-assertion timeout.
+  test.setTimeout(60_000);
   await open(page);
   const selected = await page.locator('.task-item.selected').getAttribute('data-id');
   const currentModel = await page.locator('#model-picker-trigger').textContent();
@@ -132,6 +291,7 @@ test('settings organization selects the default provider and model without chang
   await expect(page.locator('#model-picker-trigger')).toContainText('Opus');
   await expect(page.locator('#model-picker-trigger .provider-logo[data-provider="claude"]')).toBeVisible();
   await page.reload();
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await settings(page);
   await tab(page, 'Agents').click();
@@ -152,6 +312,7 @@ test('settings organization disables a harness whose default model catalog faile
     `) });
   });
   await page.reload();
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await settings(page);
   await tab(page, 'Agents').click();
@@ -193,6 +354,7 @@ async function open(page: Page): Promise<void> {
     `) });
   });
   await page.goto('/', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await expect(page.locator('.task-item.selected')).toHaveCount(1);
 }
@@ -247,6 +409,8 @@ async function settings(page: Page): Promise<void> {
 
 for (const pending of [false, true]) {
   test(`settings organization refreshes models for an unchanged executable with ${pending ? 'an older request still pending' : 'a cached catalog'}`, async ({ page }) => {
+    // Multi-stage functional scenario (including reload/catalog discovery); retain the default per-assertion timeout.
+    test.setTimeout(60_000);
     await page.addInitScript(() => {
       localStorage.setItem('pandacode.provider', 'antigravity');
       localStorage.setItem('pandacode.model.antigravity', 'model-a');
@@ -276,6 +440,7 @@ for (const pending of [false, true]) {
       `) });
     });
     await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
     await expect(prompt(page)).toBeEnabled();
     await page.locator('.new-task-button').click();
     const calls = () => page.evaluate(() => (window as any).__refreshModels.calls);
@@ -325,6 +490,9 @@ test('settings organization shows General at once and supports keyboard groups d
   const retainedGeneral = await panel(page, 'General').elementHandle();
   await tab(page, 'General').focus();
   await page.keyboard.press('ArrowDown');
+  await expect(tab(page, 'Notifications')).toBeFocused();
+  expect(await providerCalls(page)).toBe(startupCalls);
+  await page.keyboard.press('ArrowDown');
   await expect(tab(page, 'Appearance')).toBeFocused();
   expect(await providerCalls(page)).toBe(startupCalls);
   await page.keyboard.press('ArrowDown');
@@ -336,6 +504,7 @@ test('settings organization shows General at once and supports keyboard groups d
   await expect(panel(page, 'Harnesses')).toBeVisible();
   await expect.poll(() => providerCalls(page)).toBe(startupCalls + 1);
   await expect(page.getByRole('button', { name: 'Refresh agents', exact: true })).toBeDisabled();
+  await page.keyboard.press('ArrowUp');
   await page.keyboard.press('ArrowUp');
   await page.keyboard.press('ArrowUp');
   await page.keyboard.press('ArrowUp');
@@ -356,6 +525,8 @@ test('settings organization shows General at once and supports keyboard groups d
 });
 
 test('settings organization keeps agent diagnostics collapsed and retains the default agent across reopening', async ({ page }) => {
+  // Multi-stage functional scenario (including reload/catalog discovery); retain the default per-assertion timeout.
+  test.setTimeout(60_000);
   await open(page);
   await settings(page);
   await tab(page, 'Agents').click();
@@ -382,10 +553,61 @@ test('settings organization keeps agent diagnostics collapsed and retains the de
   await back(page).click();
   await expect(dialog(page)).toBeHidden();
   await page.reload();
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
   await expect(prompt(page)).toBeEnabled();
   await settings(page);
   await tab(page, 'Agents').click();
   await expect(defaultAgent).toHaveText('Kimi Code');
+});
+
+test('settings organization lists the reconciled harnesses and receives deferred preview versions', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__previewHoldVersions = true; });
+  await page.goto('/', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
+  await expect(prompt(page)).toBeEnabled();
+  await settings(page);
+  await tab(page, 'Agents').click();
+  for (const id of ['alibaba', 'cursor']) {
+    await expect(page.locator(`.provider-diagnostic[data-provider="${id}"] .settings-installed`)).toHaveText('Installed');
+  }
+  const row = page.locator('.provider-diagnostic[data-provider="cursor"]');
+  await row.locator('summary').click();
+  await expect(row.locator('.settings-provider-version')).toHaveText('Checking…');
+  await page.evaluate(() => (window as any).__previewReleaseVersions());
+  await expect(row.locator('.settings-provider-version')).toHaveText('2026.10.22-27dcf5f (sample)');
+});
+
+test('provider version reports update an open diagnostics row without replacing it', async ({ page }) => {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const marker = /switch\s*\(command\)\s*\{/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: source.replace(marker, `
+      if (command === 'list_providers') {
+        window.__reportProviderVersions = (versions, done = false) => {
+          listeners.get('provider-versions')?.forEach(callback => callback({ versions, done }));
+        };
+        return structuredClone(providers.map(provider => provider.id === 'claude'
+          ? {...provider, installed:true, path:'/sample/bin/claude', version:''}
+          : provider));
+      }
+      switch (command) {
+    `) });
+  });
+  await page.goto('/', { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
+  await expect(prompt(page)).toBeEnabled();
+  await expect(page.locator('.task-item.selected')).toHaveCount(1);
+  await settings(page);
+  await tab(page, 'Agents').click();
+  const row = page.locator('.provider-diagnostic[data-provider="claude"]');
+  await row.locator('summary').click();
+  const retained = await row.elementHandle();
+  await expect(row.locator('.settings-provider-version')).toHaveText('Checking…');
+  await page.evaluate(() => (window as any).__reportProviderVersions({claude:'2.1.99'}, true));
+  await expect(row.locator('.settings-provider-version')).toHaveText('2.1.99');
+  expect(await retained!.evaluate(node => node === document.querySelector('.provider-diagnostic[data-provider="claude"]') && (node as HTMLDetailsElement).open)).toBe(true);
 });
 
 test('settings organization does not let a late provider refresh replace wallpaper controls or the draft', async ({ page }) => {
@@ -439,6 +661,10 @@ test('settings organization lists groups in order, moves between them by keyboar
     await expect(tab(page, name)).toBeFocused();
     await expect(tab(page, name)).toHaveAttribute('aria-selected', 'true');
     await expect(panel(page, FIRST[name] ?? name)).toBeVisible();
+    if (name === 'Git') {
+      await expect(tab(page, 'Git')).toHaveAttribute('aria-controls', 'settings-panel-commits');
+      await expect(panel(page, 'Git').getByRole('heading', { name: 'Commits', exact: true })).toBeVisible();
+    }
   }
   await page.keyboard.press('ArrowDown');
   await expect(tab(page, 'Recommended')).toBeFocused();
@@ -446,6 +672,8 @@ test('settings organization lists groups in order, moves between them by keyboar
   await expect(tab(page, 'About')).toBeFocused();
   await page.keyboard.press('Home');
   await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await expect(tab(page, 'Notifications')).toBeFocused();
   await page.keyboard.press('ArrowDown');
   await expect(tab(page, 'Appearance')).toHaveAttribute('aria-selected', 'true');
   await expect(tab(page, 'General')).toHaveAttribute('aria-selected', 'false');
@@ -514,6 +742,41 @@ for (const layout of [{ width: 860, scale: 1.4 }, { width: 540, scale: 1.6 }]) {
     expect(await dialog(page).locator('.settings-content').evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
     await back(page).click();
     await expect(dialog(page)).not.toBeVisible();
+  });
+}
+
+// `providers.rs` reports "ACP" only for the standalone server binary; an `agy` CLI that answers no
+// version reports "", so its row reads as any other installed agent.
+for (const { path, version, installed, reported } of [
+  { path: '/sample/bin/agy', version: '', installed: 'Installed', reported: 'Not reported' },
+  { path: '/sample/bin/agy_acp_server.par', version: 'ACP', installed: 'ACP installed', reported: 'ACP' },
+]) {
+  test(`settings organization lists Antigravity at ${path} as "${installed}"`, async ({ page }) => {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      // Model the real version-report event; this preview returns its provider list synchronously.
+      await route.fulfill({ response, body: source.replace(marker, `
+        if (command === 'list_providers') {
+          window.__reportAntigravityVersion = () => listeners.get('provider-versions')?.forEach(callback => callback({ versions: {antigravity: ${JSON.stringify(version)}}, done: true }));
+          const index = providers.findIndex(provider => provider.id === 'antigravity');
+          providers[index] = {...providers[index], installed:true, path:${JSON.stringify(path)}, version:${JSON.stringify(version)}};
+        }
+        switch (command) {
+      `) });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await tab(page, 'Agents').click();
+    const row = dialog(page).locator('.provider-diagnostic[data-provider="antigravity"]');
+    await expect(row.locator('.settings-installed')).toHaveText(installed);
+    await expect(row.locator('summary')).toHaveAttribute('aria-label', 'Antigravity details, Installed');
+    await row.locator('summary').click();
+    await page.evaluate(() => (window as any).__reportAntigravityVersion());
+    await expect(row.locator('.settings-provider-version')).toHaveText(reported);
+    await expect(row.locator('code')).toHaveText(path);
   });
 }
 
@@ -657,4 +920,122 @@ test('Extended Feature controls remain accessible in redesigned Settings', async
   ]) {
     await expect(controls.getByRole('checkbox', { name, exact: true })).toBeVisible();
   }
+});
+
+test('settings organization stacks the navigation in a narrow window without clipping its labels', async ({ page }) => {
+  await page.setViewportSize({ width: 540, height: 900 });
+  await page.addInitScript(() => { localStorage.setItem('pandacode.uiScale', '1.6'); });
+  await open(page);
+  await settings(page);
+  const nav = dialog(page).locator('.settings-nav');
+  const content = dialog(page).locator('.settings-content');
+  const [sidebar, body] = await Promise.all([nav.boundingBox(), content.boundingBox()]);
+  expect(sidebar).not.toBeNull();
+  expect(body).not.toBeNull();
+  expect(body!.y).toBeGreaterThanOrEqual(sidebar!.y + sidebar!.height - 1);
+  expect(Math.abs(body!.x - sidebar!.x)).toBeLessThanOrEqual(1);
+  for (const group of ['Recommended', 'Feature controls', 'Connections']) {
+    const label = tab(page, group).locator('span');
+    await expect(label).toHaveText(group);
+    expect(await label.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  for (const selector of ['.settings-page-root', '.settings-nav', '.settings-nav-list', '.settings-content']) {
+    expect(await page.locator(selector).evaluate(node => node.scrollWidth - node.clientWidth), selector).toBeLessThanOrEqual(1);
+  }
+  await tab(page, 'Feature controls').click();
+  await expect(panel(page, 'Feature controls')).toBeVisible();
+});
+
+test('settings organization keeps selected navigation distinguishable in forced colors after focus moves', async ({ page }) => {
+  await page.emulateMedia({ forcedColors: 'active' });
+  await open(page);
+  await settings(page);
+  await tab(page, 'General').click();
+  await back(page).focus();
+  const selected = tab(page, 'General');
+  const other = tab(page, 'Appearance');
+  await expect(selected).toHaveAttribute('aria-selected', 'true');
+  await expect(other).toHaveAttribute('aria-selected', 'false');
+  if (await page.evaluate(() => matchMedia('(forced-colors: active)').matches)) {
+    const appearance = (target: Locator) => target.evaluate(node => {
+      const { outlineStyle, backgroundColor, color } = getComputedStyle(node);
+      return { outlineStyle, backgroundColor, color };
+    });
+    expect(await appearance(selected)).not.toEqual(await appearance(other));
+    await expect(selected).toHaveCSS('outline-style', 'solid');
+  }
+});
+
+test('Tool health presents lifetime counts and a normalized last error', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('pandacode.tool-failure-stats.v1', JSON.stringify([{
+      key: 'git', label: 'Shell · git', kind: 'shell', runs: 4, failures: 1, blocked: 1,
+      lastError: 'Exit code 7', lastErrorAt: Date.now(), lastRunAt: Date.now(), days: [],
+    }]));
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Tools', exact: true }).click();
+  await page.getByRole('tab', { name: 'Tool health', exact: true }).click();
+  const health = page.getByRole('tabpanel', { name: 'Tool health' });
+  await expect(health.getByText(/Totals cover all recorded runs since the last reset/)).toBeVisible();
+  await expect(health.getByText(/Daily history is retained for 30 days/)).toBeVisible();
+  await expect(health.getByRole('columnheader', { name: 'Last error' })).toHaveCSS('font-weight', '500');
+  await expect(health.getByRole('row', { name: /Shell · git/ })).toContainText('Exit code 7');
+  await expect(health.getByRole('cell', { name: '25%' })).toBeVisible();
+});
+
+test('Tool health counts one settled managed Worker event and requires reset confirmation', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => typeof (window as unknown as { __previewEmit?: unknown }).__previewEmit)).toBe('function');
+  await page.evaluate(() => {
+    const preview = window as unknown as { __previewEmit: (name: string, data: unknown) => void };
+    const tool = {
+      id: 'managed-test-call', name: 'Bash', status: 'failed',
+      input: JSON.stringify({ command: 'git status synthetic-fixture-argument' }),
+      output: 'synthetic-fixture-output\nExit code 7',
+    };
+    const event = { sessionId: 'test-managed-worker-not-in-sidebar', kind: 'tool', text: '', tool };
+    preview.__previewEmit('agent-event', { ...event, tool: { ...tool, status: 'running' } });
+    preview.__previewEmit('agent-event', event);
+    preview.__previewEmit('agent-event', event);
+  });
+  const stored = () => page.evaluate(() => localStorage.getItem('pandacode.tool-failure-stats.v1'));
+  await expect.poll(async () => JSON.parse((await stored()) ?? '[]').map((entry: { runs: number }) => entry.runs)).toEqual([1]);
+  expect(await stored()).not.toContain('synthetic-fixture');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Tools').click();
+  await tab(page, 'Tool health').click();
+  const health = panel(page, 'Tool health');
+  const reset = health.getByRole('button', { name: 'Reset stats' });
+  await expect(health.getByRole('row', { name: /Shell · git/ })).toBeVisible();
+  page.once('dialog', dialog => dialog.dismiss());
+  await reset.click();
+  await expect(health.getByRole('row', { name: /Shell · git/ })).toBeVisible();
+  page.once('dialog', dialog => dialog.accept());
+  await reset.click();
+  await expect(health.getByText('No tool runs recorded yet', { exact: false })).toBeVisible();
+  await expect.poll(stored).toBe('[]');
+});
+
+test('PandaOS is unavailable in desktop settings but ordinary Connect stays accessible', async ({ page }) => {
+  await open(page);
+  await settings(page);
+  await tab(page, 'Feature controls').click();
+  const controls = panel(page, 'Feature controls');
+  const pandaos = controls.getByRole('checkbox', { name: 'PandaOS', exact: true });
+  await expect(pandaos).toBeDisabled();
+  await expect(pandaos).not.toBeChecked();
+  await expect(pandaos).toHaveAccessibleDescription(/Unavailable in this desktop build/);
+  await expect(controls.getByRole('checkbox', { name: 'Use direct LAN / Tailscale routes' })).toBeVisible();
+  await tab(page, 'Connections').click();
+  await expect(tab(page, 'Remote access')).toBeVisible();
+  await expect(tab(page, 'PandaOS')).toHaveCount(0);
+  const errors = await page.evaluate(async () => {
+    const preview = await import('/src/preview.ts');
+    return Promise.all(['pandaos_install_start', 'remote_relay_connect_start'].map(command =>
+      preview.invoke(command, {}).then(() => 'unexpected success', error => String(error))));
+  });
+  for (const error of errors) expect(error).toContain('PandaOS is unavailable');
 });

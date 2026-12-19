@@ -3,13 +3,13 @@ use serde::Serialize;
 #[cfg(unix)]
 use std::os::fd::FromRawFd;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ffi::OsString,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
     },
 };
 use tauri::{AppHandle, Emitter};
@@ -139,6 +139,216 @@ struct TerminalEvent {
     terminal_id: String,
     data: String,
     exit: bool,
+    /// The output log's end offset after `data`, so a webview attaching to a running
+    /// terminal can replay [`read_output`] and skip events it already replayed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u64>,
+}
+
+
+/// Output a remote viewer polls (PandaConnect `terminal.read`), recorded next to the
+/// webview's `terminal-event`. Each terminal keeps its last [`OUTPUT_LOG_BYTES`] at
+/// monotonically increasing byte offsets; a log outlives its terminal so a viewer can read
+/// the end of the output and the exit code, and only the newest [`KEPT_EXITED`] are kept.
+pub const OUTPUT_LOG_BYTES: usize = 256 * 1024;
+const KEPT_EXITED: usize = 8;
+
+static OUTPUT_LOGS: LazyLock<Mutex<HashMap<String, OutputLog>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static OUTPUT_ORDER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+struct OutputLog {
+    /// Always valid UTF-8: whole decoded chunks go in, eviction stops at a char boundary.
+    bytes: VecDeque<u8>,
+    /// The offset of `bytes[0]`.
+    start: u64,
+    capacity: usize,
+    info: TerminalInfo,
+}
+
+/// What `terminal.list` shows for one terminal.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInfo {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// `shell`, `script` (the project's run script) or `harness` (a harness console).
+    pub kind: &'static str,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip)]
+    order: u64,
+}
+
+/// One page of output after a viewer's offset.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputChunk {
+    pub data: String,
+    /// The offset to ask for next.
+    pub next: u64,
+    /// Bytes the viewer missed because they left the buffer before it asked.
+    pub dropped: u64,
+    /// True once the terminal ended and `data` reaches the end of its output.
+    pub exited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// The bytes a char costs inside a JSON string.
+fn json_cost(character: char) -> usize {
+    match character {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+impl OutputLog {
+    fn new(info: TerminalInfo, capacity: usize) -> Self {
+        Self { bytes: VecDeque::new(), start: 0, capacity, info }
+    }
+
+    fn end(&self) -> u64 {
+        self.start + self.bytes.len() as u64
+    }
+
+    fn push(&mut self, data: &str) {
+        self.bytes.extend(data.as_bytes());
+        if self.bytes.len() > self.capacity {
+            let mut excess = self.bytes.len() - self.capacity;
+            // Never leave a partial codepoint at the front.
+            while self.bytes.get(excess).is_some_and(|byte| byte & 0xC0 == 0x80) {
+                excess += 1;
+            }
+            self.bytes.drain(..excess);
+            self.start += excess as u64;
+        }
+    }
+
+    /// Output after `after`, at most `budget` bytes once JSON-escaped, cut at a char boundary.
+    fn read(&self, after: u64, budget: usize) -> OutputChunk {
+        let dropped = self.start.saturating_sub(after);
+        // An offset past the end (a viewer from before a restart) resumes at the end.
+        let mut index = (after.clamp(self.start, self.end()) - self.start) as usize;
+        while self.bytes.get(index).is_some_and(|byte| byte & 0xC0 == 0x80) {
+            index += 1;
+        }
+        let raw: Vec<u8> = self.bytes.range(index..).take(budget).copied().collect();
+        let valid = match std::str::from_utf8(&raw) {
+            Ok(text) => text.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        let text = std::str::from_utf8(&raw[..valid]).unwrap_or_default();
+        let (mut cost, mut taken) = (0, 0);
+        for character in text.chars() {
+            cost += json_cost(character);
+            if cost > budget {
+                break;
+            }
+            taken += character.len_utf8();
+        }
+        let next = self.start + (index + taken) as u64;
+        let exited = !self.info.running && next == self.end();
+        OutputChunk {
+            data: text[..taken].to_owned(),
+            next,
+            dropped,
+            exited,
+            exit_code: if exited { self.info.exit_code } else { None },
+        }
+    }
+}
+
+fn output_logs() -> std::sync::MutexGuard<'static, HashMap<String, OutputLog>> {
+    OUTPUT_LOGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn log_start(id: &str, cwd: &Path, title: String, kind: &'static str, session_id: Option<String>) {
+    let info = TerminalInfo {
+        id: id.to_owned(),
+        title,
+        cwd: cwd.to_string_lossy().into_owned(),
+        session_id,
+        kind,
+        running: true,
+        exit_code: None,
+        order: OUTPUT_ORDER.fetch_add(1, Ordering::SeqCst),
+    };
+    output_logs().insert(id.to_owned(), OutputLog::new(info, OUTPUT_LOG_BYTES));
+}
+
+/// Appends output and returns the log's new end offset.
+fn log_output(id: &str, data: &str) -> Option<u64> {
+    output_logs().get_mut(id).map(|log| {
+        log.push(data);
+        log.end()
+    })
+}
+
+fn log_exit(id: &str, exit_code: Option<i32>) {
+    let mut logs = output_logs();
+    if let Some(log) = logs.get_mut(id) {
+        log.info.running = false;
+        log.info.exit_code = exit_code;
+    }
+    prune_exited(&mut logs, KEPT_EXITED);
+}
+
+/// Drops all but the newest `keep` logs of ended terminals.
+fn prune_exited(logs: &mut HashMap<String, OutputLog>, keep: usize) {
+    let mut exited: Vec<(u64, String)> = logs
+        .values()
+        .filter(|log| !log.info.running)
+        .map(|log| (log.info.order, log.info.id.clone()))
+        .collect();
+    if exited.len() <= keep {
+        return;
+    }
+    exited.sort_unstable();
+    for (_, id) in &exited[..exited.len() - keep] {
+        logs.remove(id);
+    }
+}
+
+/// Every terminal with output a viewer can read, newest first.
+pub fn output_list() -> Vec<TerminalInfo> {
+    let mut list: Vec<TerminalInfo> = output_logs().values().map(|log| log.info.clone()).collect();
+    list.sort_unstable_by_key(|info| std::cmp::Reverse(info.order));
+    list
+}
+
+/// Output of terminal `id` after offset `after`, at most `budget` bytes of JSON string.
+pub fn read_output(id: &str, after: u64, budget: usize) -> Result<OutputChunk, String> {
+    output_logs()
+        .get(id)
+        .map(|log| log.read(after, budget))
+        .ok_or_else(|| "Terminal is closed.".into())
+}
+
+/// Records which task a terminal belongs to (set by whoever opened it for that task).
+pub fn tag_output(id: &str, session_id: &str) {
+    if let Some(log) = output_logs().get_mut(id) {
+        log.info.session_id = Some(session_id.to_owned());
+    }
+}
+
+fn emit_output(app: &AppHandle, id: &str, data: String) {
+    let offset = log_output(id, &data);
+    let _ = app.emit(
+        "terminal-event",
+        TerminalEvent {
+            terminal_id: id.to_owned(),
+            data,
+            exit: false,
+            offset,
+        },
+    );
 }
 
 pub fn start(
@@ -234,9 +444,45 @@ pub fn start_harness(
     )
 }
 
+fn scrub_harness_environment(
+    cmd: &mut CommandBuilder, provider: &str, model: Option<&str>, mode: crate::providers::claude_auth::Mode,
+) {
+    use crate::providers::claude_auth;
+    if provider == "claude" {
+        let explicit = model.is_some_and(|model| !model.is_empty() && model != "default");
+        for name in claude_auth::claude_environment_to_remove(mode, explicit) {
+            cmd.env_remove(name);
+        }
+    } else {
+        for name in claude_auth::removed_environment(provider) {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn claude_console_scrubs_model_aliases_for_subscription_or_an_explicit_model() {
+    use crate::providers::claude_auth::Mode;
+    for mode in [Mode::Inherit, Mode::Subscription] {
+        for model in [None, Some(""), Some("default"), Some("opus")] {
+            let mut cmd = CommandBuilder::new("claude");
+            for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"] {
+                cmd.env(name, "configured");
+            }
+            scrub_harness_environment(&mut cmd, "claude", model, mode);
+            assert_eq!(cmd.get_env("ANTHROPIC_API_KEY").is_some(), mode == Mode::Inherit);
+            for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"] {
+                assert_eq!(cmd.get_env(name).is_some(), mode == Mode::Inherit && model != Some("opus"));
+            }
+        }
+    }
+}
+
 /// Reads SQLite, skill settings and skill folders: `start_harness` runs only inside
 /// `crate::blocking` (`task_controls::start_harness_terminal`), never on the async runtime.
 fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandBuilder, String> {
+    check_antigravity_connection(context)?;
     crate::skill_manager::begin_launch(context.session_id);
     // Unrecoverable switches never refuse a console: they deny or ask (`launch_disabled`).
     let disabled = crate::skill_manager::launch_disabled(
@@ -245,15 +491,17 @@ fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandB
         crate::skill_manager::disabled_for(context.session_id),
     );
     let args = harness_arguments_with_skills(context, &disabled)?;
-    let executable = crate::providers::executable(context.provider)
-        .ok_or("Install this harness before opening its console.")?;
-    if context.provider == "hermes" && executable.file_stem().is_some_and(|s| s == "hermes-acp") {
-        return Err("Hermes ACP server does not have an interactive console. Install the `hermes` CLI for terminal chat, or continue in PandaCode.".into());
-    }
+    let executable = resolve_harness_executable(
+        context.provider,
+        crate::providers::executable(context.provider),
+    )?;
     let mut cmd = crate::providers::pty_command(&executable)?;
     crate::provider_settings::apply_environment(context.provider, &mut cmd);
-    for name in crate::providers::claude_auth::removed_environment(context.provider) {
-        cmd.env_remove(name);
+    scrub_harness_environment(
+        &mut cmd, context.provider, context.model, crate::provider_settings::claude_connection_mode(),
+    );
+    if let Some((key, value)) = console_update_environment(context.provider) {
+        cmd.env(key, value);
     }
     cmd.args(args);
     let existing = |key: &str| {
@@ -271,19 +519,24 @@ fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandB
     {
         cmd.env(key, value);
     }
-    if matches!(context.provider, "claude" | "glm" | "mimo") {
+    if matches!(context.provider, "claude" | "glm" | "mimo" | "alibaba") {
         cmd.env_remove("CLAUDECODE");
     }
-    if matches!(context.provider, "glm" | "mimo") {
+    if matches!(context.provider, "glm" | "mimo" | "alibaba") {
         let (arguments, environment) = if context.provider == "glm" {
             (
                 crate::providers::glm_arguments(),
                 crate::providers::glm_environment()?,
             )
-        } else {
+        } else if context.provider == "mimo" {
             (
                 crate::providers::mimo_arguments()?,
                 crate::providers::mimo_environment()?,
+            )
+        } else {
+            (
+                crate::providers::alibaba_arguments(),
+                crate::providers::alibaba_environment()?,
             )
         };
         cmd.args(arguments);
@@ -292,6 +545,7 @@ fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandB
             "CLAUDE_CODE_OAUTH_TOKEN",
             "ZAI_API_KEY",
             "MIMO_API_KEY",
+            "ALIBABA_TOKEN_PLAN_API_KEY",
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
             "CLAUDE_CODE_USE_FOUNDRY",
@@ -353,12 +607,132 @@ fn harness_arguments_with_skills(
     Ok(args)
 }
 
+const ANTIGRAVITY_ACP_CONSOLE_ERROR: &str = "Antigravity's ACP server does not have an interactive console. Use its synced commands in the composer, or open the agy CLI separately.";
+
+fn is_agy_executable(path: &Path) -> bool {
+    path.file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+}
+
+/// The `agy` CLI an Antigravity console starts; its arguments and executable come from this one
+/// lookup. `executable` prefers the standalone ACP server when both are installed, and that
+/// server has no console, so the CLI is then looked up where a shell finds it, as `executable`
+/// itself does when the server is absent. `Err` says why there is no console.
+fn agy_console_executable(
+    executable: Option<PathBuf>,
+    find_cli: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    match executable {
+        // `executable` already falls back to `agy`: nothing of Antigravity is installed.
+        None => Err("Install this harness before opening its console.".into()),
+        Some(path) if is_agy_executable(&path) => Ok(path),
+        // Only the server, or an override that is not the CLI: a console still needs the CLI.
+        Some(_) => find_cli().ok_or_else(|| ANTIGRAVITY_ACP_CONSOLE_ERROR.into()),
+    }
+}
+
+fn agy_cli_on_path() -> Option<PathBuf> {
+    crate::providers::tool_path("agy")
+}
+
+fn resolve_harness_executable(
+    provider: &str,
+    executable: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if provider == "antigravity" {
+        return agy_console_executable(executable, agy_cli_on_path);
+    }
+    let executable = executable.ok_or("Install this harness before opening its console.")?;
+    if provider == "hermes" && executable.file_stem().is_some_and(|s| s == "hermes-acp") {
+        return Err("Hermes ACP server does not have an interactive console. Install the `hermes` CLI for terminal chat, or continue in PandaCode.".into());
+    }
+    Ok(executable)
+}
+
+/// agy checks for its own update when it starts, which would replace the CLI under a console
+/// the user is typing in. ACP launches (`providers::acp::antigravity_base_args`) and version
+/// probes (`providers::version`) set this; the console only starts the `agy` CLI, so it gets
+/// the same guard. Nothing for any other console.
+fn console_update_environment(provider: &str) -> Option<(&'static str, &'static str)> {
+    (provider == "antigravity").then_some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true"))
+}
+
+const ANTIGRAVITY_CONNECTION_CONSOLE_ERROR: &str = "This task uses a named Antigravity connection, which the console cannot open. Continue the task in PandaCode instead.";
+
+/// `Some(message)` when a task's named Antigravity connection cannot be continued in a console.
+/// The console applies the provider environment only, so a connection that moves agy's account
+/// or Gemini, app data or CLI directory would have its conversation resume under the default account. Checked by
+/// name only and case-insensitively, as the ACP launch's own checks: refusing is the safe side.
+/// No connection, or one that sets none of these, does not block the console.
+fn antigravity_connection_console_error(
+    launch: Option<&crate::connections::Launch>,
+) -> Option<&'static str> {
+    let switches = launch.is_some_and(|launch| {
+        let env = launch.env.iter().any(|(name, _)| {
+            ["HOME", "USERPROFILE", "GEMINI_DIR", "ANTIGRAVITY_GEMINI_DIR"]
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
+        });
+        let args = launch.args.iter().any(|arg| {
+            ["--gemini-dir", "--gemini_dir", "--app-data-dir", "--app_data_dir", "--cli_dir_name"]
+                .iter()
+                .any(|flag| arg.strip_prefix(flag).is_some_and(|rest| rest.is_empty() || rest.starts_with('=')))
+        });
+        env || args
+    });
+    switches.then_some(ANTIGRAVITY_CONNECTION_CONSOLE_ERROR)
+}
+
+const ANTIGRAVITY_PROVIDER_ENV_CONSOLE_ERROR: &str = "Antigravity provider settings specify a custom GEMINI_DIR, which the agy CLI console cannot target. Continue the task in PandaCode instead.";
+
+/// `Some(message)` when Antigravity's provider settings move its Gemini directory. `agy acp`
+/// turns `GEMINI_DIR`/`ANTIGRAVITY_GEMINI_DIR` into `--gemini-dir`, but the top-level `agy`
+/// console has no such flag and ignores both variables, so it would resume under the default one.
+fn antigravity_provider_env_console_error(env: &[(String, String)]) -> Option<&'static str> {
+    env.iter()
+        .any(|(name, value)| {
+            !value.trim().is_empty()
+                && ["GEMINI_DIR", "ANTIGRAVITY_GEMINI_DIR"]
+                    .iter()
+                    .any(|key| name.eq_ignore_ascii_case(key))
+        })
+        .then_some(ANTIGRAVITY_PROVIDER_ENV_CONSOLE_ERROR)
+}
+
+/// Reads the task's connection for `harness_command`, which runs this before anything is started.
+fn check_antigravity_connection(context: &HarnessContext<'_>) -> Result<(), String> {
+    if context.provider != "antigravity" {
+        return Ok(());
+    }
+    if let Some(error) =
+        antigravity_provider_env_console_error(&crate::provider_settings::environment("antigravity"))
+    {
+        return Err(error.into());
+    }
+    // A launch that cannot be built (a missing secret) refuses the console with its own reason:
+    // the task cannot run on that connection either.
+    let launch = crate::connections::for_task(context.session_id, "antigravity")
+        .map(|connection| crate::connections::launch(&connection))
+        .transpose()?;
+    match antigravity_connection_console_error(launch.as_ref()) {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
 fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String> {
+    if context.provider == "antigravity" {
+        // The lookup that picks the executable refuses here too, before any argument is built,
+        // so the two can never disagree.
+        agy_console_executable(crate::providers::executable("antigravity"), agy_cli_on_path)?;
+    }
+    harness_arguments_for(context)
+}
+
+/// The arguments alone; `harness_arguments` adds the checks that need the installed CLIs.
+fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, String> {
     let provider = context.provider;
     let resume_id = context.resume_id;
-    if provider == "antigravity" {
-        return Err("Antigravity's ACP server does not have an interactive console. Use its synced commands in the composer, or open the agy CLI separately.".into());
-    }
     if provider == "hermes" {
         if let Some(exe) = crate::providers::executable("hermes") {
             if exe.file_stem().is_some_and(|s| s == "hermes-acp") {
@@ -366,7 +740,7 @@ fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String
             }
         }
     }
-    if !matches!(provider, "codex" | "claude" | "kimi" | "glm" | "opencode" | "grok" | "mimo" | "pi" | "omp" | "github-copilot" | "muse" | "cline" | "devin" | "hermes") {
+    if !matches!(provider, "codex" | "claude" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba" | "pi" | "omp" | "github-copilot" | "muse" | "cline" | "devin" | "hermes" | "cursor") {
         return Err("Choose a supported coding harness.".into());
     }
     if provider == "github-copilot" {
@@ -406,7 +780,8 @@ fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String
         args.push(
             match provider {
                 "codex" | "muse" => "resume",
-                "claude" | "glm" | "mimo" | "grok" | "devin" | "hermes" => "--resume",
+                "claude" | "glm" | "mimo" | "alibaba" | "grok" | "devin" | "hermes" | "cursor" => "--resume",
+                "antigravity" => "--conversation",
                 "cline" => "--id",
                 _ => "--session",
             }
@@ -437,7 +812,7 @@ fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String
                 args.push("--approve-for-me".into());
             }
         }
-        "claude" | "glm" | "mimo" => {
+        "claude" | "glm" | "mimo" | "alibaba" => {
             let mode = match context.mode {
                 "plan" => "plan",
                 "full" => "bypassPermissions",
@@ -499,6 +874,24 @@ fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String
                 args.push("--yolo".into());
             }
         }
+        "cursor" => match context.mode {
+            "plan" => args.push("--plan".into()),
+            "full" => args.push("--force".into()),
+            _ => {}
+        },
+        "antigravity" => match context.mode {
+            "plan" => args.extend(["--mode".into(), "plan".into()]),
+            "auto" => args.extend(["--mode".into(), "accept-edits".into()]),
+            "review" => {
+                return Err("Antigravity does not support Approve for me mode. Switch the task to Standard, Accept edits, Plan, or Full access before opening the console.".into());
+            }
+            "full" => args.push("--dangerously-skip-permissions".into()),
+            // `--mode` takes only accept-edits, auto or plan and has no default value, so
+            // `--mode default` is not a fix. Standard is the settings key's documented pin:
+            // agentMode "" starts in default mode, for this session only through --settings,
+            // overriding the Auto that agy 1.5.7+ starts in (or a permissive saved agentMode).
+            _ => args.extend(["--settings".into(), r#"{"agentMode":""}"#.into()]),
+        },
         "cline" => {
             args.push("-i".into());
             if context.mode == "plan" {
@@ -533,6 +926,8 @@ fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String
         args.extend(["--model".into(), "glm-5.3".into()]);
     } else if provider == "mimo" {
         args.extend(["--model".into(), "mimo-v2.6-pro".into()]);
+    } else if provider == "alibaba" {
+        args.extend(["--model".into(), "qwen3.8-max".into()]);
     }
     if let Some(effort) = context.reasoning_effort {
         crate::providers::validate_reasoning_effort(provider, Some(effort))?;
@@ -541,11 +936,16 @@ fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String
                 "--config".into(),
                 format!("model_reasoning_effort=\"{effort}\""),
             ]),
-            "claude" | "glm" | "mimo" => args.extend(["--effort".into(), effort.into()]),
+            "claude" | "glm" | "mimo" | "alibaba" => args.extend(["--effort".into(), effort.into()]),
+            "antigravity" if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") => {
+                args.extend(["--effort".into(), effort.into()])
+            }
             "grok" => args.extend(["--reasoning-effort".into(), effort.into()]),
             "pi" | "omp" | "cline" => args.extend(["--thinking".into(), effort.into()]),
             "muse" => args.extend(["--reasoning-effort".into(), effort.into()]),
-            _ => {} // The Kimi TUI restores its persisted thinking setting.
+            // The Kimi TUI restores its persisted thinking setting; Cursor's
+            // effort parameter is named per model, so its CLI keeps the saved one.
+            _ => {}
         }
     }
     // Never pass a slash command as a positional prompt, invoke a shell, or alter
@@ -842,6 +1242,7 @@ fn start_command(
     let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
     let writer = Arc::new(Mutex::new(writer));
     let shell_name = cmd.get_argv().first().map(|name| process_name(&name.to_string_lossy())).unwrap_or_default();
+    let title = if run_script { "Run script".to_owned() } else { shell_name.clone() };
     let mut child = pty
         .slave
         .spawn_command(cmd)
@@ -856,6 +1257,7 @@ fn start_command(
     let reader_closed = closed.clone();
     drop(pty.slave);
     let id = crate::storage::id();
+    let log_session = harness_session.clone();
     registry.insert(
         id.clone(),
         Terminal {
@@ -873,6 +1275,14 @@ fn start_command(
         },
     );
     drop(registry);
+    let kind = if log_session.is_some() {
+        "harness"
+    } else if run_script {
+        "script"
+    } else {
+        "shell"
+    };
+    log_start(&id, root, title, kind, log_session);
     let tid = id.clone();
     let registry = terms.clone();
     std::thread::spawn(move || {
@@ -930,32 +1340,19 @@ fn start_command(
                     if valid > 0 {
                         let data = String::from_utf8_lossy(&pending[..valid]).to_string();
                         pending.drain(..valid);
-                        let _ = app.emit(
-                            "terminal-event",
-                            TerminalEvent {
-                                terminal_id: tid.clone(),
-                                data,
-                                exit: false,
-                            },
-                        );
+                        emit_output(&app, &tid, data);
                     }
                     if pending.len() > 4 {
                         let data = String::from_utf8_lossy(&pending).to_string();
                         pending.clear();
-                        let _ = app.emit(
-                            "terminal-event",
-                            TerminalEvent {
-                                terminal_id: tid.clone(),
-                                data,
-                                exit: false,
-                            },
-                        );
+                        emit_output(&app, &tid, data);
                     }
                 }
             }
         }
         drop(reader);
-        let _ = child.wait();
+        let status = child.wait();
+        log_exit(&tid, status.ok().map(|status| status.exit_code() as i32));
         // The shell is reaped; do not signal a potentially reused process ID.
         reader_closed.store(true, Ordering::SeqCst);
         let terminal = registry.lock().ok().and_then(|mut m| m.remove(&tid));
@@ -966,6 +1363,7 @@ fn start_command(
                 terminal_id: tid,
                 data: String::new(),
                 exit: true,
+                offset: None,
             },
         );
     });
@@ -1003,6 +1401,7 @@ pub fn resize(terms: &Terminals, id: &str, cols: u16, rows: u16) -> Result<(), S
         .map_err(|e| e.to_string())
 }
 pub fn close(terms: &Terminals, id: &str) -> Result<(), String> {
+    output_logs().remove(id);
     let terminal = terms.lock().map_err(|e| e.to_string())?.remove(id);
     drop(terminal);
     Ok(())
@@ -1014,9 +1413,29 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
+    fn antigravity_console_refuses_provider_gemini_dir() {
+        let env = |name: &str, value: &str| vec![(name.to_string(), value.to_string())];
+        assert_eq!(
+            antigravity_provider_env_console_error(&env("GEMINI_DIR", "/custom")),
+            Some(ANTIGRAVITY_PROVIDER_ENV_CONSOLE_ERROR)
+        );
+        assert_eq!(
+            antigravity_provider_env_console_error(&env("antigravity_gemini_dir", "/custom")),
+            Some(ANTIGRAVITY_PROVIDER_ENV_CONSOLE_ERROR)
+        );
+        assert_eq!(antigravity_provider_env_console_error(&env("GEMINI_DIR", "   ")), None);
+        assert_eq!(antigravity_provider_env_console_error(&env("ANTIGRAVITY_GEMINI_DIR", "")), None);
+        assert_eq!(
+            antigravity_provider_env_console_error(&env("HTTP_PROXY", "http://localhost:8080")),
+            None
+        );
+        assert_eq!(antigravity_provider_env_console_error(&[]), None);
+    }
+
+    #[test]
     fn skill_manager_console_enforces_claude_family_and_uses_advisory_channels() {
         let disabled = BTreeSet::from(["writer:edit".into()]);
-        for provider in ["claude", "glm", "mimo"] {
+        for provider in ["claude", "glm", "mimo", "alibaba"] {
             let context = HarnessContext {
                 session_id: "fixture",
                 provider,
@@ -1303,6 +1722,24 @@ mod tests {
     }
 
     #[test]
+    fn cursor_console_resumes_with_its_mode_and_model() {
+        let context = HarnessContext {
+            session_id: "task",
+            provider: "cursor",
+            resume_id: Some("aa1e2638-6c14-4a30-8eb8-e7ad3e2238ce"),
+            model: Some("gpt-5.5"),
+            reasoning_effort: Some("high"),
+            mode: "plan",
+        };
+        let args = harness_arguments(&context).unwrap();
+        assert_eq!(args, ["--resume", "aa1e2638-6c14-4a30-8eb8-e7ad3e2238ce", "--plan", "--model", "gpt-5.5"]);
+        let full = harness_arguments(&HarnessContext { resume_id: None, model: None, reasoning_effort: None, mode: "full", ..context }).unwrap();
+        assert_eq!(full, ["--force"]);
+        let standard = harness_arguments(&HarnessContext { resume_id: None, model: None, reasoning_effort: None, mode: "ask", ..context }).unwrap();
+        assert!(standard.is_empty());
+    }
+
+    #[test]
     fn copilot_console_uses_the_direct_cli_only_when_task_controls_are_not_needed() {
         let context = HarnessContext {
             session_id: "task",
@@ -1385,10 +1822,11 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|args| args == ["--permission-mode", "default"]));
-        assert!(harness_arguments(&HarnessContext {
-            provider: "antigravity",
-            ..context
-        })
+        // Only the ACP server installed: no console for the task's antigravity arguments.
+        assert!(agy_console_executable(
+            Some(Path::new("/opt/agy_acp_server.par").to_path_buf()),
+            || None
+        )
         .unwrap_err()
         .contains("ACP server"));
         // Grok Build's TUI resumes by ID and takes its native permission modes.
@@ -1427,9 +1865,150 @@ mod tests {
         .unwrap();
         assert_eq!(mimo, ["--permission-mode", "acceptEdits", "--model", "mimo-v2.6-pro"]);
         // Approve for me is Claude Code's auto mode, as in task runs.
-        for provider in ["claude", "glm", "mimo"] {
+        for provider in ["claude", "glm", "mimo", "alibaba"] {
             let review = harness_arguments(&HarnessContext { provider, mode: "review", ..context }).unwrap();
             assert!(review.windows(2).any(|args| args == ["--permission-mode", "auto"]), "{provider}");
+        }
+    }
+
+    #[test]
+    fn antigravity_console_allows_agy_cli_and_rejects_acp_server() {
+        assert!(is_agy_executable(Path::new("/usr/local/bin/agy")));
+        assert!(is_agy_executable(Path::new(if cfg!(windows) {
+            r"C:\Tools\AGY.EXE"
+        } else {
+            "/tools/AGY.EXE"
+        })));
+        assert!(!is_agy_executable(Path::new("/opt/agy_acp_server.par")));
+        assert!(!is_agy_executable(Path::new(if cfg!(windows) {
+            r"C:\Tools\agy_acp_server.exe"
+        } else {
+            "/tools/agy_acp_server.exe"
+        })));
+
+        let context = HarnessContext {
+            session_id: "task",
+            provider: "antigravity",
+            resume_id: Some("conv-123"),
+            model: Some("gemini-3-pro"),
+            reasoning_effort: Some("high"),
+            mode: "plan",
+        };
+        let agy = Path::new("/usr/local/bin/agy");
+        let acp_server = Path::new("/opt/agy_acp_server.par");
+        let console_executable = |installed: Option<&Path>, on_path: Option<&Path>| {
+            agy_console_executable(installed.map(Path::to_path_buf), || {
+                on_path.map(Path::to_path_buf)
+            })
+        };
+        // agy only: the CLI is the console executable, whatever else is installed.
+        assert_eq!(
+            resolve_harness_executable("antigravity", Some(agy.to_path_buf())),
+            Ok(agy.to_path_buf())
+        );
+        // The server installed next to the CLI (`executable` prefers it): agy comes from PATH,
+        // with the agy arguments below.
+        assert_eq!(
+            console_executable(Some(acp_server), Some(agy)),
+            Ok(agy.to_path_buf())
+        );
+        // Server only: refused. Uninstalled: the generic message, not the ACP-only one.
+        assert_eq!(
+            console_executable(Some(acp_server), None).unwrap_err(),
+            ANTIGRAVITY_ACP_CONSOLE_ERROR
+        );
+        assert_eq!(
+            console_executable(None, None).unwrap_err(),
+            "Install this harness before opening its console."
+        );
+        // Whatever this machine has installed, the real lookup names the CLI or says why not.
+        match resolve_harness_executable("antigravity", crate::providers::executable("antigravity")) {
+            Ok(path) => assert!(is_agy_executable(&path)),
+            Err(error) => assert!(
+                error == "Install this harness before opening its console."
+                    || error == ANTIGRAVITY_ACP_CONSOLE_ERROR,
+                "{error}"
+            ),
+        }
+        assert_eq!(
+            harness_arguments_for(&context).unwrap(),
+            [
+                "--conversation",
+                "conv-123",
+                "--mode",
+                "plan",
+                "--model",
+                "gemini-3-pro",
+                "--effort",
+                "high"
+            ]
+        );
+        assert_eq!(
+            harness_arguments_for(&HarnessContext {
+                resume_id: None,
+                model: None,
+                reasoning_effort: None,
+                mode: "auto",
+                ..context
+            })
+            .unwrap(),
+            ["--mode", "accept-edits"]
+        );
+        assert!(harness_arguments_for(&HarnessContext {
+            resume_id: None,
+            model: None,
+            reasoning_effort: None,
+            mode: "review",
+            ..context
+        })
+        .unwrap_err()
+        .contains("Approve for me"));
+        assert_eq!(
+            harness_arguments_for(&HarnessContext {
+                resume_id: None,
+                model: None,
+                reasoning_effort: None,
+                mode: "full",
+                ..context
+            })
+            .unwrap(),
+            ["--dangerously-skip-permissions"]
+        );
+        // Standard is the documented one-session pin (agentMode ""), never `--mode`, which has
+        // no default value. The pin also holds when the console resumes with a model and effort.
+        for (standard, expected) in [
+            (
+                HarnessContext {
+                    resume_id: None,
+                    model: None,
+                    reasoning_effort: Some("custom"),
+                    mode: "ask",
+                    ..context
+                },
+                vec!["--settings", r#"{"agentMode":""}"#],
+            ),
+            (
+                HarnessContext { mode: "ask", ..context },
+                vec![
+                    "--conversation",
+                    "conv-123",
+                    "--settings",
+                    r#"{"agentMode":""}"#,
+                    "--model",
+                    "gemini-3-pro",
+                    "--effort",
+                    "high",
+                ],
+            ),
+        ] {
+            let args = harness_arguments_for(&standard).unwrap();
+            assert_eq!(args, expected);
+            assert!(args.iter().all(|arg| arg != "--mode" && arg != "default"));
+        }
+        // Plan, Accept edits and Full access use the CLI's own flags, never the settings pin.
+        for mode in ["plan", "auto", "full"] {
+            let args = harness_arguments_for(&HarnessContext { mode, ..context }).unwrap();
+            assert!(args.iter().all(|arg| arg != "--settings" && !arg.contains("agentMode")), "{mode}");
         }
     }
 
@@ -1737,6 +2316,64 @@ mod platform_tests {
     }
 
     #[test]
+    fn antigravity_console_disables_agy_self_update_and_no_other_console_gets_environment() {
+        // The guard ACP launches and version probes already set, so opening a console cannot
+        // update the CLI under the user.
+        assert_eq!(
+            console_update_environment("antigravity"),
+            Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true"))
+        );
+        for provider in [
+            "codex", "claude", "kimi", "glm", "opencode", "grok", "mimo", "alibaba", "pi", "omp",
+            "github-copilot", "muse", "cline", "devin", "hermes", "cursor",
+        ] {
+            assert_eq!(console_update_environment(provider), None, "{provider}");
+        }
+    }
+
+    #[test]
+    fn antigravity_console_refuses_only_a_connection_that_switches_account_or_gemini_dir() {
+        let launch = |env: &[(&str, &str)], args: &[&str]| crate::connections::Launch {
+            executable: None,
+            env: env.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            secrets: Vec::new(),
+        };
+        // Isolated: the home folder is the account agy is signed in under (either spelling, any
+        // case), or a Gemini directory, app data directory or CLI directory name by variable or
+        // by argument (either spelling, with or without `=`).
+        for (env, args) in [
+            (vec![("HOME", "/isolated")], vec![]),
+            (vec![("home", "/isolated")], vec![]),
+            (vec![("USERPROFILE", "/isolated")], vec![]),
+            (vec![("GEMINI_DIR", "/isolated")], vec![]),
+            (vec![("gemini_dir", "/isolated")], vec![]),
+            (vec![("ANTIGRAVITY_GEMINI_DIR", "/isolated")], vec![]),
+            (vec![], vec!["--gemini-dir", "/isolated"]),
+            (vec![], vec!["--gemini-dir=/isolated"]),
+            (vec![], vec!["--gemini_dir", "/isolated"]),
+            (vec![], vec!["--gemini_dir=/isolated"]),
+            (vec![], vec!["--app-data-dir", "/custom"]),
+            (vec![], vec!["--app_data_dir=/custom"]),
+            (vec![], vec!["--cli_dir_name=custom"]),
+        ] {
+            assert_eq!(
+                antigravity_connection_console_error(Some(&launch(&env, &args))),
+                Some(ANTIGRAVITY_CONNECTION_CONSOLE_ERROR),
+                "{env:?} {args:?}"
+            );
+        }
+        // A connection that sets none of those (a key, a proxy, a model) leaves the account alone.
+        let plain = launch(
+            &[("GEMINI_API_KEY", "key"), ("HTTP_PROXY", "http://proxy")],
+            &["--model", "gemini-3-pro", "--sandbox"],
+        );
+        assert_eq!(antigravity_connection_console_error(Some(&plain)), None);
+        // No connection at all.
+        assert_eq!(antigravity_connection_console_error(None), None);
+    }
+
+    #[test]
     fn terminals_have_no_global_cap_but_reject_duplicate_harness_sessions() {
         let sessions = (0..12)
             .map(|index| format!("task-{index}"))
@@ -1811,5 +2448,124 @@ mod platform_tests {
             shell_command(false, &|_| Some(OsString::new()), &|_| None).get_argv()[0],
             "/bin/sh"
         );
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    fn info(id: &str, order: u64) -> TerminalInfo {
+        TerminalInfo {
+            id: id.into(),
+            title: "zsh".into(),
+            cwd: "/tmp".into(),
+            session_id: None,
+            kind: "shell",
+            running: true,
+            exit_code: None,
+            order,
+        }
+    }
+
+    #[test]
+    fn terminal_output_reads_pages_at_increasing_offsets() {
+        let mut log = OutputLog::new(info("a", 0), 64);
+        log.push("hello ");
+        log.push("world");
+        let first = log.read(0, 1024);
+        assert_eq!((first.data.as_str(), first.next, first.dropped, first.exited), ("hello world", 11, 0, false));
+        assert_eq!(log.read(first.next, 1024).data, "");
+        let page = log.read(0, 5);
+        assert_eq!((page.data.as_str(), page.next), ("hello", 5));
+        assert_eq!(log.read(page.next, 1024).data, " world");
+        // An offset from before a restart resumes at the end.
+        assert_eq!(log.read(999, 1024).next, 11);
+    }
+
+    #[test]
+    fn terminal_output_evicts_the_oldest_bytes_and_reports_what_was_missed() {
+        let mut log = OutputLog::new(info("a", 0), 8);
+        log.push("0123456789");
+        assert_eq!(log.start, 2);
+        let chunk = log.read(0, 1024);
+        assert_eq!((chunk.data.as_str(), chunk.dropped, chunk.next), ("23456789", 2, 10));
+        log.push("ab");
+        assert_eq!(log.read(10, 1024).data, "ab");
+        assert_eq!(log.read(10, 1024).dropped, 0);
+    }
+
+    #[test]
+    fn terminal_output_never_splits_a_codepoint() {
+        // Eviction drops the rest of a codepoint it cut into.
+        let mut log = OutputLog::new(info("a", 0), 5);
+        log.push("aé€b"); // 1 + 2 + 3 + 1 bytes
+        let chunk = log.read(0, 1024);
+        assert!(chunk.data == "€b" && chunk.next == 7, "{chunk:?}");
+        // Pages end before a codepoint that does not fit, and a mid-codepoint offset skips ahead.
+        let mut log = OutputLog::new(info("a", 0), 64);
+        log.push("é€");
+        let page = log.read(0, 4);
+        assert_eq!((page.data.as_str(), page.next), ("é", 2));
+        assert_eq!(log.read(1, 1024).data, "€");
+        assert_eq!(log.read(3, 1024), OutputChunk { data: String::new(), next: 5, dropped: 0, exited: false, exit_code: None });
+    }
+
+    #[test]
+    fn terminal_output_budget_counts_json_escapes() {
+        let mut log = OutputLog::new(info("a", 0), 64);
+        log.push("\u{1b}[1mA");
+        // ESC costs six bytes once escaped, so a seven-byte budget takes it and "[" only.
+        let page = log.read(0, 7);
+        assert_eq!((page.data.as_str(), page.next), ("\u{1b}[", 2));
+        let json = serde_json::to_string(&log.read(0, 1024).data).unwrap();
+        assert!(json.len() - 2 <= 1024);
+    }
+
+    #[test]
+    fn terminal_output_reports_the_exit_only_after_the_last_byte() {
+        let mut log = OutputLog::new(info("a", 0), 64);
+        log.push("bye");
+        log.info.running = false;
+        log.info.exit_code = Some(3);
+        let partial = log.read(0, 2);
+        assert!(!partial.exited && partial.exit_code.is_none());
+        let last = log.read(partial.next, 1024);
+        assert!(last.exited && last.exit_code == Some(3) && last.data == "e");
+        let json = serde_json::to_value(&last).unwrap();
+        assert_eq!(json["exitCode"], 3);
+        assert_eq!(json["next"], 3);
+    }
+
+    #[test]
+    fn terminal_output_keeps_only_the_newest_exited_logs() {
+        let mut logs = HashMap::new();
+        for order in 0..5u64 {
+            let mut log = OutputLog::new(info(&format!("t{order}"), order), 8);
+            log.info.running = order == 0;
+            logs.insert(log.info.id.clone(), log);
+        }
+        prune_exited(&mut logs, 2);
+        let mut kept: Vec<_> = logs.keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, ["t0", "t3", "t4"]);
+    }
+
+    #[test]
+    fn terminal_output_list_and_read_use_the_shared_registry() {
+        let id = "output-registry-test";
+        log_start(id, Path::new("/work"), "zsh".into(), "shell", None);
+        assert_eq!(log_output(id, "ls\r\n"), Some(4));
+        assert_eq!(log_output("output-registry-missing", "x"), None);
+        tag_output(id, "session-1");
+        let listed = output_list().into_iter().find(|info| info.id == id).unwrap();
+        assert_eq!(listed.session_id.as_deref(), Some("session-1"));
+        assert!(listed.running);
+        let value = serde_json::to_value(&listed).unwrap();
+        assert_eq!(value["cwd"], "/work");
+        assert!(value.get("order").is_none() && value.get("exitCode").is_none());
+        assert_eq!(read_output(id, 0, 1024).unwrap().data, "ls\r\n");
+        output_logs().remove(id);
+        assert!(read_output(id, 0, 1024).is_err());
     }
 }

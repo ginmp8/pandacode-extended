@@ -13,6 +13,7 @@ use std::time::Duration;
 
 const PRICE_URL: &str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const BUNDLED: &str = include_str!("prices.json");
+const COUNCIL_BUNDLED: &str = include_str!("council_prices.json");
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const REFRESH_MS: i64 = 24 * 3600 * 1000;
 
@@ -112,6 +113,44 @@ pub(crate) fn parse_prices(document: &Value) -> HashMap<String, Price> {
     prices
 }
 
+/// The bundled snapshot: one compact line, models and cost keys sorted, in the
+/// upstream key names `parse_prices` reads. The long-context tier is written back
+/// as `…_above_{n}k_tokens` so reloading the snapshot recovers it.
+#[cfg(test)]
+pub(crate) fn snapshot_json(prices: &HashMap<String, Price>) -> String {
+    use std::collections::BTreeMap;
+    let mut models = BTreeMap::new();
+    for (name, price) in prices {
+        let mut entry = BTreeMap::new();
+        entry.insert("input_cost_per_token".to_string(), price.input);
+        entry.insert("output_cost_per_token".to_string(), price.output);
+        for (key, value) in [
+            ("cache_read_input_token_cost", price.cache_read),
+            ("cache_creation_input_token_cost", price.cache_write),
+            ("cache_creation_input_token_cost_above_1hr", price.cache_write_1h),
+        ] {
+            if let Some(value) = value {
+                entry.insert(key.to_string(), value);
+            }
+        }
+        if let Some(threshold) = price.threshold {
+            let suffix = format!("_above_{}k_tokens", threshold / 1000);
+            for (key, value) in [
+                ("input_cost_per_token", price.input_high),
+                ("output_cost_per_token", price.output_high),
+                ("cache_read_input_token_cost", price.cache_read_high),
+                ("cache_creation_input_token_cost", price.cache_write_high),
+            ] {
+                if let Some(value) = value {
+                    entry.insert(format!("{key}{suffix}"), value);
+                }
+            }
+        }
+        models.insert(name.as_str(), entry);
+    }
+    serde_json::to_string(&models).expect("price snapshot serializes")
+}
+
 impl PriceBook {
     #[cfg(test)]
     pub(crate) fn from_prices(prices: HashMap<String, Price>) -> Self {
@@ -123,8 +162,13 @@ impl PriceBook {
         Self { prices: parse_prices(&document), source: Source::Bundled, fetched_at: None }
     }
 
-    /// Finds a model by exact name, then without a `[1m]`-style suffix or a date stamp.
-    pub(crate) fn find(&self, model: &str) -> Option<&Price> {
+    /// Preserve the original versioned Council estimates independently of refreshed usage prices.
+    pub(crate) fn council_bundled() -> Self {
+        let document = serde_json::from_str(COUNCIL_BUNDLED).unwrap_or(Value::Null);
+        Self { prices: parse_prices(&document), source: Source::Bundled, fetched_at: None }
+    }
+
+    fn find_council(&self, model: &str) -> Option<&Price> {
         let name = model.rsplit('/').next().unwrap_or(model);
         let name = name.split('[').next().unwrap_or(name).trim();
         self.prices.get(name).or_else(|| {
@@ -133,9 +177,31 @@ impl PriceBook {
         })
     }
 
+    pub(crate) fn council_cost(&self, record: &Record) -> Option<(f64, f64)> {
+        Self::cost_at_price(record, self.find_council(&record.model)?)
+    }
+
+    /// Finds a model by exact name, then without a `[1m]`-style suffix or a date stamp.
+    /// A trailing relay/self-hosted prefix (`acme:model-x`) is stripped last, so a
+    /// model id rewritten by a proxy still matches the catalog name.
+    pub(crate) fn find(&self, model: &str) -> Option<&Price> {
+        let try_name = |name: &str| -> Option<&Price> {
+            let name = name.split('[').next().unwrap_or(name).trim();
+            self.prices.get(name).or_else(|| {
+                let (stem, date) = name.rsplit_once('-')?;
+                (date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())).then(|| self.prices.get(stem)).flatten()
+            })
+        };
+        let name = model.rsplit('/').next().unwrap_or(model);
+        try_name(name).or_else(|| try_name(name.rsplit(':').next().unwrap_or(name)))
+    }
+
     /// Cost and cache savings in dollars, or `None` when the model is not listed.
     pub(crate) fn cost(&self, record: &Record) -> Option<(f64, f64)> {
-        let price = self.find(&record.model)?;
+        Self::cost_at_price(record, self.find(&record.model)?)
+    }
+
+    fn cost_at_price(record: &Record, price: &Price) -> Option<(f64, f64)> {
         let high = price.threshold.is_some_and(|threshold| match record.class {
             0 => false,
             1 => threshold < 272_000,
@@ -161,7 +227,7 @@ pub(crate) fn load_saved(path: &Path) -> Option<PriceBook> {
     (!saved.prices.is_empty()).then_some(PriceBook { prices: saved.prices, source: Source::Saved, fetched_at: Some(saved.fetched_at) })
 }
 
-async fn download() -> Result<Value, String> {
+pub(crate) async fn download() -> Result<Value, String> {
     let client = crate::agent_usage::http_client().map_err(|_| "Price list client unavailable.".to_string())?;
     let mut response = client
         .get(PRICE_URL)

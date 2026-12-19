@@ -243,45 +243,85 @@ fn pending_recovery_survives_reopen_and_success_does_not_repeat_after_reopen() {
 #[test]
 fn migration_repairs_legacy_architect_resets_once_even_after_a_new_session_was_saved() {
     let disk = Disk::new();
-    let (affected, unaffected);
+    const AFFECTED_ID: &str = "legacy-architect";
+    const UNAFFECTED_ID: &str = "unaffected-architect";
     {
-        let store = Store::open(&disk.database()).unwrap();
-        affected = task(&store);
-        unaffected = task(&store);
-        store
-            .message(&affected.id, "assistant", "Original C++ code")
+        let db = rusqlite::Connection::open(disk.database()).unwrap();
+        db.execute_batch(include_str!("../storage/fixtures/stock-v13.sql"))
             .unwrap();
-        store
-            .message(&affected.id, "system", LEGACY_NOTICE)
-            .unwrap();
-        store
-            .message(&affected.id, "user", "Put this in a file")
-            .unwrap();
-        store
-            .message(&affected.id, "assistant", "What does this refer to?")
-            .unwrap();
-        store
-            .resume(&affected.id, "context-created-after-loss")
-            .unwrap();
-        store
-            .message(&unaffected.id, "user", LEGACY_NOTICE)
-            .unwrap();
-        store
-            .message(
-                &unaffected.id,
-                "system",
-                &format!("{LEGACY_NOTICE} Different notice"),
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            13,
+        );
+        assert!(!db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='context_recovery')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+        assert!(!db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pandacode_reconciled_schema')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+
+        let project_path = disk.database();
+        db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('project','Project',?1)",
+            [project_path.parent().unwrap().to_str().unwrap()],
+        )
+        .unwrap();
+        for (id, title, resume_id) in [
+            (AFFECTED_ID, "Affected", "context-created-after-loss"),
+            (UNAFFECTED_ID, "Unaffected", "intact-context"),
+        ] {
+            db.execute(
+                "INSERT INTO sessions(
+                    id,project_id,title,provider,model,mode,status,
+                    created_at,updated_at,resume_id
+                 ) VALUES(?1,'project',?2,'codex','gpt-test','ask','idle',1,1,?3)",
+                rusqlite::params![id, title, resume_id],
             )
             .unwrap();
-        store.resume(&unaffected.id, "intact-context").unwrap();
-        store
-            .db
-            .execute_batch("DROP TABLE context_recovery; PRAGMA user_version=13;")
+        }
+        for (session_id, role, content, created_at) in [
+            (AFFECTED_ID, "assistant", "Original C++ code", 1_i64),
+            (AFFECTED_ID, "system", LEGACY_NOTICE, 2),
+            (AFFECTED_ID, "user", "Put this in a file", 3),
+            (AFFECTED_ID, "assistant", "What does this refer to?", 4),
+            (UNAFFECTED_ID, "user", LEGACY_NOTICE, 5),
+        ] {
+            db.execute(
+                "INSERT INTO messages(session_id,role,content,created_at)
+                 VALUES(?1,?2,?3,?4)",
+                rusqlite::params![session_id, role, content, created_at],
+            )
             .unwrap();
+        }
+        let different_notice = format!("{LEGACY_NOTICE} Different notice");
+        db.execute(
+            "INSERT INTO messages(session_id,role,content,created_at)
+             VALUES(?1,'system',?2,6)",
+            rusqlite::params![UNAFFECTED_ID, different_notice],
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0,
+        );
     }
     {
         let store = Store::open(&disk.database()).unwrap();
-        let affected = store.session(&affected.id).unwrap();
+        let affected = store.session(AFFECTED_ID).unwrap();
         let (prompt, boundary) = prepare(&store, &affected, "Continue").unwrap();
         let entries = prior_entries(&prompt);
         assert_eq!(entries.len(), 3);
@@ -291,10 +331,36 @@ fn migration_repairs_legacy_architect_resets_once_even_after_a_new_session_was_s
             affected.resume_id.as_deref(),
             Some("context-created-after-loss")
         );
-        assert!(!pending(&store, &store.session(&unaffected.id).unwrap()).unwrap());
+        assert!(!pending(&store, &store.session(UNAFFECTED_ID).unwrap()).unwrap());
         acknowledge(&store, &affected.id, boundary.unwrap()).unwrap();
     }
     let store = Store::open(&disk.database()).unwrap();
-    assert!(!pending(&store, &store.session(&affected.id).unwrap()).unwrap());
-    assert_eq!(store.messages(&affected.id, None).unwrap().len(), 4);
+    assert!(!pending(&store, &store.session(AFFECTED_ID).unwrap()).unwrap());
+    assert_eq!(store.messages(AFFECTED_ID, None).unwrap().len(), 4);
+}
+
+#[test]
+fn a_task_with_an_unreadable_field_still_queues_its_handoff() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let task = task(&store);
+    store.message(&task.id, "user", "Keep this request").unwrap();
+    store.message(&task.id, "assistant", "Keep this answer").unwrap();
+    let through = store.db.last_insert_rowid();
+    store.resume(&task.id, "native-context").unwrap();
+    // A connection change, a fork or a stale resume ID queues the handoff before the native
+    // context is cleared. One unreadable field of the task must not refuse that (the whole
+    // row is not needed); only a missing task is.
+    store.db.execute("UPDATE sessions SET title=CAST(X'FF' AS TEXT) WHERE id=?1", [&task.id]).unwrap();
+    assert!(store.session(&task.id).is_err(), "the whole row no longer reads");
+    queue(&store, &task.id).unwrap();
+    let queued: i64 = store
+        .db
+        .query_row("SELECT through_message_id FROM context_recovery WHERE session_id=?1", [&task.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(queued, through);
+    // Keep the strict Extended session read. Repair the title before checking the
+    // ordinary recovery path; queuing above must succeed while the row is unreadable.
+    store.db.execute("UPDATE sessions SET title='Recovered title' WHERE id=?1", [&task.id]).unwrap();
+    assert!(pending(&store, &store.session(&task.id).unwrap()).unwrap());
+    assert_eq!(queue(&store, "missing").unwrap_err(), crate::storage::SESSION_NOT_FOUND);
 }

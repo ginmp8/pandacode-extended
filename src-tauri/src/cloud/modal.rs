@@ -166,15 +166,17 @@ pub fn connect(key: &str, options: &Value) -> Result<()> {
         options.insert("detail".into(), format!("Token {token_id} · {environment}"));
         options.insert("environment".into(), environment);
     }
-    let mut settings = super::settings();
-    settings.providers.insert("modal".into(), options);
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.insert("modal".into(), options);
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("modal_key");
-    let mut settings = super::settings();
-    settings.providers.remove("modal");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("modal");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(Modal::connected()?))

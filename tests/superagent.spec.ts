@@ -73,6 +73,8 @@ async function mountNativeFixture(page: Page, options: {
   reviewers?: number; council?: boolean; mode?: 'approval'|'full'|'off'; enabled?: boolean;
   withTicket?: boolean; ticketState?: string; blockedHasPlan?: boolean; revoked?: boolean;
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
+  demandAdmission?: 'denied'|'launchFailed';
+  archiveProviderUnsettled?: boolean;
 }={}) {
   await page.evaluate(async opts => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -99,6 +101,9 @@ async function mountNativeFixture(page: Page, options: {
     };
     let mode=opts.mode ?? 'approval';
     let archivedTicket=false;
+    let archiveProviderUnsettled=opts.archiveProviderUnsettled===true;
+    (window as unknown as {saFixtureSettleArchiveProvider:()=>void})
+      .saFixtureSettleArchiveProvider=()=>{archiveProviderUnsettled=false;};
     const otherCfg={...cfg,id:'team-2',name:'Other Private Team',ticketCount:1,
       blockedCount:opts.omitOtherBlockedCount ? undefined : cfg.blockedCount};
     const otherTicket=opts.withOtherTeam ? {
@@ -254,10 +259,12 @@ async function mountNativeFixture(page: Page, options: {
       }
       if(command==='superagent_start_demand'){
         if(!cfg.enabled||mode==='off')throw Error('Team is not enabled');
+        if(opts.demandAdmission==='denied')throw Error('Native admission denied before commit');
         mutations.push({command,args});
         ticket={id:'demand-1',orchestrationId:cfg.id,
-          objective:String(args.objective),state:'running',revision:2,evidence:null};
-        return ticket as never;
+          objective:String(args.objective),state:opts.demandAdmission==='launchFailed'?'blocked':'running',revision:2,evidence:null};
+        return {ticketId:ticket.id,orchestrationId:cfg.id,requestKey:args.requestKey,
+          launchState:opts.demandAdmission==='launchFailed'?'launchFailed':'dispatched'} as never;
       }
       if(command==='superagent_retry'){
         if(!ticket||ticket.state!=='blocked')throw Error('Only a blocked native Demand can retry');
@@ -285,6 +292,8 @@ async function mountNativeFixture(page: Page, options: {
         if(!ticket||ticket.revision!==args.expectedRevision ||
             !['completed','failed','stopped','interrupted','inconclusive'].includes(ticket.state))
           throw Error('Cancel Demand before deleting');
+        if(archiveProviderUnsettled)
+          throw Error('Demand provider has not settled; wait for native Stop to finish before archiving.');
         if(archivedTicket)throw Error('Demand already archived');
         mutations.push({command,args});archivedTicket=true;
         return undefined as never;
@@ -525,6 +534,38 @@ test('an enabled Team admits a Demand through the new screen and opens its nativ
   await expect(host.locator('form[data-sa-form="create"]')).toHaveCount(0);
 });
 
+test('a committed Demand with a failed Coordinator launch opens the durable Ticket',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{enabled:true,demandAdmission:'launchFailed'});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.getByRole('button',{name:'New Demand'}).click();
+  await host.getByRole('textbox',{name:'Task objective'}).fill('Inspect committed failed Demand');
+  await host.getByRole('button',{name:'Start Demand'}).click();
+  const selected=host.getByRole('region',{name:'Selected native Demand'});
+  await expect(selected).toContainText('Inspect committed failed Demand');
+  await expect(selected).toContainText('blocked');
+  await expect(host).toContainText('Demand admitted; Coordinator launch failed.');
+  const calls=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>}).saFixtureMutations);
+  expect(calls.map(call=>call.command)).toEqual(['superagent_start_demand']);
+});
+
+test('precommit Demand denial retains the objective without a phantom Ticket',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{enabled:true,demandAdmission:'denied'});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.getByRole('button',{name:'New Demand'}).click();
+  const objective=host.getByRole('textbox',{name:'Task objective'});
+  await objective.fill('Keep the denied Demand draft');
+  await host.getByRole('button',{name:'Start Demand'}).click();
+  await expect(host).toContainText('Native admission denied before commit');
+  await expect(objective).toHaveValue('Keep the denied Demand draft');
+  await expect(host.getByRole('region',{name:'Selected native Demand'})).toHaveCount(0);
+  const calls=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>}).saFixtureMutations);
+  expect(calls).toEqual([]);
+});
+
 test('Demand preflight reads native manual eligibility without granting or starting work',async({page})=>{
   await page.goto('/?bots=sample');
   const host=await mountNativeFixture(page,{enabled:true});
@@ -712,6 +753,40 @@ test('Delete Demand cancels an active native Ticket and archives it reversibly',
   expect(all).toEqual(['superagent_stop','superagent_archive_demand',
     'superagent_restore_demand']);
   expect(all).not.toContain('superagent_start_demand');
+});
+
+test('Delete Demand keeps a stopped Demand visible until its provider settles',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,archiveProviderUnsettled:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  const mutations=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureMutations);
+  const confirmDelete=async()=>{
+    await team.getByRole('button',{name:'Delete Demand'}).click();
+    await host.getByRole('alertdialog',{name:'Confirm orchestration action'})
+      .getByRole('button',{name:'Confirm',exact:true}).click();
+    await expect(host).toHaveAttribute('aria-busy','false');
+  };
+  await confirmDelete();
+  await expect(host.getByRole('alert')).toContainText('Demand was cancelled but not archived: Demand provider has not settled');
+  await expect(team).toContainText('Fix the native example');
+  await expect(team).toContainText('stopped');
+  expect(await mutations()).toEqual([
+    {command:'superagent_stop',args:{ticketId:'demand-1',expectedRevision:2}},
+  ]);
+  await page.evaluate(()=>(window as unknown as {saFixtureSettleArchiveProvider:()=>void})
+    .saFixtureSettleArchiveProvider());
+  // Settlement itself is not permission to retry or launch work.
+  await expect(team).toContainText('Fix the native example');
+  expect(await mutations()).toHaveLength(1);
+  await confirmDelete();
+  await expect(team).not.toContainText('Fix the native example');
+  expect(await mutations()).toEqual([
+    {command:'superagent_stop',args:{ticketId:'demand-1',expectedRevision:2}},
+    {command:'superagent_archive_demand',args:{ticketId:'demand-1',expectedRevision:3}},
+  ]);
 });
 
 test('Cancel Demand is available in its Team board, not only the global board',async({page})=>{

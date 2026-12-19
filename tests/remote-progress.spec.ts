@@ -181,3 +181,44 @@ test('a start whose reply was lost still shows the host worktree note once it li
   await page.evaluate(text => (window as any).__remoteStartAttach(text), note);
   await expect(page.locator('#composer-area .composer-inline-note')).toHaveText(note);
 });
+
+test('late progress from a retired start cannot cancel a newer start on the same computer', async ({ page }) => {
+  await newTask(page);
+  const outcome = await page.evaluate(async () => {
+    const progress = await import('/src/remote-progress.ts' as string);
+    const id = document.querySelector<HTMLTextAreaElement>('#prompt')!.dataset.sessionId!;
+    const target = { deviceId: 'dev-studio', name: 'Studio iMac' };
+    let retired = '';
+    await progress.trackRemoteStart(id, target, async (startId: string) => {
+      retired = startId;
+      throw new Error('First start failed');
+    }).catch(() => undefined);
+    progress.clearRemoteStart(id);
+
+    let current = '', legacyStage = '', wrongDeviceStage = '';
+    const ready = new Promise<void>(resolve => {
+      const running = progress.trackRemoteStart(id, target, async (startId: string) => {
+        current = startId;
+        progress.onRemoteStartProgress({ deviceId: target.deviceId, startId: null, stage: 'downloading', percent: 12 });
+        legacyStage = progress.remoteStart(id)?.stage ?? '';
+        progress.onRemoteStartProgress({ deviceId: 'different-device', startId, stage: 'error', detail: 'Wrong device' });
+        wrongDeviceStage = progress.remoteStart(id)?.stage ?? '';
+        progress.onRemoteStartProgress({ deviceId: target.deviceId, startId, stage: 'starting', detail: 'Waiting for Studio iMac' });
+        resolve();
+        return { sessionId: id };
+      });
+      (window as any).__startResult = running.then(() => 'started', (error: Error) => `failed: ${error.message}`);
+    });
+    try {
+      await ready;
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      const waiting = progress.remoteStart(id)?.waiting === true;
+      progress.onRemoteStartProgress({ deviceId: target.deviceId, startId: retired, stage: 'error', detail: 'Retired attempt' });
+      const stage = progress.remoteStart(id)?.stage;
+      const visibleStage = document.querySelector<HTMLElement>('#composer-area .remote-start-strip')?.dataset.stage;
+      progress.remoteStartAttached(id);
+      return { distinctAttempts: retired !== current, legacyStage, wrongDeviceStage, waiting, stage, visibleStage, result: await (window as any).__startResult };
+    } finally { progress.clearRemoteStart(id); }
+  });
+  expect(outcome).toEqual({ distinctAttempts: true, legacyStage: 'downloading', wrongDeviceStage: 'downloading', waiting: true, stage: 'starting', visibleStage: 'starting', result: 'started' });
+});

@@ -16,7 +16,7 @@ function jobCondition(job) {
 }
 
 test('publishing requires an explicit manual workflow dispatch', () => {
-  assert.equal(jobCondition('publish'), "if: github.event_name == 'workflow_dispatch' && inputs.publish == true");
+  assert.equal(jobCondition('publish'), "if: github.event_name == 'workflow_dispatch' && inputs.publish == true && needs.prepare.outputs.reconciliation_candidate != 'true'");
   assert.doesNotMatch(workflow, /^  npm:\s*$/m, 'Extended release workflow must not contain an npm publish job');
   assert.doesNotMatch(workflow, /\bnpm publish\b/, 'Extended release workflow must not publish packages to npm');
 });
@@ -64,7 +64,24 @@ test('nonzero CI lookup exit status blocks manual publication', () => {
   assert.match(prepare, /exit 1/);
 });
 
-test('main-push CI is not cancelled by later pushes', () => {
+test('active push and manual CI are preserved while only superseded PR CI may be cancelled', () => {
   const ci = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  assert.match(ci, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
+  assert.match(ci, /^  push:\s*$/m, 'push CI must remain enabled');
+  assert.match(ci, /^  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m, 'only PR CI may be cancelled; push and manual CI must remain active for exact-SHA release checks');
+});
+
+
+test('reconciliation builds are artifact-only and cannot use the production updater signing key', () => {
+  assert.match(workflow, /RELEASE_PUBLISH_REQUESTED: \$\{\{ inputs\.publish \}\}/);
+  assert.match(workflow, /TAURI_SIGNING_PRIVATE_KEY: \$\{\{ needs\.prepare\.outputs\.reconciliation_candidate != 'true' && secrets\.TAURI_SIGNING_PRIVATE_KEY \|\| '' \}\}/);
+  assert.match(workflow, /TAURI_SIGNING_PRIVATE_KEY_PASSWORD: \$\{\{ needs\.prepare\.outputs\.reconciliation_candidate != 'true' && secrets\.TAURI_SIGNING_PRIVATE_KEY_PASSWORD \|\| '' \}\}/);
+  assert.match(workflow, /BUILD-PROVENANCE\.md/);
+  assert.match(workflow, /Reconciliation candidates must not contain production updater assets/);
+  assert.match(workflow, /node scripts\/release\/verify-publish\.mjs "\$\{flags\[@\]\}" assets/);
+});
+
+
+test('reconciliation build artifacts retain the normal versioned distribution name', () => {
+  assert.match(workflow, /name: pandacode-\$\{\{ needs\.prepare\.outputs\.version \}\}-\$\{\{ matrix\.target \}\}/);
+  assert.doesNotMatch(workflow, /outputs\.artifact_label/);
 });

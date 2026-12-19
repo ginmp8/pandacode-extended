@@ -457,6 +457,8 @@ fn claim_callback(store: &Store, delivery_id: &str, reply: &str) -> Result<Optio
         return Ok(None);
     }
     if !matches!(status.as_str(), "completed" | "failed" | "stopped") { return Ok(None); }
+    let terminal_reply=shared_channels::verified_terminal_reply(store,delivery_id)?;
+    let reply=terminal_reply.as_deref().unwrap_or(reply);
     let fresh = match status.as_str() {
         "completed" if !reply.trim().is_empty() => reply.trim().to_owned(),
         "completed" => "The assigned bot finished without a text reply.".to_owned(),
@@ -493,6 +495,13 @@ fn claim_callback(store: &Store, delivery_id: &str, reply: &str) -> Result<Optio
     } else { 0 };
     if claimed == 0 { return Ok(None); }
     Ok(Some((origin,source_channel,external,message_id,text,delivery_id.to_owned())))
+}
+
+#[cfg(test)]
+pub(super) fn claim_callback_text_for_test(
+    store: &Store, delivery_id: &str, reply: &str,
+) -> Result<Option<String>> {
+    claim_callback(store, delivery_id, reply).map(|claim| claim.map(|entry| entry.4))
 }
 
 /// Resume only callbacks not already admitted by the native bot gateway.

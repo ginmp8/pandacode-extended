@@ -72,3 +72,10 @@ test('flat paths become a nested file tree', () => {
   assert.deepEqual(tree.map(item => item.name), ['src', 'README.md']);
   assert.deepEqual(tree[0].children.map(item => item.name), ['a.ts', 'lib']);
 });
+
+test('custom interpolation uses only own state properties', () => {
+  assert.equal(interpolate('{constructor} {toString} {hasOwnProperty} {picked}', { picked: 'calm' }), '{constructor} {toString} {hasOwnProperty} calm');
+  assert.equal(interpolate('{picked}', Object.create({ picked: 'inherited' })), '{picked}');
+  assert.equal(interpolate('{constructor} {empty}', { constructor: 'explicit', empty: '' }), 'explicit ');
+  assert.equal(interpolate('{picked} {missing}', Object.assign(Object.create(null), { picked: 'calm' })), 'calm {missing}');
+});

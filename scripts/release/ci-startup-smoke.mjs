@@ -3,8 +3,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rmdir, chmod, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { root, targetConfig } from './common.mjs';
+import { root, targetConfig, isMain } from './common.mjs';
 
 export function assertHostedRunner(env, target, platform = process.platform) {
   if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || !env.RUNNER_TEMP || !isAbsolute(env.RUNNER_TEMP)) {
@@ -110,7 +109,7 @@ async function killTree(child, platform) {
   }
 }
 
-export async function observeProcess(command, args, { env, cwd, durationMs, expectExit = false, platform = process.platform, windowsVerbatimArguments = false, stdio = 'inherit' }) {
+export async function observeProcess(command, args, { env, cwd, durationMs, expectExit = false, platform = process.platform, windowsVerbatimArguments = false, stdio = 'inherit', terminate = killTree, terminationTimeoutMs = 5000 }) {
   const child = spawn(command, args, { env, cwd, shell: false, detached: platform !== 'win32', windowsHide: true, windowsVerbatimArguments, stdio });
   let timer;
   const ended = new Promise(resolve => {
@@ -130,9 +129,25 @@ export async function observeProcess(command, args, { env, cwd, durationMs, expe
     }
   } finally {
     clearTimeout(timer);
-    // Completed installers need no termination; startup processes are always stopped.
-    if (!expectExit || child.exitCode === null) await killTree(child, platform);
-    process.removeListener('SIGINT', interrupted); process.removeListener('SIGTERM', interrupted);
+    // A termination request is not proof of exit. In particular, taskkill
+    // can return before the observed process has delivered its exit event.
+    try {
+      if (!expectExit || child.exitCode === null) {
+        await terminate(child, platform);
+        if (child.pid) {
+          const result = await Promise.race([ended, new Promise(resolve => {
+            timer = setTimeout(() => resolve(null), terminationTimeoutMs);
+          })]);
+          if (!result || result.error) {
+            child.unref();
+            throw new Error('App termination was not confirmed before the startup-smoke deadline.', { cause: result?.error });
+          }
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      process.removeListener('SIGINT', interrupted); process.removeListener('SIGTERM', interrupted);
+    }
   }
 }
 
@@ -182,6 +197,6 @@ async function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }

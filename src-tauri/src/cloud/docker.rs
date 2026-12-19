@@ -312,36 +312,38 @@ pub fn connect(options: &Value) -> Result<()> {
         }
         return Err(error);
     }
-    let mut settings = super::settings();
-    let entry = settings.providers.entry("docker".into()).or_default();
-    if let Some(endpoint) = endpoint {
-        entry.insert("endpoint".into(), endpoint);
-    } else {
-        entry.remove("endpoint");
-    }
-    if let Some(image) = image {
-        entry.insert("image".into(), image);
-    } else {
-        entry.remove("image");
-    }
-    match engine {
-        Engine::Docker => { entry.remove("engine"); }
-        other => { entry.insert("engine".into(), match other { Engine::Apple => "apple", Engine::Lxc => "lxc", Engine::Podman => "podman", Engine::Docker => unreachable!() }.into()); }
-    }
-    for (name, path) in [("tlsCa", docker.tls.as_ref().map(|t| &t.ca)), ("tlsCert", docker.tls.as_ref().map(|t| &t.cert)), ("tlsKey", docker.tls.as_ref().map(|t| &t.key))] {
-        match path {
-            Some(path) => { entry.insert(name.into(), path.clone()); }
-            None => { entry.remove(name); }
+    super::update_settings(|settings| {
+        let entry = settings.providers.entry("docker".into()).or_default();
+        if let Some(endpoint) = endpoint {
+            entry.insert("endpoint".into(), endpoint);
+        } else {
+            entry.remove("endpoint");
         }
-    }
-    entry.insert("detail".into(), docker.endpoint.clone().unwrap_or_else(|| match engine { Engine::Apple => "this machine (Apple Containers)".into(), Engine::Lxc => "the lxc client's remote".into(), Engine::Podman => "this machine (Podman)".into(), Engine::Docker => "this machine".into() }));
-    super::save_settings(&settings)
+        if let Some(image) = image {
+            entry.insert("image".into(), image);
+        } else {
+            entry.remove("image");
+        }
+        match engine {
+            Engine::Docker => { entry.remove("engine"); }
+            other => { entry.insert("engine".into(), match other { Engine::Apple => "apple", Engine::Lxc => "lxc", Engine::Podman => "podman", Engine::Docker => unreachable!() }.into()); }
+        }
+        for (name, path) in [("tlsCa", docker.tls.as_ref().map(|t| &t.ca)), ("tlsCert", docker.tls.as_ref().map(|t| &t.cert)), ("tlsKey", docker.tls.as_ref().map(|t| &t.key))] {
+            match path {
+                Some(path) => { entry.insert(name.into(), path.clone()); }
+                None => { entry.remove(name); }
+            }
+        }
+        entry.insert("detail".into(), docker.endpoint.clone().unwrap_or_else(|| match engine { Engine::Apple => "this machine (Apple Containers)".into(), Engine::Lxc => "the lxc client's remote".into(), Engine::Podman => "this machine (Podman)".into(), Engine::Docker => "this machine".into() }));
+        Ok(())
+    })
 }
 
 pub fn disconnect() -> Result<()> {
-    let mut settings = super::settings();
-    settings.providers.remove("docker");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("docker");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(Docker::connected()?))
@@ -674,14 +676,16 @@ mod tests {
 
     #[test]
     fn connected_rebuilds_the_saved_engine() {
-        let mut settings = super::super::settings();
-        settings.providers.insert("docker".into(), std::collections::BTreeMap::from([("engine".into(), "podman".into())]));
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.providers.insert("docker".into(), std::collections::BTreeMap::from([("engine".into(), "podman".into())]));
+            Ok(())
+        }).unwrap();
         assert_eq!(Docker::connected().unwrap().binary(), "podman");
         // Restore for the other tests sharing the memory store.
-        let mut settings = super::super::settings();
-        settings.providers.remove("docker");
-        super::super::save_settings(&settings).unwrap();
+        super::super::update_settings(|settings| {
+            settings.providers.remove("docker");
+            Ok(())
+        }).unwrap();
     }
 
     /// Needs a working local docker; run with `cargo test docker_live -- --ignored`.

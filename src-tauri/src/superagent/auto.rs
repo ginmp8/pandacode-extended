@@ -427,7 +427,7 @@ mod tests {
                'issues.opened','observe',1,?1,?1)",
             [now-60_000],
         ).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         let source=events::source(&store,"source").unwrap();
         (store,source)
     }

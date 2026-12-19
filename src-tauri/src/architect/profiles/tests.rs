@@ -149,13 +149,16 @@ fn new_user_tasks_default_to_full_without_overriding_requested_modes_or_saved_ta
             "antigravity",
             "grok",
             "mimo",
+            "alibaba",
             "pi",
             "deepseek",
             "cline",
             "kilo",
+            "goose",
             "github-copilot",
             "devin",
             "hermes",
+            "cursor",
         ] {
             let existing = store
                 .create_session(&source.project_id, provider, "default", "plan")
@@ -361,22 +364,72 @@ fn missing_library_migrates_latest_team_once_and_never_reenables_disabled_defaul
     let disk = Disk::new();
     let expected = setup();
     {
-        let store = Store::open(&disk.database()).unwrap();
-        let first = task(&store);
-        let second = task(&store);
-        for (task, time) in [(&first, 10), (&second, 20)] {
-            apply_selection(&store, &task.id, &expected.architect).unwrap();
-            let mut team = architect::new_team(task.id.clone(), expected.config.clone());
-            if time == 10 {
-                team.config.max_rounds = 2;
-            }
-            architect::save(&store, &mut team).unwrap();
-            store.db.execute("UPDATE architect_teams SET content=json_set(content,'$.updatedAt',?2) WHERE session_id=?1",params![task.id,time]).unwrap();
+        let db = rusqlite::Connection::open(disk.database()).unwrap();
+        let frozen = include_str!("../../storage/fixtures/stock-v19.sql").replace("\r\n", "\n");
+        let (stock_v11, _) = frozen.split_once("-- v12\n").unwrap();
+        db.execute_batch(stock_v11).unwrap();
+
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            11,
+        );
+        for table in ["architect_library", "pandacode_reconciled_schema"] {
+            assert!(!db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
+                    [table],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap());
         }
-        store
-            .db
-            .execute_batch("DROP TABLE architect_library; PRAGMA user_version=11;")
+
+        db.execute(
+            "INSERT INTO projects(id,name,path) VALUES(?1,?2,?3)",
+            rusqlite::params!["project", "Project", disk.0.to_str().unwrap()],
+        )
+        .unwrap();
+
+        for (session_id, title, updated_at, max_rounds) in [
+            ("older", "Older", 10_i64, 2_usize),
+            ("latest", "Latest", 20_i64, expected.config.max_rounds),
+        ] {
+            db.execute(
+                "INSERT INTO sessions(
+                    id,project_id,title,provider,model,reasoning_effort,
+                    mode,status,created_at,updated_at
+                 ) VALUES(?1,'project',?2,?3,?4,?5,'full','idle',?6,?6)",
+                rusqlite::params![
+                    session_id,
+                    title,
+                    expected.architect.provider.as_str(),
+                    expected.architect.model.as_str(),
+                    expected.architect.reasoning_effort.as_deref(),
+                    updated_at,
+                ],
+            )
             .unwrap();
+
+            let mut team =
+                architect::new_team(session_id.to_owned(), expected.config.clone());
+            team.config.max_rounds = max_rounds;
+            team.updated_at = updated_at;
+            let content = serde_json::to_string(&team).unwrap();
+            db.execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                rusqlite::params![session_id, content],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pragma_foreign_key_check",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0,
+        );
     }
     {
         let store = Store::open(&disk.database()).unwrap();

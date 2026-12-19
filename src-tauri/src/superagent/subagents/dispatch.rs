@@ -350,7 +350,7 @@ mod mandate_tests {
                 'root',0,?1,1,'project','local-user','[]',0)",
             [storage::now()+60_000],
         ).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         assert!(root_mandate_active(&store,"root").unwrap());
         assert!(!root_mandate_active(&store,"unknown").unwrap());
 

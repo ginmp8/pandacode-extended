@@ -7,6 +7,7 @@ import { bindFileLinkContext, refreshFileLinks, type FileLinkContext } from './f
 import { renderToolActivity } from './tool-activity';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import type { SubagentActivity } from './types';
+import { errorText } from './error-text';
 
 /** `full` is false for a list row (`list_subagents`), which has no tools and a short preview. */
 type Entry = { value: SubagentActivity; revision: number; number: number; full: boolean };
@@ -18,6 +19,13 @@ function agentName(entry: Entry): string {
   return name && !/[\\/]/.test(name) && !/^(?:subagent|agent)$/i.test(name) ? name : `#${entry.number}`;
 }
 
+/** `tool_image` only authorizes paths from the main thread's tool records, not the subagents table, so a subagent's
+ *  viewed image would be a thumbnail that never loads: its row keeps the file name, with no button and no card. */
+function dropImageButtons(root: Element): void {
+  root.querySelectorAll('.tool-image-card').forEach(card => card.remove());
+  root.querySelectorAll('[data-tool-image]').forEach(button => button.remove());
+}
+
 /** Native keeps a child's newest tools up to this many (`CHILD_TOOL_LIMIT`). */
 const TOOL_LIMIT = 64;
 /** Native cuts a list row's texts to this (`PREVIEW_CHARS`). */
@@ -27,13 +35,16 @@ const isFull = (value: unknown) => Array.isArray((value as SubagentActivity | un
 /** A settled child nobody has open costs what its list row costs; tasks can have any number of them. */
 const asRow = (agent: SubagentActivity): SubagentActivity => ({ ...agent, prompt: agent.prompt.slice(0, PREVIEW_CHARS), response: agent.response.slice(0, PREVIEW_CHARS), tools: [] });
 
-/** Native bounds the text (its cut marker included), so nothing here may cut it again. */
-function decode(value: unknown): SubagentActivity | undefined {
+/** Native bounds the text (its cut marker included), so nothing here may cut it again. Exported for the browser spec. */
+export function decode(value: unknown): SubagentActivity | undefined {
   if (!value || typeof value !== 'object') return;
   const a = value as SubagentActivity;
-  if (typeof a.id !== 'string' || !a.id || typeof a.name !== 'string' || typeof a.response !== 'string' || !['running', 'waiting', 'completed', 'failed', 'stopped'].includes(a.status)) return;
+  if (typeof a.id !== 'string' || !a.id) return;
+  // A row whose status, name or response could not be read stays listed (as not running) rather than vanishing.
+  const status = (['running', 'waiting', 'completed', 'failed', 'stopped'] as const).includes(a.status) ? a.status : 'stopped';
   return { id: a.id.slice(0, 512), parentId: typeof a.parentId === 'string' ? a.parentId.slice(0, 512) : null,
-    name: a.name.slice(0, 256), prompt: String(a.prompt ?? ''), status: a.status, response: a.response,
+    name: (typeof a.name === 'string' && a.name ? a.name : 'Unreadable agent').slice(0, 256), prompt: String(a.prompt ?? ''), status,
+    response: typeof a.response === 'string' ? a.response : '',
     startedAt: Number(a.startedAt) || 0, updatedAt: Number(a.updatedAt) || 0,
     tools: (Array.isArray(a.tools) ? a.tools : []).filter(t => t && typeof t.id === 'string' && typeof t.name === 'string' && ['running', 'completed', 'failed'].includes(t.status)).map(t => ({ id: t.id.slice(0, 1024), name: t.name.slice(0, 256), status: t.status, input: String(t.input ?? ''), output: String(t.output ?? '') })) };
 }
@@ -65,7 +76,7 @@ export class Subagents {
       },
       report: error => {
         const notice = this.panel?.querySelector<HTMLElement>('.subagent-action-notice');
-        if (notice) { notice.textContent = error instanceof Error ? error.message : String(error); notice.hidden = false; }
+        if (notice) { notice.textContent = errorText(error); notice.hidden = false; }
       },
     });
     // Capture Escape before the main task's stop shortcut or Board dismissal.
@@ -157,7 +168,7 @@ export class Subagents {
       if (value && known && known.revision <= revision && this.tasks.get(taskId) === task) this.upsert(task, value, revision, true);
     } catch (error) {
       const notice = this.panel?.querySelector<HTMLElement>('.subagent-action-notice');
-      if (notice && this.selected === agentId) { notice.textContent = `Couldn’t load this subagent’s full work: ${error instanceof Error ? error.message : String(error)}`; notice.hidden = false; }
+      if (notice && this.selected === agentId) { notice.textContent = `Couldn’t load this subagent’s full work: ${errorText(error)}`; notice.hidden = false; }
     } finally {
       if (this.fetching === agentId) this.fetching = '';
       if (taskId === this.sessionId) this.schedule();
@@ -314,6 +325,7 @@ export class Subagents {
           const template = document.createElement('template'); template.innerHTML = html;
           const next = template.content.firstElementChild as HTMLDetailsElement;
           next.dataset.snapshot = JSON.stringify(tool); next.open = old?.open ?? false;
+          dropImageButtons(next);
           const raw = next.querySelector<HTMLDetailsElement>('.tool-trace-raw');
           if (raw) raw.open = Boolean(old?.querySelector<HTMLDetailsElement>('.tool-trace-raw')?.open);
           const focusedIndex = old ? [...old.querySelectorAll('summary, pre')].findIndex(control => control === document.activeElement) : -1;

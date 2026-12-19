@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import type { TeamConfig, TeamSnapshot, TeamWorker } from '../src/architect-types';
+import type { CouncilUsageRecord, TeamConfig, TeamSnapshot, TeamWorker } from '../src/architect-types';
 import type { Message } from '../src/types';
 
 type View = 'conversation' | 'board';
@@ -52,7 +52,7 @@ const coordinationHistory = (sessionId: string): Message[] => [
 test.afterEach(async ({ page }) => { expect(errors.get(page) ?? []).toEqual([]); });
 
 // Local fixture hooks drive the actual UI event handlers without calling a model.
-async function installArchitect(page: Page, snapshots: Record<string, TeamSnapshot> = {}, taskMessages: Record<string, Message[]> = {}): Promise<void> {
+async function installArchitect(page: Page, snapshots: Record<string, TeamSnapshot> = {}, taskMessages: Record<string, Message[]> = {}, waitForHistory = true): Promise<void> {
   const runtimeErrors: string[] = []; errors.set(page, runtimeErrors);
   // WebKit reports a height change made before paint (a live reply growing) as an error; nothing is lost, the rest arrive next frame.
   page.on('pageerror', error => { if (!error.message.startsWith('ResizeObserver loop')) runtimeErrors.push(error.message); });
@@ -115,7 +115,7 @@ async function installArchitect(page: Page, snapshots: Record<string, TeamSnapsh
   await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-2');
   // The task ID is rendered before its team loads; wait for the final composer
   // so a pending task load cannot replace the popover's anchor during the click.
-  await expect(transcript(page).getByText('Loading conversation…', { exact: true })).toBeHidden();
+  if (waitForHistory) await expect(transcript(page).getByText('Loading conversation…', { exact: true })).toBeHidden();
 }
 
 async function selectTask(page: Page, id: string, view: View = 'conversation'): Promise<void> {
@@ -165,6 +165,31 @@ async function workerSurface(element: Locator) {
 }
 
 test.describe('architect teams', () => {
+  test('a higher-revision event from an earlier Council cycle cannot replace the current ledger', async ({ page }) => {
+    const currentCycle = 200, rootId = `session-2:${currentCycle}`;
+    const finding = (id: string, cycleId: string, summary: string) => ({
+      id, cycleId, roundId: `${cycleId}:1`, seatId: 'review', artifactDigest: `artifact-${id}`,
+      criterionId: 'security', severity: 'high' as const, category: 'Security', summary, evidenceRefs: [], locationStatus: 'missing' as const,
+    });
+    const current = team('session-2', {
+      status: 'completed', revision: 20, councilSince: currentCycle,
+      config: { ...config(), council: { target: 9.5, maxRounds: 10, reviewers: 0 } },
+      councilStatus: { state: 'passed', round: 1, lowest: 9.5, target: 9.5, stale: false },
+      workers: [worker('review', { status: 'completed', council: { round: 1, lens: 'Security', score: 9.5 }, reviewerBinding: { councilCycleId: rootId } })],
+      councilFindings: [finding('current-finding', rootId, 'Current-cycle finding.')], councilFindingDispositions: [], councilChildReceipts: [], councilReviewReceipts: [], councilUsage: [],
+    });
+    // The history is independent of the Council event being verified; do not wait on its fixture load.
+    await installArchitect(page, { 'session-2': current }, {}, false);
+    await openWorkers(page).click();
+    const summary = panel(page).locator('.council-summary');
+    await expect(summary).toContainText('Current-cycle finding.');
+    const delayed = { ...current, revision: 99, councilSince: 100, councilFindings: [finding('old-finding', 'session-2:100', 'Earlier-cycle finding.') ] };
+    await publish(page, delayed);
+    await nextPaint(page);
+    await expect(summary).toContainText('Current-cycle finding.');
+    await expect(summary).not.toContainText('Earlier-cycle finding.');
+  });
+
   for (const theme of ['light', 'dark'] as const) for (const view of ['conversation', 'board'] as const) {
     test(`workers are one solid surface and keep detail sharp in ${theme} ${view}`, async ({ page, browserName }) => {
       await page.setViewportSize({ width: 1280, height: 820 });
@@ -399,7 +424,7 @@ test.describe('architect teams', () => {
     await openWorkers(page).click();
     await page.clock.runFor(250);
     await expect(panel(page).locator('.architect-worker-row')).toHaveCount(2);
-    await expect(panel(page).locator('.architect-panel-count')).toHaveText('2 tasks');
+    await expect(panel(page).locator('.architect-panel-count')).toHaveText('2 workers');
     await expect(page.locator('.task-item')).toHaveCount(visibleTasks);
     await expect(panel(page).getByRole('button', { name: 'Pause team', exact: true })).toBeVisible();
     await panel(page).getByRole('button', { name: 'Pause team', exact: true }).click();
@@ -919,6 +944,118 @@ test.describe('architect teams', () => {
     await expect(row).toBeHidden();
   });
 
+  test('the Workers inspector shows a saved composition and states when native ledger data is absent', async ({ page }) => {
+    const composition = {
+      schemaVersion: 1 as const, automatic: { enabled: true, count: 'auto' as const }, selected: [],
+      criteriaSource: 'architect' as const, criteria: [], strategy: 'parallel' as const,
+      limits: { maxDepth: 2, maxRootSeats: 8, maxConcurrentLeaves: 64, maxLeafReviewsPerRound: 128, timeoutMs: 86_400_000, maxEstimatedCostMicros: 1_000_000 },
+    };
+    const snapshot = team('session-2', {
+      status: 'running', workers: [worker('review')],
+      config: { ...config(), council: { target: 9, maxRounds: 10, reviewers: 0, composition } },
+      councilStatus: { state: 'waiting', round: 0, lowest: null, target: 9, stale: false },
+    });
+    await page.goto('/');
+    await page.evaluate(async value => {
+      const { ArchitectView } = await import('/src/architect.ts');
+      const view = new ArchitectView({ setup: () => {}, loadModels: async () => [], updated: () => {}, report: () => {} });
+      document.body.append(view.host);
+      view.setTask(value.sessionId, value, []);
+      view.open(false);
+    }, snapshot);
+    const summary = panel(page).locator('.council-summary');
+    await expect(summary).toContainText('Schema v1 · M1 · parallel strategy · architect criteria');
+    await expect(summary.locator('.council-ledger-unavailable')).toHaveText('This host snapshot does not include Council ledger records.');
+  });
+
+  test('the Council inspector nests projected bot, child round and reviewer evidence with explicit unknown scores', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 760 });
+    const councilSince = 1_800_000_000_000, rootCycleId = `session-2:${councilSince}`, childCycleId = 'child-cycle:1';
+    const composition = {
+      schemaVersion: 1 as const, automatic: { enabled: true, count: 'auto' as const },
+      selected: [{ botId: 'root-bot', mode: 'nested' as const, required: true, nested: { template: 'explicit_task' as const, childCriteriaSource: 'architect' as const, childReviewerCount: 3, target: 9, maxRounds: 3, escalation: 'on_trigger' as const } }],
+      criteriaSource: 'architect' as const, criteria: [], strategy: 'parallel' as const,
+      limits: { maxDepth: 2, maxRootSeats: 8, maxConcurrentLeaves: 64, maxLeafReviewsPerRound: 128, timeoutMs: 86_400_000, maxEstimatedCostMicros: 1_000_000 },
+    };
+    const usage: CouncilUsageRecord = {
+      id: 'child-usage', rootCycleId, childCycleId, attemptId: 'attempt-1', reviewerId: 'leaf-reviewer',
+      roundId: `${childCycleId}:2`, seatId: 'child-seat', scope: 'child', phase: 'review', strategy: 'parallel',
+      startedAtMs: councilSince, finishedAtMs: councilSince + 1000, queueWaitMs: { status: 'measured', value: 5 },
+      elapsedMs: { status: 'measured', value: 1000 }, retries: { status: 'measured', value: 0 }, escalations: { status: 'measured', value: 0 },
+      provider: 'codex', model: 'gpt-6', harness: 'codex', inputTokens: { status: 'unknown' }, outputTokens: { status: 'unknown' },
+      requestCount: { status: 'measured', value: 1 }, terminalStatus: 'passed',
+      budgetConsumption: { concurrentLeaves: { status: 'measured', value: 1 }, leafReviews: { status: 'measured', value: 1 }, estimatedCostMicros: { status: 'unknown' } },
+      costEstimate: null,
+    };
+    const snapshot = team('session-2', {
+      status: 'completed', councilSince,
+      config: { ...config(), council: { target: 9, maxRounds: 10, reviewers: 0, composition } },
+      workers: [worker('review', { id: 'root-seat', name: 'Security reviewer', status: 'completed', createdAt: councilSince, council: { round: 1, lens: 'Security', score: 9.4 }, reviewerBinding: { reviewerBotId: 'root-bot', councilCycleId: rootCycleId } })],
+      councilStatus: { state: 'passed', round: 1, lowest: 9.4, target: 9, stale: true },
+      councilFindings: [{ id: 'child-finding', cycleId: childCycleId, roundId: `${childCycleId}:2`, seatId: 'child-seat', artifactDigest: 'child-artifact', criterionId: 'security', severity: 'high', category: 'Security', summary: 'A projected child Council finding.', evidenceRefs: ['src/child.ts'], locationStatus: 'verified', location: { file: 'src/child.ts', line: 12 } }],
+      councilChildReceipts: [{ rootCycleId, parentSeatId: 'root-seat', childCycleId, botId: 'root-bot', artifactRevision: 'revision-2', policyFingerprint: 'child-policy', status: 'stale', minScore: 9.6, leafScoreRefs: ['opaque-score-ref'], findingsRefs: ['child-finding'], evidenceRefs: ['src/child.ts'], snapshotFingerprint: 'child-snapshot' }],
+      councilReviewReceipts: [{ schemaVersion: 1, requestId: 'child-review-request', cycleId: childCycleId, taskId: 'child-task', assignmentId: 'child-seat', policyFingerprint: 'child-policy', artifactDigest: 'child-artifact', verdict: 'passed', findingsRefs: ['child-finding'], evidenceRefs: ['src/child.ts'], terminalRevision: 3, idempotencyKey: 'child-terminal' }],
+      councilUsage: [usage],
+    });
+    await page.goto('/');
+    await page.evaluate(async value => {
+      const { ArchitectView } = await import('/src/architect.ts');
+      const view = new ArchitectView({ setup: () => {}, loadModels: async () => [], updated: () => {}, report: () => {} });
+      document.body.append(view.host);
+      view.setTask(value.sessionId, value, []);
+      view.open(false);
+      const { councilReadOnlyPresenterHtml } = await import('/src/council-panel.ts');
+      const { councilLedgerForCurrentCycle, councilProgress } = await import('/src/council.ts');
+      const direct = document.createElement('section');
+      direct.id = 'council-direct-fixture';
+      direct.innerHTML = councilReadOnlyPresenterHtml({
+        ...councilLedgerForCurrentCycle(value),
+        progress: councilProgress(value),
+        workers: value.workers,
+        status: value.councilStatus,
+      });
+      document.body.append(direct);
+    }, snapshot);
+
+    const summary = panel(page).locator('.council-summary:visible');
+    await expect(summary).toHaveCount(1);
+    await expect(summary).toBeVisible();
+    const hierarchy = summary.locator('.council-inspector-hierarchy');
+    const directHierarchy = page.locator('#council-direct-fixture .council-inspector-hierarchy');
+    const root = hierarchy.locator('[data-level="root-council"]');
+    const bot = root.locator('[data-level="bot"][data-seat-id="root-seat"]');
+    const child = bot.locator('[data-level="child-council"]');
+    const round = child.locator('[data-level="round"]');
+    const reviewer = round.locator('[data-level="reviewer"]');
+    await expect(directHierarchy.locator('[data-level="root-council"]')).toHaveAttribute('data-cycle-id', rootCycleId);
+    expect(await directHierarchy.evaluate(node => node.textContent)).toBe(await hierarchy.evaluate(node => node.textContent));
+    await expect(root.locator(':scope > summary')).toContainText('Root Council · passed · lowest score 9.4 / 9.0 · stale');
+    await expect(root).toHaveAttribute('data-stale', 'true');
+    await expect(bot.locator(':scope > summary')).toContainText('Bot root-bot · Security · Round 1 · Score 9.4 / 10');
+    await bot.locator(':scope > summary').focus();
+    await page.keyboard.press('Enter');
+    await expect(bot).toHaveAttribute('open', '');
+    await expect(child.locator(':scope > summary')).toContainText('Child Council · stale · minimum score 9.6 / 10');
+    await expect(child).toHaveAttribute('data-stale', 'true');
+    await child.locator(':scope > summary').focus();
+    await page.keyboard.press('Enter');
+    await round.locator(':scope > summary').focus();
+    await page.keyboard.press('Enter');
+    await expect(round.locator(':scope > summary')).toContainText(`Round 2 · ${childCycleId}:2`);
+    await reviewer.locator(':scope > summary').focus();
+    await page.keyboard.press('Enter');
+    await expect(reviewer.locator(':scope > summary')).toContainText('Reviewer leaf-reviewer · Score Unknown · passed');
+    await expect(reviewer).toContainText('child reviewer scores are not included in this projection');
+    const evidence = reviewer.locator('.council-inspector-evidence');
+    await evidence.locator(':scope > summary').focus();
+    await page.keyboard.press('Enter');
+    await expect(evidence).toContainText('src/child.ts');
+    await expect(child).toContainText('Numeric reviewer scores are not included in this projection.');
+    const fit = await hierarchy.evaluate(node => ({ width: node.clientWidth, scrollWidth: node.scrollWidth, right: node.getBoundingClientRect().right }));
+    expect(fit.scrollWidth).toBeLessThanOrEqual(fit.width + 1);
+    expect(fit.right).toBeLessThanOrEqual(361);
+  });
+
   test('a long worker line never makes a narrow thread scroll sideways', async ({ page }) => {
     await page.setViewportSize({ width: 700, height: 800 });
     const long = worker('build', { status: 'completed', name: 'Attachment chips in sent messages plus drop paths for anything that cannot be attached '.repeat(3) });
@@ -1345,6 +1482,54 @@ test.describe('architect teams', () => {
     await expect(tools).toHaveAttribute('open', '');
   });
 
+  test('a worker approval reaches the panel only when auto-approval failed, and is the user\'s', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'running', workers: [worker('review', { status: 'queued' }), worker('build', { status: 'running' })] }) });
+    await openWorkers(page).click();
+    await expect(panel(page).locator('.architect-worker-row').first()).toHaveAttribute('data-worker-id', 'build');
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-review', kind: 'approval', requestId: 'failed-review', text: 'Run the worker verification command?' }));
+    // It needs the user: warn tone, first in the list, and counted in the tally and the trigger.
+    const state = row(page, 'review').locator('.architect-worker-state');
+    // A short word on the row; the full state is its title and what screen readers hear.
+    await expect(state.locator('[aria-hidden="true"]')).toHaveText('Approve?');
+    await expect(state).toHaveAttribute('title', 'Needs you: approval');
+    await expect(state.locator('.sr-only')).toHaveText('Needs you: approval');
+    // The tone is a class on the word; data-state-tone is only on the leading icon.
+    await expect(state).toHaveClass(/architect-worker-state-attention/);
+    // Plain text, not a tone: the warn tone stays on the leading glyph.
+    expect(await state.evaluate(element => getComputedStyle(element).color === getComputedStyle(document.body).color)).toBe(true);
+    await expect(state).not.toHaveAttribute('data-tone');
+    await expect(row(page, 'review').locator('.architect-worker-glyph')).toHaveAttribute('data-state-tone', 'near');
+    // The same alert mark as the tally and the request, not the waiting dots.
+    await expect(row(page, 'review').locator('.architect-worker-glyph')).toHaveAttribute('data-glyph', 'alert');
+    await expect(panel(page).locator('.architect-worker-row').first()).toHaveAttribute('data-worker-id', 'review');
+    // Read once: the "needs you" button says it, so the readable copy leaves it out.
+    await expect(panel(page).locator('.architect-panel-tally-text').getByRole('button', { name: '1 needs you' })).toBeVisible();
+    await expect(panel(page).locator('.architect-panel-tally-readable')).toHaveText('1 working');
+    // The row only says so; it never carries the decision. Enter opens the transcript with the request focused.
+    await expect(panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-more')).toBeHidden();
+    await expect(panel(page).locator('.architect-worker-list').getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
+    await row(page, 'review').focus();
+    await page.keyboard.press('Enter');
+    const card = panel(page).locator('.architect-worker-approvals .approval-card');
+    await expect(card).toBeFocused();
+    await expect(card).toHaveRole('group');
+    await expect(card).toHaveAccessibleName(/^Reviewer needs you: approval: Run the worker verification command\?$/);
+    await expect(card).toContainText('Automatic approval didn’t apply; your decision is needed.');
+    await card.getByRole('button', { name: 'Approve', exact: true }).focus();
+    await page.keyboard.press('Enter');
+    await expect(card).toHaveCount(0);
+    // Focus moves to the transcript's back button, never to the page.
+    await expect(panel(page).getByRole('button', { name: 'Back to workers' })).toBeFocused();
+    expect((await calls(page, 'respond_approval')).map((call: any) => call.args)).toEqual([{ sessionId: 'worker-review', requestId: 'failed-review', approved: true }]);
+    await panel(page).getByRole('button', { name: 'Back to workers' }).click();
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-review', kind: 'approval', requestId: 'failed-review', text: 'Run the worker verification command?' }));
+    await expect(state.locator('[aria-hidden="true"]')).toHaveText('Approve?');
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-review', kind: 'approval_cancelled', requestId: 'failed-review', text: '' }));
+    // Queued with a reason: no word on screen (the reason says it); the full status stays for screen readers.
+    await expect(statusOf(row(page, 'review'))).toHaveText('Queued');
+    await expect(state).not.toHaveClass(/architect-worker-state-attention/);
+    await expect(row(page, 'review').locator('.architect-worker-glyph')).toHaveAttribute('data-state-tone', 'worker-idle');
+  });
   test('routes worker approvals to the worker session without changing its parent', async ({ page }) => {
     await installArchitect(page, { 'session-2': team('session-2', { status: 'waiting', workers: [worker('build', { status: 'waiting' })] }) });
     await seedHistory(page, 'session-2', 'build');
@@ -1367,7 +1552,560 @@ test.describe('architect teams', () => {
     await installArchitect(page, { 'session-2': team('session-2', { status: 'running', workers: [worker('build', { status: 'running' })] }) });
     await expect(openWorkers(page)).toBeVisible();
     await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval', requestId: 'ask-build', text: 'Run the worker verification command?' }));
-    await expect(page.locator('#toast')).toContainText('A worker needs your input');
+    await expect(page.locator('#toast')).toContainText('A worker needs your approval');
     await expect(openWorkers(page)).toHaveAttribute('aria-label', 'Agents: 1 running');
   });
 });
+
+
+/* The Workers panel lists one dense line per worker, those that need the reader first, under a
+ * one-line tally and a thin progress bar; each line unfolds its assignment and summary. The
+ * `?workers` preview (src/preview-architect.ts) seeds a running team with a worker in every state. */
+
+/** The tally as drawn, in words: the "needs you" button, each glyph count's title and the "+N" label. */
+const visibleTally = (tally: Locator) => tally.evaluate(element => [...element.children].map(child => child.classList.contains('architect-tally-count') ? child.getAttribute('title')
+  : child.classList.contains('architect-tally-more') ? child.getAttribute('aria-label')!.replace(/^(Show|Hide) /, '') : child.textContent));
+/** Waits for the panel's open spring to settle: the tally's box holds still across two frames. */
+const panelSettled = (page: Page) => expect.poll(() => panel(page).locator('.architect-panel-tally').evaluate(element => new Promise(resolve => {
+  const before = JSON.stringify(element.getBoundingClientRect());
+  requestAnimationFrame(() => requestAnimationFrame(() => resolve(before === JSON.stringify(element.getBoundingClientRect()))));
+}))).toBe(true);
+/** An element's text as drawn: screen-reader-only text left out. */
+const drawnText = (locator: Locator) => locator.evaluate(element => { const copy = element.cloneNode(true) as HTMLElement; copy.querySelectorAll('.sr-only').forEach(node => node.remove()); return copy.textContent!.trim(); });
+const tallySum = (parts: (string | null)[]) => parts.reduce((sum, part) => sum + Number(/^\d+/.exec(part ?? '')?.[0] ?? 0), 0);
+/** A row's full status, as screen readers hear it (Working and Done have no visible word). */
+const statusOf = (row: Locator) => row.locator('.architect-worker-state.sr-only, .architect-worker-state > .sr-only');
+const compactItem = (page: Page, id: string) => panel(page).locator(`.architect-worker-item[data-worker-id="${id}"]`);
+
+async function openShowcase(page: Page): Promise<void> {
+  await page.goto('/?workers');
+  await page.locator('#navigation .task-item').first().waitFor();
+  const toggle = page.locator('#agents-toggle');
+  // The toggle shows once the team loads; under parallel load that can take longer than the default 5 s.
+  await expect(toggle).toBeVisible({ timeout: 15_000 });
+  await toggle.click();
+  await expect(panel(page)).toBeVisible();
+  // The showcase's failed auto-approval arrives just after the team.
+  await expect(compactItem(page, 'styles').locator('.architect-worker-state')).toHaveAttribute('title', 'Needs you: approval');
+}
+
+test.describe('compact workers list', () => {
+test('worker labels fit their line heights at 160% in a narrow window', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pandacode.uiScale', '1.6'));
+  await openShowcase(page);
+  await page.setViewportSize({ width: 540, height: 800 });
+  const worker = row(page, 'styles');
+  await expect(page.locator('html')).toHaveCSS('--ui-scale', '1.6');
+  for (const [selector, role] of [
+    ['.architect-worker-copy strong', 'subheading'],
+    ['.architect-worker-state', 'caption'],
+    ['.architect-worker-meta-line small', 'meta'],
+    ['.architect-worker-effort', 'caption'],
+    ['.architect-worker-attempt', 'caption'],
+  ]) {
+    const { height, leading, expected } = await worker.locator(selector).evaluate((element, role) => {
+      const style = getComputedStyle(element);
+      return {
+        height: parseFloat(style.height),
+        leading: parseFloat(style.lineHeight),
+        expected: parseFloat(style.fontSize) * Number(style.getPropertyValue(`--type-${role}-leading`)),
+      };
+    }, role);
+    expect.soft(leading, selector).toBeCloseTo(expected, 1);
+    expect.soft(height, selector).toBeGreaterThanOrEqual(expected - 0.1);
+  }
+  const name = worker.locator('.architect-worker-copy strong');
+  await expect(name).toHaveCSS('text-overflow', 'ellipsis');
+  expect(await name.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  expect(await worker.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+});
+
+test('workers are dense rows ordered by status, with effort and attempt chips', async ({ page }) => {
+  await openShowcase(page);
+  const rows = panel(page).locator('.architect-worker-row');
+  await expect(rows).toHaveCount(6);
+  // Needs the user first, then failed, working, queued, stopped, and finished work last.
+  await expect.poll(() => rows.evaluateAll(rows => rows.map(row => (row as HTMLElement).dataset.workerId))).toEqual(['styles', 'index', 'search', 'docs', 'audit', 'tests']);
+  // Every row is one 38px line, a failed one too (its reason is cut, never wrapped).
+  for (const height of await rows.evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height))) {
+    expect(height).toBeGreaterThanOrEqual(36); expect(height).toBeLessThanOrEqual(38);
+  }
+  // Effort and attempt sit on the meta line, so the name keeps the first line; status and elapsed share a column.
+  const meta = compactItem(page, 'styles').locator('.architect-worker-meta-line');
+  await expect(meta).toContainText('x-high');
+  await expect(meta).toContainText('×2');
+  // Visible status words share one right edge; Working and Done show none (the glyph says it), only reader text.
+  const edges = await rows.evaluateAll(rows => rows.flatMap(row => [...row.querySelectorAll('.architect-worker-state:not(.sr-only)')].map(word => word.getBoundingClientRect().right)));
+  // Approve? and Stopped: a queued row with a reason ("Waiting for a dependency") shows no word beside it.
+  expect(edges.length).toBe(2);
+  await expect(compactItem(page, 'docs').locator('.architect-worker-state:not(.sr-only)')).toHaveCount(0);
+  await expect(statusOf(compactItem(page, 'docs'))).toHaveText('Queued');
+  expect(new Set(edges.map(Math.round)).size).toBe(1);
+  await expect(compactItem(page, 'search').locator('.architect-worker-state:not(.sr-only)')).toHaveCount(0);
+  await expect(statusOf(compactItem(page, 'search'))).toHaveText('Working');
+  await expect(statusOf(compactItem(page, 'tests'))).toHaveText('Done');
+  await expect(compactItem(page, 'docs').locator('.architect-worker-glyph')).toHaveAttribute('data-state-tone', 'worker-idle');
+  // Stopped has a mark of its own (ring and square), still muted, unlike queued's waiting dots.
+  await expect(compactItem(page, 'audit').locator('.architect-worker-glyph')).toHaveAttribute('data-glyph', 'stopped');
+  await expect(compactItem(page, 'audit').locator('.architect-worker-glyph')).toHaveAttribute('data-state-tone', 'worker-idle');
+  await expect(compactItem(page, 'docs').locator('.architect-worker-glyph')).toHaveAttribute('data-glyph', 'pending');
+  expect(await compactItem(page, 'audit').locator('.architect-worker-glyph').innerHTML()).not.toBe(await compactItem(page, 'docs').locator('.architect-worker-glyph').innerHTML());
+  // Every status word fits its column untruncated.
+  expect(await panel(page).locator('.architect-worker-state:not(.sr-only)').evaluateAll(words => words.every(word => word.scrollWidth <= word.clientWidth + 1))).toBe(true);
+  // Elapsed time is spoken in full.
+  await expect(compactItem(page, 'search').locator('.architect-worker-row')).toHaveAccessibleName(/^Make search results stream as they arrive, Working, running \d+ minutes? — open transcript$/);
+  // Long runs stay compact: over an hour and over a day, each fitting the column, in full in the title.
+  // 75 minutes reads "75m" (minutes up to 90m), never a floored "1h".
+  await expect(compactItem(page, 'tests').locator('.architect-worker-elapsed')).toHaveText('75m');
+  // A finished row's time says "ran" (a faint prefix), so it never reads like "1h ago"; a running one does not.
+  await expect(compactItem(page, 'tests').locator('.architect-worker-elapsed')).toHaveAttribute('data-ran', '');
+  expect(await compactItem(page, 'tests').locator('.architect-worker-elapsed').evaluate(cell => getComputedStyle(cell, '::before').content)).toMatch(/^"ran\s"/);
+  await expect(compactItem(page, 'search').locator('.architect-worker-elapsed')).not.toHaveAttribute('data-ran');
+  expect(await compactItem(page, 'search').locator('.architect-worker-elapsed').evaluate(cell => getComputedStyle(cell, '::before').content)).toBe('none');
+  await expect(compactItem(page, 'tests').locator('.architect-worker-elapsed')).toHaveAttribute('title', 'ran 1 hour 15 minutes');
+  await expect(compactItem(page, 'audit').locator('.architect-worker-elapsed')).toHaveText('1d');
+  await expect(compactItem(page, 'audit').locator('.architect-worker-row')).toHaveAccessibleName('Audit search accessibility, Stopped, ran 1 day 2 hours — open transcript');
+  expect(await panel(page).locator('.architect-worker-elapsed').evaluateAll(cells => cells.every(cell => cell.scrollWidth <= cell.clientWidth + 1))).toBe(true);
+  // The meta line uses the full width, under the elapsed column too (no reserve).
+  const metaRight = await compactItem(page, 'search').locator('.architect-worker-meta-line').evaluate(meta => ({ right: meta.getBoundingClientRect().right, pad: getComputedStyle(meta).paddingInlineEnd }));
+  const elapsedRight = await compactItem(page, 'search').locator('.architect-worker-elapsed').evaluate(cell => cell.getBoundingClientRect().right);
+  expect(metaRight.pad).toBe('0px');
+  expect(Math.abs(metaRight.right - elapsedRight)).toBeLessThanOrEqual(1);
+  // A queued row has no time and no status word: its elapsed column takes no width, and the name runs to the edge.
+  const docsElapsed = compactItem(page, 'docs').locator('.architect-worker-elapsed');
+  await expect(docsElapsed).toHaveText('');
+  await expect(docsElapsed).toHaveCSS('display', 'none');
+  const docsLine = await compactItem(page, 'docs').locator('.architect-worker-copy > .architect-worker-line').first().evaluate(line => ({ right: line.getBoundingClientRect().right, name: line.querySelector('strong')!.getBoundingClientRect().right }));
+  expect(Math.abs(docsLine.right - docsLine.name)).toBeLessThanOrEqual(1);
+  await expect(compactItem(page, 'search').locator('.architect-worker-effort [aria-hidden="true"]')).toHaveText('high');
+  await expect(compactItem(page, 'search').locator('.architect-worker-effort .sr-only')).toHaveText('reasoning effort high');
+  await expect(compactItem(page, 'styles').locator('.architect-worker-effort [aria-hidden="true"]')).toHaveText('x-high');
+  await expect(compactItem(page, 'docs').locator('.architect-worker-effort')).toHaveCount(0);
+  await expect(compactItem(page, 'index').locator('.architect-worker-attempt [aria-hidden="true"]')).toHaveText('×2');
+  await expect(compactItem(page, 'index').locator('.architect-worker-attempt .sr-only')).toHaveText('attempt 2');
+  await expect(compactItem(page, 'search').locator('.architect-worker-glyph')).toHaveAttribute('data-state-tone', 'team');
+  // Failed reads as failed: the danger tone, never the amber of "needs you".
+  await expect(compactItem(page, 'index').locator('.architect-worker-glyph')).toHaveAttribute('data-state-tone', 'danger');
+  const toneOf = (locator: Locator) => locator.evaluate(element => getComputedStyle(element).color);
+  expect(await page.evaluate(() => document.querySelectorAll('[data-state-tone="failed"]').length)).toBe(0);
+  expect(await toneOf(compactItem(page, 'index').locator('.architect-worker-glyph'))).not.toBe(await toneOf(panel(page).locator('.architect-panel-tally-text .architect-tally-icon')));
+  await expect(compactItem(page, 'tests').locator('.architect-worker-glyph')).toHaveAttribute('data-state-tone', 'ready');
+  await expect(compactItem(page, 'search').locator('.architect-worker-elapsed')).toHaveText(/^\d+m$/);
+  // A long name is cut to one line and keeps its full text in a title.
+  const name = compactItem(page, 'search').locator('.architect-worker-copy strong');
+  await expect(name).toHaveAttribute('title', 'Make search results stream as they arrive');
+  // The tally fits the panel: the minor buckets move to its title when space is short.
+  const tally = panel(page).locator('.architect-panel-tally-text');
+  await expect(tally.locator('.architect-tally-asking')).toHaveText('1 needs you');
+  await expect(tally.locator('.architect-tally-icon')).toHaveAttribute('data-state-tone', 'near');
+  // Counted in the rows' order; a shortened line keeps a visible "+N more" so its counts add up to the workers.
+  await expect(tally).toHaveAttribute('title', '1 needs you · 1 failed · 1 working · 1 queued · 1 stopped · 1 done');
+  // Words first, glyphs as the fallback: at the default width the minor buckets (queued, stopped) fold into "+2 more"
+  // while failed, working and done keep their words. "needs you" keeps its words: it is a button.
+  await expect.poll(() => drawnText(tally)).toBe('1 needs you1 failed1 working1 done+2 more');
+  // A dot separates the worded counts on screen: drawn out of flow in the gap (the line is no wider) with no content,
+  // so screen readers skip it.
+  for (const count of await tally.locator('.architect-tally-count[data-worded], .architect-tally-more').all()) {
+    expect(await count.evaluate(element => { const dot = getComputedStyle(element, '::before'); return [dot.content, dot.position, dot.borderTopWidth]; })).toEqual(['""', 'absolute', '2px']);
+  }
+  for (const count of await tally.locator('.architect-tally-count').all()) { expect(await count.textContent()).toBe(await count.getAttribute('title')); await expect(count).toHaveAttribute('data-worded', ''); }
+  // Wide enough, every bucket reads its words.
+  await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '600px'; });
+  await expect.poll(() => drawnText(tally)).toBe('1 needs you1 failed1 working1 queued1 stopped1 done');
+  for (const count of await tally.locator('.architect-tally-count').all()) { expect(await count.textContent()).toBe(await count.getAttribute('title')); await expect(count).toHaveAttribute('data-worded', ''); }
+  // Narrower, the kept buckets go compact: the glyph (in its tone) and the number, the word in the title.
+  await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '340px'; });
+  await expect.poll(() => drawnText(tally)).toBe('1 needs you111+2 more');
+  await expect(tally.locator('.architect-tally-count').first().locator('.architect-tally-glyph')).toHaveAttribute('data-state-tone', 'danger');
+  for (const count of await tally.locator('.architect-tally-count').all()) expect(await count.textContent()).toBe((await count.getAttribute('title'))!.split(' ')[0]);
+  await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '760px'; });
+  await expect.poll(() => visibleTally(tally)).toEqual(['1 needs you', '1 failed', '1 working', '1 queued', '1 stopped', '1 done']);
+  await expect(tally.locator('.architect-tally-more')).toHaveCount(0);
+  await expect(panel(page).locator('.architect-panel-tally-readable')).toHaveText('1 failed · 1 working · 1 queued · 1 stopped · 1 done');
+  // Read once: the visible line is hidden from screen readers except its button; the live copy speaks it.
+  expect(await tally.evaluate(element => [...element.children].every(child => child.tagName === 'BUTTON' || child.classList.contains('architect-tally-more') || child.getAttribute('aria-hidden') === 'true'))).toBe(true);
+  expect(await tally.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+  // The tally counts the workers, so the header's task count steps aside.
+  await expect(panel(page).locator('.architect-panel-count')).toBeHidden();
+  const bar = panel(page).getByRole('progressbar', { name: 'Workers done' });
+  // Only done counts as progress: the failed and stopped workers do not.
+  await expect(bar).toHaveAttribute('aria-valuenow', '1');
+  await expect(bar).toHaveAttribute('aria-valuemax', '6');
+  // Every row stays folded, the one that needs the user too: its row says so, and its transcript holds the request.
+  await expect(panel(page).locator('.architect-worker-more:visible')).toHaveCount(0);
+  await expect(statusOf(compactItem(page, 'styles'))).toHaveText('Needs you: approval');
+  if (process.env.PANDACODE_SHOT) await panel(page).screenshot({ path: process.env.PANDACODE_SHOT });
+});
+
+test('a row unfolds its assignment and summary by click and keyboard, and opens its transcript', async ({ page }) => {
+  await openShowcase(page);
+  const failed = compactItem(page, 'index'), expand = failed.locator('.architect-worker-expand'), more = failed.locator('.architect-worker-more');
+  const rowButton = failed.locator('.architect-worker-row');
+  // The row only opens the transcript (no expanded state); the caret is the disclosure, and the row's
+  // description says whether the details are shown.
+  await expect(rowButton).not.toHaveAttribute('aria-expanded');
+  await expect(rowButton).toHaveAccessibleName(/^Rebuild the index on change, Failed, ran \d+ minutes? — open transcript$/);
+  await expect(rowButton).toHaveAccessibleDescription(/Details hidden/);
+  await expect(expand).not.toHaveAttribute('aria-hidden');
+  await expect(expand).toHaveAttribute('aria-expanded', 'false');
+  await expect(expand).toHaveAttribute('aria-controls', /^architect-worker-more-/);
+  // A neutral name; aria-expanded carries the state (the tooltip may say Show or Hide).
+  await expect(expand).toHaveAccessibleName('Details for Rebuild the index on change');
+  await expand.click();
+  await expect(expand).toHaveAttribute('aria-expanded', 'true');
+  await expect(rowButton).toHaveAccessibleDescription(/Details shown/);
+  await expect(more).toBeVisible();
+  await expect(more).toContainText('The sample build step failed');
+  await expect(more).toContainText('Rebuild the index on change: sample assignment.');
+  // The adjusted-effort note is in the details too (not only the meta line's title), below the error.
+  await expect(more.locator('.architect-worker-error + .architect-worker-more-quiet')).toHaveText('Asked for high effort; this model ran at medium.');
+  // The footer is the write scope only; model and effort are already on the row.
+  await expect(more.locator('.architect-worker-more-foot small')).toHaveText('Write scope: src/index.ts');
+  await expand.click();
+  await expect(more).toBeHidden();
+
+  // Keyboard: arrows walk the rows, right unfolds and left folds.
+  const row = failed.locator('.architect-worker-row');
+  await row.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(expand).toHaveAttribute('aria-expanded', 'true');
+  await expect(rowButton).toHaveAccessibleDescription(/Details shown/);
+  await page.keyboard.press('ArrowLeft');
+  await expect(expand).toHaveAttribute('aria-expanded', 'false');
+  await expect(rowButton).toHaveAccessibleDescription(/Details hidden/);
+  await page.keyboard.press('ArrowDown');
+  await expect(compactItem(page, 'search').locator('.architect-worker-row')).toBeFocused();
+
+  // Enter on the current row opens its transcript; a failed auto-approval there is brought into view and focused.
+  await compactItem(page, 'styles').locator('.architect-worker-row').focus();
+  await page.keyboard.press('Enter');
+  await expect(panel(page).locator('.architect-worker-approvals .approval-card')).toBeFocused();
+  await expect(panel(page).locator('.architect-worker-approvals .approval-card')).toBeInViewport();
+  // The worker's header (name and model) stays in view above it, whole.
+  await expect(panel(page).locator('.architect-worker-meta')).toBeInViewport({ ratio: 1 });
+  expect(await panel(page).locator('.architect-worker-meta').evaluate(meta => meta.getBoundingClientRect().top >= meta.closest('.architect-panel-scroll')!.getBoundingClientRect().top - 0.5)).toBe(true);
+  // Deny and Approve sit apart from the request and from each other.
+  const actions = panel(page).locator('.architect-worker-approvals .approval-card > div');
+  expect(await actions.evaluate(row => {
+    const [deny, approve] = [...row.querySelectorAll('button')].map(button => button.getBoundingClientRect());
+    const request = row.parentElement!.querySelector('.architect-worker-request')!.getBoundingClientRect();
+    return { gap: approve.left - deny.right >= 8, below: deny.top - request.bottom >= 8 };
+  })).toEqual({ gap: true, below: true });
+  await panel(page).getByRole('button', { name: 'Back to workers' }).click();
+
+  // A finished worker shows its summary; its transcript is one click away.
+  const done = compactItem(page, 'tests');
+  await done.locator('.architect-worker-expand').click();
+  await expect(done.locator('.architect-worker-more')).toContainText('Added three cases');
+  await done.getByRole('button', { name: 'Open transcript', exact: true }).click();
+  await expect(panel(page).locator('.architect-worker-detail')).toBeVisible();
+  await expect(panel(page).locator('.architect-panel-tally')).toBeHidden();
+  await panel(page).getByRole('button', { name: 'Back to workers' }).click();
+  await expect(panel(page).locator('.architect-panel-tally')).toBeVisible();
+});
+});
+
+test.describe('compact workers keyboard', () => {
+  test('the list is one Tab stop: arrows move the current row, the caret is not a stop', async ({ page }) => {
+    await openShowcase(page);
+    const rows = panel(page).locator('.architect-worker-row');
+    await expect(rows).toHaveCount(6);
+    await expect(panel(page).locator('.architect-worker-row[tabindex="0"]')).toHaveCount(1);
+    await expect(panel(page).locator('.architect-worker-expand:not([tabindex="-1"])')).toHaveCount(0);
+    // The row opens the transcript; its description (meta line, details state, the one hint) tells it unfolds.
+    const first = rows.first();
+    await expect(first).not.toHaveAttribute('aria-expanded');
+    await expect(first).not.toHaveAttribute('aria-controls');
+    await expect(first).toHaveAttribute('aria-keyshortcuts', 'ArrowRight ArrowLeft Enter');
+    await expect(first).not.toHaveAttribute('aria-description');
+    // Each row: only its short details state and "Right arrow shows details"; the full hint is said once, by the list.
+    // Each row: its meta line and its details state only; the keyboard hint is said once, by the list.
+    await expect(first).toHaveAccessibleDescription(/GPT-6-Astra.*reasoning effort x-high.*attempt 2 Details hidden$/);
+    await expect(panel(page).locator('.architect-worker-list')).toHaveAccessibleDescription(/Home and End jump to the first and last\. Right arrow shows details, left arrow hides them, Enter opens the transcript/);
+    // A note is information, not an error.
+    const docs = compactItem(page, 'docs');
+    await docs.locator('.architect-worker-row').focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(docs.locator('.architect-worker-more-quiet')).toContainText('has no reasoning effort setting');
+    await expect(docs.locator('.architect-worker-error')).toHaveCount(0);
+    // The queue reason is on the meta line (cut when short of room) and whole in the details.
+    await expect(docs.locator('.architect-worker-meta-line')).toContainText('Waiting for a dependency');
+    await expect(docs.locator('.architect-worker-more-queue')).toHaveText('Waiting for a dependency');
+    await page.keyboard.press('ArrowLeft');
+    await rows.first().focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(rows.nth(1)).toBeFocused();
+    await expect(rows.nth(1)).toHaveAttribute('tabindex', '0');
+    await expect(rows.first()).toHaveAttribute('tabindex', '-1');
+    await page.keyboard.press('End');
+    await expect(rows.last()).toBeFocused();
+    // Tab leaves the list rather than walking every row and caret.
+    await page.keyboard.press('Tab');
+    expect(await page.evaluate(() => document.activeElement?.closest('.architect-worker-item') === null || !!document.activeElement?.closest('.architect-worker-more'))).toBe(true);
+    await page.keyboard.press('Shift+Tab');
+    await expect(rows.last()).toBeFocused();
+  });
+});
+
+test.describe('compact workers tally', () => {
+  test('"needs you" jumps to the worker, and the full tally returns when the panel widens', async ({ page }) => {
+    await openShowcase(page);
+    const tally = panel(page).locator('.architect-panel-tally-text');
+    await tally.getByRole('button', { name: '1 needs you' }).click();
+    await expect(compactItem(page, 'styles').locator('.architect-worker-row')).toBeFocused();
+    const full = '1 needs you · 1 failed · 1 working · 1 queued · 1 stopped · 1 done';
+    await expect(tally).toHaveAttribute('title', full);
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '320px'; });
+    // Narrow, it ends with a "+N" button that names what it hides; the visible counts still add up.
+    await expect.poll(async () => (await visibleTally(tally)).at(-1)).toMatch(/^\d+ more: /);
+    expect(tallySum(await visibleTally(tally))).toBe(6);
+    const more = tally.locator('.architect-tally-more');
+    // A real button: keyboard focus and Enter unfold the hidden counts on a line of their own, and fold them again.
+    await expect(panel(page).locator('.architect-panel-tally-readable')).toHaveText(full.replace('1 needs you · ', ''));
+    await expect(more).toHaveAttribute('title', /stopped/);
+    // On screen it says "+N more"; its accessible name still lists what it hides.
+    await expect(more).toHaveText(/^\+\d more$/);
+    await expect(more).toHaveAccessibleName(/^Show \d more: /);
+    const hidden = panel(page).locator('#architect-tally-hidden');
+    await expect(more).toHaveAttribute('aria-expanded', 'false');
+    await expect(more).toHaveAttribute('aria-controls', 'architect-tally-hidden');
+    await expect(hidden).toBeHidden();
+    await more.focus();
+    await expect(more).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(more).toHaveAttribute('aria-expanded', 'true');
+    await expect(hidden).toBeVisible();
+    // Open, the button says "Hide" (its name still starts with what it says), and the unfolded line uses the same
+    // compact glyph counts, each saying its word to screen readers.
+    await expect(more).toHaveText('Hide');
+    await expect(more).toHaveAccessibleName(/^Hide \d more: /);
+    await expect(hidden.locator('.architect-tally-count[title="1 stopped"] .architect-tally-glyph svg')).toHaveCount(1);
+    await expect(hidden.locator('.architect-tally-count[title="1 stopped"] .sr-only')).toHaveText('1 stopped');
+    expect(await drawnText(hidden)).toMatch(/^1+$/);
+    // The shown counts plus the unfolded ones add up to every worker.
+    expect(tallySum((await visibleTally(tally)).slice(0, -1)) + tallySum(await visibleTally(hidden))).toBe(6);
+    expect(await tally.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect(more).toHaveAttribute('aria-expanded', 'false');
+    await expect(more).toHaveText(/^\+\d more$/);
+    await expect(more).toHaveAccessibleName(/^Show \d more: /);
+    await expect(hidden).toBeHidden();
+    // Its one focus ring is inset and inside the tally's clip box.
+    await page.keyboard.press('Shift');
+    await tally.getByRole('button', { name: '1 needs you' }).focus();
+    const ring = await tally.getByRole('button', { name: '1 needs you' }).evaluate(button => {
+      const style = getComputedStyle(button), box = button.getBoundingClientRect(), clip = button.parentElement!.getBoundingClientRect();
+      return { visible: button.matches(':focus-visible'), style: style.outlineStyle, offset: style.outlineOffset, inside: box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5 && box.left >= clip.left - 0.5 };
+    });
+    expect(ring).toEqual({ visible: true, style: 'solid', offset: '-2px', inside: true });
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '760px'; });
+    await expect.poll(() => visibleTally(tally)).toEqual(full.split(' · '));
+  });
+});
+
+test.describe('worker approval card reveal', () => {
+  test('a short window keeps the sticky worker header in view over the revealed card, which names its worker', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 700 });
+    await openShowcase(page);
+    await compactItem(page, 'styles').locator('.architect-worker-row').focus();
+    await page.keyboard.press('Enter');
+    const card = panel(page).locator('.architect-worker-approvals .approval-card');
+    await expect(card).toBeFocused();
+    await expect(card).toHaveAccessibleName(/ needs you: approval: /);
+    const name = await panel(page).locator('.architect-worker-meta strong').textContent();
+    expect((await card.getAttribute('aria-label'))!.startsWith(`${name} needs you: approval: `)).toBe(true);
+    const meta = panel(page).locator('.architect-worker-meta');
+    await expect(meta).toHaveCSS('position', 'sticky');
+    // The pinned band runs edge to edge of the scroller (inside any scrollbar gutter), once the panel has settled.
+    await expect.poll(() => meta.evaluate(element => {
+      const scroller = element.closest('.architect-panel-scroll')!, box = element.getBoundingClientRect(), outer = scroller.getBoundingClientRect();
+      return Math.abs(box.left - outer.left - scroller.clientLeft) <= 0.5 && Math.abs(box.right - (outer.left + scroller.clientLeft + scroller.clientWidth)) <= 0.5;
+    })).toBe(true);
+    // Whole and inside the scroller, and the card's top is not under it.
+    await expect.poll(() => meta.evaluate(element => {
+      const box = element.getBoundingClientRect(), scroller = element.closest('.architect-panel-scroll')!.getBoundingClientRect();
+      const card = document.querySelector('.architect-worker-approvals .approval-card')!.getBoundingClientRect();
+      return box.top >= scroller.top - 0.5 && box.bottom <= scroller.bottom + 0.5 && card.top >= box.bottom - 0.5;
+    })).toBe(true);
+    await expect(meta).toBeInViewport({ ratio: 1 });
+    await expect(card).toBeInViewport();
+  });
+});
+
+test.describe('compact workers tally announcements', () => {
+  test('a repaint with unchanged counts leaves the tally untouched, and its live region holds plain text', async ({ page }) => {
+    const start = team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'queued' })] });
+    await installArchitect(page, { 'session-2': start });
+    await openWorkers(page).click();
+    const live = panel(page).locator('.architect-panel-live');
+    // Opening the panel announces nothing.
+    await expect(panel(page).locator('.architect-panel-tally-readable')).toHaveText('1 working · 1 queued');
+    await expect(live).toHaveText('');
+    await expect(live).toHaveAttribute('aria-live', 'polite');
+    await expect(live.locator('button')).toHaveCount(0);
+    await expect(panel(page).locator('.architect-panel-tally-text')).not.toHaveAttribute('aria-live');
+    await page.evaluate(() => {
+      const tally = document.querySelector('.architect-panel-tally')!;
+      (window as any).__tallyMutations = 0;
+      new MutationObserver(records => { (window as any).__tallyMutations += records.length; }).observe(tally, { subtree: true, childList: true, characterData: true, attributes: true });
+    });
+    // A summary changes (a repaint) but no count does.
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 2, workers: [worker('build', { status: 'running', summary: 'Half done.' }), worker('review', { status: 'queued' })] });
+    await panel(page).locator('.architect-worker-item[data-worker-id="build"] .architect-worker-expand').click();
+    await expect(panel(page).locator('.architect-worker-item[data-worker-id="build"] .architect-worker-more')).toContainText('Half done.');
+    expect(await page.evaluate(() => (window as any).__tallyMutations)).toBe(0);
+    // Working → done is not announced; a failure is.
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 3, workers: [worker('build', { status: 'completed' }), worker('review', { status: 'queued' })] });
+    await expect(panel(page).locator('.architect-panel-tally-text')).toHaveAttribute('title', '1 queued · 1 done');
+    await expect(live).toHaveText('');
+    // What a screen reader finds on the tally is current, though nothing was announced.
+    const readable = panel(page).locator('.architect-panel-tally-readable');
+    await expect(readable).toHaveText('1 queued · 1 done');
+    await expect(readable).not.toHaveAttribute('aria-live');
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 4, workers: [worker('build', { status: 'completed' }), worker('review', { status: 'failed' })] });
+    await expect(live).toHaveText('1 failed · 1 done');
+  });
+});
+
+test.describe('compact workers states', () => {
+  test('an empty team is a sentence, not a list; a queued worker shows its reason without an effort', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'running', workers: [] }) });
+    await openWorkers(page).click();
+    const list = panel(page).locator('.architect-worker-list');
+    await expect(list).toContainText('The architect is planning its first assignments.');
+    await expect(list).not.toHaveAttribute('role');
+    await expect(list).not.toHaveAttribute('aria-label');
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), team('session-2', { revision: 2, workers: [worker('build', { status: 'running' }), worker('review', { status: 'queued', dependsOn: ['build'] })] }));
+    await expect(list).toHaveAttribute('role', 'list');
+    await expect(list).toHaveAttribute('aria-label', 'Workers');
+    const meta = panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-meta-line');
+    // Queued: only the reason on the meta line (the model is in the details); the effort is its own label, never cut.
+    await expect(meta.locator('small')).toHaveAttribute('title', /^Waiting for .+$/);
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '220px'; });
+    const effort = meta.locator('.architect-worker-effort');
+    await expect(effort.locator('[aria-hidden="true"]')).toHaveText('medium');
+    await expect(effort).toBeVisible();
+    expect(await effort.evaluate(element => element.scrollWidth <= element.clientWidth + 1 && element.getBoundingClientRect().width > 0)).toBe(true);
+    expect(await meta.locator('small').evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = ''; });
+    // The whole reason is in the row's title and in its unfolded details.
+    const queued = panel(page).locator('.architect-worker-item[data-worker-id="review"]');
+    await expect(queued.locator('.architect-worker-row')).toHaveAttribute('title', /^Reviewer · Waiting for .+$/);
+    await queued.locator('.architect-worker-expand').click();
+    await expect(queued.locator('.architect-worker-more-queue')).toHaveText(/^Waiting for .+$/);
+    await expect(panel(page).locator('.architect-worker-item[data-worker-id="build"] .architect-worker-effort [aria-hidden="true"]')).toHaveText('high');
+  });
+  test('a long request scrolls in a labelled region with a hint, above Approve', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' })] }) });
+    await openWorkers(page).click();
+    await row(page, 'build').click();
+    const command = Array.from({ length: 60 }, (_, line) => `rm -rf ./build/output-${line} && echo "cleaned ${line}" # step ${line} of a long cleanup`).join('\n');
+    await page.evaluate(text => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval', requestId: 'long-build', text }), command);
+    // The one legacy path: the transcript's card.
+    const card = panel(page).locator('.architect-worker-approvals .approval-card');
+    const request = card.locator('.architect-worker-request');
+    await expect(request).toHaveText(command);
+    await expect(card.locator('.architect-worker-more-label')).toHaveText('Request');
+    const layout = await card.evaluate(element => {
+      const request = element.querySelector<HTMLElement>('.architect-worker-request')!, approve = [...element.querySelectorAll<HTMLElement>('button')].find(button => button.textContent === 'Approve')!;
+      const line = parseFloat(getComputedStyle(request).lineHeight);
+      return { scrolls: request.scrollHeight > request.clientHeight + 1, lines: Math.round((request.clientHeight - 12) / line), font: getComputedStyle(request).fontFamily, below: approve.getBoundingClientRect().top >= request.getBoundingClientRect().bottom };
+    });
+    // Capped at twelve lines; the rest scrolls, and Approve stays below.
+    expect(layout).toMatchObject({ scrolls: true, lines: 12, below: true });
+    expect(layout.font).toMatch(/mono/i);
+    await expect(request).toHaveRole('region');
+    await expect(request).toHaveAccessibleName('Request (scroll for more)');
+    await expect(request).toHaveAttribute('tabindex', '0');
+    await expect(card.locator('.architect-worker-request-hint')).toBeVisible();
+    await expect(card.locator('.architect-worker-request-hint')).toHaveText('Scroll to read the full request');
+    await request.focus();
+    await expect(request).toBeFocused();
+    await page.keyboard.press('End');
+    await expect.poll(() => request.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+    // A short request needs neither: no Tab stop, no hint.
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval_cancelled', requestId: 'long-build', text: '' }));
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval', requestId: 'short-build', text: 'Run the tests?' }));
+    await expect(request).toHaveText('Run the tests?');
+    await expect(request).not.toHaveAttribute('tabindex');
+    await expect(card.locator('.architect-worker-request-hint')).toBeHidden();
+  });
+  test('an open row still shows hover, and the keyboard row lights its caret', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'queued' })] }) });
+    await openWorkers(page).click();
+    const item = panel(page).locator('.architect-worker-item[data-worker-id="build"]');
+    await item.locator('.architect-worker-expand').click();
+    await page.mouse.move(2, 2);
+    const fill = () => item.evaluate(element => getComputedStyle(element).backgroundColor);
+    const rowFill = () => item.locator('.architect-worker-row').evaluate(element => getComputedStyle(element).backgroundColor);
+    // Fills fade (~180 ms): read each only once it has settled (two reads a fade apart agree).
+    const settled = async (read: () => Promise<string>) => {
+      let value = '';
+      await expect.poll(async () => { const first = await read(); await page.waitForTimeout(250); value = await read(); return first === value; }, { timeout: 5000 }).toBe(true);
+      return value;
+    };
+    const open = await settled(fill), rowOpen = await settled(rowFill);
+    // Open is its own, persistent look (card fill and hairline), not the hover fill of a closed row.
+    const closed = panel(page).locator('.architect-worker-item[data-worker-id="review"]');
+    await closed.locator('.architect-worker-row').hover();
+    const hovered = await settled(() => closed.evaluate(element => getComputedStyle(element).backgroundColor));
+    expect(hovered).not.toBe(open);
+    expect(await item.evaluate(element => getComputedStyle(element).boxShadow)).not.toBe('none');
+    await page.mouse.move(2, 2);
+    // The open card keeps its single fill under the pointer (no second tint on its header); the caret brightens.
+    const caretColor = () => item.locator('.architect-worker-expand').evaluate(element => getComputedStyle(element).color);
+    const caretIdle = await settled(caretColor);
+    await item.locator('.architect-worker-row').hover();
+    await expect.poll(caretColor).not.toBe(caretIdle);
+    expect(await settled(rowFill)).toBe(rowOpen);
+    expect(await settled(fill)).toBe(open);
+    await item.locator('.architect-worker-more').hover({ position: { x: 40, y: 10 } });
+    expect(await settled(fill)).toBe(open);
+    // Buttons inside a hovered item add no second fill.
+    await item.getByRole('button', { name: 'Open transcript', exact: true }).hover();
+    expect(await item.getByRole('button', { name: 'Open transcript', exact: true }).evaluate(button => getComputedStyle(button).backgroundColor)).toMatch(/rgba\(0, 0, 0, 0\)|transparent/);
+    await page.mouse.move(2, 2);
+    await page.keyboard.press('Shift');
+    await panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-row').focus();
+    const caret = panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-expand');
+    // One focus indicator: the row's ring; the caret only brightens (no ring of its own).
+    const idle = await panel(page).locator('.architect-worker-item[data-worker-id="build"] .architect-worker-expand').evaluate(element => getComputedStyle(element).color);
+    await expect.poll(() => caret.evaluate(element => getComputedStyle(element).color)).not.toBe(idle);
+    expect(await caret.evaluate(element => getComputedStyle(element).boxShadow)).toBe('none');
+  });
+});
+
+test.describe('compact workers order', () => {
+  const ids = (page: Page) => panel(page).locator('.architect-worker-row').evaluateAll(rows => rows.map(row => (row as HTMLElement).dataset.workerId));
+  test('rows hold still under the pointer and keyboard focus, and reorder once the reader leaves', async ({ page }) => {
+    const start = team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'queued' })] });
+    await installArchitect(page, { 'session-2': start });
+    await openWorkers(page).click();
+    await expect.poll(() => ids(page)).toEqual(['build', 'review']);
+    // The pointer rests on the list: build finishing does not move it under the pointer.
+    await row(page, 'review').hover();
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 2, workers: [worker('build', { status: 'completed' }), worker('review', { status: 'queued' })] });
+    await expect(statusOf(row(page, 'build'))).toHaveText('Done');
+    expect(await ids(page)).toEqual(['build', 'review']);
+    await page.mouse.move(2, 2);
+    await expect.poll(() => ids(page)).toEqual(['review', 'build']);
+    // Keyboard focus holds the order too, and keeps its row.
+    await row(page, 'build').focus();
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 3, workers: [worker('build', { status: 'completed' }), worker('review', { status: 'failed' })] });
+    await expect(statusOf(row(page, 'review'))).toHaveText('Failed');
+    // Build works again and review stops: working now comes before stopped, but the focused order holds.
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 4, workers: [worker('build', { status: 'running' }), worker('review', { status: 'stopped' })] });
+    await expect(statusOf(row(page, 'build'))).toHaveText('Working');
+    expect(await ids(page)).toEqual(['review', 'build']);
+    await expect(row(page, 'build')).toBeFocused();
+    await panel(page).locator('.architect-close').focus();
+    await expect.poll(() => ids(page)).toEqual(['build', 'review']);
+    // A sub-worker arriving while the order is held joins its parent, not the end (unheld, review would lead).
+    await row(page, 'review').hover();
+    const child = { ...worker('build', { status: 'running' }), id: 'build-child', name: 'Build helper', sessionId: 'worker-build-child', parentWorker: 'build' };
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 5, workers: [worker('build', { status: 'completed' }), worker('review', { status: 'failed' }), child] });
+    await expect(row(page, 'build-child')).toBeAttached();
+    expect(await ids(page)).toEqual(['build', 'build-child', 'review']);
+  });
+});
+

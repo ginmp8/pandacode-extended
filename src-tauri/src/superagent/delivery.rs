@@ -3,7 +3,6 @@
 //! Never copy raw diffs, local paths, secrets or repository content into the UI.
 
 use super::*;
-use rusqlite::OpenFlags;
 use serde::Serialize;
 use sha2::{Digest,Sha256};
 use std::{path::{Path,PathBuf},time::Duration};
@@ -280,16 +279,14 @@ pub async fn superagent_delivery_inspect(
 
 /// One-shot headless inspection opens SQLite read-only and never runs startup
 /// recovery or dispatch; source hashes remain unattributed observations.
-pub(crate) fn headless_inspect(database_path:&Path,ticket_id:&str)->Result<String> {
-    let db=Connection::open_with_flags(database_path,OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e|e.to_string())?;
-    let version:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))
-        .map_err(|e|e.to_string())?;
-    if version!=storage::SCHEMA_VERSION {
+pub(crate) fn headless_inspect(database_path: &Path, ticket_id: &str) -> Result<String> {
+    let store = Store::open_read_only(database_path)?;
+    let version: i64 = store.db.pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version != storage::SCHEMA_VERSION {
         return Err("Database schema requires a native migration before inspection.".into());
     }
-    let store=Store{db,path:database_path.to_path_buf()};
-    serde_json::to_string_pretty(&inspect(&store,ticket_id)?).map_err(|e|e.to_string())
+    serde_json::to_string_pretty(&inspect(&store, ticket_id)?).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

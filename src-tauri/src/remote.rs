@@ -19,6 +19,8 @@ pub(crate) mod routes;
 mod secrets;
 mod socket;
 mod start;
+mod workspace_image;
+mod workspace_search;
 
 pub(crate) use mirror::route;
 
@@ -178,6 +180,8 @@ pub(crate) struct Remote {
 
 impl Remote {
     fn lock(&self) -> MutexGuard<'_, Inner> {
+        #[cfg(debug_assertions)]
+        debug_assert!(!crate::registry_locks::store_held(), "the remote state was locked while the store is held");
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -250,6 +254,16 @@ impl Remote {
 
 fn remote(app: &tauri::AppHandle) -> tauri::State<'_, Remote> {
     app.state::<Remote>()
+}
+
+/// The host switch "Full access for remote tasks" as it is now (off before remote access is set up).
+pub(crate) fn full_access_for_remote_tasks(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Remote>().is_some_and(|remote| remote.lock().settings.remote_full_access)
+}
+
+/// Whether this computer hosts remote devices (PandaConnect), so a phone could be driving a task.
+pub(crate) fn hosting(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Remote>().is_some_and(|remote| remote.lock().settings.host_enabled)
 }
 
 fn emit_status(app: &tauri::AppHandle) {

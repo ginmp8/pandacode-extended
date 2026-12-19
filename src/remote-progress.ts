@@ -73,7 +73,10 @@ function watch(): void {
 /** A host's stage: matched by start id (the viewer's task id), else the computer. */
 export function onRemoteStartProgress(event: RemoteStartProgress): void {
   if (!event || !STAGES.includes(event.stage)) return;
-  const start = (event.startId && [...starts.values()].find(item => item.startId === event.startId)) || [...starts.values()].find(item => item.deviceId === event.deviceId && item.stage !== 'error');
+  // A retired attempt's explicit ID must never fall back to another start on the same computer.
+  const start = event.startId != null
+    ? [...starts.values()].find(item => item.startId === event.startId)
+    : [...starts.values()].find(item => item.deviceId === event.deviceId && item.stage !== 'error');
   if (!start || start.deviceId !== event.deviceId) return;
   // A frame that arrives late never moves a start backwards, except into an error.
   if (event.stage !== 'error' && STAGES.indexOf(event.stage) < STAGES.indexOf(start.stage)) return;

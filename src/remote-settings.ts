@@ -1,8 +1,10 @@
+import { copyToClipboard } from './clipboard.ts';
 /* Settings → Remote access: sign in with GitHub, allow this computer to be driven, and
  * manage the account's devices and what each may do (scoped pairing, remote/grants.rs).
  * Nothing reaches the network until the user signs in. */
 import './remote-settings.css';
 import { escape, icon } from './dom';
+import { errorText } from './error-text';
 import { infoMark } from './tooltip';
 import { mountOrchestrationSettings } from './machine-orchestration';
 import { APPROVE_SCOPES, SCOPE_HELP, SCOPE_LABELS, groupFingerprint, type DeviceGrant, type GrantScope, type PairCode } from './remote-pairing-prompt';
@@ -13,6 +15,14 @@ const ALLOW_TIP = 'Your other signed-in computers can see and drive tasks here. 
 const NOTIFY_TIP = 'Pushes a generic notice when a hosted task needs approval or finishes. The relay sends the phone a push that says only how many tasks need attention; approving still happens in the app over the end-to-end encrypted channel.';
 const KEY_TIP = 'Another computer shows this key when it asks you to approve this one. Approve only if the keys match.';
 const CODE_TIP = 'A one-time code skips the approval prompt for one new device. It works once, for 10 minutes, and gives the access you pick. Enter it on the other computer under Pair with a code.';
+const RELAY_VIA = { https: 'HTTPS', http: 'local HTTP', ssh: 'an SSH tunnel' } as const;
+const RESET_QUESTION = 'Switch back to PandaCode Connect?';
+/** A PandaOS relay lets a device remove only itself (relay/selfhost/server.ts answers 403 for another), so there the
+ * other devices are removed on the server. Kept here, not imported from pandaos-connect-relay-markup (REVOKE_MENU),
+ * so Remote access does not load the lazily loaded Connect to PandaOS dialog; a test pins that both say the same. */
+export const PANDAOS_REVOKE_MENU = 'PandaCode Connect › Own relay: connect a device › Revoke device';
+export const pandaOsRevokeTip = (id: string) => `A PandaOS relay lets a device remove only itself. Remove this one on the server: run sudo panda-connect revoke ${id}, or use the server desktop menu ${PANDAOS_REVOKE_MENU}.`;
+const PANDAOS_REVOKE_NOTE = `To remove another device from this PandaOS relay, use the server: sudo panda-connect revoke DEVICE-ID (ids: sudo panda-connect devices), or its desktop menu ${PANDAOS_REVOKE_MENU}.`;
 const PAIR_TIP = 'Enter the 6-digit code that the other computer shows under Pairing code. It gives this computer the access that computer chose.';
 
 const scopeOptions = (selected: GrantScope, waiting: string) => [...(selected === 'pending' ? [{ id: 'pending', label: waiting }] : []), ...APPROVE_SCOPES, { id: 'blocked', label: 'Blocked' }]
@@ -21,18 +31,27 @@ const pickOptions = (selected: string) => APPROVE_SCOPES.map(scope => `<option v
 const groupCode = (code: string) => code.length > 3 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
 
 export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => void {
-  let status: RemoteStatus | undefined, devices: RemoteDevice[] = [], grants: DeviceGrant[] = [], error = '', statusError = '', devicesError = '', grantsError = '', devicesLoaded = false, loading = true, code: RemoteSignIn | undefined, expires = 0, signingIn = false, disposed = false, attempt = 0;
+  let status: RemoteStatus | undefined, devices: RemoteDevice[] = [], grants: DeviceGrant[] = [], error = '', statusError = '', devicesError = '', grantsError = '', errorTarget = '', devicesLoaded = false, loading = true, code: RemoteSignIn | undefined, expires = 0, signingIn = false, disposed = false, attempt = 0;
+  // A status event or a newer load supersedes an outstanding status read.
+  let statusRevision = 0, connectionRequest = 0;
+  let devicesRevision = 0, grantsRevision = 0;
   let pairCode: PairCode | undefined, codeScope: GrantScope = 'control', pairTarget = '', pairInput = '', pairing = false, expiry: number | undefined;
+  /** Switch back to PandaCode Connect: the inline question is open / the reset is running. */
+  let confirmReset = false, resetting = false;
   const picks: Record<string, string> = {};
-  const message = (e: unknown) => e instanceof Error ? e.message : String(e);
-  const fail = (e: unknown) => { error = message(e); render(); };
+  const message = (e: unknown) => errorText(e);
+  /** The control whose action failed (a selector): the banner is drawn under its row and Dismiss returns focus to it. */
+  const fail = (e: unknown, target = '') => { error = message(e); errorTarget = target; render(); };
+  const attr = (name: string, value: string) => `[${name}="${value.replace(/["\\]/g, '\\$&')}"]`;
   const failure = (title: string, detail: string) => `<div class="remote-load-error" role="alert">${icon('alert')}<span><strong>${escape(title)}</strong><small>${escape(detail)}</small></span><button type="button" class="secondary-button" data-retry>Retry</button></div>`;
   const grantOf = (id: string) => grants.find(grant => grant.deviceId === id);
 
   function deviceRow(device: RemoteDevice): string {
     const grant = device.current ? undefined : grantOf(device.id);
     const waiting = grant?.scope === 'pending' && grant.requested;
-    const revoke = device.current ? '' : `<button type="button" class="secondary-button" data-revoke="${escape(device.id)}" aria-label="Revoke ${escape(device.name)}">Revoke</button>`;
+    const revoke = device.current ? '' : status?.relay?.kind === 'pandaos'
+      ? `<span class="remote-revoke-server" data-revoke-on-server="${escape(device.id)}">${infoMark(pandaOsRevokeTip(device.id), `How to remove ${device.name}`)}</span>`
+      : `<button type="button" class="secondary-button" data-revoke="${escape(device.id)}" aria-label="Revoke ${escape(device.name)}">Revoke</button>`;
     const access = !grant ? '' : waiting
       ? `<select data-pick="${escape(device.id)}" aria-label="Approve ${escape(device.name)} as">${pickOptions(picks[device.id] ?? 'control')}</select><button type="button" class="primary-button" data-approve="${escape(device.id)}" aria-label="Approve ${escape(device.name)}">Approve</button><button type="button" class="secondary-button" data-block="${escape(device.id)}" aria-label="Block ${escape(device.name)}">Block</button>`
       : `<select data-grant="${escape(device.id)}" aria-label="Access for ${escape(device.name)}">${scopeOptions(grant.scope, 'Not approved')}</select>`;
@@ -57,56 +76,86 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     const shown = pairCode ? `<div class="remote-code"><div class="remote-code-row"><output class="remote-user-code" aria-label="Pairing code">${escape(groupCode(pairCode.code))}</output><button type="button" class="secondary-button" data-code-cancel>Cancel</button></div><p class="remote-note" role="status">Gives ${SCOPE_LABELS[pairCode.scope].toLowerCase()} once. Expires at ${new Date(pairCode.expiresAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.</p></div>` : '';
     return `<div class="setting-row"><div><strong>Pairing code <span class="sr-only">${CODE_TIP}</span></strong></div><span class="remote-device-actions"><select id="remote-code-scope" aria-label="Access the pairing code gives">${pickOptions(codeScope)}</select><button type="button" class="secondary-button" data-code-new>Show pairing code</button></span>${infoMark(CODE_TIP, 'About pairing codes')}</div>${shown}`;
   }
+  /** Which relay is in use (Connect to PandaOS, docs/remote-access.md); on a PandaOS relay, the way back. */
+  function relayRow(): string {
+    const relay = status?.relay;
+    if (!relay) return '';
+    if (relay.kind !== 'pandaos') return '<div class="setting-row remote-relay" data-relay="connect"><div><strong>Relay</strong><small>PandaCode Connect · GitHub sign-in</small></div></div>';
+    const where = `${escape(relay.name)} over ${RELAY_VIA[relay.via] ?? escape(relay.via)}${relay.address ? ` · <code>${escape(relay.address)}</code>` : ''}`;
+    // The question opens under the row (like a pairing code), so a long relay name never squeezes the row.
+    const question = confirmReset ? `<div class="remote-code remote-relay-confirm" role="group" aria-label="${RESET_QUESTION}"><p class="remote-relay-question">Leave ${escape(relay.name)}? This computer is removed from it, and you sign in with GitHub again.</p><span class="remote-device-actions"><button type="button" class="secondary-button" data-relay-keep>Keep PandaOS</button><button type="button" class="primary-button" data-relay-reset-confirm ${resetting ? 'disabled' : ''}>Switch back</button></span></div>` : '';
+    return `<div class="setting-row remote-relay" data-relay="pandaos"><div><strong>Relay: PandaOS</strong><small>${where}</small></div><button type="button" class="secondary-button" data-relay-reset aria-expanded="${confirmReset}">Switch back to PandaCode Connect</button></div>${question}`;
+  }
   function body(): string {
     if (!status) {
       if (statusError) return failure('Couldn’t load remote access.', statusError);
       if (loading) return '<p class="dialog-loading" role="status">Loading…</p>';
     }
     if (!status) return failure('Couldn’t load remote access.', 'Try again.');
-    if (!status.configured) return '<p class="remote-note" role="status">Remote access is not configured in this build.</p>';
+    const onPandaOs = status.relay?.kind === 'pandaos';
     const connection = `<div class="setting-row"><div><strong>Enable PandaCode Connect</strong><small>Off by default. No remote relay or direct connections while disabled.</small></div><input type="checkbox" class="settings-switch" id="remote-connection" aria-label="Enable PandaCode Connect" ${status.connectionEnabled ? 'checked' : ''}></div>`;
     if (!status.connectionEnabled) return connection + (status.signedIn
       ? `<div class="setting-row"><div><strong>${escape(status.account?.login ?? 'Signed in')}</strong><small>Connection paused. No remote devices are reachable.</small></div><button type="button" class="secondary-button" data-sign-out>Sign out</button></div>`
-      : '<p class="remote-note" role="status">Connect is off. Turn it on to sign in.</p>');
+      : '<p class="remote-note" role="status">Connect is off. Turn it on to sign in.</p>') + (onPandaOs ? relayRow() : '');
+    if (!status.configured && !onPandaOs) return connection + '<p class="remote-note" role="status">Remote access is not configured in this build.</p>';
+    if (!status.signedIn && onPandaOs) {
+      const again = host.connectPandaOs ? `<button type="button" class="secondary-button" data-relay-connect>Connect to PandaOS again</button>` : '';
+      return connection + `${relayRow()}<div class="setting-row remote-relay-again"><p class="remote-note" role="status">Not paired with this PandaOS relay. Connect to PandaOS again, or switch back to PandaCode Connect.</p>${again}</div>`;
+    }
     if (!status.signedIn) {
       const flow = code ? `<div class="remote-code"><p>Enter this code at <strong>${escape(code.verificationUri)}</strong>:</p><div class="remote-code-row"><output class="remote-user-code" aria-label="Device code">${escape(code.userCode)}</output><button type="button" class="secondary-button" data-copy>${icon('copy')}Copy code</button></div><p class="remote-note" role="status">Waiting for you to approve in the browser… The code expires at ${new Date(expires).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.</p><button type="button" class="secondary-button" data-cancel>Cancel</button></div>` : '';
       return connection + `<div class="setting-row"><div><strong>PandaCode Connect ${infoMark('Sign in with GitHub to reach your other computers. Task content is end-to-end encrypted; the relay sees only ciphertext.', 'About PandaCode Connect')}<span class="sr-only">Sign in with GitHub to reach your other computers. Task content is end-to-end encrypted; the relay sees only ciphertext.</span></strong></div><button type="button" class="secondary-button" data-sign-in ${signingIn ? 'disabled' : ''}>${icon('github')}Sign in with GitHub</button></div>${flow}`;
     }
-    return connection + `<div class="setting-row"><div><strong>${escape(status.account?.login ?? 'Signed in')}</strong><small>Signed in with GitHub · <span class="${status.connected ? 'ds-success' : 'ds-warn'}">${status.connected ? 'connected' : 'connecting…'}</span></small></div><button type="button" class="secondary-button" data-sign-out>Sign out</button></div>
+    return connection + `<div class="setting-row"><div><strong>${escape(status.account?.login ?? 'Signed in')}</strong><small>${onPandaOs ? 'Paired with your PandaOS relay' : 'Signed in with GitHub'} · <span class="${status.connected ? 'ds-success' : 'ds-warn'}">${status.connected ? 'connected' : 'connecting…'}</span></small></div><button type="button" class="secondary-button" data-sign-out>Sign out</button></div>
+      ${relayRow()}
       <div class="setting-row"><div><strong>Allow remote control of this computer <span class="sr-only">${ALLOW_TIP}</span></strong></div><input type="checkbox" class="settings-switch" id="remote-host" aria-label="Allow remote control of this computer" ${status.hostEnabled ? 'checked' : ''}>${infoMark(ALLOW_TIP, 'About remote control')}</div>
       <div class="setting-row"><div><strong>Notify my phone <span class="sr-only">${NOTIFY_TIP}</span></strong></div><input type="checkbox" class="settings-switch" id="remote-notify" aria-label="Notify my phone" ${status.notifyEnabled ? 'checked' : ''}>${infoMark(NOTIFY_TIP, 'About phone notifications')}</div>
       <div class="setting-row"><div><strong>Full access for remote tasks <span class="sr-only">${FULL_TIP}</span></strong></div><input type="checkbox" class="settings-switch" id="remote-full-access" aria-label="Full access for remote tasks" ${status.remoteFullAccess ? 'checked' : ''}>${infoMark(FULL_TIP, 'About full access for remote tasks')}</div>
       <div class="setting-row"><div><strong>This computer’s key ${infoMark(KEY_TIP, 'About this computer’s key')}<span class="sr-only">${KEY_TIP}</span></strong><small><code class="remote-key">${escape(groupFingerprint(status.device.fingerprint))}</code></small></div></div>
       ${status.hostEnabled ? codeRow() : ''}${pairRow()}
-      <h3 class="settings-heading">Devices ${infoMark(SCOPE_HELP, 'About device access')}</h3>${grantsError ? `<p class="remote-note" role="status">Access levels could not be loaded: ${escape(grantsError)}</p>` : ''}<div class="settings-group remote-devices">${deviceList()}</div>`;
+      <h3 class="settings-heading">Devices ${infoMark(SCOPE_HELP, 'About device access')}</h3>${onPandaOs ? `<p class="remote-note" data-pandaos-revoke-note>${escape(PANDAOS_REVOKE_NOTE)}</p>` : ''}${grantsError ? `<p class="remote-note" role="status">Access levels could not be loaded: ${escape(grantsError)}</p>` : ''}<div class="settings-group remote-devices">${deviceList()}</div>`;
   }
   function render(): void {
     if (disposed) return;
     const active = document.activeElement instanceof HTMLElement && root.contains(document.activeElement) ? document.activeElement : undefined;
     const keep = active?.id, caret = active instanceof HTMLInputElement ? active.selectionStart : null;
-    main.innerHTML = `<div class="settings-group remote-settings">${body()}</div>${error ? `<p class="remote-error" role="alert">${escape(error)}</p>` : ''}`;
+    main.innerHTML = `<div class="settings-group remote-settings">${body()}</div>`;
+    if (error) {
+      const holder = document.createElement('div');
+      holder.innerHTML = `<div class="message-error error-row remote-error-row"><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary remote-error" role="alert">${escape(error)}</span><button type="button" class="error-row-button error-row-dismiss" data-dismiss-error aria-label="Dismiss error">${icon('close')}</button></div></div>`;
+      const anchor = errorTarget ? main.querySelector(errorTarget)?.closest('.setting-row') : null;
+      if (anchor) anchor.after(holder.firstElementChild!); else main.append(holder.firstElementChild!);
+    }
     if (keep) { const again = main.querySelector<HTMLElement>(`#${CSS.escape(keep)}`); again?.focus(); if (again instanceof HTMLInputElement && caret !== null) again.setSelectionRange(caret, caret); }
     if (status?.signedIn && status.connectionEnabled && !unmountOrchestration) unmountOrchestration = mountOrchestrationSettings(orchestration, host);
     else if ((!status?.signedIn || !status.connectionEnabled) && unmountOrchestration) { unmountOrchestration(); unmountOrchestration = undefined; orchestration.innerHTML = ''; }
   }
-  const apply = (next: RemoteStatus) => { status = next; if (!next.connectionEnabled) { code = undefined; signingIn = false; attempt++; } if (next.signedIn) { code = undefined; signingIn = false; } else { pairCode = undefined; grants = []; } };
+  const canReadDevices = () => !disposed && !!status?.signedIn && status.connectionEnabled;
+  // A reply from a retired hosting context must not restore its pairing code.
+  let pairCodeRevision = 0;
+  const canShowCode = () => canReadDevices() && !!status?.hostEnabled;
+  function invalidatePairCode(): void { pairCodeRevision++; pairCode = undefined; window.clearTimeout(expiry); }
+  const apply = (next: RemoteStatus) => { statusRevision++; status = next; if (!canShowCode()) invalidatePairCode(); if (!canReadDevices()) { devicesRevision++; grantsRevision++; devices = []; grants = []; devicesLoaded = true; devicesError = ''; grantsError = ''; } if (!next.connectionEnabled) { code = undefined; signingIn = false; attempt++; pairCode = undefined; window.clearTimeout(expiry); grants = []; devices = []; devicesLoaded = true; } if (next.signedIn) { code = undefined; signingIn = false; } else { pairCode = undefined; grants = []; } };
   async function loadGrants(): Promise<void> {
+    const mine = ++grantsRevision;
     grantsError = '';
-    if (!status?.signedIn || !status.connectionEnabled) { grants = []; return; }
-    try { grants = await host.call<DeviceGrant[]>('remote_device_grants'); }
-    catch (e) { grants = []; grantsError = message(e); }
+    if (!canReadDevices()) { grants = []; return; }
+    try { const next = await host.call<DeviceGrant[]>('remote_device_grants'); if (mine === grantsRevision && canReadDevices()) grants = next; }
+    catch (e) { if (mine === grantsRevision && canReadDevices()) { grants = []; grantsError = message(e); } }
   }
   async function loadDevices(): Promise<void> {
+    const mine = ++devicesRevision;
     devicesLoaded = false; devicesError = '';
-    if (!status?.signedIn || !status.connectionEnabled) { devices = []; devicesLoaded = true; return; }
-    try { devices = await host.call<RemoteDevice[]>('remote_devices'); devicesLoaded = true; }
-    catch (e) { devicesError = message(e); }
-    await loadGrants();
+    if (!canReadDevices()) { devices = []; devicesLoaded = true; return; }
+    try { const next = await host.call<RemoteDevice[]>('remote_devices'); if (mine === devicesRevision && canReadDevices()) { devices = next; devicesLoaded = true; } }
+    catch (e) { if (mine === devicesRevision && canReadDevices()) devicesError = message(e); }
+    if (mine === devicesRevision && canReadDevices()) await loadGrants();
   }
   async function load(): Promise<void> {
     loading = true; statusError = ''; devicesError = ''; error = ''; render();
-    try { apply(await host.call<RemoteStatus>('remote_status')); }
-    catch (e) { status = undefined; statusError = message(e); }
+    const mine = ++statusRevision;
+    try { const next = await host.call<RemoteStatus>('remote_status'); if (mine === statusRevision) apply(next); }
+    catch (e) { if (mine === statusRevision) { status = undefined; statusError = message(e); } }
     if (status) await loadDevices();
     loading = false; render();
   }
@@ -115,47 +164,116 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     error = ''; devicesError = ''; signingIn = true;
     const mine = ++attempt;
     try {
-      code = await host.call<RemoteSignIn>('remote_sign_in_start'); expires = Date.now() + code.expiresIn * 1000; render();
+      const started = await host.call<RemoteSignIn>('remote_sign_in_start'); if (mine !== attempt) return; code = started; expires = Date.now() + code.expiresIn * 1000; render();
       void host.openUrl(code.verificationUri).catch(() => undefined);
-      apply(await host.call<RemoteStatus>('remote_sign_in_finish'));
+      const next = await host.call<RemoteStatus>('remote_sign_in_finish'); if (mine !== attempt) return; apply(next);
       await loadDevices();
     } catch (e) {
       if (mine !== attempt) return;
-      code = undefined; signingIn = false; error = message(e);
+      code = undefined; signingIn = false; error = message(e); errorTarget = '[data-sign-in]';
     }
     render();
   }
+  async function switchBack(): Promise<void> {
+    resetting = true; error = ''; render();
+    const request = connectionRequest, revision = statusRevision;
+    const current = () => !disposed && request === connectionRequest;
+    let focusTarget = '';
+    try {
+      const next = await host.call<RemoteStatus>('remote_relay_reset');
+      if (!current()) return;
+      if (revision === statusRevision) apply(next);
+      else {
+        // The reset reply may precede a newer sign-in or relay status event.
+        const refresh = ++statusRevision;
+        const latest = await host.call<RemoteStatus>('remote_status').catch(() => undefined);
+        if (!current() || refresh !== statusRevision || !latest) return;
+        apply(latest);
+      }
+      if (!canReadDevices()) { devices = []; devicesLoaded = true; devicesError = ''; }
+      if (status?.relay?.kind !== 'pandaos') {
+        host.notify('Switched back to PandaCode Connect');
+        focusTarget = '[data-sign-in]';
+      }
+    } catch (e) {
+      if (current() && revision === statusRevision) {
+        confirmReset = false; resetting = false; fail(e, '[data-relay-reset]');
+        focusTarget = '[data-relay-reset]';
+      }
+    } finally {
+      confirmReset = false; resetting = false; render();
+      if (current() && focusTarget) main.querySelector<HTMLElement>(focusTarget)?.focus();
+    }
+  }
   function cancelSignIn(): void {
-    attempt++; code = undefined; signingIn = false; error = ''; render();
-    void host.call('remote_sign_in_cancel').catch(fail);
+    const mine = ++attempt;
+    code = undefined; signingIn = false; error = ''; render();
+    void host.call('remote_sign_in_cancel').catch(e => {
+      if (!disposed && mine === attempt && !status?.signedIn) fail(e, '[data-sign-in]');
+    });
   }
   function setGrant(deviceId: string, scope: string): void {
     error = '';
-    void host.call('remote_set_device_grant', { deviceId, scope }).then(() => loadGrants()).then(() => render(), e => { error = message(e); void loadGrants().then(render); });
+    void host.call('remote_set_device_grant', { deviceId, scope }).then(() => loadGrants()).then(() => render(), e => { error = message(e); errorTarget = `${attr('data-device', deviceId)} select, ${attr('data-device', deviceId)} button`; void loadGrants().then(render); });
   }
   function showCode(next: PairCode | undefined): void {
     pairCode = next; window.clearTimeout(expiry);
     if (next) expiry = window.setTimeout(() => { if (pairCode === next) { pairCode = undefined; render(); } }, Math.max(0, next.expiresAt - Date.now()));
     render();
   }
+  function requestPairCode(): void {
+    if (!canShowCode()) return;
+    const mine = ++pairCodeRevision;
+    const current = () => mine === pairCodeRevision && canShowCode();
+    void host.call<PairCode>('remote_pair_code', { scope: codeScope }).then(next => { if (current()) showCode(next); }, e => { if (current()) fail(e, '[data-code-new]'); });
+  }
   root.addEventListener('click', event => {
     const target = (event.target as HTMLElement).closest<HTMLElement>('button');
     if (!target) return;
     const row = target.closest<HTMLElement>('.remote-device');
-    if (target.hasAttribute('data-retry')) void load();
+    if (target.hasAttribute('data-dismiss-error')) {
+      const back = errorTarget; error = ''; errorTarget = ''; render();
+      ((back ? main.querySelector<HTMLElement>(back) : null) ?? main.querySelector<HTMLElement>('button:not([disabled]),input'))?.focus();
+    }
+    else if (target.hasAttribute('data-retry')) void load();
     else if (target.hasAttribute('data-sign-in')) void signIn();
+    else if (target.hasAttribute('data-relay-connect')) host.connectPandaOs?.(target);
+    else if (target.hasAttribute('data-relay-reset')) { confirmReset = true; error = ''; render(); main.querySelector<HTMLElement>('[data-relay-keep]')?.focus(); }
+    else if (target.hasAttribute('data-relay-keep')) { confirmReset = false; render(); main.querySelector<HTMLElement>('[data-relay-reset]')?.focus(); }
+    else if (target.hasAttribute('data-relay-reset-confirm') && !resetting) void switchBack();
     else if (target.hasAttribute('data-cancel')) cancelSignIn();
-    else if (target.hasAttribute('data-copy') && code) void navigator.clipboard.writeText(code.userCode).then(() => host.notify('Code copied'), () => host.notify('Couldn’t copy; select the code instead'));
-    else if (target.hasAttribute('data-sign-out')) void host.call<RemoteStatus>('remote_sign_out').then(next => { apply(next); devices = []; devicesLoaded = true; devicesError = ''; error = ''; render(); }, fail);
-    else if (target.dataset.revoke) void host.call('remote_revoke_device', { deviceId: target.dataset.revoke }).then(() => { devices = devices.filter(d => d.id !== target.dataset.revoke); render(); }, fail);
+    else if (target.hasAttribute('data-copy') && code) void copyToClipboard(code.userCode).then(() => host.notify('Code copied'), error => (host.notifyError ?? host.notify)(`Couldn’t copy; ${error instanceof Error ? error.message : String(error)}`));
+    else if (target.hasAttribute('data-sign-out')) {
+      const request = connectionRequest, revision = statusRevision;
+      const current = () => !disposed && request === connectionRequest;
+      void host.call<RemoteStatus>('remote_sign_out').then(next => {
+        if (!current()) return;
+        const accept = (latest: RemoteStatus) => {
+          apply(latest);
+          if (!canReadDevices()) { devices = []; devicesLoaded = true; devicesError = ''; error = ''; }
+          render();
+        };
+        if (revision === statusRevision) { accept(next); return; }
+        // A newer sign-in or status event may have superseded the sign-out snapshot.
+        const refresh = ++statusRevision;
+        void host.call<RemoteStatus>('remote_status').then(latest => {
+          if (current() && refresh === statusRevision) accept(latest);
+        }, () => undefined);
+      }, e => { if (current() && revision === statusRevision) fail(e, '[data-sign-out]'); });
+    }
+    else if (target.dataset.revoke) void host.call('remote_revoke_device', { deviceId: target.dataset.revoke }).then(() => { devices = devices.filter(d => d.id !== target.dataset.revoke); render(); }, e => fail(e, attr('data-revoke', target.dataset.revoke!)));
     else if (target.dataset.approve) setGrant(target.dataset.approve, row?.querySelector<HTMLSelectElement>('select[data-pick]')?.value ?? 'control');
     else if (target.dataset.block) setGrant(target.dataset.block, 'blocked');
-    else if (target.hasAttribute('data-code-new')) void host.call<PairCode>('remote_pair_code', { scope: codeScope }).then(showCode, fail);
-    else if (target.hasAttribute('data-code-cancel')) { showCode(undefined); void host.call('remote_pair_code_cancel').catch(fail); }
+    else if (target.hasAttribute('data-code-new')) requestPairCode();
+    else if (target.hasAttribute('data-code-cancel')) {
+      const mine = ++pairCodeRevision;
+      showCode(undefined);
+      void host.call('remote_pair_code_cancel').catch(e => { if (mine === pairCodeRevision && canShowCode()) fail(e, '[data-code-new]'); });
+    }
     else if (target.hasAttribute('data-pair') && !pairing) {
       const name = devices.find(device => device.id === pairTarget)?.name ?? 'that computer';
       error = ''; pairing = true; render();
-      void host.call<{ scope: GrantScope }>('remote_pair_redeem', { deviceId: pairTarget, code: pairInput }).then(result => { pairInput = ''; host.notify(`Paired with ${name}: ${(SCOPE_LABELS[result.scope] ?? result.scope).toLowerCase()}`); }, e => { error = message(e); }).finally(() => { pairing = false; render(); });
+      void host.call<{ scope: GrantScope }>('remote_pair_redeem', { deviceId: pairTarget, code: pairInput }).then(result => { pairInput = ''; host.notify(`Paired with ${name}: ${(SCOPE_LABELS[result.scope] ?? result.scope).toLowerCase()}`); }, e => { error = message(e); errorTarget = '[data-pair]'; }).finally(() => { pairing = false; render(); });
     }
   });
   root.addEventListener('input', event => {
@@ -172,22 +290,45 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     if (input instanceof HTMLSelectElement && input.dataset.grant) { setGrant(input.dataset.grant, input.value); return; }
     if (input.id === 'remote-connection') {
       const enabled = (input as HTMLInputElement).checked;
+      const mine = ++connectionRequest;
+      const revision = ++statusRevision;
+      const current = () => !disposed && mine === connectionRequest;
       void host.call<RemoteStatus>('remote_set_connection_enabled', { enabled }).then(async next => {
-        apply(next);
-        if (next.connectionEnabled && next.signedIn) await loadDevices();
+        if (!current()) return;
+        // Native status events can arrive before the command reply. Never replace
+        // a newer snapshot; a matching current context can still load its devices.
+        if (revision === statusRevision) apply(next);
+        else if (status?.connectionEnabled !== enabled) return;
+        if (canReadDevices()) await loadDevices();
         else { devices = []; devicesLoaded = true; grants = []; }
         render();
-      }, e => { (input as HTMLInputElement).checked = !enabled; fail(e); });
+      }, e => { if (current() && revision === statusRevision) fail(e, '#remote-connection'); });
       return;
     }
-    const args = input.id === 'remote-host' ? { enabled: (input as HTMLInputElement).checked } : input.id === 'remote-full-access' ? { fullAccess: (input as HTMLInputElement).checked } : undefined;
-    if (args) void host.call<RemoteStatus>('remote_set_host_enabled', args).then(next => { apply(next); render(); }, e => { (input as HTMLInputElement).checked = !(input as HTMLInputElement).checked; fail(e); });
-    if (input.id === 'remote-notify') void host.call<RemoteStatus>('remote_set_notify_enabled', { enabled: (input as HTMLInputElement).checked }).then(next => { apply(next); render(); }, e => { (input as HTMLInputElement).checked = !(input as HTMLInputElement).checked; fail(e); });
+    const args = input.id === 'remote-host' ? { enabled: (input as HTMLInputElement).checked } : input.id === 'remote-full-access' ? { fullAccess: (input as HTMLInputElement).checked } : input.id === 'remote-notify' ? { enabled: (input as HTMLInputElement).checked } : undefined;
+    if (!args) return;
+    const command = input.id === 'remote-notify' ? 'remote_set_notify_enabled' : 'remote_set_host_enabled';
+    const request = connectionRequest, revision = statusRevision;
+    const current = () => canReadDevices() && request === connectionRequest;
+    void host.call<RemoteStatus>(command, args).then(next => {
+      if (!current()) return;
+      if (revision === statusRevision) { apply(next); render(); return; }
+      // A newer status or setting reply won the race. Read the current state rather
+      // than restoring an obsolete snapshot (including changes to other settings).
+      const refresh = ++statusRevision;
+      void host.call<RemoteStatus>('remote_status').then(latest => {
+        if (current() && refresh === statusRevision) { apply(latest); render(); }
+      }, () => undefined);
+    }, e => {
+      if (!current() || revision !== statusRevision) return;
+      (input as HTMLInputElement).checked = !(input as HTMLInputElement).checked;
+      fail(e, `#${input.id}`);
+    });
   });
   const unlisten: Promise<() => void>[] = [
-    host.listen('remote://status', next => { if (!signingIn || next.signedIn) { apply(next); render(); } }),
-    host.listen('remote://presence', next => { if (Array.isArray(next)) { devices = next; devicesLoaded = true; devicesError = ''; void loadGrants().then(render); } }),
-    host.listen('remote://device-grants', next => { if (Array.isArray(next)) { grants = next; grantsError = ''; render(); } }),
+    host.listen('remote://status', next => { if (!next.connectionEnabled || !signingIn || next.signedIn) { apply(next); render(); } }),
+    host.listen('remote://presence', next => { if (canReadDevices() && Array.isArray(next)) { devicesRevision++; devices = next; devicesLoaded = true; devicesError = ''; void loadGrants().then(render); } }),
+    host.listen('remote://device-grants', next => { if (canReadDevices() && Array.isArray(next)) { grantsRevision++; grants = next; grantsError = ''; render(); } }),
     host.listen('remote://pair-code-used', () => { if (pairCode) { host.notify('Pairing code used'); showCode(undefined); } }),
   ];
   // The orchestration section keeps its own state, so it lives beside the redrawn body.

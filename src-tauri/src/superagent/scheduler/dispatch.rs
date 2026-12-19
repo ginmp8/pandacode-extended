@@ -691,7 +691,7 @@ mod tests {
                ('item-expired','expired','blocked','child-expired','prior block',1),
                ('item-stale','stale','blocked','child-stale','prior block',1);"
         ).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         assert_eq!(resume_authorized_retried_children(&store,100).unwrap(),1);
         for (item,state) in [
             ("item-active","running"),
@@ -789,7 +789,7 @@ mod tests {
                 ).unwrap();
             }
         }
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         assert_eq!(resume_authorized_retried_children(&store,100).unwrap(),2);
         for (name,expected) in [
             ("manual","running"),("valid","running"),("expired","blocked"),
@@ -910,7 +910,7 @@ mod tests {
         let digest=format!("{:x}",Sha256::digest(b"native output"));
         db.execute("UPDATE sa_work_item_evidence_receipts
                     SET evidence_sha256=?1",[&digest]).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         let candidates=ready(&store).unwrap();
         assert_eq!(candidates.len(),1);
         assert_eq!(candidates[0].root,"root-2");

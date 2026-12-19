@@ -4,10 +4,17 @@ The same PandaCode binary runs as an always-on **host** on a server: started ove
 desktop session, no one watching. Your devices — the mobile app and other computers'
 PandaCode — see the server as one more computer in PandaCode Connect and can start, watch,
 steer and approve tasks on it, including cloud runs ([cloud agents](cloud-agents.md)). There
-is no webview and no window: the desktop frontend never runs on a server.
+is no window in front of anyone and the desktop frontend never runs on a server: Tauri still
+creates the window from `tauri.conf.json`, but `serve` closes it during setup (with
+`--port` it is kept hidden and blank instead, see below).
 
 Nothing changes for the desktop app. `pandacode` with no arguments is the ordinary GUI;
-`pandacode serve …` is the host and explicitly enables Connect and hosting for that invocation, even when the desktop's saved Connect switch was off.
+`pandacode serve …` is the host. A host can serve Connect clients (when signed in), a local
+web UI in any browser (`--port`, see [Local web UI](#local-web-ui---port)), or both.
+
+When signed in, an explicit `serve` invocation enables Connect and hosting even if the
+saved desktop Connect switch was off. Web-only serving without a Connect sign-in remains
+available.
 
 ## SuperAgent is desktop-only
 
@@ -26,8 +33,9 @@ and is never automatically dispatched.
 
 `serve` builds the real app — storage, provider credentials, the queue, bots, the
 cloud-agent resume loop, Connect hosting (`setup_common` in `lib.rs`, shared with the
-desktop startup) — then closes the window from `tauri.conf.json` and keeps the process
-alive. Everything user-facing happens on your devices. The few jobs the desktop window
+desktop startup) — then closes the window from `tauri.conf.json` (with `--port` it stays
+hidden instead) and keeps the process alive. Everything user-facing happens on your
+devices. The few jobs the desktop window
 would normally do are done natively in `src-tauri/src/headless.rs`:
 
 | Job | On the desktop | In serve mode |
@@ -184,11 +192,147 @@ access — no approval prompts; off by default).
 pandacode serve        # requires an existing sign-in; exits non-zero if none
 ```
 
+`pandacode serve --version` (or `-V`) prints `pandacode <version>` and exits 0 without
+starting the host or needing a display. So does plain `pandacode --version` on this build,
+which is how you ask a server over SSH what it is running.
+
+## Local web UI (`--port`)
+
+```sh
+pandacode serve --port 8787        # or -p 8787; 0 picks a free port
+```
+
+serves the live PandaCode workspace over HTTP + WebSocket on `127.0.0.1:<PORT>` by default
+and prints its address to stdout:
+
+```text
+http://127.0.0.1:8787/#token=<token>
+```
+
+Open that URL in a browser to get the full PandaCode UI, driving the same tasks, queue and
+providers as the host. It works on its own, with no PandaCode Connect sign-in. When you are
+signed in, Connect hosting runs alongside it.
+
+- `--host <ADDR>` picks the bind address (default `127.0.0.1`). The recommended way to
+  reach a server's web UI from another machine is to keep the loopback default and tunnel
+  over SSH:
+
+  ```sh
+  ssh -L 8787:127.0.0.1:8787 build-server   # then open the printed URL locally
+  ```
+
+  The local port does not have to match the remote one: with
+  `ssh -L 9000:127.0.0.1:8787 build-server`, open the printed URL with `8787` changed to
+  `9000`.
+
+  On a private network such as Tailscale or WireGuard you can instead bind the machine's
+  address on that interface (`--host 100.x.y.z`): WireGuard encrypts the traffic, and
+  nothing is exposed as plain HTTP on your LAN. Avoid `--host 0.0.0.0` on untrusted
+  networks: pages, API calls and the token all travel as **unencrypted HTTP**.
+  `--host` (and `--allowed-host`) without `--port` is refused, by `serve` and the desktop
+  app alike.
+- **The bind address persists.** **Settings → Connections → Remote access → Web access**
+  saves the chosen address next to the port in `web-server.json` (as `host`; absent means
+  `127.0.0.1`). A saved server therefore restarts on the same address, and turning Web
+  access off and on again keeps it instead of falling back to loopback. A command-line
+  `--host` or `PANDACODE_WEB_HOST` applies to that run only; the command line itself never
+  saves it, and Settings only writes an address it actually saves.
+- **Trusted host names (`--allowed-host`).** A listener normally only answers a `Host` that
+  is the bound address (or loopback); a DNS name is refused with `403`. Add the names it
+  should accept with the repeatable `--allowed-host <NAME>` flag, or the comma-separated
+  `PANDACODE_WEB_ALLOWED_HOSTS` environment variable (trimmed; empty entries ignored).
+  `--allowed-host` needs `--port`, and the environment list pairs only with
+  `PANDACODE_WEB_PORT`, exactly like `PANDACODE_WEB_HOST`. Names are bare DNS names or IP
+  literals: no scheme, port, path or wildcard, stored lowercased, at most 32. The same list
+  can be set in Settings, where it applies immediately without restarting the listener or
+  rotating the token. A trusted name never weakens anything else: it is only an *additional*
+  `Host`, the bearer token is still required on every API and WebSocket call, and a present
+  `Origin` must still match `Host` exactly.
+- **MagicDNS and Tailscale Serve.** Keep the loopback bind and put a TLS terminator in front
+  of it, then trust the name it forwards:
+
+  ```sh
+  tailscale serve --bg 8787   # HTTPS for this machine's MagicDNS name -> 127.0.0.1:8787
+  pandacode serve --port 8787 --allowed-host my-mac.tailXXXX.ts.net
+  ```
+
+  The printed link then starts with `https://my-mac.tailXXXX.ts.net` with no port: a
+  trusted name over a loopback bind reaches PandaCode through a TLS terminator such as
+  Tailscale Serve, whose public port is usually 443, not the local bind port. The same
+  works for any reverse proxy that terminates TLS and forwards to the loopback bind:
+  add the public name as a trusted host.
+- **The URL is a credential.** Holding the token gives full control of this PandaCode
+  session as the host user — starting coding agents, running terminal commands, and
+  reading or editing workspace files. `serve --port` prints the full `#token=` URL to
+  stdout, so it lands in journald or whatever log your service manager keeps. A
+  `pandacode --port` handed off to a running desktop app prints it to that running
+  instance's stdout too. Keep those service and launch logs private, and rotate the token
+  (see below) if a log was ever shared.
+- **Desktop app too.** The desktop session can be served the same way: `pandacode --port
+  <PORT>` (or `--web-port <PORT>`), `PANDACODE_WEB_PORT=<PORT>`, or **Settings →
+  Connections → Remote access → Web access**. On macOS the binary is inside the app bundle:
+
+  ```sh
+  /Applications/PandaCode.app/Contents/MacOS/pandacode --port 8787
+  ```
+
+  The `--port` / `--web-port` flags also reach a desktop app that is already running: the
+  second `pandacode --port <PORT>` process hands the request to the running app and exits
+  silently in that terminal, printing nothing. The running instance starts its web server
+  (or moves it to the new port), and its desktop window shows the outcome: a notification
+  with **Copy link** and **Open** on success, or an error toast if the port could not be
+  used. It also updates **Settings → Connections → Remote access → Web access**.
+  `PANDACODE_WEB_PORT`, `PANDACODE_WEB_HOST` and `PANDACODE_WEB_ALLOWED_HOSTS` only apply
+  when they launch a new instance. `PANDACODE_WEB_HOST` and `PANDACODE_WEB_ALLOWED_HOSTS`
+  apply only together with `PANDACODE_WEB_PORT`: a `--port` passed on the command line
+  binds loopback and trusts nothing unless `--host` / `--allowed-host` are given too. The
+  browser and the desktop window then show the same live session.
+
+Security:
+
+- Each session gets a fresh 256-bit access token: 64 hex characters from the OS random
+  number generator (`OsRng`). It travels in the URL fragment
+  (`#token=…`), which browsers never send to the server. The page strips it from the address
+  bar on load (`replaceState`) and keeps it in `sessionStorage`, but the browser's history
+  may still record the first `#token=` URL: rotate the token (or clear that history) if
+  you ever share the browser profile.
+- Every API call carries it as a `Bearer` token, compared in constant time. Failed
+  attempts are counted per IPv4 address or IPv6 `/64` prefix and answered with `429` once
+  there are too many, while a request with the valid token always passes. The primary
+  defense against guessing is the 256-bit random token itself.
+- Remote peers share a 256-slot connection pool, separate from the 128-slot loopback
+  pool, so remote traffic cannot lock out local or SSH-tunnelled access. On an
+  off-loopback bind, unauthenticated peers can still fill the remote pool.
+- On loopback the `Host` header must name the loopback address, which blocks DNS
+  rebinding. A non-loopback bind also restricts `Host` to the bound address (on `0.0.0.0`
+  or `::`, to IP literals and `localhost`), so a public domain rebound to the machine is
+  refused too. A configured trusted name is accepted in addition, on either kind of bind,
+  but only that exact name and never without the token. When an API or WebSocket request
+  carries an `Origin` header, it must name exactly the same host and port as `Host`.
+  Requests without one, such as non-browser clients, still need the bearer token.
+- No CORS wildcard, and pages are served with a strict Content Security Policy.
+- Browser tabs can change the port, stop the server or rotate the token, but cannot change
+  its listen address (`host`) or its trusted host names through the API. Those are the
+  same class of exposure change and stay desktop-only. That block is defense in depth, not
+  a privilege boundary: anyone holding the token already has full control of the session,
+  terminals and coding agents included (see above). Commands that only make sense on the host
+  machine (voice input from its microphone, the embedded browser, the native clipboard,
+  revealing or opening files, tray window controls) are refused over the web API.
+- The token can be rotated on demand (**New token** in Settings → Connections → Remote
+  access → Web access), which ends every other browser session immediately. Rotating from
+  a browser tab keeps that tab signed in and ends all the others. Rotation does **not**
+  undo lasting changes a previous token holder may have made: bots, schedules, Connect
+  device grants, saved Web access auto-start settings, or files and commands run through
+  agents or the terminal. Review those if a token leaked.
+
 ## Linux server
 
-1. Install the binary and Tauri's Linux runtime libraries (GTK, webkit2gtk — they are
-   linked even though no webview is created). A display must exist to *start*: run under
-   `xvfb-run` (a virtual X server; PandaCode renders nothing).
+1. Install the binary and Tauri's Linux runtime libraries (GTK, webkit2gtk). `serve` uses
+   the normal app runtime, so a Tauri window and webview are always created, with or
+   without `--port`: a plain `serve` closes that window right after setup, while
+   `serve --port` keeps it hidden and on `about:blank` because the web API replays its
+   calls through that webview. A display must exist to *start*: run under `xvfb-run` (a
+   virtual X server; PandaCode shows nothing).
 2. Install and log in each agent CLI (`claude`, `codex`, …) and `gh` (pull-request links
    and private clones use it), with the server's own logins.
 3. Sign in (above), then enable the service:
@@ -210,13 +354,32 @@ Environment=PANDACODE_SECRETS_FILE=1
 WantedBy=multi-user.target
 ```
 
+- `ExecStart` is the whole launch, on every boot: repeat every flag the host must keep there,
+  such as `--port 8787`, `--host` or `--device-name`. The crash guard is off under systemd,
+  so its relaunch flags are not involved; edit the unit to change what a restart keeps.
+- Set `RestartSec=` (for example `5s`) and a `StartLimitIntervalSec=`/`StartLimitBurst=`
+  pair: `Restart=always` otherwise retries a host that keeps failing immediately, in a tight
+  loop, where a short delay and a burst limit let systemd give up and leave the failure
+  visible in `systemctl status`.
+- Keep the `xvfb-run` wrapper: without a display Tauri aborts during GTK startup rather
+  than reaching `serve`'s friendly "pandacode serve could not start: …" error, so journald
+  shows the crash instead of the reason.
 - `PANDACODE_SECRETS_FILE=1` keeps provider credentials in the same 0600 `secrets.json`
   file macOS uses, instead of the Secret Service a server doesn't have (and which cannot
   answer noninteractive reads). Set `PANDACODE_SECRETS_FILE=0` to use a keyring anyway.
   Log in each CLI/provider once; a keyring's old values are not migrated.
 - **NTP required.** Connect refuses requests whose timestamp is more than a minute off.
 - One instance per data dir. Don't run serve and the desktop app on the same data dir:
-  serve skips the single-instance guard.
+  serve skips the single-instance guard. This matters most across **versions**: a newer
+  build repairs the shared database on open, and doing that underneath a running older
+  build can leave it unable to write or even to read its teams. A build that knows the new
+  schema heals such a process (it drops the dangling triggers and falls back to the
+  snapshots), but a build from before it does not: it cannot recreate what the newer build
+  removed, so restarting it may fail instead of help. Upgrading therefore means stopping and
+  restarting every instance, `serve` included, not just the desktop, so no two versions ever
+  share the folder. A sequential rollback of a single instance is safe: the older build
+  recreates what it needs on open, and `user_version` stays 37, so both schemas' objects
+  survive.
 - Status lines go to stdout (journald): signed-in account, hosting, relay connection,
   online devices — printed only when they change.
 
@@ -279,6 +442,10 @@ pandacode serve --import-bots bots.json
   `signing_secret` and a `config.phoneNumberId`; web needs nothing).
 - Secret values are inline or `"env:NAME"`, read from the environment at import — put the
   tokens in the systemd unit's `Environment=`/`EnvironmentFile=`, not in the file.
+- `--import-bots` is a startup, one-shot action: it runs once when this `serve` starts.
+  A crash-guard restart deliberately drops the flag and its file rather than replaying
+  them (re-applying converges, but every restart re-importing is not wanted). Re-run the
+  command, or restart the unit that carries the flag, after editing the file.
 - Importing is idempotent: bots match by name (existing profiles are updated), channels
   by kind+label, schedules by title, and rules by pattern (an edited decision replaces
   the old rule) — re-applying converges, so keep the file in version control and
@@ -310,7 +477,8 @@ by hand (not through the import) need a restart to connect.
 
 ## Security
 
-- The server dials the relay outbound (one WebSocket). No inbound ports, and the relay
+- The server dials the relay outbound (one WebSocket). No inbound ports (unless you pass
+  `--port`), and the relay
   stores no task content: frames between your devices are end-to-end encrypted
   ([remote access](remote-access.md)).
 - The server takes one of the account's 10 device slots; revoke it from any device's
@@ -320,6 +488,8 @@ by hand (not through the import) need a restart to connect.
   `--full-access` off unless you mean it.
 - No new automatic requests beyond what Connect already makes on the desktop: the same
   relay socket, no update checks, no telemetry.
+- `--port` opens a local listening socket (loopback by default) and makes no outbound
+  requests; see [Local web UI](#local-web-ui---port) for its token and origin checks.
 
 ## Tasks after a crash
 
@@ -328,6 +498,61 @@ message (from any device) to resume. Queued messages survive and are delivered a
 seconds after startup, unless their task is archived or still inside a usage limit (the
 limit-resume send ends a run, which then delivers the queue). Cloud runs keep going on
 their machines through server restarts.
+
+Unless systemd runs it as a service, `serve` starts the crash guard (once the app is built,
+before its run loop): after a crash it restarts `serve` with the serving modifiers from the
+original launch — `--port`/`-p`, `--host`, `--device-name` and `--allowed-host` keep their
+values and order, so a host started with `--port 8787` comes back with its web UI. One-shot
+flags are dropped instead: `--sign-in`, `--sign-out`, `--full-access`, `--no-full-access`,
+`--export-bots`, and `--import-bots <file>` (the file was applied at the original start; a
+restart does not replay it). The restarted host appends all its output (including its
+startup line about the crash, which ends with the absolute path of the `crash-reports`
+folder and so names your home folder, the status line with your Connect GitHub login, and
+error messages, which can name threads and contain project and file paths) to
+`serve-restart.log` in the app data folder, and writes a
+local report to `crash-reports/`. The log is owner-only on macOS and Linux (on Windows it gets
+the permissions of the profile folder it is in) and moves to `serve-restart.log.1`
+past 1 MB: the restarted host checks its size every 30 seconds on macOS and Linux, so it
+can pass 1 MB by what it writes in 30 seconds, and opens it again if another process deleted
+it (on Windows the size is checked only when a restart begins). The guard's own few lines go
+to `crash-guard.log` beside it (moved to `crash-guard.log.1` past 1 MB when a guard starts).
+Either log (and its `.1`), once last written more than 90 days ago (or dated more than a day
+ahead), is deleted the next time `serve` (or the desktop app) starts, or within about a day
+while one keeps running, but never by the process whose output it is: a restarted host's
+own `serve-restart.log` is deleted by a later start. Crash reports older than 90 days go the
+same way (also when the guard is off). Its crash history and notice live in `crash-guard-serve.json`, apart from the desktop
+app's `crash-guard.json`, so the two never take each other's notice. On start after a crash it prints one line with the crash time in UTC, such as "PandaCode
+crashed at 2026-11-12 14:32:05 UTC and restarted. Details: <path>" (never the cause).
+`<path>` is that crash's report in the crash-reports folder when the notice names one, otherwise
+the folder. Every line ends with ". Details: <path>". When it was not restarted it says "PandaCode
+crashed at <time> and didn't restart: automatic restarts are off (turn them on in the desktop
+app's Settings, or in crash-restart.json in the data folder)" (the switch was off), "…and didn't
+restart: the restart failed" (starting the restart failed), or "…and didn't restart" for any
+other reason, and "PandaCode kept crashing, last at <time>, and didn't restart; automatic
+restarts resume by <time>" when restarts were paused (crash time plus 10 minutes; "automatic
+restarts are on again" once that time is reached). A `serve` you start by hand during the guard's 1.5-second wait before its restart takes that
+notice at startup and prints the "didn't restart" line, and the guard then starts no second host. A queued message
+lost after a failed launch is logged by id, never its text. A `serve` started under
+`xvfb-run` restarts as `xvfb-run -a … serve` on a fresh display; if there is no `xvfb-run` in
+`/usr/bin` or `/bin` (`PATH` is not searched) the guard stays off and says why. A `serve` that cannot start prints
+"pandacode serve could not start: <error>" and exits with status 1; it is not restarted.
+A restarted host gets its own guard only once its app is built: one that dies before that
+is not restarted again, and the next start prints the "didn't restart" line (when it
+exits within 2 seconds the guard also logs it). The "restarted" line is printed only
+by the host the guard relaunched, once it has taken the notice.
+When systemd runs `serve` as a service there is no guard and the unit's `Restart=` setting
+decides; `serve` logs "Crash guard is off: systemd runs this serve as a service, and
+restarts are left to its Restart= setting." It counts as a service when `INVOCATION_ID` is
+set and either `JOURNAL_STREAM` names its own stdout or stderr or its parent process is
+`systemd` (the parent rule only for a `serve` started without `--crash-restart`). A host the
+guard restarted runs without `INVOCATION_ID` and `JOURNAL_STREAM`, so it is never taken for
+the service and keeps its guard. A `serve` typed into a terminal that itself runs under systemd inherits
+`INVOCATION_ID` but still gets a guard; so does a service that runs `serve` through a
+wrapper script with its output sent away from the journal. Running as process 1 (a container
+without an init) there is no guard either, since nothing outlives it: use the container
+runtime's restart policy. Set `PANDACODE_NO_CRASH_GUARD=1` to turn
+it off.
+See [crash recovery](crash-recovery.md).
 
 ## Maintenance checklist
 
@@ -339,543 +564,13 @@ native twin in serve mode (`headless.rs`), or server behavior silently diverges:
       deliberately desktop-only)
 - [ ] queue events (`queue-changed` emitters call `headless::queue_changed`)
 
-
-## Historical headless SuperAgent preset administration (disabled)
-
-The local operator can explicitly export or import the same portable
-configuration-only companion manifest used by the desktop UI:
-
-```sh
-pandacode serve --export-orchestrations orchestrations.json
-pandacode serve --preview-orchestrations orchestrations.json
-pandacode serve --import-orchestrations orchestrations.json
-```
-
-Each command exits after the local operation. Import parses and preflights the
-1 MB-bounded document, writes a verified private recovery snapshot before a
-new preset is inserted, commits native SQLite changes transactionally, and
-leaves every imported preset **Off**. No task starts, no credential or live
-Ticket is imported, and no remote unauthenticated management endpoint is
-opened. Repeating the same import is idempotent; headless errors produce a
-non-zero exit code. This is configuration administration, **not** headless
-task dispatch/approval parity; that remains a separate implementation gate.
-
-### Read-only task inspection (local CLI)
-
-```sh
-pandacode serve --inspect-orchestrations
-pandacode serve --inspect-ticket <ticket-id>
-```
-
-These one-shot local commands return bounded JSON operational metadata from the
-existing native orchestration and Ticket queries. Ticket listing and inspection
-include the state/revision, mandate revocation and policy version, assignment
-IDs/statuses, and audit event kinds/timestamps. They deliberately exclude
-objectives, message transcripts, worker results, rejection reasons, approval
-identifiers and secrets. Unknown Ticket IDs and incompatible database schemas
-fail with a nonzero exit code. Output is local stdout, not an unauthenticated
-remote API.
-
-Ticket inspection also computes a **read-only recovery assessment** from all
-native running Assignments and all pending/uncertain effect receipts (not only
-the truncated receipt history). The `recovery` object reports native
-assignment consistency, mandate expiry/revocation, live-host uncertainty and
-an actionable next-step code. `automaticReplayAllowed` is always `false`:
-a running provider may still exist in another process; an uncertain remote
-write requires authoritative provider reconciliation, not an inferred retry.
-These observations do not create, admit, resume or approve a Ticket.
-
-Unlike import/export or ordinary serve startup, inspection opens
-`kingcode.sqlite3` **read-only before `setup_common`**. It neither starts bots
-nor runs the Store's migration/restart recovery; inspecting a live host must
-not mark a healthy worker as interrupted.
-
-### Authenticated GitHub Observe from headless (local operator)
-
-```sh
-pandacode serve --observe-source <source-id>
-pandacode serve --observe-team-sources <team-id>
-pandacode serve --observe-check-run <source-id> <check-run-id>
-```
-
-An explicit, one-shot CLI invocation polls a previously configured **Observe**
-source through the same authenticated native GitHub Events adapter, bounded
-history validation, policy-revision recheck and transactional decision/cursor
-persistence as the desktop command. It opens only the existing SQLite schema,
-not the migration/restart recovery path, so a concurrently running host is not
-interrupted. The command reports a redacted poll summary, never event bodies.
-An Off source, stale revision, unsupported Check Run source, missing GitHub
-authentication, incomplete Events window or API failure exits nonzero without
-admitting a Ticket. For an explicit `check_run.completed` source, the separate
-`--observe-check-run` command reuses desktop's authenticated Checks API
-lookup, immutable result/commit SHA receipt, one-PR correlation, timestamp
-and transactional policy guards. A missing, ambiguous, stale or changed Check
-Run is rejected rather than treated as approval. Both commands return redacted
-receipts and never expose event bodies. They do **not** register a subscription,
-run continuously, enable Auto, launch a Worker, approve a Council review or
-execute an external effect.
-
-The `--observe-team-sources` command is a bounded, explicit one-shot batch
-for a Team's enabled GitHub Events Observe sources. Off and Check Runs-only
-sources are skipped without network access; Check Runs still require an
-exact ID through `--observe-check-run`. Every source commits its own
-authenticated, revision-checked receipt and cursor. If a provider fails or
-the native policy changes, the command exits nonzero without rolling back
-previously committed source receipts. Repeating the same delivery is
-idempotent, but this is not a continuous gap-free subscription, scheduler
-or grant of GitHub Auto authority.
-
-### Ticket review and stop commands
-
-```sh
-pandacode serve --list-tickets
-pandacode serve --list-review-inbox
-pandacode serve --list-review-inbox --before <updated-at-ms> <ticket-id>
-pandacode serve --list-recovery-inbox
-pandacode serve --list-team-demands <team-id> blocked
-pandacode serve --accept-ticket <ticket-id> <expected-revision>
-pandacode serve --reject-ticket <ticket-id> <expected-revision> "Needs changes"
-pandacode serve --stop-ticket <ticket-id>
-```
-
-Accept and reject use the current Ticket revision; reject also requires a
-nonempty reason. Stop revokes the Ticket mandate in the shared database. A
-provider call already held in memory by a running serve process is not forcibly
-terminated; its late completion is denied by the native state and mandate
-checks. These commands do not create, retry, or resume tasks, and authenticated
-event intake remains unavailable.
-
-### Emergency Team disable (local operator)
-
-```sh
-pandacode serve --disable-orchestration <orchestration-id> <expected-policy-revision>
-```
-
-This one-shot local command uses the desktop's native revision-guarded policy
-transition against the existing SQLite database. It atomically turns the Team
-Off, revokes nonterminal Ticket mandates, interrupts active assignments,
-releases native leases and preserves audit/history. It does **not** open
-`Store::open`, run startup recovery, start a provider, re-enable a Team, or
-create an external network management endpoint. A stale revision, missing Team
-or incompatible schema produces an error without changing that Team.
-
-A running provider may still have an in-memory call; the CLI cannot forcibly
-terminate it, but subsequent SuperAgent-authorized tool admissions and late
-callbacks are denied by native mandate/state checks. This is not process
-termination or completed external-effect reconciliation. Use the inspection
-commands above to verify the final native state.
-
-
-### Cross-Team headless review inbox (read-only)
-
-`pandacode serve --list-review-inbox` returns pages of up to 200 actual pending
-`waiting_approval` and `waiting_review` Tickets from the same native query as
-Bots → Orchestrations. Its bounded JSON includes Team ID, Ticket ID, revision,
-state, update time and a distinct next operator action, **not** objective,
-private evidence, worker result, Mandate or review contents. When `mayHaveMore`
-is true, use `nextCursor.updatedAt` and `nextCursor.ticketId` in
-`pandacode serve --list-review-inbox --before <updated-at-ms> <ticket-id>`.
-The pair preserves reviews with identical timestamps across pages; missing or
-invalid cursor values are rejected. `mayHaveMore` checks an actual subsequent
-native row instead of assuming another page exists whenever 200 rows are found.
-Each page is a read-only snapshot, not a frozen history while Tickets change.
-A pending native Council review is never represented as a pass. This command
-opens existing SQLite read-only and cannot perform provider dispatch, recovery,
-review acceptance, external effects or policy grants. Use a separate current
-Ticket inspection before any explicitly authorized native human decision.
-
-### Cross-Team recovery and reconciliation inbox (read-only)
-
-`pandacode serve --list-recovery-inbox` returns a native SQLite
-snapshot of up to 200 Tickets needing a decision or recovery investigation:
-queued, blocked, review/approval-pending, failed/interrupted/inconclusive,
-expired or inconsistent running assignments, terminal Tickets with
-orphan running assignments, and terminal Tickets with still-unresolved
-external-effect receipts. The current single-active-assignment contract also
-flags duplicate running attempts even when one active link looks valid.
-Healthy running assignments and genuinely settled terminal Tickets are excluded. Unresolved effects are prioritized; the
-returned JSON includes Ticket/Team IDs, revision, state, a redacted native
-recovery assessment, `mayHaveMore`, and an explicit next operator action.
-The cap is not pagination or proof of an additional page.
-
-The command deliberately does **not** run startup recovery, inspect a live
-provider handle, resend/acknowledge a remote write, resume an assignment,
-issue grants, invoke Council or change Ticket state. An expired assignment is
-reported for investigation, not silently terminated by an inspector. A native
-operator must separately verify the current revision, server state and remote
-effect receipt before any authorized action. Sensitive objectives, results,
-credentials, effect keys and private audit details are not returned.
-
-### Read-only global Demand queue
-
-Use `pandacode serve --list-demands <state>` to page native Ticket status
-across all Teams, with `all` or an exact native state. Append
-`--before <beforeUpdatedAt> <beforeId>` and optionally
-`--search "objective fragment"` to filter before the 200-item page limit.
-Results include each Ticket ID, Team ID, state, revision, timestamp and
-`nextCursor`; objectives, search terms, actors, sessions, mandates and evidence
-are withheld. The query opens SQLite read-only and cannot launch providers,
-change authorization or perform restart recovery. Cursor pages are live
-snapshots rather than one long transaction; concurrently changing Tickets
-may move between pages. Avoid sensitive CLI search phrases in shell history
-and process arguments.
-
-### Quarantine one pending external-effect receipt
-
-Use `pandacode serve --inspect-ticket <ticket-id>` and
-`pandacode serve --inspect-ticket-effects <ticket-id> --unresolved-only`
-to obtain the observed revision, exact effect key and lowercase SHA-256 digest.
-Then explicitly run:
-
-```sh
-pandacode serve --quarantine-pending-effect <ticket-id> <revision> <effect-key> <payload-sha256>
-```
-
-This operation holds the same cross-process dispatch fence as native GitHub
-writes. It atomically marks only the matching **pending** receipt **uncertain**
-and records one durable audit entry. The schema's uncertainty reason and
-read-back state remain explicit. An already uncertain matching receipt is
-idempotent (`changed: false`). Stale revisions, mismatched identities, applied
-receipts and audit-write failures do not alter evidence. A live provider may
-have finished before the fence was acquired; the command does not assert a
-remote outcome, retry an effect, authorize a write or complete a Ticket.
-Independently verify the remote provider state before reconciliation.
-
-### Terminal orphan assignment quarantine
-
-Use `pandacode serve --quarantine-terminal-orphan <ticket-id> <revision>` only
-when a terminal Ticket retains a running native assignment. The operation
-holds the native dispatch fence and atomically revokes its Mandate, interrupts
-the orphan, marks pending remote effects uncertain and records an audit entry.
-It does not stop an external provider or replay an effect. Stale revisions and
-repeated quarantine requests are denied. Verify provider state separately.
-
-### Read-only Team Demand status inspection
-
-Use `pandacode serve --list-team-demands <team-id> <state>` to inspect up to
-200 actual native Tickets for one Team, filtered by an exact Ticket state
-(`queued`, `running`, `waiting_approval`, `waiting_review`, `blocked`,
-`completed`, `failed`, `stopped`, `interrupted`, `inconclusive`) or
-`all`. JSON includes Ticket ID, state, revision and updated timestamp, but
-not objectives, transcripts, worker results, mandates or authentication data.
-`mayHaveMore` indicates the 200-row cap, not that the next page was verified.
-When present, `nextCursor` supplies `beforeUpdatedAt` (milliseconds) and
-`beforeId` (Ticket ID) for `--list-team-demands <team-id> <state> --before
-<beforeUpdatedAt> <beforeId>`. Use the same Team and state for subsequent pages;
-page reads are live, so a concurrently changing Ticket may move in the index.
-The CLI rejects malformed or unpaired cursor values; without `--before`, the
-existing first-page behavior is unchanged. To search before pagination, append `--search "objective fragment"` after the
-optional `--before` cursor. The literal substring filter is
-ASCII-case-insensitive and limited to 128 UTF-8 bytes. JSON includes
-`searchApplied` but never returns search phrases or matching objectives.
-Add `--project <admitted-project-id>` to restrict the index to each Ticket's
-immutable admitted Project, including archived Projects after Team edits.
-`--search` and `--project` may follow the optional cursor in either order;
-retain the same filters on subsequent pages. IDs use bounded ASCII letters,
-digits, underscore or hyphen. JSON signals `projectFilterApplied` without
-echoing the value. Omitting the Project filter preserves existing queries.
-Avoid sensitive phrases in CLI arguments, since process listings and shell
-history may expose them. Omitting `--search` preserves the previous view.
-This is observational only: it reuses the native state/Team filter before
-pagination and opens SQLite read-only without running startup recovery,
-granting permissions, admitting assignments or replaying external effects.
-
-### Read-only Team readiness inspection
-
-`pandacode serve --inspect-team-readiness <team-id>` opens the existing database
-read-only without running startup recovery or interrupting the serving process.
-It reuses the native manual coordinator/worker availability, policy revision,
-Team project and checkout-occupancy checks. The JSON returns redacted role IDs,
-current reasons for denial and the existing read-only tool/effect ceiling; it
-never creates a Ticket, mandate, assignment, lease or provider call.
-
-`eligibleAtSnapshot` is **not an authorization or admission guarantee**: the
-one-shot CLI cannot observe every live in-memory provider session and cannot
-reserve a checkout. `requiresLiveAdmissionRecheck` is always true. The real
-native admission path must repeat its checks and may still reject the request.
-No objective text, private evidence or authentication credential is printed.
-
-
-### Inspecting durable external-effect receipts (read-only)
-
-`pandacode serve --inspect-ticket-effects <ticket-id>` returns the first 100
-task-owned native receipt identities. Follow `nextCursor.createdAt` and
-`nextCursor.effectKey` to page the complete history:
-
-```bash
-pandacode serve --inspect-ticket-effects <ticket-id> --before <created-at-ms> <effect-key>
-pandacode serve --inspect-ticket-effects <ticket-id> --unresolved-only
-```
-
-The `--unresolved-only` flag filters out applied receipts. The timestamp/key
-cursor prevents skipped records created in the same millisecond; both flags may
-be combined. The unfiltered `totalUnresolved` remains authoritative even
-when an older uncertain receipt is outside the current page. These are bounded
-read-only observations, not a snapshot guaranteed across concurrent writes.
-An unknown Ticket or malformed cursor exits nonzero. No remote effect is dispatched.
-
-Each entry includes an exact effect key, canonical payload SHA-256, persistent
-`pending` / `uncertain` / `applied` state, and creation/update timestamps.
-These are **local operator diagnostics**, so protect CLI output as operational
-metadata. No payload, provider response or private conversation is returned.
-`pending` may represent a live in-flight attempt; on a genuine process restart
-native recovery changes it to `uncertain` (read-only inspection does not).
-Never retry pending/uncertain receipts or mark them applied based on this
-inspection alone. Independent authoritative remote reconciliation and a
-separate explicitly authorized dispatcher are still required; this command
-is not headless admission, resume or effect-dispatch parity.
-
-
-### Unresolved external effects block final acceptance
-
-Native manual and headless Ticket acceptance now share an atomic guard: if a
-Ticket has any `pending` or `uncertain` external-effect receipt, it cannot
-transition to `completed`, even when the worker has recorded evidence and a
-human explicitly accepts it. No `human_accepted` audit or final reply is
-written on denial. An operator must first reconcile the **authoritative
-remote provider state**, including exact effect key and payload identity;
-text-only model evidence and a timeout do not establish that a remote action
-happened. A receipt marked `applied` by verified reconciliation no longer
-blocks this particular guard. This does not enable a production external
-dispatcher or bypass native Council-required completion checks.
-
-### Revocation leaves external work explicitly uncertain
-
-When native Stop, Team Off, watchdog interruption or bot reset/removal revokes
-an active Ticket, any `pending` external-effect receipt is marked `uncertain`
-in the same SQLite transaction. No provider call, retry, acknowledgment or
-terminal approval is inferred. A failure during revocation rolls back the
-receipt change as well as the mandate transition. Only independent
-authoritative remote reconciliation can move an uncertain receipt to
-`applied` after verification.
-
-
-### Council-required Tickets never use legacy manual acceptance
-
-When the worker's native Architect team has Council enabled, or its Ticket has
-an immutable native Council review target, the existing Council-Off manual
-Accept action refuses completion. A cached `passed` label, deleted Council team
-or stale artifact never authorizes a terminal result. This is a protective
-fail-closed guard, not a new reviewer invocation or exception workflow. The
-native task-bound reviewer request/verdict and attributed, reason-bound human
-exception remain unimplemented; Council-Off Tickets retain normal manual
-acceptance.
-
-
-### Native GitHub source-thread context link
-
-`pandacode serve --link-source-thread <source-id> <ticket-id> <issue:123|pull:123>`
-associates an exact GitHub issue or PR thread as **context only** after checking
-the native source, Ticket, repository identity and policy. It does not fetch
-remote content, authenticate the thread body, grant tools, create a Ticket or
-launch a Worker. The previous `--unlink-source-thread` remains available.
-A reused repository name cannot silently join two distinct attested repository
-IDs. No historical source is assigned a guessed numeric repository ID.
-
-### Read-only native Demand preflight
-
-`pandacode serve --preflight-demand <team-id> <direct|coordinated> <objective-file>`
-reads a UTF-8 objective file bounded to 16 KiB and returns a read-only native
-eligibility snapshot for the currently configured Team. No task, mandate,
-assignment or provider execution is created, and the objective text is not
-printed. Actual admission must recheck policy revision, bot eligibility and
-checkout availability before granting any authority. Ineligible or malformed
-input cannot become implicit execution approval.
-
-### Redacted Ticket audit pagination
-
-`pandacode serve --list-ticket-activity <ticket-id>` returns up to 100 native
-Ticket audit events, including only event IDs, kinds and timestamps. Follow
-`nextCursor` with `--before <audit-id>` to reach older events. Event details,
-task objectives, credentials, provider output and private evidence are never
-included. This inspector never executes provider recovery or a remote action,
-and a missing Ticket or invalid cursor exits nonzero. Pages are bounded
-point-in-time observations, not an atomic snapshot across concurrent writers.
-
-### Revision-bound headless Stop
-
-Operators can use `pandacode serve --stop-ticket-at-revision <ticket-id> <expected-revision>`
-after inspecting the Ticket revision. A stale revision fails atomically without
-revoking the Mandate, altering the Ticket, or writing an audit entry. The command
-uses the same native external-effect dispatch fence and headless permission
-checks as emergency Stop. Unconditional `--stop-ticket` remains available for
-emergency revocation and is not disabled by the optional revision check.
-Neither command asserts that a separate serve-owned process was forcibly killed.
-
-### Cross-process Stop propagation to the serve-owned provider
-
-`pandacode serve --stop-ticket <ticket-id>` is a separate one-shot CLI
-process. It atomically revokes the native mandate and marks the Ticket stopped
-in the shared SQLite database; the CLI cannot directly access a running
-`serve` process's in-memory provider handle. The serve-owned native watchdog
-now also reads **already stopped/interrupted** task assignments at each
-30-second tick and calls the existing `stop_session` for any still-active
-provider session belonging to that exact native assignment. Ordinary bot
-sessions are never selected. A failed stop is logged and retried on a later
-tick while the provider remains active; no Ticket or external-effect receipt is
-replayed or reauthorized. The SQLite-side effect and callback gates apply
-immediately, even before the asynchronous provider handle is terminated.
-
-### Inspect linked GitHub source activity without Desktop
-
-`pandacode serve --inspect-ticket-source <ticket-id>` returns up to 50 native
-verified Observe receipt metadata entries for the Ticket's explicitly linked
-repository/issue or PR thread. The query combines same-Team and same-repository
-source classes without duplicating receipts or exposing another Ticket's
-private objective. It never polls GitHub, issues grants, starts Workers,
-replays effects, approves Council or invokes startup recovery against another
-live serve process. An observed Check Run result is not acceptance evidence.
-
-### Explicit Team rename with durable history
-
-A trusted local operator can rename a disabled reusable Team without discarding completed Demands or editing their original admission policy:
-
-```bash
-pandacode serve --rename-orchestration <team-id> <expected-policy-revision> "New Team name"
-```
-
-The native write is a CAS-guarded, revisioned **name-only** update through the same SuperAgent policy handler as the desktop. It does not change Coordinator, Workers, Reviewers, project, task grants, history, provider sessions or external effects. Active/reviewable Tickets, running assignments and pending/uncertain external effects reject the action. The live database is opened without startup recovery, so a concurrent server's unrelated sessions are not interrupted. A repeated command with a stale revision fails closed. This is a local operator action, not a GitHub Auto trigger.
-
-### Headless Issue-to-PR association (operator asserted)
-
-A trusted local operator can associate a linked Issue with an existing PR
-source on the same Team, Ticket and verified repository identity:
-
-```sh
-pandacode serve --link-source-thread <issue-source-id> <ticket-id> issue:42
-pandacode serve --link-issue-pull <pr-source-id> <ticket-id> issue:42 pull:123
-```
-
-The native command verifies the existing Issue link, typed keys and source
-ownership in one auditable transaction. Duplicate associations are idempotent;
-a missing, conflicting, cross-Team, cross-repository or terminal Ticket fails
-without issuing any permission. Its JSON receipt explicitly marks
-`operatorAsserted: true`, `authenticatedRelationship: false` and
-`authorizationIssued: false`. This is local context only, **not** proof of
-GitHub's Issue/PR relationship. No network call, GitHub effect, new Mandate,
-provider session or task admission occurs.
-
-### Headless revocation of a GitHub Ticket context link
-
-An authorized **local operator** can revoke an exact manually created source
-association without opening the desktop workspace:
-
-```sh
-pandacode serve --unlink-source-thread <source-id> <ticket-id> issue:42
-pandacode serve --unlink-source-thread <source-id> <ticket-id> pull:123
-```
-
-This one-shot operation uses the **same native transactional unlink** as the
-Ticket inspector. IDs and typed keys must match, or the operation exits nonzero.
-It atomically removes only that link and writes a durable Ticket audit entry.
-Historical authenticated Observe receipts, source cursors, Mandates, Ticket
-state and original evidence are never deleted or modified. Remaining explicit
-links to the same Team/repository/thread continue to correlate that context.
-The response is bounded JSON metadata (`unlinked`, identities,
-`authorizationIssued: false`); it includes no private objectives or event
-bodies. No GitHub call, provider admission, worker or automatic retry occurs.
-The CLI opens the existing storage path without running process-start recovery
-on a concurrently active headless host.
-
-### Read-only multi-role Team inspection
-
-Use `pandacode serve --inspect-team-roster <team-id>` for a bounded JSON
-projection of the saved Coordinator, ordered Workers and optional Reviewers
-while a desktop or headless service may still be active. The one-shot command
-uses the existing native role tables and bot profiles via a **read-only
-SQLite connection**; no startup recovery, provider, Council seat or grant is
-created. It exposes configured provider/model/mode and assigned Skill IDs
-without credentials, transcripts, Ticket objectives, effects or private tasks.
-It does not perform a Skills Library scan: `skillLibraryStatus=not_scanned`,
-`harnessCapability=not_verified`, `invocationEvidence=not_verified`.
-`multiRoleExecutionAvailable=false` remains explicit; all execution
-requires a separate task-scoped native authorization and live recheck.
-
-### Read-only headless Ticket execution graph
-
-Use `pandacode serve --inspect-ticket-graph <ticket-id>` to retrieve the same
-bounded native Ticket/Assignment graph used by the Orchestrations workspace.
-The result is JSON containing `graph.ticketId`, `graph.ticketRevision`,
-`graph.nodes`, `graph.edges` and `graph.truncatedAttempts`. Up to the most
-recent 50 durable assignment attempts are represented; the graph distinguishes
-exactly 50 attempts from a truncated history.
-
-This command is **observational only**: it opens SQLite read-only beside a
-running headless or desktop host, does not run startup recovery, and never
-admits a provider, replays external effects or grants permissions. Its graph
-contains no objectives, tool outputs, worker results, private evidence or
-transcripts. Assignment edges mean **Ticket owns attempt**, not a verified
-dynamic subagent hierarchy. The response sets
-`dynamicSubagentsRepresented: false` and
-`councilVerdictIncluded: false`; a pending-review node is **not** a Council
-pass. Native authorization, live state and independent review still require
-the corresponding guarded operations.
-
-## Read-only draft PR target verification (headless)
-
-A headless operator can inspect the same native Ticket-bound draft PR preflight
-as the desktop, without a Webview or startup recovery beside an active worker:
-
-```sh
-pandacode serve --verify-draft-pr-target <ticket-id> <revision> <owner/repository> <pushed-head-branch> <base-branch>
-```
-
-The preflight requires the active worker assignment, current Ticket revision,
-matching project GitHub remote, a clean checkout on the exact head branch,
-a pushed commit identical to local HEAD, and an existing base in the same
-repository. Output reports the verified SHA and explicitly states that no PR
-was created or authority granted. A stale check exits nonzero; neither result
-is a durable authorization for publication. Draft PR creation and effect
-reconciliation remain separate, unimplemented operations.
-
-## Historical headless SuperAgent GitHub issue-comment effects (disabled)
-
-The legacy `serve --issue-comment` and `--confirm-issue-comment` flags cannot
-authorize, dispatch or reconcile SuperAgent GitHub mutations from a headless
-process, even with an exact confirmation hash or an existing receipt. Open
-PandaCode to authorize the exact Ticket effect through its desktop controls.
-Previously recorded pending and uncertain receipts remain durable and must
-be reconciled without replaying an external write. Ordinary GitHub and Connect
-operations are unchanged.
-
-See [`superagent-unified-integration.md`](superagent-unified-integration.md)
-for source lineage and the outstanding acceptance gates.
-
-### Durable headless retry requests
-
-`pandacode serve --retry-ticket <ticket-id> <revision>` records one exact-revision
-retry for a blocked Ticket. Inspect via `--inspect-retry-request` with the same
-arguments. A separate CLI never launches providers or invokes startup recovery.
-Only the live server claims queued requests using native admission, assignment,
-mandate, effect and checkout guards. Duplicate requests deduplicate; an ambiguous
-handoff remains uncertain and never automatically replays.
-
-
-### Native headless Team administration
-
-One-shot commands use the same trusted native Team policy and revision guards
-as Desktop, without a Webview or startup recovery:
-
-```sh
-pandacode serve --create-orchestration /path/to/team.json
-pandacode serve --configure-team-roles TEAM_ID REVISION /path/to/roles.json
-pandacode serve --enable-orchestration TEAM_ID REVISION
-```
-
-JSON is limited to 64 KiB and uses the Desktop `OrchestrationInput` and
-`RosterInput` camelCase contracts. Teams are created disabled; modifying
-role policy requires exact revision and an eligible disabled Team. Manual
-enable never launches a provider, grants tools or enables authenticated Auto.
-Multi-worker Teams may use the separate native scheduler where supported;
-legacy single-worker manual admission does not silently execute multi-role plans.
-
-### Detached native-session quarantine
-
-`pandacode serve --quarantine-detached-ticket <ticket-id> <revision>` is an
-explicit operator recovery action for a running Ticket with exactly one active
-Assignment whose native session row is missing. Under the external-effect
-fence it revokes the native Mandate, interrupts the Ticket and Assignment,
-marks pending remote effects uncertain, and records an audit receipt atomically.
-It never claims to stop an unknown provider, replays remote effects or grants
-a retry. A stale revision, existing live session or audit error aborts the
-operation without partially changing authority.
+## SuperAgent (Extended)
+
+Manage presets, inspect Demands and run SuperAgent from the PandaCode desktop
+window. The Connect server does not host SuperAgent. Historical SuperAgent
+operator flags are refused before the server starts or opens the local data.
+Closing the desktop window also interrupts active SuperAgent assignments, even
+when PandaCode remains in the tray. Reopening does not replay an interrupted
+assignment. Minimizing leaves the desktop open.
+PandaCode Connect, its normal task controls, and normal bot configuration
+commands remain available.

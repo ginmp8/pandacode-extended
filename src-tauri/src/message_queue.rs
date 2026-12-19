@@ -6,7 +6,7 @@
 use crate::{providers::RunInput, storage::Store, AppState, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Emitter, State};
 
 const MAX_PER_TASK: i64 = 50;
 const MAX_ATTACHMENTS: usize = 1024 * 1024;
@@ -53,9 +53,11 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage> {
 const COLUMNS: &str = "id,session_id,position,text,attachments,created_at,updated_at";
 
 pub(crate) fn list(store: &Store, session_id: Option<&str>) -> Result<Vec<QueuedMessage>> {
+    // One statement per shape, so a task's queue reads `queued_messages_session`.
+    let filter = if session_id.is_some() { "session_id=?1" } else { "?1 IS NULL" };
     let mut statement = store
         .db
-        .prepare(&format!("SELECT {COLUMNS} FROM queued_messages WHERE ?1 IS NULL OR session_id=?1 ORDER BY session_id,position,created_at"))
+        .prepare_cached(&format!("SELECT {COLUMNS} FROM queued_messages WHERE {filter} ORDER BY session_id,position,created_at"))
         .map_err(|e| e.to_string())?;
     let rows = statement.query_map([session_id], row).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
@@ -64,8 +66,8 @@ pub(crate) fn list(store: &Store, session_id: Option<&str>) -> Result<Vec<Queued
 fn get(store: &Store, id: &str) -> Result<QueuedMessage> {
     store
         .db
-        .query_row(&format!("SELECT {COLUMNS} FROM queued_messages WHERE id=?1"), [id], row)
-        .optional()
+        .prepare_cached(&format!("SELECT {COLUMNS} FROM queued_messages WHERE id=?1"))
+        .and_then(|mut query| query.query_row([id], row).optional())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "This queued message was already sent or removed.".into())
 }
@@ -73,7 +75,7 @@ fn get(store: &Store, id: &str) -> Result<QueuedMessage> {
 pub(crate) fn add(store: &Store, session_id: &str, text: &str, attachments: &serde_json::Value) -> Result<QueuedMessage> {
     store.session(session_id)?;
     let encoded = validate(text, attachments)?;
-    let count: i64 = store.db.query_row("SELECT COUNT(*) FROM queued_messages WHERE session_id=?1", [session_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let count: i64 = store.db.prepare_cached("SELECT COUNT(*) FROM queued_messages WHERE session_id=?1").and_then(|mut query| query.query_row([session_id], |r| r.get(0))).map_err(|e| e.to_string())?;
     if count >= MAX_PER_TASK {
         return Err(format!("A task can queue up to {MAX_PER_TASK} messages."));
     }
@@ -81,10 +83,10 @@ pub(crate) fn add(store: &Store, session_id: &str, text: &str, attachments: &ser
     let now = crate::storage::now();
     store
         .db
-        .execute(
+        .prepare_cached(
             "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at) VALUES(?1,?2,(SELECT COALESCE(MAX(position),-1)+1 FROM queued_messages WHERE session_id=?2),?3,?4,?5,?5)",
-            params![id, session_id, text, encoded, now],
         )
+        .and_then(|mut insert| insert.execute(params![id, session_id, text, encoded, now]))
         .map_err(|e| e.to_string())?;
     get(store, &id)
 }
@@ -93,7 +95,8 @@ pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_js
     let encoded = validate(text, attachments)?;
     let changed = store
         .db
-        .execute("UPDATE queued_messages SET text=?2,attachments=?3,updated_at=?4 WHERE id=?1", params![id, text, encoded, crate::storage::now()])
+        .prepare_cached("UPDATE queued_messages SET text=?2,attachments=?3,updated_at=?4 WHERE id=?1")
+        .and_then(|mut update| update.execute(params![id, text, encoded, crate::storage::now()]))
         .map_err(|e| e.to_string())?;
     if changed == 0 {
         return Err("This queued message was already sent or removed.".into());
@@ -102,46 +105,121 @@ pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_js
 }
 
 pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
-    store.db.execute("DELETE FROM queued_messages WHERE id=?1", [id]).map_err(|e| e.to_string())?;
+    store.db.prepare_cached("DELETE FROM queued_messages WHERE id=?1").and_then(|mut delete| delete.execute([id])).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 /// Reorders a task's queue to `ids`, which must name exactly its current entries.
 pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result<Vec<QueuedMessage>> {
-    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let mut current: Vec<String> = list(store, Some(session_id))?.into_iter().map(|entry| entry.id).collect();
-    let mut requested = ids.to_vec();
-    current.sort();
-    requested.sort();
-    if current != requested {
-        return Err("The queue changed. Try reordering again.".into());
-    }
-    for (position, id) in ids.iter().enumerate() {
-        store.db.execute("UPDATE queued_messages SET position=?2 WHERE id=?1", params![id, position as i64]).map_err(|e| e.to_string())?;
-    }
-    transaction.commit().map_err(|e| e.to_string())?;
+    // The membership check reads before the updates write, so take the write lock up front.
+    store.in_transaction_immediate(|| {
+        let mut current: Vec<String> = list(store, Some(session_id))?.into_iter().map(|entry| entry.id).collect();
+        let mut requested = ids.to_vec();
+        current.sort();
+        requested.sort();
+        if current != requested {
+            return Err("The queue changed. Try reordering again.".into());
+        }
+        let mut update = store.db.prepare_cached("UPDATE queued_messages SET position=?2 WHERE id=?1").map_err(|e| e.to_string())?;
+        for (position, id) in ids.iter().enumerate() {
+            update.execute(params![id, position as i64]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
     list(store, Some(session_id))
 }
 
 /// Removes and returns an entry for delivery, so it can only ever be sent once.
 pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
-    let entry = get(store, id)?;
-    remove(store, id)?;
+    let entry = withdraw(store, id)?;
+    record_deliveries(&entry.session_id, 1);
     Ok(entry)
+}
+
+/// Removes and returns an entry without counting a queue delivery: a sender that queued an
+/// entry and takes it straight back to send it itself (the run ended in between) is a direct
+/// send, not the queue moving on.
+pub(crate) fn withdraw(store: &Store, id: &str) -> Result<QueuedMessage> {
+    store.in_transaction_immediate(|| {
+        store
+            .db
+            .prepare_cached(&format!("DELETE FROM queued_messages WHERE id=?1 RETURNING {COLUMNS}"))
+            .and_then(|mut delete| delete_returning(&mut delete, id, row))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "This queued message was already sent or removed.".into())
+    })
+}
+
+/// Round 22: removes an entry that left the queue for a run or on someone else's behalf (the
+/// desktop's steer took it into the running turn, a shared channel stopped its assignment, an
+/// agent removed it) and counts it like [`take`], so a phone's queue Undo held from before is
+/// refused rather than putting an entry back into a queue that moved on. An entry already gone
+/// is no error and counts nothing, as [`remove`]. The delete is one statement, so a racing
+/// [`take`] and this never both count.
+pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
+    let session: Option<String> = store.in_transaction_immediate(|| {
+        store
+            .db
+            .prepare_cached("DELETE FROM queued_messages WHERE id=?1 RETURNING session_id")
+            .and_then(|mut delete| delete_returning(&mut delete, id, |row| row.get(0)))
+            .map_err(|e| e.to_string())
+    })?;
+    if let Some(session) = session {
+        record_deliveries(&session, 1);
+    }
+    Ok(())
+}
+
+fn delete_returning<T>(
+    delete: &mut rusqlite::Statement<'_>,
+    id: &str,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Option<T>> {
+    let mut rows = delete.query([id])?;
+    let entry = rows.next()?.map(read).transpose()?;
+    // Finish the statement and propagate any error before committing the transaction.
+    while rows.next()?.is_some() {}
+    Ok(entry)
+}
+
+/// How many entries each task's queue has handed out for delivery since launch. Taking queued
+/// entries for delivery moves it up and [`restore`] (a failed delivery) moves it back down, so a prompt sent
+/// straight to the task never does; PandaConnect's queue Undo compares it to refuse putting
+/// an entry back once the queue moved on.
+static DELIVERIES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn record_deliveries(session_id: &str, change: i64) {
+    // A poisoned lock still holds a usable map.
+    let mut counts = DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let count = counts.entry(session_id.to_owned()).or_default();
+    *count = count.saturating_add_signed(change);
+}
+
+/// The number of entries delivered from the task's queue since launch.
+#[cfg(test)]
+fn deliveries(session_id: &str) -> u64 {
+    DELIVERIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(session_id).copied().unwrap_or(0)
 }
 
 /// Puts a taken entry back at the front of its queue after a failed delivery, keeping
 /// its id, text, attachments and creation time. The queue limit does not apply: the
 /// entry already held its place.
 pub(crate) fn restore(store: &Store, entry: &QueuedMessage) -> Result<QueuedMessage> {
+    let restored = reinsert(store, entry)?;
+    record_deliveries(&entry.session_id, -1);
+    Ok(restored)
+}
+
+/// Restores a removed entry without counting a delivery reversal.
+fn reinsert(store: &Store, entry: &QueuedMessage) -> Result<QueuedMessage> {
     store.session(&entry.session_id)?;
     let encoded = validate(&entry.text, &entry.attachments)?;
     store
         .db
-        .execute(
+        .prepare_cached(
             "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at) VALUES(?1,?2,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages WHERE session_id=?2),?3,?4,?5,?6)",
-            params![entry.id, entry.session_id, entry.text, encoded, entry.created_at, crate::storage::now()],
         )
+        .and_then(|mut insert| insert.execute(params![entry.id, entry.session_id, entry.text, encoded, entry.created_at, crate::storage::now()]))
         .map_err(|e| e.to_string())?;
     get(store, &entry.id)
 }
@@ -232,6 +310,22 @@ pub async fn queue_update(
 pub async fn queue_remove(state: State<'_, AppState>, id: String) -> Result<()> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     remove(&store, &id)
+}
+
+/// A successfully steered queue entry has already been delivered.
+#[tauri::command]
+pub async fn queue_take_steered(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<()> {
+    let session_id = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let session_id = get(&store, &id).ok().map(|entry| entry.session_id);
+        remove_delivered(&store, &id)?;
+        session_id
+    };
+    if let Some(session_id) = session_id {
+        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
+        crate::headless::queue_changed(&app, &session_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -327,6 +421,50 @@ mod tests {
         (store, task.id)
     }
 
+    fn reject_commits(store: &Store) {
+        // The bundled SQLite exposes this hook without rusqlite's optional hooks feature.
+        unsafe extern "C" fn reject_commit(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+            1
+        }
+        // SAFETY: The connection is live and the callback uses no context or borrowed data.
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(
+                store.db.handle(),
+                Some(reject_commit),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    #[test]
+    fn take_preserves_queue_when_row_decoding_fails() {
+        let (store, task) = store();
+        store.db.execute(
+            "INSERT INTO queued_messages(id,session_id,text,attachments,created_at,updated_at,position)
+             VALUES('bad',?1,X'deadbeef','[]',1,1,0)",
+            [&task],
+        ).unwrap();
+
+        assert!(take(&store, "bad").is_err());
+        let text: Vec<u8> = store.db.query_row(
+            "SELECT text FROM queued_messages WHERE id='bad'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(text, [0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn rejected_take_commit_preserves_queue() {
+        let (store, task) = store();
+        let entry = add(&store, &task, "pending", &json!([])).unwrap();
+        reject_commits(&store);
+        let result = take(&store, &entry.id);
+        assert_eq!(get(&store, &entry.id).unwrap(), entry);
+        assert!(result.is_err(), "take must report the rejected commit");
+        assert_eq!(deliveries(&task), 0, "a rejected commit cannot count as delivery");
+    }
+
     #[test]
     fn queues_keep_order_and_survive_reorder_edit_and_take() {
         let (store, task) = store();
@@ -345,6 +483,39 @@ mod tests {
         assert_eq!(list(&store, None).unwrap().len(), 2);
         // A new message goes to the end even after reordering.
         assert_eq!(add(&store, &task, "fourth", &json!([])).unwrap().position, 3);
+    }
+
+    #[test]
+    fn rejected_delivery_commit_preserves_queue_and_delivery_count() {
+        let (store, task) = store();
+        let entry = add(&store, &task, "pending", &json!([])).unwrap();
+        reject_commits(&store);
+        assert!(remove_delivered(&store, &entry.id).is_err());
+        assert_eq!(get(&store, &entry.id).unwrap(), entry);
+        assert_eq!(deliveries(&task), 0);
+    }
+
+    #[test]
+    fn only_real_deliveries_are_counted() {
+        let (store, task) = store();
+        let first = add(&store, &task, "first", &json!([])).unwrap();
+        let withdrawn = withdraw(&store, &first.id).unwrap();
+        assert_eq!(deliveries(&task), 0);
+        reinsert(&store, &withdrawn).unwrap();
+        let taken = take(&store, &first.id).unwrap();
+        assert_eq!(deliveries(&task), 1);
+        assert!(take(&store, &first.id).is_err());
+        assert_eq!(deliveries(&task), 1);
+        restore(&store, &taken).unwrap();
+        assert_eq!(deliveries(&task), 0);
+        assert!(restore(&store, &taken).is_err());
+        assert_eq!(deliveries(&task), 0);
+        remove_delivered(&store, &first.id).unwrap();
+        remove_delivered(&store, &first.id).unwrap();
+        assert_eq!(deliveries(&task), 1);
+        let discarded = add(&store, &task, "discard", &json!([])).unwrap();
+        remove(&store, &discarded.id).unwrap();
+        assert_eq!(deliveries(&task), 1);
     }
 
     #[test]
@@ -423,5 +594,100 @@ mod tests {
         assert!(add(&store, &task, "one too many", &json!([])).is_err());
         store.db.execute("DELETE FROM sessions WHERE id=?1", [&task]).unwrap();
         assert!(list(&store, None).unwrap().is_empty(), "deleting a task removes its queue");
+    }
+
+    fn texts(store: &Store, task: &str) -> Vec<String> {
+        list(store, Some(task)).unwrap().into_iter().map(|entry| entry.text).collect()
+    }
+
+    /// Three queued entries, `first`, `second` and `third`, by id.
+    fn three_queued(store: &Store, task: &str) -> [String; 3] {
+        ["first", "second", "third"].map(|text| add(store, task, text, &json!([])).unwrap().id)
+    }
+
+    #[test]
+    fn reorder_nests_as_a_savepoint_in_an_open_transaction() {
+        let (store, task) = store();
+        let [first, second, third] = three_queued(&store, &task);
+        store.db.execute_batch("BEGIN").unwrap();
+        store.db.execute("UPDATE sessions SET title='Outer write' WHERE id=?1", [&task]).unwrap();
+        // The second position update fails after the first already ran.
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER fail_reorder BEFORE UPDATE OF position ON main.queued_messages WHEN NEW.position=1
+             BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
+        ).unwrap();
+        let order = [third.clone(), first.clone(), second.clone()];
+        let error = reorder(&store, &task, &order).unwrap_err();
+        assert!(error.contains("injected failure"), "{error}");
+        assert!(!store.db.is_autocommit(), "only the savepoint rolled back; the caller's transaction is open");
+        assert_eq!(texts(&store, &task), ["first", "second", "third"], "the first update was rolled back with its savepoint");
+
+        store.db.execute_batch("DROP TRIGGER temp.fail_reorder").unwrap();
+        reorder(&store, &task, &order).unwrap();
+        assert!(!store.db.is_autocommit(), "a nested success leaves the caller to commit");
+        store.db.execute_batch("COMMIT").unwrap();
+        assert_eq!(texts(&store, &task), ["third", "first", "second"]);
+        let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [&task], |row| row.get(0)).unwrap();
+        assert_eq!(title, "Outer write", "the caller's earlier write survived the failed savepoint");
+    }
+
+    /// A file store with one task, in a directory removed when dropped.
+    struct FileStore {
+        store: Store,
+        task: String,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for FileStore {
+        fn drop(&mut self) {
+            if let Some(directory) = self.path.parent() {
+                let _ = std::fs::remove_dir_all(directory);
+            }
+        }
+    }
+
+    fn file_store(tag: &str) -> FileStore {
+        let directory = std::env::temp_dir().join(format!("pandacode-{tag}-{}", crate::storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap().id;
+        FileStore { store, task, path }
+    }
+
+    #[test]
+    fn reorder_under_another_writer_fails_busy_without_writing() {
+        let fixture = file_store("reorder-busy");
+        let (store, task) = (&fixture.store, fixture.task.as_str());
+        let [first, second, third] = three_queued(store, task);
+        store.db.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+        let writer = rusqlite::Connection::open(&fixture.path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let started = std::time::Instant::now();
+        let error = reorder(store, task, &[third, first, second]).unwrap_err();
+        assert!(error.contains("locked") || error.contains("busy"), "{error}");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(40), "it waited for the busy timeout");
+        assert!(store.db.is_autocommit(), "the failed BEGIN IMMEDIATE left no transaction open");
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(texts(store, task), ["first", "second", "third"], "nothing was written");
+    }
+
+    #[test]
+    fn reorder_waits_for_another_writer_then_reads_its_commit() {
+        let mut fixture = file_store("reorder-wait");
+        let (store, task) = (&mut fixture.store, fixture.task.as_str());
+        let [first, second, third] = three_queued(store, task);
+        // The competing transaction commits only when this connection requests its write lock.
+        let writer = rusqlite::Connection::open(&fixture.path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.execute("UPDATE sessions SET title='Writer' WHERE id=?1", [task]).unwrap();
+        store.commit_writer_on_busy(writer);
+
+        let order = reorder(store, task, &[third, first, second]).expect("it waits for the lock instead of failing");
+        assert_eq!(order.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["third", "first", "second"]);
+        let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [task], |row| row.get(0)).unwrap();
+        assert_eq!(title, "Writer");
     }
 }

@@ -1,7 +1,7 @@
 # Provider integrations
 
 PandaCode launches each installed CLI directly. Claude, Codex, Kimi, OpenCode,
-Antigravity, Grok Build, Devin CLI, ZCode, and Hermes Agent own their authentication; sign in using their official
+Antigravity, Grok Build, Devin CLI, ZCode, Hermes Agent, and Cursor CLI own their authentication; sign in using their official
 CLI or extension.
 The optional Z.AI Coding Plan and MiMo Token Plan API keys are stored as separate
 entries in PandaCode's secrets store (see [secret storage](#secret-storage)) and injected only into their isolated Claude subprocesses. The app discovers executable paths
@@ -170,8 +170,14 @@ clears the variable afterwards, so that terminal keeps the main account).
 A connection joins the pool only once it has a saved login: its own
 `CLAUDE_CODE_OAUTH_TOKEN` or `CODEX_API_KEY`, or the login file its harness
 writes on sign-in in its config folder (Claude: `.claude.json` with the
-signed-in account, or `.credentials.json`; Codex: `auth.json`). The harness's
-own setup always counts. Until then Settings shows the member as **Not signed
+signed-in account, or `.credentials.json`; Codex: `auth.json`). A Codex
+`auth.json` counts only while the login is still usable: its ChatGPT access
+token must not have expired, so a stale or revoked login shows **Not signed
+in** and is skipped instead of being run and failing. An API-key login has no
+expiry and always counts. The harness's own setup is checked the same way for
+Codex; Claude Code's own setup always counts, because on macOS its credentials
+may be held in the Keychain rather than a login file, and a missing file proves
+nothing. Until then Settings shows the member as **Not signed
 in** with a **Sign in** button. Pools are for subscription logins:
 a connection that only sets `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is not a
 member.
@@ -203,7 +209,11 @@ move them. Choosing a harness or model never changes the Account pool switch;
 pooling is opt-in in Settings and supports only Claude Code and Codex.
 
 Only a turn that fails at its limit moves; a limit inside a turn that still
-finished (a fallback model, overage) does not. Then PandaCode holds the account
+finished (a fallback model, overage) does not. A login that can no longer be
+refreshed (Codex `unauthorized` / `authenticationRequired`) moves the same way,
+because another account can still run the task; that account is held like a
+spent one so it is not picked again, and the note says its login could not be
+refreshed rather than claiming a usage limit. Then PandaCode holds the account
 until its reset (an hour when the reset time is unknown, at most 8 days),
 copies the harness session file into the next account's config folder (Claude:
 `projects/<slug>/<id>.jsonl`; Codex: `sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`;
@@ -262,6 +272,16 @@ process, and "Prefer saved Claude login" scrubs inherited credential variables
 at this point), then a named connection's environment, whose variables land
 after the scrub.
 
+Claude's model selection is the one thing PandaCode keeps for itself, in every
+mode. A Claude Code launch always names its model, so the inherited
+`ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`,
+`ANTHROPIC_SMALL_FAST_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` are removed from
+the child before it starts. Left in place, an alias redirection such as
+`ANTHROPIC_DEFAULT_HAIKU_MODEL=auto/claude-sonnet` silently replaces the chosen
+model, and the API rejects the run as `unrecognized_model`. Credentials and
+`ANTHROPIC_BASE_URL` are untouched in "Inherit" mode, so a gateway keeps
+working.
+
 The effective set is applied to everything that spawns the harness: tasks
 (`run_inner` in `providers.rs`), warm Claude agents (`providers/warm.rs`, whose
 adoption key carries a fingerprint of the saved variables, so an edit always
@@ -288,9 +308,13 @@ rest of the roster (Codex and Kimi Code today) gets a generated card with an
 executable location and these environment settings.
 
 A saved executable location must be an absolute path to an existing executable
-file; it is started directly, never through a shell. GLM Coding Plan and MiMo
-Token Plan run the Claude executable, so they have no location of their own and
-use the one on the Claude Code card.
+file; it is started directly, never through a shell. The path is stored exactly
+as entered, so a symlink stays a link: its target is checked for existence and
+the executable bit, not substituted into the setting. An upgrade that repoints
+the link (a Homebrew Caskroom link or a Volta shim, say) therefore keeps working
+without editing the setting. GLM Coding Plan and MiMo Token Plan run the Claude
+executable, so they have no location of their own and use the one on the Claude
+Code card.
 
 ## GitHub Copilot CLI
 
@@ -322,6 +346,15 @@ console to confirm the account and login method. A detected saved login does not
 verify its plan, quota, expiry, or access to a particular model. See Claude's
 [authentication precedence](https://code.claude.com/docs/en/authentication#authentication-precedence)
 and [environment variable reference](https://code.claude.com/docs/en/env-vars).
+
+## Model selections in task exports
+
+The desktop task export includes the harness, requested model ID and requested effort for
+turns run after this update. An export for a team lead also includes turns run
+by its managed workers. The export adds the last model ID reported in the
+Claude response for each turn, when one is available. A turn without a reported
+ID is marked as unreported. Older turns have no model selection history.
+The model section excludes connection credentials and account details.
 
 ## Conversation continuity
 
@@ -661,27 +694,39 @@ subprocess credential scrubbing is enabled.
 Antigravity launches Google's official `agy_acp_server.par` (`agy_acp_server.exe`
 on Windows), which can be selected in Settings. When that server is not found,
 PandaCode falls back to the standalone `agy` CLI and starts its ACP server with
-`agy acp`; an executable override named `agy` starts the same way. The executable
-and provider sign-in must already be installed. ACP initialization/session metadata supplies its model
+`agy acp --process-per-session` to enable HTTP MCP for PandaCode tools. An
+executable override named `agy` starts the same way. The executable and provider
+sign-in must already be installed. ACP initialization/session metadata supplies its model
 labels and supported controls; image, HTTP MCP, resume, and planning support are
 checked explicitly. No private API, unofficial adapter, or browser-cookie
 authentication is used. Antigravity's own policy applies, with ACP approval
 requests shown in Standard; Auto edits approves explicit edit requests and Full
-access approves offered one-time permissions. Structured questions are not
-auto-selected. Modes not advertised by the server are not invented: when the
-server advertises no Plan counterpart, a Plan task still runs in the server's
-current mode, with PandaCode prefixing the read-only brief, declining
-state-changing permission requests and naming that mode in the status line;
-Accept edits and Full access fall back the same way with the same note. A
-fallback is refused when the server's current mode looks more permissive than
-the chosen one (an edit or bypass mode for Plan or Standard, a bypass mode for
-Accept edits).
+access runs the `agy` CLI in its Auto mode (passing `--dangerously-skip-permissions`)
+and approves offered one-time permissions. When resuming a session fails because
+the server no longer has it, PandaCode retries with `session/load` (when
+advertised), then starts a fresh session and notes that in the task's status.
+Structured questions are not
+auto-selected. Modes not advertised by the server are not invented. A task
+whose approval mode the server does not advertise does not start: agy 1.5.7+
+opens new sessions in Auto, so running it in agy's own default mode would
+approve more than the task allows. The task reports that and what to do: run
+`agy update` in a terminal outside PandaCode (or use its official installer), or
+select the agy CLI instead of the standalone ACP server, which is older and
+advertises no mode. On the other ACP harnesses, when the server advertises no Plan counterpart, a Plan task
+still runs in the server's current mode, with PandaCode prefixing the read-only
+brief, declining state-changing permission requests and naming that mode in the
+status line; Accept edits and Full access fall back the same way with the same
+note. A fallback is refused when the server's current mode looks more
+permissive than the chosen one (an edit or bypass mode for Plan or Standard, a
+bypass mode for Accept edits).
 
 **Connection check.** In Settings, expand Antigravity's installation details and
 choose **Check connection**. This separately verifies ACP initialization and an
 empty session, reports a required sign-in or failed startup, and allows retry. It
 does not send a prompt, sign in automatically, or verify model quota. A detected
-executable alone is never presented as a verified connection.
+executable alone is never presented as a verified connection. Like the model
+list, the check runs on the default account; a named connection is checked by a
+task that uses it.
 
 ACP model discovery allows up to 60 seconds for cold startup. Successful metadata
 is cached for five minutes by executable identity and shared with slash-command
@@ -819,6 +864,14 @@ Provider API. With neither, `session/new` fails with ACP `-32000` and the turn s
 with “Command Code is not signed in. Run `command-code login` in a terminal, or save
 an API key in Settings → Agents, then send again.”
 
+**Usage.** With a key saved in Settings → Agents or `COMMAND_CODE_API_KEY`, the Usage
+dialog reads Command Code's own billing endpoints (`/alpha/billing/credits` and
+`/alpha/usage/summary` on `api.commandcode.ai`) and shows the plan's monthly credits,
+then the rolling 5-hour and weekly limits with their reset times. The key is the only
+thing sent, both requests are read-only, and no response text is echoed. A CLI-only
+login (`~/.commandcode/auth.json`) is not read, so that setup asks for a key; the API's
+alpha endpoints may change without notice.
+
 **Models and effort.** `session/new` returns `configOptions` (`model`, and `effort`
 in the `thought_level` category) with display names and descriptions, so discovery
 opens an empty session and never prompts. The adapter applies the mode, then the
@@ -832,6 +885,17 @@ choice maps onto one directly: Standard → `default`, Accept edits → `auto-ac
 Plan → `plan` (read-only: no edits or commands), Full access → `bypass`. A mode the
 server stops advertising fails the turn instead of silently running in a different
 one; plan mode needs no prompt prefix, because the harness enforces it.
+
+Leaving plan mode is a permission request, not a tool call: `exit_plan_mode` asks
+`session/request_permission` with a `kind: "other"` call and offers two options that
+are both `kind: "allow_once"` ("Yes, auto-accept edits" and "Cancel"). That shape is
+indistinguishable from a structured question by option kind alone, so PandaCode
+recognises it only from the exact question text the CLI sends for this prompt
+(`Exit plan mode and begin implementation?`, or `Plan ready for review. Begin
+implementation?` for `plan_review`), with the `Exit Plan:` / `Plan Review:` header and
+that Yes/Cancel pair. Approving selects the "Yes" option and declining selects
+"Cancel". A real `ask_user_question` keeps the generic handling even if a model titles
+it "Plan Review" and offers "Yes, …" and "Cancel" options.
 
 **Turn data.** Streaming text, tool calls, context usage (`usage_update`), slash
 commands (`available_commands_update`, including installed skills), cancel, resume
@@ -1008,31 +1072,71 @@ process is trusted like any local CLI. Each run spawns one `zcode app-server` an
 speaks `session/create` → `session/subscribe` → `session/send`, mirroring how the
 ZCode desktop app drives the same binary.
 
+**Launch.** When running the desktop app's bundled CLI (`…/glm/zcode.cjs`),
+PandaCode launches it on the app's own Electron binary (`ELECTRON_RUN_AS_NODE=1`).
+Since ZCode 3.18.2 moved `zcode-builtin.json` out of the CLI's default lookup
+paths (`provider/` beside the script, or five directories up), PandaCode checks
+those paths first and, when neither exists, locates the app's `zcode-builtin.json`
+(first `<resources>/config/provider/`, then a bounded search three directory
+levels below `<resources>` that visits at most 512 directories per level in sorted
+order, skips `node_modules` and does not follow symlinks)
+and passes it as `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`. A non-empty value already
+present in the inherited environment or in Settings → ZCode → environment wins.
+
 **Sign-in.** ZCode owns its authentication; sign in once with `zcode` in a terminal.
 PandaCode never handles credentials. If the account is not signed in, the turn stops
 with “ZCode requires sign-in. Run `zcode` in a terminal and sign in, then send again.”
 
 **Models and effort.** Model discovery opens a throwaway session and reads the
 catalog from the `session/create` snapshot (`settings.model.available`), never
-sending a prompt. Each entry keeps its label as the invocation id, with the
-provider label, context window and per-model reasoning levels as advertised; the
-`default` choice delegates to whatever the CLI has configured. Selected model and
-thinking level are applied with `session/setModel` / `session/setThoughtLevel` and
-verified against the returned snapshot — a model the server refuses fails the turn
-instead of silently running in a different one.
+sending a prompt. Positive catalogs are cached for five minutes and cleared by
+Refresh. Discovery drains stderr from spawn and reports cleaned causes on early
+exit or timeout (ANSI stripped, credential-looking lines omitted, and values of
+8+ characters from Settings → ZCode → environment redacted, or 4+ for secret-like
+variable names), with a dedicated
+message when `zcode-builtin.json` / `Built-in Provider Config` is missing. Up to
+50 stray non-JSON stdout lines are skipped; a pre-JSON early exit (other than
+that missing-config cause) retries once within one shared 20 s deadline. A unique
+entry label stays the model id, while labels that repeat across providers get the
+id `providerId/modelId` and the name `label (provider label)`; a saved bare label
+resolves to the entry the session already uses when it carries that label, else
+the first match. The `default` choice delegates to whatever the CLI has
+configured, and a configured thinking level is sent with `default` only when the
+session's current model lists it (or is absent from the catalog). Selected model and thinking level are applied
+with `session/setModel` / `session/setThoughtLevel` and verified against the
+returned snapshot — a model the server refuses fails the turn instead of silently
+running in a different one.
 
 **Approvals.** See [approvals](approvals.md): Plan → `plan`, Standard → `build`,
-Accept edits → `edit`, Full access → `yolo`. Permission requests arrive as
+Accept edits → `edit`, Full access → `yolo`. On CLI 3.18.2 `"plan"` is no longer
+a session mode value (its execution state is `build`, `edit`, `yolo`, `guarded`,
+or `auto` plus a plan flag the snapshot does not expose), so an error-free
+`session/setMode` reply reporting `build` for a `plan` request counts as applied;
+any other mismatch still fails the run. A resumed Standard session re-applies
+`build` to clear that hidden plan flag. Permission requests arrive as
 `interaction/requestPermission` reverse requests with ready-made response objects;
 PandaCode answers with the offered `allow`/`deny` response, never inventing a
-standing grant. Sessions use deferred persistence, so captures and failed starts
+standing grant. In Full access, a request that offers a one-time allow is answered
+with it automatically; one that offers only a lasting allow (such as `allow_project`)
+asks a person instead, and a team worker declines it with a plain deny (no offered
+deny option is needed). Sessions use deferred persistence, so captures and failed starts
 leave nothing in the user's ZCode history; `session/resume` keeps a task's session
 across turns.
 
 **Turn data.** Streaming text and reasoning deltas (`model.streaming`), tool calls
 (`tool.updated`), per-turn token usage (`turn.completed`) and titles all come from
-the `session/event` stream; a busy session queues a second message server-side, so
-steering holds for the next turn.
+the `session/event` stream; the event type is read from `params.type` (with
+`payload.type` as fallback for older builds). On 3.18.2 `tool.updated`/`scheduled`
+omits tool arguments, so tool rows take their input from `model.streaming` with
+kind `tool_call`. In `turn.completed`, `usage.inputTokens` already includes
+`cacheReadTokens`, so context used is `inputTokens`. A busy session queues a
+second message server-side, so steering holds for the next turn.
+
+**Subagents and checkpoints.** `subagent.lifecycle` (spawned/stopped) is shown
+in the existing subagent panel via the Agent-tool observer. `checkpoint.created`
+is a status line with the checkpoint id. Compaction is the discovered `/compact`
+command (see slash-command discovery). Extra folders (`additionalDirectories` on
+create) wait on a task having extra roots to pass; this checkout has none yet.
 
 **Not yet.** Screenshots are refused (the composer offers documents and folders
 with a note); interactive questions (`interaction/requestUserInput`) decline with a
@@ -1041,9 +1145,33 @@ offered. The protocol is ZCode's private surface and evolves with the CLI — fr
 are parsed defensively (unknown events ignored, unknown reverse requests answered
 `-32601`) and pinned per recorded version.
 
-ZCode cannot lead or join agent teams yet. Automatic teams exclude its models;
-selecting a ZCode model turns off a team with no worker history. Start a new task
-if the team has already run workers.
+ZCode can lead and join agent teams. A fresh session carries the host-tools MCP
+server inline in `session/create` (`mcpServers`, one entry from
+`mcp_host::zcode_config`: loopback HTTP, the same bearer the other harnesses use,
+`isolation: "session"`, `alwaysLoad: true` so ZCode does not defer the tools
+behind its tool search). `session/resume` takes no `mcpServers` and
+`session/update` is not implemented, so a resumed session pushes the run's fresh
+server through `mcp/list` in `connect` mode (recorded 2026-11-13 against CLI
+0.17.1). A required fresh session — a team worker, or a solo task whose tools
+are required — sends that same check before the prompt. An unreachable server
+does not fail `session/create`, and a subscribe reply can arrive first, so the
+prompt waits until the check settles. An optional fresh bridge (title
+suggestions) stays inline and does not wait on `mcp/list`. When the check
+fails, a required run stops with a clear message and an optional bridge drops
+out quietly.
+
+ZCode negotiates MCP revision 2026-07-28. It probes HTTP servers with
+`server/discover`, and `tools/list` / `tools/call` results must carry
+`resultType: "complete"` plus `ttlMs` and `cacheScope`. `mcp_host` answers
+accordingly for every harness, including those fields on `server/discover`.
+`ttlMs: 0` means immediately stale, so a client does not replay a host-tool
+call. The listed tools are this run's host catalog (name, description and input
+schema only) — the same catalog the other harnesses receive, not a wider one.
+A request may send `MCP-Protocol-Version: 2026-07-28`; that header is accepted
+alongside `2025-06-18` and `2025-03-26`, and `initialize` echoes it. The CLI
+bundled with an older ZCode.app may reject the create's `mcpServers` key with
+its own schema error — the bridge is recorded from 0.17.1, and the CLI tracks
+the installed app.
 
 Verified against the CLI bundled with ZCode.app (user-agent `ZCode/3.16.3`) on
 2026-10-25 by driving `zcode app-server` directly (create, subscribe, two turns,
@@ -1070,6 +1198,16 @@ send. Coding Plan quota itself is the desktop app's account state and is not
 exposed on this protocol. Event names during a real turn were not re-recorded
 (no prompt was sent), so streaming frames stay pinned to the 3.16.3 recordings.
 
+Re-verified on 2026-11-21 against the CLI bundled with ZCode.app 3.18.2 by driving
+`zcode app-server` directly (create, `setMode`, `setModel` on two providers that
+share a label, `setThoughtLevel`, subscribe, one short turn with a shell tool
+call, `session/resume` on a fresh process, `mcp/list` connect with an unreachable
+server) and through PandaCode's ignored live tests (`installed_zcode_lists_models`,
+`installed_zcode_snapshot_capabilities`, `installed_zcode_connects_the_native_bridge`).
+No `interaction/requestPermission` frame was observed on 3.18.2 (the plain `echo`
+command ran in `build` mode without asking), so the approval round-trip stays
+pinned to the 3.16.3 recordings.
+
 ## Hermes Agent
 
 Hermes Agent (`hermes`; install with `curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash`
@@ -1083,6 +1221,89 @@ drives it with the shared ACP adapter (`providers/hermes.rs`). Official docs: [h
 **Approvals.** Standard (`ask`) requests approval for shell commands and dangerous actions; Accept edits (`auto`) automatically allows file edits while prompting for commands; Plan mode (`plan`) enforces read-only investigation and declines state-changing actions; Full access (`full`) skips approvals (equivalent to Hermes' `--yolo` flag).
 
 **Interactive console.** Click Open terminal to start `hermes` in an interactive terminal session. PandaCode passes `--resume <session>` when continuing a task, and `--yolo` when the task is in Full access mode.
+
+## Cursor CLI
+
+Cursor CLI (install with `curl https://cursor.com/install -fsS | bash`) serves ACP v1
+with `agent acp`. Older installs and the current installer also expose `cursor-agent`;
+PandaCode launches whichever it finds first. The generic `agent` name is used only
+when that path resolves inside a Cursor install (the resolved path contains
+`cursor-agent`). A copy installed somewhere else can be selected in Settings.
+PandaCode drives it with the shared ACP adapter (`providers/cursor.rs` holds its
+quirks). Official docs: [CLI overview](https://cursor.com/docs/cli/overview) and
+[ACP](https://cursor.com/docs/cli/acp).
+
+**Sign-in.** Cursor keeps its own sign-in. Run `agent login` (or `cursor-agent login`)
+once, or set `CURSOR_API_KEY` or `CURSOR_AUTH_TOKEN` in the harness's environment
+variables. PandaCode does not put the key on the command line. After `initialize`,
+when the CLI advertises `cursor_login`, PandaCode calls `authenticate` with that
+method and then opens or resumes the session. A missing sign-in fails that call
+(or the session call) with ACP `-32000`, and the turn stops with “Cursor is not
+signed in. Run `agent login` (or `cursor-agent login`) in a terminal, or set
+CURSOR_API_KEY, then send again.” Prompts and model calls go to Cursor under your
+Cursor plan.
+
+**Models and effort.** PandaCode sets `_meta.parameterizedModelPicker` in
+`initialize`, so the `model` option lists base models (`claude-opus-5`, `gpt-5.5`,
+`composer-2.5`…), and each model's effort, context size and speed arrive as separate
+options. Discovery sends `authenticate` (when advertised) and then Cursor's own
+`cursor/list_available_models` request once (about 4 s, in an empty scratch folder):
+it returns every model with its options, opens no session, leaves nothing in
+Cursor's chat history and does not change Cursor's saved model. The result is
+cached like other ACP catalogs. Each model's efforts are its own `thought_level`
+values, named as Cursor names them. Some models offer both a Thinking switch and an
+Effort level; the picker shows the Effort level. **Default** keeps the model last
+chosen in Cursor. Choosing a model in a task sets it with `session/set_config_option`,
+and Cursor saves that choice as its own default too. Cursor's per-model Fast switch
+stays on the value saved in Cursor; PandaCode's Speed row is for Codex and Claude.
+
+**Approvals.** Cursor's Agent mode applies file edits without asking, and asks before
+shell commands outside your Cursor allowlist. Standard runs in Agent mode and shows
+those requests as approvals; Accept edits is not offered (a task already in it also
+runs in Agent mode). Plan mode → Cursor's `plan`, which is read-only on Cursor's side;
+any read, search, fetch or think request is allowed and anything else is declined.
+Full access runs in Agent mode and approves every request. Approving always chooses
+`allow-once`.
+
+**Plans and questions.** In Plan mode, Cursor ends with a `cursor/create_plan`
+request. PandaCode shows the plan as its own message and accepts it, and Cursor keeps
+it in its data folder. Edits stay declined for that mode, so accepting the plan does
+not start implementation. Cursor's `cursor/ask_question` tool is answered “skipped”
+with a note that includes the question, so the agent asks it in its reply instead.
+`cursor/update_todos`, `cursor/task` and `cursor/generate_image` are acknowledged.
+An image notice is not opened and its bytes are not sent back. Any other `cursor/*`
+request gets the shared unsupported-request answer.
+
+**Fewer round trips.** `session/new` and `session/load` report the mode, model and
+effort, so a setting that is already in place is not sent again. `session/load`
+replays the conversation before it answers; that replay is ignored.
+
+**Turn data.** Text, thoughts, tool calls, cancel, images
+(`promptCapabilities.image`) and steering (held for the next turn) use the common
+ACP paths. When Cursor advertises HTTP MCP, `session/new` and `session/load` include
+PandaCode's per-run tool server, the same way as other ACP harnesses. Servers in a
+project or user `.cursor/mcp.json` stay Cursor's; team MCP from the Cursor dashboard
+is not available over ACP. Cursor does not report plan usage over ACP, so the Usage
+dialog points to the Cursor dashboard.
+
+**Commands.** Cursor has no ACP session delete, so PandaCode does not open a session
+just to read the slash commands; they appear once a task has run.
+
+**Terminal console.** The console opens Cursor's interactive CLI with the task's
+`--model`, `--resume <chat-id>` for an existing task (ACP sessions and CLI chats are
+the same), `--plan` for Plan mode and `--force` for Full access.
+
+**Updates.** Cursor updates itself (`agent update`), so Settings shows a manual
+update link.
+
+Recorded frames from `cursor-agent` 2026.10.22 (2026-11-10) back the unit tests in
+`providers/cursor.rs`: initialize advertises `cursor_login`, and the catalog, session,
+permission, plan and question shapes are from that CLI. `authenticate` runs before
+the session because that is the flow in [Cursor's ACP docs](https://cursor.com/docs/cli/acp)
+and in the sign-in error those frames record. Live tests, which need a signed-in
+CLI: `cargo test --lib installed_cursor -- --ignored`
+(`installed_cursor_lists_models` reads the catalog without a prompt;
+`installed_cursor_runs_and_resumes_a_task` sends two short prompts to `composer-2.5`).
 
 ## Kilo Code
 
@@ -1306,3 +1527,30 @@ and settings (`app.pandacode.cloud`) and bot channel tokens (`app.pandacode.bots
   GLM read uses the file, else the noninteractive helper (`usage_keychain.rs`).
 - **Linux:** the Secret Service. **Windows:** Credential Manager. Neither prompts after an
   update.
+
+## Alibaba Token Plan
+
+Alibaba Cloud Model Studio's Token Plan runs the same way as MiMo: the installed
+Claude Code, pointed at the plan's Anthropic-compatible endpoint
+`https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic` with the plan's
+own key (`sk-sp-…`), sent as `ANTHROPIC_AUTH_TOKEN` (documented at
+https://www.alibabacloud.com/help/en/model-studio/claude-code-token-plan). The plan is
+sold in Singapore only, so there is no endpoint choice. Keys and base URLs of Token
+Plan, Coding Plan and pay-as-you-go are isolated: a Coding Plan or `sk-` key gets 401,
+which the missing-key error and the Settings card both say.
+
+The key lives in the secure store (`alibaba-token-plan`) or comes from
+`ALIBABA_TOKEN_PLAN_API_KEY`, which is scrubbed from the child with the other relay keys.
+Isolation is MiMo's: `--setting-sources ""`, the endpoint and model slots in `--settings`.
+Every Claude Code slot must name a plan model or requests fail, so main and Opus are
+`qwen3.8-max` and Sonnet and Haiku `qwen3.8-flash` (the documented mapping).
+
+The model picker and team editor list stable `qwen4-max` and the October 17 snapshot
+`deepseek-v4.1-flash-1017` as distinct choices, alongside `qwen4-max-preview` and
+`deepseek-v4.1-flash`. Qwen4-Max offers Low, High (default), and Extra high reasoning effort.
+See the [Personal Edition supported models](https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-overview#supported-models)
+and [Anthropic-compatible API reference](https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages).
+
+Existing tasks and teams keep their saved `qwen4-max-preview` ID. Alibaba retires it after
+November 25, 2026 (UTC+8). Select `qwen4-max` to continue using Qwen4-Max after retirement.
+Cloud machines do not run Alibaba Token Plan yet.

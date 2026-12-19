@@ -6,9 +6,14 @@ import { escape, icon } from './dom';
 
 export type PendingApproval = { id: string; text: string };
 
+export function visualizeHiddenUnicode(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u2069\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,
+    character => `⟦U+${character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟧`);
+}
+
 /** The request's first meaningful line, without Markdown code ticks, for a one-line summary. */
 export function approvalSummary(text: string): string {
-  const line = text.split('\n').map(part => part.replace(/`+/g, '').trim()).find(Boolean) ?? 'Approval needed';
+  const line = visualizeHiddenUnicode(text).split('\n').map(part => part.replace(/`+/g, '').trim()).find(Boolean) ?? 'Approval needed';
   return line.length > 240 ? `${line.slice(0, 240)}…` : line;
 }
 
@@ -18,7 +23,7 @@ function actions(id: string, busy: boolean): string {
 }
 
 function row(approval: PendingApproval, busy: boolean, open: boolean): string {
-  const summary = approvalSummary(approval.text), full = approval.text.trim();
+  const summary = approvalSummary(approval.text), full = visualizeHiddenUnicode(approval.text).trim();
   const more = full !== summary;
   return `<li class="approval-row${open ? ' is-open' : ''}" data-approval="${escape(approval.id)}">
     <div class="approval-line">${icon('lock', 'approval-mark')}${more

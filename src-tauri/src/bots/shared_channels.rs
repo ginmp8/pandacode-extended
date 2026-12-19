@@ -5,6 +5,7 @@ use super::{collaboration, gateway, Bot, DESKTOP};
 use crate::{message_queue, storage::Store, AppState, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
@@ -160,26 +161,40 @@ pub(crate) fn route_recipients(members: &[String], lead: Option<&str>, requested
 }
 
 fn member_ids(store: &Store, channel_id: &str) -> Result<Vec<String>> {
-    let mut statement = store.db.prepare("SELECT bot_id FROM bot_shared_channel_members WHERE channel_id=?1 ORDER BY position,bot_id").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached("SELECT bot_id FROM bot_shared_channel_members WHERE channel_id=?1 ORDER BY position,bot_id").map_err(|e| e.to_string())?;
     let rows = statement.query_map([channel_id], |row| row.get(0)).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
 
 fn shared_channel(store: &Store, id: &str) -> Result<SharedChannel> {
-    let row: (String, String, Option<String>, bool, i64) = store.db.query_row(
-        "SELECT id,name,lead_bot_id,archived,updated_at FROM bot_shared_channels WHERE id=?1", [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    ).optional().map_err(|e| e.to_string())?.ok_or("This channel no longer exists.")?;
+    let row: (String, String, Option<String>, bool, i64) = store.db
+        .prepare_cached("SELECT id,name,lead_bot_id,archived,updated_at FROM bot_shared_channels WHERE id=?1")
+        .and_then(|mut statement| statement.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional())
+        .map_err(|e| e.to_string())?.ok_or("This channel no longer exists.")?;
     Ok(SharedChannel { id: row.0.clone(), name: row.1, lead_bot_id: row.2, archived: row.3, updated_at: row.4, member_ids: member_ids(store, &row.0)? })
 }
 
+/// Every channel with its members: one query for the channels and one for all members.
 pub(crate) fn list(store: &Store) -> Result<Vec<SharedChannel>> {
-    let ids = {
-        let mut statement = store.db.prepare("SELECT id FROM bot_shared_channels ORDER BY archived,name COLLATE NOCASE").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
-    };
-    ids.iter().map(|id| shared_channel(store, id)).collect()
+    let mut members: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut statement = store.db.prepare_cached("SELECT channel_id,bot_id FROM bot_shared_channel_members ORDER BY channel_id,position,bot_id").map_err(|e| e.to_string())?;
+        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (channel_id, bot_id) = row.map_err(|e| e.to_string())?;
+            members.entry(channel_id).or_default().push(bot_id);
+        }
+    }
+    let mut statement = store.db.prepare_cached("SELECT id,name,lead_bot_id,archived,updated_at FROM bot_shared_channels ORDER BY archived,name COLLATE NOCASE").map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, i64>(4)?)))
+        .map_err(|e| e.to_string())?;
+    rows.map(|row| {
+        let (id, name, lead_bot_id, archived, updated_at) = row.map_err(|e| e.to_string())?;
+        let member_ids = members.remove(&id).unwrap_or_default();
+        Ok(SharedChannel { id, name, member_ids, lead_bot_id, archived, updated_at })
+    })
+    .collect()
 }
 
 pub(crate) fn create(store: &Store, raw_name: &str, requested: &[String]) -> Result<SharedChannel> {
@@ -188,11 +203,19 @@ pub(crate) fn create(store: &Store, raw_name: &str, requested: &[String]) -> Res
     let id = crate::storage::id();
     let now = crate::storage::now();
     let lead = members.first().cloned();
-    store.db.execute("INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)", params![id,name,lead,now]).map_err(|e| e.to_string())?;
-    for (position, bot_id) in members.iter().enumerate() {
-        store.db.execute("INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES(?1,?2,?3)", params![id,bot_id,position as i64]).map_err(|e| e.to_string())?;
-    }
+    store.in_transaction(|| {
+        store.db.prepare_cached("INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)").and_then(|mut statement| statement.execute(params![id,name,lead,now])).map_err(|e| e.to_string())?;
+        insert_members(store, &id, &members)
+    })?;
     shared_channel(store, &id)
+}
+
+fn insert_members(store: &Store, channel_id: &str, members: &[String]) -> Result<()> {
+    let mut statement = store.db.prepare_cached("INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES(?1,?2,?3)").map_err(|e| e.to_string())?;
+    for (position, bot_id) in members.iter().enumerate() {
+        statement.execute(params![channel_id,bot_id,position as i64]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn update(store: &Store, id: &str, raw_name: &str, requested: &[String], requested_lead: Option<&str>) -> Result<SharedChannel> {
@@ -206,9 +229,7 @@ pub(crate) fn update(store: &Store, id: &str, raw_name: &str, requested: &[Strin
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute("UPDATE bot_shared_channels SET name=?2,lead_bot_id=?3,updated_at=?4 WHERE id=?1", params![id,name,lead,crate::storage::now()]).map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM bot_shared_channel_members WHERE channel_id=?1", [id]).map_err(|e| e.to_string())?;
-    for (position, bot_id) in members.iter().enumerate() {
-        tx.execute("INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES(?1,?2,?3)", params![id,bot_id,position as i64]).map_err(|e| e.to_string())?;
-    }
+    insert_members(store, id, &members)?;
     // Channel membership edits replace the join rows; preserve only continuing members' choices.
     tx.execute(
         "DELETE FROM extended_bot_channel_history_overrides
@@ -257,16 +278,35 @@ pub(super) fn council_request(store: &Store, message_id: &str) -> Result<Option<
     }).transpose()
 }
 
+fn active_delivery_requires_council(store: &Store, session_id: &str) -> Result<bool> {
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries d
+         JOIN extended_channel_council_required_deliveries r ON r.delivery_id=d.id
+         WHERE d.session_id=?1 AND d.status IN ('queued','in_progress'))",
+        [session_id], |row| row.get(0),
+    ).map_err(|error| error.to_string())
+}
+
 /// Bind the native Council's first cycle to the isolated channel delivery.
 /// A later cycle in that session may never authorize the original assignment.
 pub(crate) fn bind_delivery_cycle(store: &Store, session_id: &str, since: i64) -> Result<()> {
     let linked: Option<(String,String)> = store.db.query_row(
         "SELECT c.delivery_id,c.artifact_revision FROM extended_channel_council_deliveries c
          JOIN bot_shared_channel_deliveries d ON d.id=c.delivery_id
+             AND c.channel_id=d.channel_id AND c.source_message_id=d.message_id
+             AND c.executor_bot_id=d.bot_id
+             AND EXISTS(SELECT 1 FROM bot_threads t
+                 WHERE t.session_id=d.session_id AND t.bot_id=d.bot_id AND t.channel_id='desktop'
+                   AND t.external_id='channel-council:' || d.id)
          WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
         [session_id], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional().map_err(|e|e.to_string())?;
-    let Some((id,existing)) = linked else { return Ok(()) };
+    let Some((id,existing)) = linked else {
+        if active_delivery_requires_council(store, session_id)? {
+            return Err("channel_council_scope_missing: admitted delivery lost its native cycle.".into());
+        }
+        return Ok(());
+    };
     let frozen = format!("cycle:{since}");
     if existing == frozen { return Ok(()); }
     if existing != "0" {
@@ -288,11 +328,17 @@ pub(crate) fn validate_delivery_reviewers(store: &Store, session_id: &str, selec
         "SELECT external_id FROM bot_threads WHERE session_id=?1 AND external_id LIKE 'channel-council:%'",
         [session_id], |row| row.get(0),
     ).optional().map_err(|e| e.to_string())?;
-    let Some(thread) = thread else { return Ok(()) }; // Native/direct Council is unchanged.
+    let Some(thread) = thread else {
+        if active_delivery_requires_council(store, session_id)? {
+            return Err("channel_council_scope_missing: admitted delivery lost its isolated reviewer context.".into());
+        }
+        return Ok(()); // Native/direct Council is unchanged.
+    };
     let delivery: Option<(String, String, String, String, String, String)> = store.db.query_row(
         "SELECT c.delivery_id,c.channel_id,c.source_message_id,c.executor_bot_id,d.bot_id,d.status
          FROM extended_channel_council_deliveries c
          JOIN bot_shared_channel_deliveries d ON d.id=c.delivery_id
+             AND c.channel_id=d.channel_id AND c.source_message_id=d.message_id
          WHERE d.session_id=?1",
         [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
     ).optional().map_err(|e| e.to_string())?;
@@ -343,6 +389,27 @@ pub(super) fn skipped_skill_status(reason: &str) -> &'static str {
     else { "skipped" }
 }
 
+/// A composed Council status is an observation, not authorization.
+/// Legacy Council displays retain their previous behavior, while composed
+/// tasks must have the exact native terminal evidence before showing Passed.
+pub(crate) fn display_verified_council_pass(
+    store: &Store, team: &crate::architect::TeamSnapshot, original_matches: bool,
+) -> bool {
+    if !original_matches
+        || !team.council_status.as_ref().is_some_and(|status| {
+            status.state == "passed" && !status.stale
+        })
+    {
+        return false;
+    }
+    match team.config.council.as_ref() {
+        Some(config) if config.composition.is_some() =>
+            team.status == "completed" && crate::architect::verified_council_pass(store, team),
+        Some(_) => true,
+        None => false,
+    }
+}
+
 fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_status: &str) -> Result<Option<ChannelCouncilView>> {
     let cycle: Option<(String, String, String)> = store.db.query_row(
         "SELECT cycle_id,artifact_revision,source_message_id FROM extended_channel_council_deliveries WHERE delivery_id=?1",
@@ -362,6 +429,7 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
         let status = team.council_status.as_ref();
         let original_matches = original.as_ref() == team.config.council.as_ref()
             && original_revision == format!("cycle:{}",team.council_since);
+        let verified_display_pass = display_verified_council_pass(store, &team, original_matches);
         let authorized_exception = original_matches && proof.as_ref().is_some_and(|(since,dispatch,changed,_)| {
             team.council_accepted == Some(*since) && team.council_since == *since
                 && team.dispatch_revision as i64 == *dispatch && team.changed_at == *changed
@@ -372,7 +440,7 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
             "failed" => "Failed",
             "interrupted" => "Paused",
             _ => match status.map(|s| s.state.as_str()) {
-                Some("passed") if original_matches => "Passed",
+                Some("passed") if verified_display_pass => "Passed",
                 Some("passed") => "Inconclusive",
                 Some("accepted") if authorized_exception => "Accepted by user",
                 Some("accepted") => "Inconclusive",
@@ -434,6 +502,11 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
             .then(|| "Council settings or cycle differ from this channel delivery; approval is unavailable.".to_string())
             .or_else(|| (team.status == "interrupted")
                 .then(|| "PandaCode restarted during Council review. Open the Council report and resume this task; no result has been approved.".to_string()))
+            .or_else(|| (original_matches
+                && team.config.council.as_ref().is_some_and(|config| config.composition.is_some())
+                && status.is_some_and(|status| status.state == "passed")
+                && !verified_display_pass)
+                .then(|| "Council approval is pending independently verified native terminal receipts and a settled root task.".to_owned()))
             .or_else(|| status.and_then(|s| s.notice.as_ref()).map(|s| s.chars().take(300).collect()))
             .or_else(|| (status.is_some_and(|s| s.state == "accepted") && !authorized_exception)
                 .then(|| "Council acceptance requires a reasoned user action in this channel.".into()));
@@ -465,6 +538,13 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
     Ok(Some(ChannelCouncilView { cycle_id, session_id: session_id.to_owned(), state, round, target, lowest, artifact_revision: revision, notice, reviewers, followup_status, followup_url, followup_error, acceptance_reason, accepted_by }))
 }
 
+/// A channel's latest assignments, newest first (index `bot_shared_channel_deliveries_channel`).
+pub(crate) const CHANNEL_DELIVERIES_SQL: &str = "SELECT d.id,d.bot_id,b.name,d.status,d.created_at,d.session_id FROM bot_shared_channel_deliveries d JOIN bots b ON b.id=d.bot_id WHERE d.channel_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT ?2";
+/// A post's deliveries, oldest first (index `bot_shared_channel_deliveries_message`).
+pub(crate) const MESSAGE_DELIVERIES_SQL: &str = "SELECT status,created_at,updated_at FROM bot_shared_channel_deliveries WHERE message_id=?1 ORDER BY created_at,id";
+/// Posts with unfinished work for a bot (index `bot_shared_channel_deliveries_bot_status`).
+pub(crate) const OPEN_POSTS_SQL: &str = "SELECT DISTINCT message_id FROM bot_shared_channel_deliveries WHERE bot_id=?1 AND status IN ('queued','in_progress')";
+
 /// The channel and its latest `limit` history rows (posts, replies and assignments), oldest first.
 pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChannelDetail> {
     let limit = limit.clamp(1, 10_000);
@@ -476,7 +556,7 @@ pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChan
         messages.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?);
     }
     {
-        let mut statement = store.db.prepare("SELECT d.id,d.bot_id,b.name,d.status,d.created_at,d.session_id FROM bot_shared_channel_deliveries d JOIN bots b ON b.id=d.bot_id WHERE d.channel_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT ?2").map_err(|e| e.to_string())?;
+        let mut statement = store.db.prepare_cached(CHANNEL_DELIVERIES_SQL).map_err(|e| e.to_string())?;
         let rows = statement.query_map(params![id,limit as i64+1], |r| {
             let bot_id: String = r.get(1)?; let bot_name: String = r.get(2)?;
             let delivery_id: String = r.get(0)?;
@@ -527,7 +607,7 @@ fn status_label(status: String) -> String {
 /// stopped, so it can be continued.
 pub(crate) fn message_status(store: &Store, message_id: &str) -> Result<String> {
     let rows: Vec<(String, i64, i64)> = {
-        let mut statement = store.db.prepare("SELECT status,created_at,updated_at FROM bot_shared_channel_deliveries WHERE message_id=?1 ORDER BY created_at,id").map_err(|e| e.to_string())?;
+        let mut statement = store.db.prepare_cached(MESSAGE_DELIVERIES_SQL).map_err(|e| e.to_string())?;
         let rows=statement.query_map([message_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
         rows.collect::<rusqlite::Result<_>>().map_err(|e|e.to_string())?
     };
@@ -551,7 +631,7 @@ pub(crate) fn update_message_status(store: &Store, message_id: &str) -> Result<(
 
 /// Posts with unfinished work for `bot_id`, read before a reset or delete cascades its deliveries away.
 pub(crate) fn open_posts(store: &Store, bot_id: &str) -> Result<Vec<String>> {
-    let mut statement = store.db.prepare("SELECT DISTINCT message_id FROM bot_shared_channel_deliveries WHERE bot_id=?1 AND status IN ('queued','in_progress')").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached(OPEN_POSTS_SQL).map_err(|e| e.to_string())?;
     let rows = statement.query_map([bot_id], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
@@ -599,7 +679,7 @@ pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
         let mut query = store.db.prepare(
             "SELECT d.id,d.session_id,d.channel_id,d.message_id,d.bot_id
              FROM bot_shared_channel_deliveries d
-             JOIN extended_channel_council_deliveries c ON c.delivery_id=d.id
+             JOIN extended_channel_council_required_deliveries r ON r.delivery_id=d.id
              WHERE d.status='in_progress' ORDER BY d.created_at,d.id",
         ).map_err(|e| e.to_string())?;
         let rows = query.query_map([], |row| Ok((
@@ -608,7 +688,7 @@ pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
     for (id, session_id, channel_id, message_id, bot_id) in council_deliveries {
-        let outcome = super::channel_council_outcome(store, &session_id)?;
+        let outcome = super::channel_council_outcome_for_delivery(store, &session_id, &id)?;
         match outcome {
             super::ChannelCouncilOutcome::Waiting => {} // Continue the same frozen native review.
             super::ChannelCouncilOutcome::Approved => {
@@ -629,7 +709,7 @@ pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
     store.db.execute(
         "UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?1
          WHERE status='in_progress'
-           AND id NOT IN (SELECT delivery_id FROM extended_channel_council_deliveries)",
+           AND id NOT IN (SELECT delivery_id FROM extended_channel_council_required_deliveries)",
         [crate::storage::now()],
     ).map_err(|e| e.to_string())?;
     // A queued assignment whose queue entry is gone was taken just before PandaCode closed.
@@ -720,6 +800,15 @@ pub(super) fn provision_channel_delivery(
         let bot = super::get(store, bot_id)?;
         if bot.paused { return Err(format!("{} is paused.", bot.name)); }
         let requested = council_request(store, message_id)?;
+        if requested.is_none() {
+            let required: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM extended_channel_council_required_posts WHERE message_id=?1)",
+                [message_id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if required {
+                return Err("channel_council_scope_missing: original Council opt-in is absent.".into());
+            }
+        }
         if let Some(request) = &requested {
             let mut executors = request.executors.clone();
             if !executors.iter().any(|id| id == bot_id) { executors.push(bot_id.to_owned()); }
@@ -851,28 +940,75 @@ pub(crate) fn latest_reply(store: &Store, session_id: &str) -> Result<String> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?.join("\n\n").trim().to_owned())
 }
 
+pub(crate) const COUNCIL_TERMINAL_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS extended_channel_council_terminal_receipts(
+  delivery_id TEXT PRIMARY KEY REFERENCES bot_shared_channel_deliveries(id) ON DELETE CASCADE,
+  reply_message_id TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  visible_sha256 TEXT NOT NULL CHECK(length(visible_sha256)=64),
+  followup_sha256 TEXT CHECK(followup_sha256 IS NULL OR length(followup_sha256)=64)
+);
+CREATE TRIGGER IF NOT EXISTS extended_channel_council_terminal_immutable
+ BEFORE UPDATE ON extended_channel_council_terminal_receipts
+ BEGIN SELECT RAISE(ABORT,'Council terminal receipt is immutable'); END;
+";
+
+fn terminal_digest(domain: &str, fields: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(domain.as_bytes());
+    for field in fields {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Returns the persisted winning reply, not a current draft or replay input.
+pub(super) fn verified_terminal_reply(store: &Store, delivery_id: &str) -> Result<Option<String>> {
+    type ReceiptRow = (String, String, String, String, String, String, String);
+    let row: Option<ReceiptRow> = store.db.query_row(
+        "SELECT r.revision,r.visible_sha256,d.session_id,d.message_id,d.bot_id,c.cycle_id,m.text
+         FROM extended_channel_council_terminal_receipts r
+         JOIN bot_shared_channel_deliveries d ON d.id=r.delivery_id AND d.status='completed'
+         JOIN extended_channel_council_deliveries c ON c.delivery_id=d.id
+              AND c.source_message_id=d.message_id AND c.executor_bot_id=d.bot_id
+         JOIN bot_shared_channel_messages m ON m.id=r.reply_message_id
+              AND m.channel_id=d.channel_id AND m.author_bot_id=d.bot_id AND m.kind='reply'
+         WHERE r.delivery_id=?1",
+        [delivery_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some((revision,expected,session,message,bot,cycle,reply))=row else { return Ok(None) };
+    let Some(team)=crate::architect::load(store,&session)? else { return Ok(None) };
+    if revision != format!("{}:{}:{}",cycle,team.council_since,team.changed_at)
+        || expected != terminal_digest("council-terminal-reply-v1",&[
+            delivery_id,&session,&message,&bot,&revision,&reply,
+        ])
+    {
+        return Ok(None);
+    }
+    Ok(Some(reply))
+}
+
 /// Authorize callbacks at their final durable admission boundary, including
 /// replay/restart/Stop callers that bypass the live run-finished gate.
 /// Ordinary (Council-off) collaboration retains its original callback behavior.
 pub(crate) fn council_callback_allowed(store: &Store, delivery_id: &str) -> Result<bool> {
-    let linked: Option<(String,String,String,String)> = store.db.query_row(
-        "SELECT d.session_id,d.status,c.artifact_revision,c.source_message_id
-         FROM extended_channel_council_deliveries c
-         JOIN bot_shared_channel_deliveries d ON d.id=c.delivery_id
-         WHERE c.delivery_id=?1",
-        [delivery_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    type CallbackScope = (String, String, String, bool, Option<String>);
+    let delivery: Option<CallbackScope> = store.db.query_row(
+        "SELECT d.session_id,d.status,d.message_id,r.delivery_id IS NOT NULL,c.artifact_revision
+         FROM bot_shared_channel_deliveries d
+         LEFT JOIN extended_channel_council_required_deliveries r ON r.delivery_id=d.id
+         LEFT JOIN extended_channel_council_deliveries c ON c.delivery_id=d.id
+             AND c.channel_id=d.channel_id AND c.source_message_id=d.message_id
+             AND c.executor_bot_id=d.bot_id
+             AND EXISTS(SELECT 1 FROM bot_threads t
+                 WHERE t.session_id=d.session_id AND t.bot_id=d.bot_id AND t.channel_id='desktop'
+                   AND t.external_id='channel-council:' || d.id)
+         WHERE d.id=?1",
+        [delivery_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
     ).optional().map_err(|e| e.to_string())?;
-    let Some((session_id,status,frozen_cycle,message_id)) = linked else {
-        // Missing Council metadata is not proof that this was an ordinary
-        // assignment. Recovery callbacks must fail closed for Council opt-ins.
-        let requested: i64 = store.db.query_row(
-            "SELECT COUNT(*) FROM bot_shared_channel_deliveries d
-             JOIN extended_channel_council_requests r ON r.message_id=d.message_id
-             WHERE d.id=?1",
-            [delivery_id], |row| row.get(0),
-        ).map_err(|error| error.to_string())?;
-        return Ok(requested == 0);
-    };
+    let Some((session_id,status,message_id,required,frozen_cycle)) = delivery else { return Ok(false) };
+    let Some(frozen_cycle) = frozen_cycle else { return Ok(!required) };
     if status != "completed" || !council_scope_active(store, delivery_id)? {
         return Ok(false);
     }
@@ -885,6 +1021,7 @@ pub(crate) fn council_callback_allowed(store: &Store, delivery_id: &str) -> Resu
         return Ok(false);
     }
     if !crate::architect::council_evidence_is_current(store, &team) { return Ok(false); }
+    if verified_terminal_reply(store, delivery_id)?.is_none() { return Ok(false); }
     let Some(verdict) = team.council_status.as_ref() else { return Ok(false) };
     if verdict.stale { return Ok(false); }
     if verdict.state == "passed" { return Ok(crate::architect::verified_council_pass(store, &team)); }
@@ -915,7 +1052,14 @@ pub(super) fn settle_channel_delivery(
     let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     // Re-read under the same SQLite transaction as the terminal claim:
     // a changed review/revision must not pass on a stale pre-gateway decision.
-    let gate = super::channel_council_outcome(store, session_id)?;
+    let current: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries
+         WHERE id=?1 AND session_id=?2 AND channel_id=?3 AND message_id=?4
+           AND bot_id=?5 AND status='in_progress')",
+        params![delivery_id,session_id,channel_id,message_id,bot_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !current { return Ok(None); }
+    let gate = super::channel_council_outcome_for_delivery(store, session_id, delivery_id)?;
     if gate == super::ChannelCouncilOutcome::Waiting { return Ok(None); }
     let denied = matches!(gate, super::ChannelCouncilOutcome::Denied(_));
     let approved = successful && !denied;
@@ -931,18 +1075,22 @@ pub(super) fn settle_channel_delivery(
     // A Council approval must produce exactly one visible final channel result,
     // including when the lead completed with no text. Preserve Council-off
     // behavior and never fabricate accepted findings for GitHub publishing.
+    let mut winning_reply = None;
     if approved && (!reply.trim().is_empty() || !matches!(gate, super::ChannelCouncilOutcome::Ordinary)) {
         let visible = if reply.trim().is_empty() {
             "The assigned bot finished without a text reply."
         } else {
             reply.trim()
         };
+        let reply_id = crate::storage::id();
         store.db.execute(
             "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,author_bot_id,text,created_at)
              VALUES(?1,?2,'reply',?3,?4,?5)",
-            params![crate::storage::id(),channel_id,bot_id,visible,crate::storage::now()],
+            params![reply_id,channel_id,bot_id,visible,crate::storage::now()],
         ).map_err(|e| e.to_string())?;
+        winning_reply = Some((reply_id, visible));
     }
+    let mut followup_sha256 = None;
     // Keep authorization, target, accepted report and revision immutable before
     // any external GitHub action; a user opt-in is scoped to this delivery only.
     if approved {
@@ -967,6 +1115,11 @@ pub(super) fn settle_channel_delivery(
             let body = if ready {
                 format!("Council-approved findings from delivery {} (revision {}):\n\n{}",delivery_id,revision,findings)
             } else { String::new() };
+            if ready {
+                followup_sha256=Some(terminal_digest("council-terminal-followup-v1",&[
+                    delivery_id,&grant.authorization_id,&grant.repository,&revision,&title,&body,
+                ]));
+            }
             store.db.execute(
                 "INSERT OR IGNORE INTO extended_channel_council_followups
                  (delivery_id,authorization_id,repository,revision,title,body,state,error,updated_at)
@@ -977,6 +1130,24 @@ pub(super) fn settle_channel_delivery(
                     crate::storage::now()],
             ).map_err(|e| e.to_string())?;
         }
+    }
+    if approved && !matches!(gate, super::ChannelCouncilOutcome::Ordinary) {
+        let (reply_id,visible) = winning_reply.ok_or("Native Council settlement lacks its visible reply.")?;
+        let cycle: String = store.db.query_row(
+            "SELECT cycle_id FROM extended_channel_council_deliveries
+             WHERE delivery_id=?1 AND executor_bot_id=?2 AND source_message_id=?3 AND channel_id=?4",
+            params![delivery_id,bot_id,message_id,channel_id],|r|r.get(0),
+        ).map_err(|e| e.to_string())?;
+        let team=crate::architect::load(store,session_id)?.ok_or("Native Council settlement lacks its team.")?;
+        let revision=format!("{}:{}:{}",cycle,team.council_since,team.changed_at);
+        let reply_digest=terminal_digest("council-terminal-reply-v1",&[
+            delivery_id,session_id,message_id,bot_id,&revision,visible,
+        ]);
+        store.db.execute(
+            "INSERT INTO extended_channel_council_terminal_receipts
+             (delivery_id,reply_message_id,revision,visible_sha256,followup_sha256) VALUES(?1,?2,?3,?4,?5)",
+            params![delivery_id,reply_id,revision,reply_digest,followup_sha256],
+        ).map_err(|e| e.to_string())?;
     }
     update_message_status(store, message_id)?;
     transaction.commit().map_err(|e| e.to_string())?;
@@ -1021,6 +1192,15 @@ pub(super) fn claim_post_acceptance_issue(store: &Store, delivery_id: &str) -> R
     if grant.is_none_or(|grant| grant.authorization_id != authorization_id
         || grant.repository != item.0)
     {
+        return Ok(None);
+    }
+    let expected: Option<String> = store.db.query_row(
+        "SELECT followup_sha256 FROM extended_channel_council_terminal_receipts WHERE delivery_id=?1",
+        [delivery_id], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if expected.as_deref() != Some(terminal_digest("council-terminal-followup-v1",&[
+        delivery_id,&authorization_id,&item.0,&revision,&item.1,&item.2,
+    ]).as_str()) {
         return Ok(None);
     }
     let changed = store.db.execute(
@@ -1343,7 +1523,7 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
             if bots.is_some_and(|bots| !bots.contains(&bot_id)) { continue; }
             let queued = if status == "queued" { message_queue::list(&store,Some(&session_id))?.into_iter().find(|item| prompt_matches(&item.text,&assignment_prefix,&text)) } else { None };
             if let Some(queued) = queued {
-                let _=message_queue::remove(&store,&queued.id);
+                let _=message_queue::remove_delivered(&store,&queued.id);
             } else if status == "in_progress" {
                 let latest: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [&session_id], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
                 if latest.as_deref().is_some_and(|content| prompt_matches(content,&assignment_prefix,&text)) {

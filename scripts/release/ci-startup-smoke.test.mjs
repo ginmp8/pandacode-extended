@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
@@ -76,8 +77,12 @@ test('isolated app data and literal NSIS arguments do not inherit credentials', 
   assert.throws(() => installArguments('bad"path'), /Invalid/);
 });
 
+// Fixtures that exit at once settle the observation as soon as they exit, so a long window costs
+// nothing normally but keeps a cold Node start (over 1.5 s on windows-11-arm) inside it.
+const EXIT_WINDOW_MS = 10_000;
+
 test('startup observation rejects early clean exits, crashes, and missing executables', async () => {
-  const options = { env: process.env, cwd: tmpdir(), durationMs: 500, stdio: 'ignore' };
+  const options = { env: process.env, cwd: tmpdir(), durationMs: EXIT_WINDOW_MS, stdio: 'ignore' };
   await assert.rejects(observeProcess(process.execPath, ['-e', 'process.exit(0)'], options), /App exited/);
   await assert.rejects(observeProcess(process.execPath, ['-e', 'process.exit(42)'], options), /42/);
   await assert.rejects(observeProcess(join(tmpdir(), 'nonexistent-pandacode-smoke-executable'), [], options), /ENOENT/);
@@ -88,13 +93,22 @@ test('startup observation stops a surviving fixture and bounds installer executi
   const directory = await mkdtemp(join(tmpdir(), 'pandacode-smoke-test-'));
   try {
     const pidFile = join(directory, 'pid');
-    await observeProcess(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)', pidFile], { ...options, durationMs: 1000 });
-    const pid = Number(await readFile(pidFile, 'utf8'));
+    const survivor = ['-e', 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)', pidFile];
+    // A cold Node start can outlast a short window before the pid is written; widen and retry.
+    let pid;
+    for (let durationMs = 1000; pid === undefined && durationMs <= 16_000; durationMs *= 2) {
+      await observeProcess(process.execPath, survivor, { ...options, durationMs });
+      const text = await readFile(pidFile, 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (text) pid = Number(text);
+    }
+    assert.ok(Number.isInteger(pid) && pid > 0, `the survivor never wrote its pid within 16 s (read ${pid})`);
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the observed process must be gone before returning');
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-  await observeProcess(process.execPath, ['-e', 'process.exit(0)'], { ...options, durationMs: 1000, expectExit: true });
+  await observeProcess(process.execPath, ['-e', 'process.exit(0)'], { ...options, durationMs: EXIT_WINDOW_MS, expectExit: true });
   await assert.rejects(observeProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { ...options, expectExit: true }), /timeout/);
 });
 
@@ -128,4 +142,51 @@ test('Windows installer smoke probes first launch and recovery with the same iso
 test('the startup check looks for the installer where the build leaves it', () => {
   assert.equal(bundleDirectory('windows-x86_64', '/repo'), join('/repo', 'src-tauri/target', 'x86_64-pc-windows-msvc', 'release/bundle', 'nsis'));
   assert.equal(bundleDirectory('linux-x86_64', '/repo'), join('/repo', 'src-tauri/target', 'x86_64-unknown-linux-gnu', 'release/bundle', 'appimage'));
+});
+
+test('Windows recovery does not launch again without confirmed initial process exit', async () => {
+  let child;
+  let attempted = 0;
+  try {
+    await assert.rejects(observeWindowsStartupAndRecovery(process.execPath, process.env, tmpdir(), async (exe, _args, options) => {
+      attempted++;
+      await observeProcess(exe, ['-e', 'setInterval(() => {}, 1000)'], {
+        ...options, durationMs: 100, stdio: 'ignore', terminationTimeoutMs: 100,
+        terminate: async owned => { child = owned; },
+      });
+    }), /Windows packaged initial launch: .*termination.*not confirmed/i);
+    assert.equal(attempted, 1);
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const exited = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+      child.kill('SIGKILL');
+      await exited;
+    }
+  }
+});
+
+test('startup observation waits for delayed exit after termination returns', async () => {
+  let child;
+  let exited = false;
+  let timer;
+  try {
+    await observeProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      env: process.env, cwd: tmpdir(), durationMs: 100, stdio: 'ignore', terminationTimeoutMs: 5000,
+      terminate: async owned => {
+        child = owned;
+        child.once('exit', () => { exited = true; });
+        timer = setTimeout(() => child.kill('SIGKILL'), 100);
+      },
+    });
+    assert.equal(exited, true, 'return requires the actual child exit event');
+  } finally {
+    clearTimeout(timer);
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.ref();
+      const stopped = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+      child.kill('SIGKILL');
+      await stopped;
+    }
+  }
 });

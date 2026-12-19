@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+
+const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+const lib = read('src-tauri/src/lib.rs');
+const ui = read('src/superagent-ui.ts');
+const web = read('src-tauri/src/web_server.rs');
+const mainRegistry = lib.split('tauri::generate_handler![')[1]?.split('tauri::generate_handler![')[0];
+assert.ok(mainRegistry?.includes('superagent::scheduler::superagent_start_demand,'), 'main desktop registry');
+
+for (const [module, name] of [
+  ['roster', 'superagent_roster_update'],
+  ['strategy', 'superagent_strategy_update'],
+  ['children', 'superagent_observed_child_tree'],
+  ['delivery', 'superagent_delivery_inspect'],
+]) {
+  test(`${name} is registered once on the guarded desktop surface`, () => {
+    const definition = read(`src-tauri/src/superagent/${module}.rs`);
+    assert.ok(ui.includes(`'${name}'`), 'production UI calls the command');
+    assert.match(definition, new RegExp(`pub async fn ${name}\\([\\s\\S]*?\\{\\s*(?:super::)?require_main_window\\(&window\\)\\?;`));
+    assert.equal(mainRegistry.split(`superagent::${module}::${name},`).length - 1, 1);
+    assert.equal(web.includes(name), false, 'no web command exposure');
+  });
+}
+
+for (const name of ['superagent_archive_demand', 'superagent_restore_demand']) {
+  test(`${name} is reachable only through the guarded main desktop registry`, () => {
+    const main = lib.slice(lib.indexOf('pub(crate) fn main_invoke_handler('))
+      .split('tauri::generate_handler![')[1]?.split('];')[0];
+    const qualified = `superagent::${name},`;
+    const definition = read('src-tauri/src/superagent.rs');
+    assert.ok(ui.includes(`'${name}'`), 'production UI calls the command');
+    assert.match(definition, new RegExp(`pub async fn ${name}\\([\\s\\S]*?\\{\\s*require_main_window\\(&window\\)\\?;`));
+    assert.equal(main?.split(qualified).length - 1, 1, 'main desktop registration');
+    assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
+    assert.equal(web.includes(name), false, 'no web command exposure');
+  });
+}
+
+test('attributed Council acceptance remains on the guarded main desktop surface', () => {
+  const name = 'superagent_accept_council';
+  const qualified = `superagent::${name},`;
+  const definition = read('src-tauri/src/superagent.rs');
+  assert.match(definition, /pub async fn superagent_accept_council\([\s\S]*?\{\s*require_main_window\(&window\)\?;/);
+  assert.equal(mainRegistry.split(qualified).length - 1, 1, 'main desktop registration');
+  assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
+  assert.equal(web.includes(name), false, 'no web command exposure');
+});
+
+test('draft PR target verification stays read-only on the guarded desktop surface', () => {
+  const name = 'superagent_verify_draft_pull_request_target';
+  const qualified = `superagent::${name},`;
+  const definition = read('src-tauri/src/superagent.rs');
+  assert.ok(ui.includes(`'${name}'`), 'production UI calls the command');
+  assert.match(definition, new RegExp(`pub async fn ${name}\\([\\s\\S]*?\\{\\s*require_main_window\\(&window\\)\\?;`));
+  assert.equal(mainRegistry.split(qualified).length - 1, 1, 'main desktop registration');
+  assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
+  assert.equal(web.includes(name), false, 'no web command exposure');
+});

@@ -172,3 +172,36 @@ test('questions render Markdown with workspace images, charts, drawings and safe
   await expect(card).toBeHidden();
   expect((await answers(page)).at(-1).response).toEqual({ answers: { maps: ['**Move them** (Recommended)'] } });
 });
+
+test('rich question links normalize SVG namespaces and deny non-web navigation', async ({ page }) => {
+  const rich = { kind: 'questions', questions: [{
+    id: 'links', header: 'Review links',
+    question: [
+      'Inspect the proposed links.',
+      '```svg',
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 40"><a id="safe-svg-link" xlink:href="https://example.test/review"><text x="0" y="10">Review</text></a><a id="local-svg-link" xlink:href="local/path"><text x="0" y="20">Local</text></a><a id="phone-svg-link" href="tel:12345"><text x="0" y="30">Phone</text></a></svg>',
+      '```',
+      '```html',
+      '<a id="safe-html-link" href="mailto:test@example.test">Mail</a><a id="local-html-link" href="local/path">Local</a><a id="phone-html-link" href="tel:12345">Phone</a>',
+      '```',
+    ].join('\n'),
+    options: [{ label: 'Continue' }, { label: 'Cancel' }],
+  }] };
+  await emit(page, 'input_request', rich);
+  const card = form(page);
+  const linkState = (selector: string) => card.locator(selector).evaluate(anchor => ({
+    href: anchor.getAttribute('href'),
+    xlink: anchor.getAttributeNS('http://www.w3.org/1999/xlink', 'href'),
+    rawXlink: anchor.getAttribute('xlink:href'),
+    target: anchor.getAttribute('target'),
+    rel: anchor.getAttribute('rel'),
+  }));
+  const allowed = (href: string) => ({ href, xlink: null, rawXlink: null, target: '_blank', rel: 'noopener noreferrer' });
+  const denied = { href: null, xlink: null, rawXlink: null, target: null, rel: null };
+  await expect.poll(() => linkState('.rich-svg #safe-svg-link')).toEqual(allowed('https://example.test/review'));
+  await expect.poll(() => linkState('.rich-svg #local-svg-link')).toEqual(denied);
+  await expect.poll(() => linkState('.rich-svg #phone-svg-link')).toEqual(denied);
+  await expect.poll(() => linkState('.rich-html #safe-html-link')).toEqual(allowed('mailto:test@example.test'));
+  await expect.poll(() => linkState('.rich-html #local-html-link')).toEqual(denied);
+  await expect.poll(() => linkState('.rich-html #phone-html-link')).toEqual(denied);
+});

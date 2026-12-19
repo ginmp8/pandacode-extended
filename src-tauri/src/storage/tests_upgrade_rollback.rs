@@ -129,8 +129,8 @@ fn assert_release_reads(fixture: &TestDatabase, prompt_count: u64) {
 }
 
 #[test]
-fn legacy_0_3_151_writes_on_extended_schema_and_reupgrade_preserve_all_data() {
-    let (fixture, db) = TestDatabase::v37();
+fn replayed_0_3_151_sql_on_extended_schema_and_reupgrade_preserve_all_data() {
+    let (fixture, db) = TestDatabase::stock_v37();
     batch(&db, CORE_ROWS);
     let project_path = fixture.0.join("project");
     let worktree = fixture.0.join("worktree");
@@ -155,7 +155,8 @@ fn legacy_0_3_151_writes_on_extended_schema_and_reupgrade_preserve_all_data() {
     let saved_status = "SELECT status FROM architect_team_status WHERE session_id='lead'";
     assert_eq!(scalar::<String>(&old, saved_status), "idle");
 
-    // Replay the historical write contract using a writable Extended schema-38 connection.
+    // Replay the 0.3.151 SQL write contract on a writable Extended connection.
+    // ReleasedReader is a synthetic reader; neither check runs the old binary.
     batch(
         &old,
         r#"

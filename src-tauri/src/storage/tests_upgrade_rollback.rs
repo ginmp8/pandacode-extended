@@ -678,15 +678,29 @@ fn install_released_tracker_triggers(db: &Connection, canonical: &[String], rele
 }
 
 #[test]
+fn stock_0_3_151_install_upgrade_and_rollback_matrix_case() {
+    run_existing_install_upgrade_and_rollback_matrix(&[151]);
+}
+
+#[test]
 fn multi_version_existing_install_upgrade_and_rollback_matrix() {
+    run_existing_install_upgrade_and_rollback_matrix(&[152, 153, 154, 156, 157, 158, 161]);
+}
+
+fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
     let canonical_store = Store::open(Path::new(":memory:")).unwrap();
     let canonical_triggers = tracker_triggers(&canonical_store.db);
     assert_eq!(canonical_triggers.len(), V38_TRACKER_TRIGGERS.len());
     assert_eq!(canonical_triggers.iter().filter(|sql| sql.contains("json_valid(NEW.content,2)")).count(), 8);
 
     // The storage sources for each range are identical across the corresponding tags.
-    for release in [151, 152, 153, 154, 156, 157, 158, 161] {
-        let (fixture, mut db) = TestDatabase::v37();
+    for &release in releases {
+        let stock = release == 151;
+        let (fixture, mut db) = if stock {
+            TestDatabase::stock_v37()
+        } else {
+            TestDatabase::v37()
+        };
         if release < 156 {
             install_legacy_team_status(&db);
             assert!(tracker_triggers(&db).is_empty());
@@ -725,6 +739,12 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
                 VALUES(1,'codex','gpt-5','high') ON CONFLICT(turn_message_id) DO NOTHING;");
         }
         let mut original = snapshot(&db, false);
+        let stock_rows = stock.then(|| {
+            install_legacy_team_status(&db);
+            assert_eq!(scalar::<String>(&db, "SELECT status FROM architect_team_status WHERE session_id='lead'"), "idle");
+            assert!(ReleasedReader::open_read_only(&fixture.path()).is_ok());
+            historical_matrix_rows(&db, &original)
+        });
         assert_eq!(version(&db), 37);
         assert!(integrity_and_foreign_keys(&db).is_empty());
         drop(db);
@@ -734,12 +754,40 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
         if release < 161 {
             let audit = before_rollback.get("task_model_runs").unwrap();
             assert!(audit.rows.is_empty());
-            original.insert("task_model_runs".into(), TableSnapshot {
-                columns: audit.columns.clone(),
-                rows: Vec::new(),
-            });
+            if stock {
+                assert_eq!(
+                    audit.columns.iter().map(String::as_str).collect::<Vec<_>>(),
+                    ["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"],
+                );
+            } else {
+                original.insert("task_model_runs".into(), TableSnapshot {
+                    columns: audit.columns.clone(),
+                    rows: Vec::new(),
+                });
+            }
         }
-        assert_eq!(before_rollback, original, "upgrade from 0.3.{release}");
+        if let Some(expected) = stock_rows {
+            assert_stock_v37_added_user_tables(&upgraded.db, &original);
+            for (table, mut actual) in historical_matrix_rows(&upgraded.db, &original) {
+                if table == "sqlite_sequence" {
+                    // An empty recovery INSERT initializes this new counter.
+                    let audit_tail = actual.split_off(expected[&table].len());
+                    assert_eq!(audit_tail.len(), 1);
+                    // Ignore only the rowid assigned to this new counter.
+                    assert_eq!(&audit_tail[0][1..], &[Value::Text("sa_audit".to_owned()), Value::Integer(0)]);
+                    assert_eq!(scalar::<i64>(&upgraded.db, "SELECT count(*) FROM sa_audit"), 0);
+                }
+                assert_eq!(actual, expected[&table], "upgrade from 0.3.151: {table}");
+            }
+            let team_meta: (String, i64, i64, i64) = upgraded.db.query_row(
+                "SELECT status,valid_json,needs_legacy_cutoff,skip_sync FROM architect_team_meta WHERE session_id='lead'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!(team_meta, ("idle".to_owned(), 1, 0, 0));
+        } else {
+            assert_eq!(before_rollback, original, "upgrade from 0.3.{release}");
+        }
         assert_eq!(tracker_triggers(&upgraded.db), canonical_triggers);
         assert!(assert_current(&upgraded.db).is_empty());
         assert_release_reads(&fixture, 1);
@@ -806,6 +854,87 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
         assert!(assert_current(&reopened.db).is_empty());
         assert_release_reads(&fixture, 2);
     }
+}
+
+// Persistent tables added by the complete stock-v37 Store::open, not just migration DDL.
+fn assert_stock_v37_added_user_tables(db: &Connection, stock: &Snapshot) {
+    const EXPECTED: &[&str] = &[
+        "bot_capability_preferences",
+        "extended_bot_channel_actions",
+        "extended_bot_channel_history",
+        "extended_bot_channel_history_overrides",
+        "extended_bot_channel_results",
+        "extended_bot_context",
+        "extended_bot_direct_routes",
+        "extended_channel_council_acceptances",
+        "extended_channel_council_deliveries",
+        "extended_channel_council_followups",
+        "extended_channel_council_requests",
+        "extended_channel_council_required_deliveries",
+        "extended_channel_council_required_posts",
+        "extended_channel_council_terminal_receipts",
+        "pandacode_reconciled_schema",
+        "sa_approved_work_item_plans",
+        "sa_approved_work_item_reservations",
+        "sa_assignments",
+        "sa_audit",
+        "sa_auto_intake",
+        "sa_auto_native_scopes",
+        "sa_auto_source_grants",
+        "sa_check_run_results",
+        "sa_coordinator_continuations",
+        "sa_council_finalizations",
+        "sa_council_requests",
+        "sa_council_targets",
+        "sa_demand_archives",
+        "sa_demand_plans",
+        "sa_demand_test_attempts",
+        "sa_demand_test_grants",
+        "sa_demand_test_runs",
+        "sa_demand_write_scopes",
+        "sa_effect_grants",
+        "sa_effect_receipts",
+        "sa_event_decisions",
+        "sa_event_sources",
+        "sa_headless_retry_requests",
+        "sa_mandates",
+        "sa_native_worker_test_receipts",
+        "sa_orchestrations",
+        "sa_source_repository_identity",
+        "sa_source_thread_links",
+        "sa_subagent_nodes",
+        "sa_subagent_policies",
+        "sa_team_roles",
+        "sa_team_version_members",
+        "sa_team_versions",
+        "sa_ticket_team_snapshots",
+        "sa_tickets",
+        "sa_work_dependencies",
+        "sa_work_item_evidence_receipts",
+        "sa_work_item_write_scopes",
+        "sa_work_items",
+        "sa_worker_write_grants",
+        "sa_worker_write_receipts",
+        "task_model_runs",
+    ];
+    let added: Vec<_> = table_names(db).into_iter()
+        .filter(|table| is_user_table(table) && !stock.contains_key(table))
+        .collect();
+    assert_eq!(added.iter().map(String::as_str).collect::<Vec<_>>(), EXPECTED);
+}
+
+// Project exactly the columns and row identities present in the pre-upgrade stock layout.
+fn historical_matrix_rows(db: &Connection, stock: &Snapshot) -> BTreeMap<String, Vec<Vec<Value>>> {
+    stock.iter().map(|(table, shape)| {
+        let actual_columns = columns(db, table);
+        assert!(
+            shape.columns.iter().all(|column| actual_columns.contains(column)),
+            "upgrade from 0.3.151 lost historical columns in {table}",
+        );
+        let mut projected = vec!["_rowid_".to_owned()];
+        projected.extend(shape.columns.iter().cloned());
+        (table.clone(), read_rows(db, table, &projected))
+    }).collect()
 }
 
 // Start from the actual stock predecessor or a Store-migrated current layout.

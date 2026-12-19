@@ -682,9 +682,25 @@ fn stock_0_3_151_install_upgrade_and_rollback_matrix_case() {
     run_existing_install_upgrade_and_rollback_matrix(&[151]);
 }
 
+// These stock releases share the schema and replayed SQL, but report separately.
+#[test]
+fn stock_0_3_152_install_upgrade_and_rollback_matrix_case() {
+    run_existing_install_upgrade_and_rollback_matrix(&[152]);
+}
+
+#[test]
+fn stock_0_3_153_install_upgrade_and_rollback_matrix_case() {
+    run_existing_install_upgrade_and_rollback_matrix(&[153]);
+}
+
+#[test]
+fn stock_0_3_154_install_upgrade_and_rollback_matrix_case() {
+    run_existing_install_upgrade_and_rollback_matrix(&[154]);
+}
+
 #[test]
 fn multi_version_existing_install_upgrade_and_rollback_matrix() {
-    run_existing_install_upgrade_and_rollback_matrix(&[152, 153, 154, 156, 157, 158, 161]);
+    run_existing_install_upgrade_and_rollback_matrix(&[156, 157, 158, 161]);
 }
 
 fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
@@ -695,7 +711,7 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
 
     // The storage sources for each range are identical across the corresponding tags.
     for &release in releases {
-        let stock = release == 151;
+        let stock = matches!(release, 151..=154);
         let (fixture, mut db) = if stock {
             TestDatabase::stock_v37()
         } else {
@@ -777,7 +793,7 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
                     assert_eq!(&audit_tail[0][1..], &[Value::Text("sa_audit".to_owned()), Value::Integer(0)]);
                     assert_eq!(scalar::<i64>(&upgraded.db, "SELECT count(*) FROM sa_audit"), 0);
                 }
-                assert_eq!(actual, expected[&table], "upgrade from 0.3.151: {table}");
+                assert_eq!(actual, expected[&table], "upgrade from 0.3.{release}: {table}");
             }
             let team_meta: (String, i64, i64, i64) = upgraded.db.query_row(
                 "SELECT status,valid_json,needs_legacy_cutoff,skip_sync FROM architect_team_meta WHERE session_id='lead'",
@@ -929,7 +945,7 @@ fn historical_matrix_rows(db: &Connection, stock: &Snapshot) -> BTreeMap<String,
         let actual_columns = columns(db, table);
         assert!(
             shape.columns.iter().all(|column| actual_columns.contains(column)),
-            "upgrade from 0.3.151 lost historical columns in {table}",
+            "stock v37 upgrade lost historical columns in {table}",
         );
         let mut projected = vec!["_rowid_".to_owned()];
         projected.extend(shape.columns.iter().cloned());

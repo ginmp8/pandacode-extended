@@ -45,6 +45,43 @@ const POST_V37_SUPERAGENT_TABLES: &[(&str, &[&str])] = &[
 struct TestDatabase(PathBuf);
 
 impl TestDatabase {
+    fn stock_from_sql(sql: &str, expected_version: i64) -> (Self, Connection) {
+        let fixture = Self(std::env::temp_dir().join(format!("pandacode-upgrade-safety-{}", id())));
+        fs::create_dir(&fixture.0).unwrap();
+        let db = Connection::open(fixture.path()).unwrap();
+        db.execute_batch(sql).unwrap();
+        assert_eq!(version(&db), expected_version);
+        assert!(integrity_and_foreign_keys(&db).is_empty());
+        (fixture, db)
+    }
+
+    fn stock_v25() -> (Self, Connection) {
+        Self::stock_from_sql(include_str!("fixtures/stock-v25.sql"), 25)
+    }
+
+    /// Replays v26-v29 from 0.3.36 on the frozen v25 fixture.
+    fn stock_v29() -> (Self, Connection) {
+        let (fixture, db) = Self::stock_v25();
+        db.execute_batch(include_str!("fixtures/stock-v29-delta.sql")).unwrap();
+        assert_eq!(version(&db), 29);
+        assert!(integrity_and_foreign_keys(&db).is_empty());
+        (fixture, db)
+    }
+
+    fn stock_v36() -> (Self, Connection) {
+        Self::stock_from_sql(include_str!("fixtures/stock-v36.sql"), 36)
+    }
+
+    fn stock(version: i64) -> (Self, Connection) {
+        match version {
+            25 => Self::stock_v25(),
+            29 => Self::stock_v29(),
+            36 => Self::stock_v36(),
+            37 => Self::stock_v37(),
+            _ => unreachable!("unsupported historical fixture v{version}"),
+        }
+    }
+
     /// A real stock v37 layout, before the additive recovery trackers and
     /// before either Extended SuperAgent lineage. Never downgrade a v71 Store
     /// to exercise a historical upgrade.
@@ -508,130 +545,142 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
 }
 
 #[test]
-fn legacy_installs_with_partial_bot_schema_and_corrupt_rows_upgrade_cleanly() {
-    for (old_version, has_bots) in [(25, true), (25, false), (29, true), (36, true), (37, true), (37, false)] {
-        let (fixture, db) = TestDatabase::v37();
+fn legacy_v25_with_bots_upgrades_cleanly() {
+    assert_legacy_install_upgrade_clean(25, true);
+}
+
+#[test]
+fn legacy_v25_without_bots_upgrades_cleanly() {
+    assert_legacy_install_upgrade_clean(25, false);
+}
+
+#[test]
+fn legacy_v29_with_bots_upgrades_cleanly() {
+    assert_legacy_install_upgrade_clean(29, true);
+}
+
+#[test]
+fn legacy_v36_with_bots_upgrades_cleanly() {
+    assert_legacy_install_upgrade_clean(36, true);
+}
+
+#[test]
+fn legacy_v37_with_bots_upgrades_cleanly() {
+    assert_legacy_install_upgrade_clean(37, true);
+}
+
+#[test]
+fn legacy_v37_without_bots_upgrades_cleanly() {
+    assert_legacy_install_upgrade_clean(37, false);
+}
+
+fn assert_legacy_install_upgrade_clean(old_version: i64, has_bots: bool) {
+    let (fixture, db) = TestDatabase::stock(old_version);
+    assert!(!contains_unified_superagent_markers(&db).unwrap(), "v{old_version} must be pre-Extended");
+    assert_eq!(
+        scalar::<i64>(&db, "SELECT COUNT(*) FROM sqlite_schema WHERE type='table'
+            AND (name='pandacode_reconciled_schema' OR name GLOB 'sa_*')"),
+        0,
+        "v{old_version} must be unstamped and contain no Extended SuperAgent tables"
+    );
+    batch(
+        &db,
+        // Build deliberately partial bot profiles on historical schemas.
+        // The v36/v37 cases are not exact snapshots of released databases.
+        "DROP TABLE IF EXISTS bot_shared_channel_deliveries;
+        DROP TABLE IF EXISTS bot_shared_channel_messages;
+        DROP TABLE IF EXISTS bot_shared_channel_members;
+        DROP TABLE IF EXISTS bot_shared_channels;
+        DROP TABLE IF EXISTS bot_messages;",
+    );
+    if !has_bots {
         batch(
             &db,
-            // Recreate the old bot layout without leaving foreign keys to
-            // dropped parent tables. The production upgrade must recreate
-            // all of the sidecars as well as the upstream tables.
-            "DROP TABLE extended_channel_council_followups;
-            DROP TABLE extended_channel_council_acceptances;
-            DROP TABLE extended_channel_council_deliveries;
-            DROP TABLE extended_channel_council_requests;
-            DROP TABLE extended_bot_channel_history_overrides;
-            DROP TABLE extended_bot_channel_results;
-            DROP TABLE extended_bot_direct_routes;
-            DROP TABLE extended_bot_channel_actions;
-            DROP TABLE extended_bot_channel_history;
-            DROP TABLE extended_bot_context;
-            DROP TABLE bot_shared_channel_deliveries; DROP TABLE bot_shared_channel_messages;
-            DROP TABLE bot_shared_channel_members; DROP TABLE bot_shared_channels; DROP TABLE bot_messages;",
+            "DROP TABLE IF EXISTS bot_pairings;
+            DROP TABLE IF EXISTS bot_channels;
+            DROP TABLE IF EXISTS bot_threads;
+            DROP TABLE IF EXISTS bot_schedules;
+            DROP TABLE IF EXISTS bot_memories;
+            DROP TABLE IF EXISTS bot_activity;
+            DROP TABLE IF EXISTS bot_tasks;
+            DROP TABLE IF EXISTS bot_rules;
+            DROP TABLE IF EXISTS bots;",
         );
-        if !has_bots {
-            batch(
-                &db,
-                "DROP TABLE bot_pairings; DROP TABLE bot_channels; DROP TABLE bot_threads;
-                DROP TABLE bot_schedules; DROP TABLE bot_memories; DROP TABLE bot_activity;
-                DROP TABLE bot_tasks; DROP TABLE bot_rules; DROP TABLE bots;",
-            );
-        } else {
-            batch(
-                &db,
-                "ALTER TABLE bots DROP COLUMN color;
-                ALTER TABLE bots DROP COLUMN reasoning_effort;
-                ALTER TABLE bots DROP COLUMN backup_models;
-                ALTER TABLE bots DROP COLUMN fallback_mode;
-                ALTER TABLE bots DROP COLUMN notify;
-                ALTER TABLE bots DROP COLUMN while_working;
-                ALTER TABLE bots DROP COLUMN show_plan;
-                INSERT INTO projects(id,name,path) VALUES('bot-project','Legacy bot','/work/bot');
-                INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
-                    VALUES('legacy-bot','Legacy bot','bot-project','codex','gpt-5','ask',31,32);",
-            );
-        }
-        if old_version <= 29 {
-            batch(
-                &db,
-                "DROP TABLE machine_threads; DROP TABLE task_schedules; DROP TABLE task_schedule_runs;
-                DROP TABLE scheduler_settings; DROP TABLE task_usage_links; DROP TABLE remote_cursors;
-                DROP TABLE message_attachments; ALTER TABLE messages DROP COLUMN remote_cut;
-                ALTER TABLE sessions DROP COLUMN remote_backfill_base;
-                ALTER TABLE sessions DROP COLUMN restart_interrupted; ALTER TABLE sessions DROP COLUMN stop_requested;",
-            );
-        }
-        if old_version == 25 {
-            batch(
-                &db,
-                "DROP INDEX sessions_remote; ALTER TABLE sessions DROP COLUMN remote_device;
-                ALTER TABLE sessions DROP COLUMN remote_session; ALTER TABLE sessions DROP COLUMN remote_synced_id;
-                ALTER TABLE sessions DROP COLUMN cloud;",
-            );
-            if has_bots {
-                batch(&db, "ALTER TABLE bots DROP COLUMN soul; ALTER TABLE bots DROP COLUMN skills;
-                    ALTER TABLE bots DROP COLUMN mcp; DROP TABLE bot_tasks;");
+    } else {
+        for column in ["color", "reasoning_effort", "backup_models", "fallback_mode", "notify", "while_working", "show_plan"] {
+            if columns(&db, "bots").iter().any(|existing| existing == column) {
+                batch(&db, &format!("ALTER TABLE bots DROP COLUMN {}", ident(column)));
             }
         }
-        if old_version == 36 {
-            batch(&db, "ALTER TABLE task_schedules DROP COLUMN saved_remotely;");
-        }
-        db.pragma_update(None, "user_version", old_version).unwrap();
         batch(
             &db,
-            r#"
-            INSERT INTO projects(id,name,path) VALUES('legacy','Legacy project','/work/legacy');
-            INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,goal_state)
-                VALUES('malformed','legacy','Legacy notes','codex','gpt-5','ask','idle',50,51,'{broken'),
-                      ('json5','legacy','Legacy JSON5','claude','sonnet','ask','idle',52,53,'{status:"active",}');
-            INSERT INTO messages(session_id,role,content,created_at,tool_id)
-                VALUES('malformed','tool','{"type":"tool_activity","version":1,"status":"running"}',54,NULL),
-                      ('json5','user','Preserve the original text',55,NULL);
-            INSERT INTO architect_teams(session_id,content)
-                VALUES('malformed','{broken'),('json5','{status:"running",workers:[],}');
-        "#,
+            "INSERT INTO projects(id,name,path) VALUES('bot-project','Legacy bot','/work/bot');
+            INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                VALUES('legacy-bot','Legacy bot','bot-project','codex','gpt-5','ask',31,32);",
         );
-        install_legacy_team_status(&db);
-        batch(&db, "BEGIN");
-        assert_eq!(version(&db), old_version);
-        assert!(integrity_and_foreign_keys(&db).is_empty());
+    }
+    if old_version == 29 {
+        assert_eq!(scalar::<i64>(&db, "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='bot_tasks'"), 1);
+        assert_eq!(scalar::<i64>(&db, "SELECT COUNT(*) FROM pragma_foreign_key_list('bot_tasks')
+            WHERE \"table\"='bots' AND \"from\"='bot_id' AND \"to\"='id'"), 1);
+        assert_eq!(scalar::<i64>(&db, "SELECT COUNT(*) FROM pragma_foreign_key_list('bot_tasks')
+            WHERE \"table\"='sessions' AND \"from\"='session_id' AND \"to\"='id'"), 1);
+        assert_eq!(scalar::<i64>(&db, "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='message_attachments'"), 0);
+    }
+    batch(
+        &db,
+        r#"
+        INSERT INTO projects(id,name,path) VALUES('legacy','Legacy project','/work/legacy');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,goal_state)
+            VALUES('malformed','legacy','Legacy notes','codex','gpt-5','ask','idle',50,51,'{broken'),
+                  ('json5','legacy','Legacy JSON5','claude','sonnet','ask','idle',52,53,'{status:"active",}');
+        INSERT INTO messages(session_id,role,content,created_at,tool_id)
+            VALUES('malformed','tool','{"type":"tool_activity","version":1,"status":"running"}',54,NULL),
+                  ('json5','user','Preserve the original text',55,NULL);
+        INSERT INTO architect_teams(session_id,content)
+            VALUES('malformed','{broken'),('json5','{status:"running",workers:[],}');
+    "#,
+    );
+    install_legacy_team_status(&db);
+    batch(&db, "BEGIN");
+    assert_eq!(version(&db), old_version);
+    assert!(integrity_and_foreign_keys(&db).is_empty());
 
-        let started = now();
-        let upgraded = Store::open(&fixture.path()).unwrap_or_else(|error| panic!("v{old_version}: {error}"));
-        assert!(assert_current(&upgraded.db).is_empty(), "v{old_version}");
-        assert_eq!(assert_backup_rows_preserved(&db, &upgraded.db, Some(started)), 1);
-        assert_eq!(
-            scalar::<String>(&upgraded.db, "SELECT content FROM architect_teams WHERE session_id='malformed'"),
-            "{broken",
-            "v{old_version}"
+    let started = now();
+    let upgraded = Store::open(&fixture.path()).unwrap_or_else(|error| panic!("v{old_version}: {error}"));
+    assert!(assert_current(&upgraded.db).is_empty(), "v{old_version}");
+    assert_eq!(assert_backup_rows_preserved(&db, &upgraded.db, Some(started)), 1);
+    assert_eq!(
+        scalar::<String>(&upgraded.db, "SELECT content FROM architect_teams WHERE session_id='malformed'"),
+        "{broken",
+        "v{old_version}"
+    );
+    let json5_team: (String, i64) = upgraded.db.query_row(
+        "SELECT json_extract(content,'$.status'),json_extract(content,'$.legacyPromptThroughId') FROM architect_teams WHERE session_id='json5'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let expected_cutoff: i64 = scalar(&upgraded.db, "SELECT MAX(id) FROM messages WHERE session_id='json5'");
+    assert_eq!(json5_team, ("interrupted".into(), expected_cutoff), "v{old_version}");
+    assert_eq!(scalar::<i64>(&upgraded.db, "SELECT count(*) FROM running_tools"), 0);
+    let bots = crate::bots::list(&upgraded).unwrap_or_else(|error| panic!("v{old_version} listing bots: {error}"));
+    assert_eq!(bots.len(), usize::from(has_bots), "v{old_version}");
+    if let Some(bot) = bots.first() {
+        assert_eq!((bot.id.as_str(), bot.project_id.as_str()), ("legacy-bot", "bot-project"));
+        assert_eq!(bot.name, "Legacy bot");
+        assert!(bot.color.is_empty());
+    }
+    for table in [
+        "bots", "bot_messages", "bot_shared_channels", "bot_shared_channel_deliveries",
+        "extended_bot_context", "extended_bot_channel_history", "extended_bot_channel_history_overrides",
+        "extended_bot_channel_actions", "extended_bot_channel_results", "extended_bot_direct_routes",
+        "extended_channel_council_requests", "extended_channel_council_deliveries",
+        "extended_channel_council_acceptances", "extended_channel_council_followups",
+    ] {
+        assert!(
+            table_names(&upgraded.db).iter().any(|name| name == table),
+            "v{old_version}: missing {table}"
         );
-        let json5_team: (String, i64) = upgraded.db.query_row(
-            "SELECT json_extract(content,'$.status'),json_extract(content,'$.legacyPromptThroughId') FROM architect_teams WHERE session_id='json5'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
-        let expected_cutoff: i64 = scalar(&upgraded.db, "SELECT MAX(id) FROM messages WHERE session_id='json5'");
-        assert_eq!(json5_team, ("interrupted".into(), expected_cutoff), "v{old_version}");
-        assert_eq!(scalar::<i64>(&upgraded.db, "SELECT count(*) FROM running_tools"), 0);
-        let bots = crate::bots::list(&upgraded).unwrap_or_else(|error| panic!("v{old_version} listing bots: {error}"));
-        assert_eq!(bots.len(), usize::from(has_bots), "v{old_version}");
-        if let Some(bot) = bots.first() {
-            assert_eq!((bot.id.as_str(), bot.project_id.as_str()), ("legacy-bot", "bot-project"));
-            assert_eq!(bot.name, "Legacy bot");
-            assert!(bot.color.is_empty());
-        }
-        for table in [
-            "bots", "bot_messages", "bot_shared_channels", "bot_shared_channel_deliveries",
-            "extended_bot_context", "extended_bot_channel_history", "extended_bot_channel_history_overrides",
-            "extended_bot_channel_actions", "extended_bot_channel_results", "extended_bot_direct_routes",
-            "extended_channel_council_requests", "extended_channel_council_deliveries",
-            "extended_channel_council_acceptances", "extended_channel_council_followups",
-        ] {
-            assert!(
-                table_names(&upgraded.db).iter().any(|name| name == table),
-                "v{old_version}: missing {table}"
-            );
-        }
     }
 }
 

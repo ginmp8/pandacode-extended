@@ -95,34 +95,83 @@ fn version_38_creates_every_hot_query_index() {
 
 #[test]
 fn upgrade_v38_rolls_back_partial_bot_upgrade_in_savepoint() {
-    let directory = TempDir::new("bot-upgrade-savepoint");
-    let path = directory.0.join("store.db");
-    let store = Store::open(&path).unwrap();
-    // Bot upgrade recreates the shared-channel schema before ALTER TABLE bots ADD COLUMN color
-    // fails because `bots` is a view, proving the savepoint rolls back the partial upgrade.
-    store.db.execute_batch(
-        "PRAGMA foreign_keys=OFF;
-         DROP TABLE bot_shared_channel_deliveries;
-         DROP TABLE bot_shared_channel_messages;
-         DROP TABLE bot_shared_channel_members;
-         DROP TABLE bot_shared_channels;
-         DROP TABLE bots;
-         CREATE VIEW bots AS SELECT 'b' AS id;
-         DROP INDEX bot_activity_model_switch;
-         PRAGMA user_version=36;",
-    ).unwrap();
+    for bots_is_view in [false, true] {
+        let tag = if bots_is_view { "bot-upgrade-savepoint-view" } else { "bot-upgrade-savepoint-table" };
+        let directory = TempDir::new(tag);
+        let path = directory.0.join("store.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("../fixtures/stock-v36.sql")).unwrap();
+            let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+            assert_eq!(version, 36);
+            let stamped: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pandacode_reconciled_schema')",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert!(!stamped, "the v36 fixture must be unstamped");
+            db.execute(
+                "INSERT INTO projects(id,name,path) VALUES('survivor','Survivor',?1)",
+                [directory.0.to_str().unwrap()],
+            ).unwrap();
+            db.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 DROP TABLE bot_shared_channel_deliveries;
+                 DROP TABLE bot_shared_channel_messages;
+                 DROP TABLE bot_shared_channel_members;
+                 DROP TABLE bot_shared_channels;",
+            ).unwrap();
+            if bots_is_view {
+                db.execute_batch("DROP TABLE bots; CREATE VIEW bots AS SELECT 'b' AS id;").unwrap();
+            }
+        }
 
-    drop(store);
-    let store = Store::open(&path).unwrap();
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let survivor: String = store.db.query_row(
+            "SELECT name FROM projects WHERE id='survivor'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(survivor, "Survivor");
+        let bots_kind: String = store.db.query_row(
+            "SELECT type FROM sqlite_master WHERE name='bots'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(bots_kind, if bots_is_view { "view" } else { "table" });
+        let shared_tables: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='table' AND name IN (
+                 'bot_shared_channels',
+                 'bot_shared_channel_members',
+                 'bot_shared_channel_messages',
+                 'bot_shared_channel_deliveries'
+             )",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(shared_tables, if bots_is_view { 0 } else { 4 });
 
-    let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-    assert_eq!(version, SCHEMA_VERSION);
-    let shared_objects: i64 = store.db.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE tbl_name GLOB 'bot_shared_channel*'",
-        [],
-        |row| row.get(0),
-    ).unwrap();
-    assert_eq!(shared_objects, 0, "the failed bot upgrade left shared-channel objects");
+        if bots_is_view {
+            // Store::open verifies the migration's final state. Replay the bot upgrade
+            // separately to observe the ALTER error that the migration handles.
+            let error = crate::storage::run_savepoint(
+                &store.db,
+                "test_v38_bots_view",
+                || crate::bots::upgrade(&store.db),
+                |error| error.to_string(),
+            ).unwrap_err();
+            assert!(error.contains("Cannot add a column to a view"), "{error}");
+            let shared_objects: i64 = store.db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE tbl_name GLOB 'bot_shared_channel*'",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(shared_objects, 0, "the failed bot upgrade left shared-channel objects");
+        }
+    }
 }
 
 #[test]

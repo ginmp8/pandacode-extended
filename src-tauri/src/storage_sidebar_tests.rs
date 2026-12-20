@@ -253,7 +253,7 @@ fn sidebar_v20_migration_adds_historical_defaults() {
     }
     {
         let store = Store::open(&path).unwrap();
-        let task = store.session(&sid).unwrap();
+        let task = store.session(sid).unwrap();
         assert!(!task.pinned);
         assert_eq!(task.sidebar_order, None);
         assert_eq!(

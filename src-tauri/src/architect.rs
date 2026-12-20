@@ -8105,7 +8105,7 @@ pub(crate) fn activate_linked_superagent_review(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn activate_linked_superagent_review_for_test(
     state: &AppState, sid: &str, generation: u64, args: Value,
     activation: &crate::superagent::council_adapter::NativeReviewActivation,
@@ -9297,7 +9297,7 @@ fn next_action(app: &tauri::AppHandle) -> Result<Option<Launch>> {
     action
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn next_native_reviewer_for_test(state: &AppState) -> Result<Option<(String, Admission)>> {
     Ok(next_action_state(state, &mut |_| {})?.map(|launch| (launch.sid, launch.admission)))
 }

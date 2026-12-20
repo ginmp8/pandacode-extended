@@ -677,6 +677,139 @@ fn install_released_tracker_triggers(db: &Connection, canonical: &[String], rele
         if release < 161 { 6 } else { 8 });
 }
 
+const RELEASED_156_TRIGGERS: &str = include_str!("fixtures/stock-v37-triggers-0.3.156.sql");
+
+const RELEASED_156_TRIGGER_NAMES: [&str; 9] = [
+    "running_tools_insert",
+    "running_tools_update_stop",
+    "running_tools_update_start",
+    "running_subagents_insert",
+    "running_subagents_update_stop",
+    "running_subagents_update_start",
+    "architect_team_meta_insert",
+    "architect_team_meta_update_clear",
+    "architect_team_meta_update_sync",
+];
+
+const RELEASED_156_INDEX_NAMES: [&str; 25] = [
+    "running_tools_session",
+    "architect_team_meta_status",
+    "architect_team_meta_legacy_cutoff",
+    "bot_shared_channel_deliveries_message",
+    "bot_shared_channel_deliveries_channel",
+    "bot_shared_channel_deliveries_bot_status",
+    "bot_activity_model_switch",
+    "bots_project",
+    "sessions_project",
+    "sessions_provider_resume",
+    "sessions_limit_resume",
+    "sessions_active_status",
+    "sessions_worktree",
+    "sessions_draft",
+    "sessions_archived",
+    "sessions_active_goal",
+    "sessions_remote_pending",
+    "messages_user_activity",
+    "messages_session_conversation",
+    "messages_remote_cut",
+    "architect_requests_worker",
+    "turn_changes_retained_bytes",
+    "message_attachments_moodboard",
+    "message_attachments_moodboard_image",
+    "task_schedules_creator",
+];
+
+fn tracker_names(db: &Connection) -> Vec<String> {
+    strings(
+        db,
+        "SELECT name FROM sqlite_schema WHERE type='trigger' AND
+         (name GLOB 'running_tools_*' OR name GLOB 'running_subagents_*' OR name GLOB 'architect_team_meta_*')
+         ORDER BY rowid",
+        [],
+    )
+}
+
+fn assert_released_156_trigger_set(db: &Connection) {
+    assert_eq!(
+        tracker_names(db).iter().map(String::as_str).collect::<Vec<_>>(),
+        RELEASED_156_TRIGGER_NAMES,
+    );
+    let triggers = tracker_triggers(db);
+    let (_, historical_sql) = RELEASED_156_TRIGGERS.split_once('\n').unwrap();
+    let expected: Vec<_> = historical_sql
+        .split_inclusive("; END;")
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+        .map(|statement| statement.trim_end_matches(';').replacen("IF NOT EXISTS ", "", 1))
+        .collect();
+    assert_eq!(triggers, expected);
+    assert_eq!(
+        triggers.iter().filter(|sql| sql.contains("json_valid(NEW.content,6)")).count(),
+        6,
+    );
+    let team: Vec<_> = triggers
+        .iter()
+        .filter(|sql| sql.starts_with("CREATE TRIGGER architect_team_meta_"))
+        .collect();
+    assert_eq!(team.len(), 3);
+    assert_eq!(
+        team.iter().filter(|sql| sql.contains("json_valid(NEW.content)")).count(),
+        2,
+    );
+    assert!(team.iter().all(|sql| !sql.contains("json_valid(NEW.content,6)")));
+}
+
+fn assert_released_156_v37_fixture(db: &Connection) {
+    assert_eq!(version(db), 37);
+    assert_eq!(
+        scalar::<i64>(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='pandacode_reconciled_schema'"),
+        0,
+    );
+    assert_eq!(
+        scalar::<i64>(db, "SELECT count(*) FROM sqlite_schema WHERE name='architect_team_status' OR name GLOB 'architect_team_status_*'"),
+        0,
+    );
+    assert_eq!(
+        strings(
+            db,
+            "SELECT name FROM sqlite_schema WHERE type='table'
+             AND name IN ('running_tools','running_subagents','architect_team_meta') ORDER BY name",
+            [],
+        )
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>(),
+        ["architect_team_meta", "running_subagents", "running_tools"],
+    );
+    assert_released_156_trigger_set(db);
+
+    let all_indexes = strings(
+        db,
+        "SELECT name FROM sqlite_schema WHERE type='index' ORDER BY rowid",
+        [],
+    );
+    let indexes = all_indexes
+        .iter()
+        .map(String::as_str)
+        .filter(|name| RELEASED_156_INDEX_NAMES.contains(name))
+        .collect::<Vec<_>>();
+    assert_eq!(indexes, RELEASED_156_INDEX_NAMES);
+
+    assert_eq!(scalar::<i64>(db, "SELECT count(*) FROM running_tools"), 0);
+    assert_eq!(scalar::<i64>(db, "SELECT count(*) FROM running_subagents"), 0);
+    assert_eq!(
+        scalar::<i64>(db, "SELECT count(*) FROM architect_team_meta WHERE session_id='lead'"),
+        1,
+    );
+    let team_meta: (String, i64, i64, i64) = db.query_row(
+        "SELECT status,valid_json,needs_legacy_cutoff,skip_sync
+         FROM architect_team_meta WHERE session_id='lead'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(team_meta, ("idle".to_owned(), 1, 0, 0));
+}
+
 #[test]
 fn stock_0_3_151_install_upgrade_and_rollback_matrix_case() {
     run_existing_install_upgrade_and_rollback_matrix(&[151]);
@@ -699,8 +832,23 @@ fn stock_0_3_154_install_upgrade_and_rollback_matrix_case() {
 }
 
 #[test]
+fn stock_0_3_156_install_upgrade_and_rollback_matrix_case() {
+    run_existing_install_upgrade_and_rollback_matrix(&[156]);
+}
+
+#[test]
+fn stock_0_3_157_install_upgrade_and_rollback_matrix_case() {
+    run_existing_install_upgrade_and_rollback_matrix(&[157]);
+}
+
+#[test]
+fn stock_0_3_158_install_upgrade_and_rollback_matrix_case() {
+    run_existing_install_upgrade_and_rollback_matrix(&[158]);
+}
+
+#[test]
 fn multi_version_existing_install_upgrade_and_rollback_matrix() {
-    run_existing_install_upgrade_and_rollback_matrix(&[156, 157, 158, 161]);
+    run_existing_install_upgrade_and_rollback_matrix(&[161]);
 }
 
 fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
@@ -711,7 +859,8 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
 
     // The storage sources for each range are identical across the corresponding tags.
     for &release in releases {
-        let stock = matches!(release, 151..=154);
+        let released_trackers = matches!(release, 156..=158);
+        let stock = matches!(release, 151..=154) || released_trackers;
         let (fixture, mut db) = if stock {
             TestDatabase::stock_v37()
         } else {
@@ -720,7 +869,7 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
         if release < 156 {
             install_legacy_team_status(&db);
             assert!(tracker_triggers(&db).is_empty());
-        } else {
+        } else if release == 161 {
             let tx = db.transaction().unwrap();
             super::super::upgrade_v38(&tx).unwrap();
             install_released_tracker_triggers(&tx, &canonical_triggers, release);
@@ -754,10 +903,18 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
             INSERT INTO task_model_runs(turn_message_id,harness,requested_model,requested_effort)
                 VALUES(1,'codex','gpt-5','high') ON CONFLICT(turn_message_id) DO NOTHING;");
         }
+        if released_trackers {
+            let tx = db.transaction().unwrap();
+            batch(&tx, include_str!("fixtures/stock-v37-trackers-0.3.156.sql"));
+            tx.commit().unwrap();
+            assert_released_156_v37_fixture(&db);
+        }
         let mut original = snapshot(&db, false);
         let stock_rows = stock.then(|| {
-            install_legacy_team_status(&db);
-            assert_eq!(scalar::<String>(&db, "SELECT status FROM architect_team_status WHERE session_id='lead'"), "idle");
+            if !released_trackers {
+                install_legacy_team_status(&db);
+                assert_eq!(scalar::<String>(&db, "SELECT status FROM architect_team_status WHERE session_id='lead'"), "idle");
+            }
             assert!(ReleasedReader::open_read_only(&fixture.path()).is_ok());
             historical_matrix_rows(&db, &original)
         });
@@ -813,6 +970,12 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
         batch(&old, "PRAGMA foreign_keys=ON");
         if release < 156 {
             install_legacy_team_status(&old);
+        } else if released_trackers {
+            for trigger in V38_TRACKER_TRIGGERS {
+                batch(&old, &format!("DROP TRIGGER {trigger}"));
+            }
+            batch(&old, RELEASED_156_TRIGGERS);
+            assert_released_156_trigger_set(&old);
         } else {
             install_released_tracker_triggers(&old, &canonical_triggers, release);
         }

@@ -659,25 +659,8 @@ fn tracker_triggers(db: &Connection) -> Vec<String> {
         ORDER BY rowid", [])
 }
 
-fn install_released_tracker_triggers(db: &Connection, canonical: &[String], release: u32) {
-    for trigger in V38_TRACKER_TRIGGERS {
-        batch(db, &format!("DROP TRIGGER {trigger}"));
-    }
-    // 0.3.156–0.3.158 share the tracker definitions. The team tracker used the
-    // one-argument check in those releases and switched to flag 6 by 0.3.161.
-    for sql in canonical {
-        let old = if release < 161 && sql.starts_with("CREATE TRIGGER architect_team_meta_") {
-            sql.replace("json_valid(NEW.content,2)", "json_valid(NEW.content)")
-        } else {
-            sql.replace("json_valid(NEW.content,2)", "json_valid(NEW.content,6)")
-        };
-        batch(db, &old);
-    }
-    assert_eq!(tracker_triggers(db).iter().filter(|sql| sql.contains("json_valid(NEW.content,6)")).count(),
-        if release < 161 { 6 } else { 8 });
-}
-
 const RELEASED_156_TRIGGERS: &str = include_str!("fixtures/stock-v37-triggers-0.3.156.sql");
+const RELEASED_161_TRIGGERS: &str = include_str!("fixtures/stock-v37-triggers-0.3.161.sql");
 
 const RELEASED_156_TRIGGER_NAMES: [&str; 9] = [
     "running_tools_insert",
@@ -729,13 +712,14 @@ fn tracker_names(db: &Connection) -> Vec<String> {
     )
 }
 
-fn assert_released_156_trigger_set(db: &Connection) {
+fn assert_released_tracker_set(db: &Connection, model_audit: bool) {
     assert_eq!(
         tracker_names(db).iter().map(String::as_str).collect::<Vec<_>>(),
         RELEASED_156_TRIGGER_NAMES,
     );
     let triggers = tracker_triggers(db);
-    let (_, historical_sql) = RELEASED_156_TRIGGERS.split_once('\n').unwrap();
+    let sql = if model_audit { RELEASED_161_TRIGGERS } else { RELEASED_156_TRIGGERS };
+    let (_, historical_sql) = sql.split_once('\n').unwrap();
     let expected: Vec<_> = historical_sql
         .split_inclusive("; END;")
         .map(str::trim)
@@ -745,7 +729,7 @@ fn assert_released_156_trigger_set(db: &Connection) {
     assert_eq!(triggers, expected);
     assert_eq!(
         triggers.iter().filter(|sql| sql.contains("json_valid(NEW.content,6)")).count(),
-        6,
+        if model_audit { 8 } else { 6 },
     );
     let team: Vec<_> = triggers
         .iter()
@@ -754,12 +738,11 @@ fn assert_released_156_trigger_set(db: &Connection) {
     assert_eq!(team.len(), 3);
     assert_eq!(
         team.iter().filter(|sql| sql.contains("json_valid(NEW.content)")).count(),
-        2,
+        if model_audit { 0 } else { 2 },
     );
-    assert!(team.iter().all(|sql| !sql.contains("json_valid(NEW.content,6)")));
 }
 
-fn assert_released_156_v37_fixture(db: &Connection) {
+fn assert_released_v37_tracker_fixture(db: &Connection, model_audit: bool) {
     assert_eq!(version(db), 37);
     assert_eq!(
         scalar::<i64>(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='pandacode_reconciled_schema'"),
@@ -781,7 +764,7 @@ fn assert_released_156_v37_fixture(db: &Connection) {
         .collect::<Vec<_>>(),
         ["architect_team_meta", "running_subagents", "running_tools"],
     );
-    assert_released_156_trigger_set(db);
+    assert_released_tracker_set(db, model_audit);
 
     let all_indexes = strings(
         db,
@@ -847,7 +830,7 @@ fn stock_0_3_158_install_upgrade_and_rollback_matrix_case() {
 }
 
 #[test]
-fn multi_version_existing_install_upgrade_and_rollback_matrix() {
+fn stock_0_3_161_install_upgrade_and_rollback_matrix_case() {
     run_existing_install_upgrade_and_rollback_matrix(&[161]);
 }
 
@@ -859,21 +842,12 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
 
     // The storage sources for each range are identical across the corresponding tags.
     for &release in releases {
-        let released_trackers = matches!(release, 156..=158);
-        let stock = matches!(release, 151..=154) || released_trackers;
-        let (fixture, mut db) = if stock {
-            TestDatabase::stock_v37()
-        } else {
-            TestDatabase::v37()
-        };
+        assert!(matches!(release, 151..=154 | 156..=158 | 161));
+        let model_audit = release == 161;
+        let (fixture, mut db) = TestDatabase::stock_v37();
         if release < 156 {
             install_legacy_team_status(&db);
             assert!(tracker_triggers(&db).is_empty());
-        } else if release == 161 {
-            let tx = db.transaction().unwrap();
-            super::super::upgrade_v38(&tx).unwrap();
-            install_released_tracker_triggers(&tx, &canonical_triggers, release);
-            tx.commit().unwrap();
         }
         let project = fixture.0.join("project");
         let worktree = fixture.0.join("worktree");
@@ -894,30 +868,30 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
             INSERT INTO architect_teams(session_id,content)
                 VALUES('lead','{"status":"idle","legacyPromptThroughId":2,"workers":[]}');
         "#);
-        if release == 161 {
-            // The released model audit table and requested-model write.
-            batch(&db, "CREATE TABLE task_model_runs (
-                turn_message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-                harness TEXT NOT NULL, requested_model TEXT NOT NULL, requested_effort TEXT, reported_model TEXT
-            );
-            INSERT INTO task_model_runs(turn_message_id,harness,requested_model,requested_effort)
-                VALUES(1,'codex','gpt-5','high') ON CONFLICT(turn_message_id) DO NOTHING;");
-        }
-        if released_trackers {
+        if release >= 156 {
             let tx = db.transaction().unwrap();
-            batch(&tx, include_str!("fixtures/stock-v37-trackers-0.3.156.sql"));
+            batch(&tx, if model_audit {
+                include_str!("fixtures/stock-v37-trackers-0.3.161.sql")
+            } else {
+                include_str!("fixtures/stock-v37-trackers-0.3.156.sql")
+            });
             tx.commit().unwrap();
-            assert_released_156_v37_fixture(&db);
+            assert_released_v37_tracker_fixture(&db, model_audit);
+        } else {
+            install_legacy_team_status(&db);
+            assert_eq!(scalar::<String>(&db, "SELECT status FROM architect_team_status WHERE session_id='lead'"), "idle");
         }
-        let mut original = snapshot(&db, false);
-        let stock_rows = stock.then(|| {
-            if !released_trackers {
-                install_legacy_team_status(&db);
-                assert_eq!(scalar::<String>(&db, "SELECT status FROM architect_team_status WHERE session_id='lead'"), "idle");
-            }
-            assert!(ReleasedReader::open_read_only(&fixture.path()).is_ok());
-            historical_matrix_rows(&db, &original)
-        });
+        if model_audit {
+            db.execute(
+                "INSERT INTO task_model_runs(turn_message_id,harness,requested_model,requested_effort)
+                 VALUES(?1,?2,?3,?4) ON CONFLICT(turn_message_id) DO NOTHING",
+                params![1_i64, "codex", "gpt-5", Some("high")],
+            ).unwrap();
+            assert_released_model_row(&db, None);
+        }
+        assert!(ReleasedReader::open_read_only(&fixture.path()).is_ok());
+        let original = snapshot(&db, false);
+        let expected = historical_matrix_rows(&db, &original);
         assert_eq!(version(&db), 37);
         assert!(integrity_and_foreign_keys(&db).is_empty());
         drop(db);
@@ -927,40 +901,31 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
         if release < 161 {
             let audit = before_rollback.get("task_model_runs").unwrap();
             assert!(audit.rows.is_empty());
-            if stock {
-                assert_eq!(
-                    audit.columns.iter().map(String::as_str).collect::<Vec<_>>(),
-                    ["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"],
-                );
-            } else {
-                original.insert("task_model_runs".into(), TableSnapshot {
-                    columns: audit.columns.clone(),
-                    rows: Vec::new(),
-                });
-            }
-        }
-        if let Some(expected) = stock_rows {
-            assert_stock_v37_added_user_tables(&upgraded.db, &original);
-            for (table, mut actual) in historical_matrix_rows(&upgraded.db, &original) {
-                if table == "sqlite_sequence" {
-                    // An empty recovery INSERT initializes this new counter.
-                    let audit_tail = actual.split_off(expected[&table].len());
-                    assert_eq!(audit_tail.len(), 1);
-                    // Ignore only the rowid assigned to this new counter.
-                    assert_eq!(&audit_tail[0][1..], &[Value::Text("sa_audit".to_owned()), Value::Integer(0)]);
-                    assert_eq!(scalar::<i64>(&upgraded.db, "SELECT count(*) FROM sa_audit"), 0);
-                }
-                assert_eq!(actual, expected[&table], "upgrade from 0.3.{release}: {table}");
-            }
-            let team_meta: (String, i64, i64, i64) = upgraded.db.query_row(
-                "SELECT status,valid_json,needs_legacy_cutoff,skip_sync FROM architect_team_meta WHERE session_id='lead'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ).unwrap();
-            assert_eq!(team_meta, ("idle".to_owned(), 1, 0, 0));
+            assert_eq!(
+                audit.columns.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"],
+            );
         } else {
-            assert_eq!(before_rollback, original, "upgrade from 0.3.{release}");
+            assert_released_model_row(&upgraded.db, None);
         }
+        assert_stock_v37_added_user_tables(&upgraded.db, &original, model_audit);
+        for (table, mut actual) in historical_matrix_rows(&upgraded.db, &original) {
+            if table == "sqlite_sequence" {
+                // An empty recovery INSERT initializes this new counter.
+                let audit_tail = actual.split_off(expected[&table].len());
+                assert_eq!(audit_tail.len(), 1);
+                // Ignore only the rowid assigned to this new counter.
+                assert_eq!(&audit_tail[0][1..], &[Value::Text("sa_audit".to_owned()), Value::Integer(0)]);
+                assert_eq!(scalar::<i64>(&upgraded.db, "SELECT count(*) FROM sa_audit"), 0);
+            }
+            assert_eq!(actual, expected[&table], "upgrade from 0.3.{release}: {table}");
+        }
+        let team_meta: (String, i64, i64, i64) = upgraded.db.query_row(
+            "SELECT status,valid_json,needs_legacy_cutoff,skip_sync FROM architect_team_meta WHERE session_id='lead'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(team_meta, ("idle".to_owned(), 1, 0, 0));
         assert_eq!(tracker_triggers(&upgraded.db), canonical_triggers);
         assert!(assert_current(&upgraded.db).is_empty());
         assert_release_reads(&fixture, 1);
@@ -970,14 +935,12 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
         batch(&old, "PRAGMA foreign_keys=ON");
         if release < 156 {
             install_legacy_team_status(&old);
-        } else if released_trackers {
+        } else {
             for trigger in V38_TRACKER_TRIGGERS {
                 batch(&old, &format!("DROP TRIGGER {trigger}"));
             }
-            batch(&old, RELEASED_156_TRIGGERS);
-            assert_released_156_trigger_set(&old);
-        } else {
-            install_released_tracker_triggers(&old, &canonical_triggers, release);
+            batch(&old, if model_audit { RELEASED_161_TRIGGERS } else { RELEASED_156_TRIGGERS });
+            assert_released_tracker_set(&old, model_audit);
         }
         assert_eq!(version(&old), SCHEMA_VERSION);
         // Replay historical SQL writes without pretending a stock executable can open schema 38.
@@ -1003,8 +966,11 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
         }
         batch(&old, "RELEASE team_save");
         if release == 161 {
-            batch(&old, "UPDATE task_model_runs SET reported_model='gpt-5.1'
-                WHERE turn_message_id=1 AND reported_model IS NOT 'gpt-5.1';");
+            let report = "UPDATE task_model_runs SET reported_model=?2
+                WHERE turn_message_id=?1 AND reported_model IS NOT ?2";
+            assert_eq!(old.execute(report, params![1_i64, "gpt-5.1"]).unwrap(), 1);
+            assert_eq!(old.execute(report, params![1_i64, "gpt-5.1"]).unwrap(), 0);
+            assert_released_model_row(&old, Some("gpt-5.1"));
             before_rollback.get_mut("task_model_runs").unwrap().rows[0][4] = "gpt-5.1".to_owned().into();
         }
         assert_release_reads(&fixture, 2);
@@ -1029,6 +995,9 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
 
         let reopened = Store::open(&fixture.path()).unwrap();
         assert_eq!(snapshot(&reopened.db, false), rolled_back, "re-upgrade from 0.3.{release}");
+        if model_audit {
+            assert_released_model_row(&reopened.db, Some("gpt-5.1"));
+        }
         assert_eq!(tracker_triggers(&reopened.db), canonical_triggers);
         assert!(assert_current(&reopened.db).is_empty());
         assert_release_reads(&fixture, 2);
@@ -1036,7 +1005,18 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
 }
 
 // Persistent tables added by the complete stock-v37 Store::open, not just migration DDL.
-fn assert_stock_v37_added_user_tables(db: &Connection, stock: &Snapshot) {
+fn assert_released_model_row(db: &Connection, reported_model: Option<&str>) {
+    assert_eq!(scalar::<i64>(db, "SELECT count(*) FROM task_model_runs"), 1);
+    let actual: (i64, i64, String, String, Option<String>, Option<String>) = db.query_row(
+        "SELECT rowid,turn_message_id,harness,requested_model,requested_effort,reported_model
+         FROM task_model_runs WHERE turn_message_id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    ).unwrap();
+    assert_eq!(actual, (1, 1, "codex".to_owned(), "gpt-5".to_owned(), Some("high".to_owned()), reported_model.map(str::to_owned)));
+}
+
+fn assert_stock_v37_added_user_tables(db: &Connection, stock: &Snapshot, model_audit: bool) {
     const EXPECTED: &[&str] = &[
         "bot_capability_preferences",
         "extended_bot_channel_actions",
@@ -1099,7 +1079,10 @@ fn assert_stock_v37_added_user_tables(db: &Connection, stock: &Snapshot) {
     let added: Vec<_> = table_names(db).into_iter()
         .filter(|table| is_user_table(table) && !stock.contains_key(table))
         .collect();
-    assert_eq!(added.iter().map(String::as_str).collect::<Vec<_>>(), EXPECTED);
+    let expected: Vec<_> = EXPECTED.iter().copied()
+        .filter(|name| !model_audit || *name != "task_model_runs")
+        .collect();
+    assert_eq!(added.iter().map(String::as_str).collect::<Vec<_>>(), expected);
 }
 
 // Project exactly the columns and row identities present in the pre-upgrade stock layout.

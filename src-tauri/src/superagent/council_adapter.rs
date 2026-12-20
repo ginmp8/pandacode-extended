@@ -747,11 +747,6 @@ struct WorkspaceSnapshot {
     sha256: String,
 }
 
-#[cfg(test)]
-fn snapshot_base(store: &Store) -> Result<PathBuf> {
-    snapshot_base_for_database(&store.path)
-}
-
 fn snapshot_base_for_database(database_path: &Path) -> Result<PathBuf> {
     let database_parent = database_path.parent()
         .ok_or("Council review snapshot storage is unavailable.")?
@@ -1123,11 +1118,6 @@ impl Drop for SnapshotStagingReservation {
             active.remove(&self.0);
         }
     }
-}
-
-#[cfg(test)]
-fn freeze_workspace_snapshot(store: &Store, source_root: &Path, expected_identity: &str) -> Result<WorkspaceSnapshot> {
-    freeze_workspace_snapshot_for_database(&store.path,source_root,expected_identity)
 }
 
 fn freeze_workspace_snapshot_for_database(database_path: &Path, source_root: &Path, expected_identity: &str) -> Result<WorkspaceSnapshot> {

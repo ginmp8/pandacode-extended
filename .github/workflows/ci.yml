@@ -388,6 +388,38 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  explorer-clock-diagnostic:
+    # One diagnostic run for the failing source revision; do not gate later heads on it.
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 163 && github.event.action == 'synchronize' && github.event.before == '50a9ca53afc4287e9574f3b593bf22354f60598e' }}
+    name: Explorer clock diagnostic (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: d900fade7b84ccfa80bd773377f09def7d90f840
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Reproduce long-idle Explorer case
+        run: |
+          tested_sha="$(git rev-parse HEAD)"
+          echo "Tested checkout SHA: $tested_sha"
+          test "$tested_sha" = d900fade7b84ccfa80bd773377f09def7d90f840
+          export PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')"
+          npx playwright test tests/file-explorer.spec.ts:344 --workers=1 --retries=0 --trace=on --output=explorer-clock-results
+      - name: Retain focused Playwright trace
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: explorer-clock-d900fad
+          path: explorer-clock-results/**/trace.zip
+          if-no-files-found: warn
+          retention-days: 7
+
   relay:
     name: Connect relay typecheck and tests
     runs-on: ubuntu-latest

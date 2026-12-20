@@ -798,10 +798,6 @@ fn valid_snapshot_id(id: &str) -> bool {
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-pub(crate) fn resolve_workspace_snapshot(store: &Store, id: &str) -> Result<PathBuf> {
-    existing_snapshot_root(&store.path,id)
-}
-
 fn private_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1054,10 +1050,6 @@ fn remove_snapshot_path(path: &Path) -> Result<()> {
     }
     make_snapshot_writable_for_cleanup(path)?;
     fs::remove_dir_all(path).map_err(|_| "Council review snapshot cleanup failed.".into())
-}
-
-fn remove_workspace_snapshot(store: &Store, id: &str) -> Result<()> {
-    remove_workspace_snapshot_for_database(&store.path,id)
 }
 
 fn remove_workspace_snapshot_for_database(database_path: &Path, id: &str) -> Result<()> {

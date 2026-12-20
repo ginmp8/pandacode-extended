@@ -3317,7 +3317,7 @@ async fn launch_operation_admitted(
             if let Some(run) = native_desktop {
                 providers::run_with_desktop_tools(
                     config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone(),
-                    run.epoch, stopped.clone(),
+                    providers::DesktopProviderRun::new(run.epoch, stopped.clone()),
                 ).await
             } else {
                 providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone()).await

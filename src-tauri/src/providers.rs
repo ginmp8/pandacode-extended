@@ -4156,7 +4156,7 @@ fn revoke_under_desktop_lease<T>(lease: &Mutex<()>, visit: impl FnOnce() -> T) -
 }
 
 #[derive(Clone)]
-struct DesktopProviderRun {
+pub(crate) struct DesktopProviderRun {
     epoch: crate::tray::OpenEpoch,
     stopped: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -4167,6 +4167,13 @@ tokio::task_local! {
 }
 
 impl DesktopProviderRun {
+    pub(crate) fn new(
+        epoch: crate::tray::OpenEpoch,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self { epoch, stopped }
+    }
+
     fn current(&self) -> bool {
         if self.stopped.load(std::sync::atomic::Ordering::SeqCst) { return false; }
         #[cfg(all(test, windows))]
@@ -4876,10 +4883,10 @@ pub async fn run_with_tools(
 pub(crate) async fn run_with_desktop_tools(
     config: RunConfig, sink: Sink, input: UnboundedReceiver<RunInput>, host: Option<ToolHost>,
     harness: Arc<std::sync::atomic::AtomicBool>, taken: Arc<std::sync::atomic::AtomicBool>,
-    epoch: crate::tray::OpenEpoch, stopped: Arc<std::sync::atomic::AtomicBool>,
+    desktop_run: DesktopProviderRun,
 ) -> Result<(), String> {
     DESKTOP_PROVIDER_RUN.scope(
-        DesktopProviderRun { epoch, stopped },
+        desktop_run,
         run_with_tools_reporting(config, sink, input, host, harness, taken),
     ).await
 }

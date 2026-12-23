@@ -389,6 +389,34 @@ impl Store {
         Ok(message_id)
     }
 
+    /// Atomically recheck the failed turn and claim it without adding a duplicate user row.
+    pub fn retry_task_turn(&self, sid: &str, message_id: i64, error_id: i64) -> Result<()> {
+        self.in_transaction_immediate(|| {
+            let task = self.session(sid)?;
+            if matches!(task.status.as_str(), "running" | "waiting") {
+                return Err("Restore or reopen the task and stop its agent before starting it.".into());
+            }
+            let failed = self.last_failed_turn(sid)?.ok_or("Nothing to retry.")?;
+            if failed.message_id != message_id || failed.error_id != error_id {
+                return Err("Nothing to retry.".into());
+            }
+            if task.status != "error" || self.has_message_after(sid, error_id, "user")?
+                || self.has_message_after(sid, error_id, "coordination")? {
+                return Err("The last turn did not fail.".into());
+            }
+            let claimed = self.db.execute(
+                "UPDATE sessions SET status='running',task_stage='in_progress',completed_at=NULL,
+                 updated_at=?2,restart_interrupted=0,stop_requested=0 WHERE id=?1 AND archived=0
+                 AND task_stage<>'completed' AND status='error'",
+                params![sid, now()],
+            ).map_err(|e| e.to_string())?;
+            if claimed == 0 {
+                return Err("Restore or reopen the task and stop its agent before starting it.".into());
+            }
+            Ok(())
+        })
+    }
+
     pub fn finish_task_turn(&self, sid: &str, successful: bool, stopped: bool) -> Result<()> {
         self.finish_task_operation(sid, successful, stopped, None)
     }

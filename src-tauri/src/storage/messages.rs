@@ -3,7 +3,7 @@
 use super::helpers::{json_text, optional_text};
 use super::schema_v38::settle_unfinished_tools;
 use super::sql::{IMPORTED_TASK_SQL, PROJECT_LINKS_SQL, PROMPT_ACTIVITY_SQL, SEARCH_TASKS_SQL, USER_TURNS_SQL};
-use super::{now, ContextUsage, Message, MessagePage, Result, Session, Store, TaskLink, DEFAULT_PERMISSION_MODE, MAX_DISMISS_ERROR_IDS, SESSION_NOT_FOUND};
+use super::{now, ContextUsage, LastFailedTurn, Message, MessagePage, Result, Session, Store, TaskLink, DEFAULT_PERMISSION_MODE, MAX_DISMISS_ERROR_IDS, SESSION_NOT_FOUND};
 use rusqlite::{params, OptionalExtension};
 
 /// Collects a strict read: a record that fails to decode fails the whole read with `what` named,
@@ -510,6 +510,58 @@ impl Store {
         page.reverse();
         Ok(page)
     }
+    /// The last turn of a task that failed, if any: its saved prompt row, and the newest error
+    /// row's failure class. A user turn sent after that error means the failed turn is not the
+    /// last one; the caller decides what to do with it (`has_message_after`).
+    /// Classifying the error and replaying a prompt both require readable saved text.
+    pub fn last_failed_turn(&self, sid: &str) -> Result<Option<LastFailedTurn>> {
+        self.require_session(sid)?;
+        let error: Option<(i64, Option<String>)> = self
+            .db
+            .prepare_cached("SELECT id,content FROM messages WHERE session_id=?1 AND role='error' ORDER BY id DESC LIMIT 1")
+            .and_then(|mut query| query.query_row([sid], |r| Ok((r.get(0)?, json_text(r, 1)?.map(str::to_owned)))))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((error_id, content)) = error else { return Ok(None) };
+        // A classified failure is saved as its envelope (the way a tool row carries
+        // `tool_activity`); any other error row reads as an unclassified one.
+        let content = content.ok_or("The saved error is unreadable, so this turn cannot be retried.")?;
+        let envelope = super::turn_failure_envelope(&content);
+        let failure = envelope.as_ref().and_then(|value| value["failure"].as_str()).map(str::to_owned);
+        let login_command = envelope.as_ref().and_then(|value| value["loginCommand"].as_str()).map(str::to_owned);
+        let turn: Option<(i64, String, Option<String>)> = self
+            .db
+            .prepare_cached("SELECT id,role,content FROM messages WHERE session_id=?1 AND role IN ('user','coordination') AND id<?2 ORDER BY id DESC LIMIT 1")
+            .and_then(|mut query| query.query_row(params![sid, error_id], |r| Ok((r.get(0)?, r.get(1)?, json_text(r, 2)?.map(str::to_owned)))))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((message_id, role, text)) = turn else { return Ok(None) };
+        if role == "coordination" {
+            return Ok(None);
+        }
+        // A later unreadable role could be a newer user or coordination turn.
+        let unknown_role: bool = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id>?2
+            AND (typeof(role)<>'text' OR NOT pandacode_valid_utf8(role,1)))")
+            .and_then(|mut query| query.query_row(params![sid, message_id], |r| r.get(0))).map_err(|e| e.to_string())?;
+        if unknown_role { return Err("The saved message role is unreadable, so this turn cannot be retried.".into()); }
+        let text = text.ok_or("The failed turn's saved prompt is unreadable, so it cannot be sent again.")?;
+        if crate::architect::internal_turns::legacy_kind(self, sid, message_id, &text)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(LastFailedTurn { message_id, text, error_id, failure, login_command }))
+    }
+
+    /// Whether a message of `role` exists after `message_id` in the task.
+    pub fn has_message_after(&self, sid: &str, message_id: i64, role: &str) -> Result<bool> {
+        let after = self
+            .db
+            .prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND role=?2 AND id>?3 LIMIT 1")
+            .and_then(|mut query| query.query_row(rusqlite::params![sid, role, message_id], |_| Ok(())))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(after.is_some())
+    }
+
     pub fn message_page(&self, sid: &str, before: Option<i64>) -> Result<MessagePage> {
         let messages = self.messages(sid, before)?;
         // IDs are shared by every task, so the first ID alone cannot tell us

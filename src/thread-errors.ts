@@ -226,3 +226,19 @@ export function hiddenRunErrors(messages: readonly Pick<Message, 'id' | 'role' |
   }
   return hidden;
 }
+
+/** The latest saved error of an ordinary failed turn. Never offer Retry for a stale or live row. */
+export function retryErrorId(messages: readonly { id: number; role: string }[], status: string): number | undefined {
+  if (status !== 'error') return undefined;
+  let error: number | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === 'coordination') return undefined;
+    if (message.role === 'user') return message.id > 0 ? error : undefined;
+    if (message.role === 'error' && error === undefined) {
+      if (!Number.isSafeInteger(message.id) || message.id <= 0) return undefined;
+      error = message.id;
+    }
+  }
+  return undefined;
+}

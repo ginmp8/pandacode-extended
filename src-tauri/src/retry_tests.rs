@@ -86,14 +86,12 @@ fn retrying_claims_the_task_and_reuses_its_prompt_row() {
     save_agent_activity(&store, &Mutex::new(String::new()), &mut event(&sid, "error", "Request timed out after 60 s"), None).unwrap();
     store.finish_task_turn(&sid, false, false).unwrap();
     let failed = store.last_failed_turn(&sid).unwrap().unwrap();
-    // While the task runs again, a retry is refused like any new turn.
-    let steer = store.begin_task_turn(&sid, "Steer").unwrap();
+    // A retry reuses the original prompt, and while it runs another retry is refused.
+    store.retry_task_turn(&sid, failed.message_id, failed.error_id).unwrap();
     assert_eq!(
-        store.retry_task_turn(&sid, failed.message_id).unwrap_err(),
+        store.retry_task_turn(&sid, failed.message_id, failed.error_id).unwrap_err(),
         "Restore or reopen the task and stop its agent before starting it."
     );
-    store.finish_task_turn(&sid, true, false).unwrap();
-    store.retry_task_turn(&sid, failed.message_id).unwrap();
     let rows: Vec<i64> = store
         .db
         .prepare("SELECT id FROM messages WHERE session_id=?1 AND role='user' ORDER BY id")
@@ -102,7 +100,13 @@ fn retrying_claims_the_task_and_reuses_its_prompt_row() {
         .unwrap()
         .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(rows, vec![failed.message_id, steer], "the claim saves no new prompt row");
+    assert_eq!(rows, vec![failed.message_id], "the claim saves no new prompt row");
+    store.finish_task_turn(&sid, true, false).unwrap();
+    assert!(store.retry_task_turn(&sid, failed.message_id, failed.error_id).is_err(), "a successful retry cannot be repeated");
+    let steer = store.begin_task_turn(&sid, "Steer").unwrap();
+    store.finish_task_turn(&sid, false, false).unwrap();
+    assert!(store.retry_task_turn(&sid, failed.message_id, failed.error_id).is_err(), "a newer user turn supersedes the old failure");
+    assert!(steer > failed.error_id);
     // A row from another task is not a prompt of this one.
     let other = store.create_session(&store.session(&sid).unwrap().project_id, "claude", "sonnet", "ask").unwrap();
     store.begin_task_turn(&other.id, "Other task").unwrap();
@@ -111,7 +115,7 @@ fn retrying_claims_the_task_and_reuses_its_prompt_row() {
     store.finish_task_turn(&sid, true, false).unwrap();
     let other_row = store.last_failed_turn(&other.id).unwrap().unwrap();
     assert_eq!(
-        store.retry_task_turn(&sid, other_row.message_id).unwrap_err(),
+        store.retry_task_turn(&sid, other_row.message_id, other_row.error_id).unwrap_err(),
         "Nothing to retry."
     );
 }

@@ -566,6 +566,27 @@ pub fn chunk_reply(bytes: &[u8], mime: &str, offset: u64) -> Result<Value, Strin
     Ok(response)
 }
 
+/// Screenshot paths for a retried prompt, constrained to the same session and saved row.
+/// A missing or invalid copy is skipped, never replaced with another attachment.
+pub fn durable_prompt_images(
+    db: &rusqlite::Connection, app_data_dir: &Path, session_id: &str, message_id: i64,
+) -> Vec<PathBuf> {
+    let Ok(mut query) = db.prepare_cached("SELECT id FROM message_attachments
+        WHERE session_id=?1 AND message_id=?2 AND source='file' ORDER BY rowid LIMIT 4") else {
+        return Vec::new();
+    };
+    let Ok(rows) = query.query_map(params![session_id,message_id], |row| row.get::<_,String>(0)) else {
+        return Vec::new();
+    };
+    rows.flatten().filter_map(|id| {
+        if load_attachment(db, app_data_dir, session_id, &id).is_err() {
+            eprintln!("PandaCode: a retried turn's screenshot is unavailable; not resending");
+            return None;
+        }
+        Some(app_data_dir.join("attachments").join(session_id).join(format!("{id}.png")))
+    }).collect()
+}
+
 /// Metadata rows for one Connect message, in their original attachment order.
 #[cfg(test)]
 pub fn message_attachment_rows(

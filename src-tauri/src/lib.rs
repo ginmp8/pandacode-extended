@@ -61,6 +61,8 @@ mod skills;
 mod goal_state;
 #[cfg(test)]
 mod goal_workflow_tests;
+#[cfg(test)]
+mod retry_tests;
 mod integrations;
 mod jev;
 mod jev_decisions;
@@ -1725,6 +1727,26 @@ fn flush_coalesced(app: &tauri::AppHandle, coalescer: &Arc<Mutex<providers::Coal
     }
 }
 
+/// The saved content of a classified failure: the error row's text with the failure class (and,
+/// for a login, the harness's sign-in command) around it, so `retry_last_turn` and a reloaded
+/// thread read the same actions off the row. `None` leaves the row plain text.
+fn turn_failure_content(activity: &AgentEvent) -> Option<String> {
+    if activity.kind != "error" {
+        return None;
+    }
+    let failure = activity.data.as_ref()?["failure"].as_str()?;
+    let mut envelope = serde_json::json!({
+        "type": "turn_failure",
+        "version": 1,
+        "failure": failure,
+        "text": activity.text,
+    });
+    if let Some(login) = activity.data.as_ref().and_then(|data| data["loginCommand"].as_str()) {
+        envelope["loginCommand"] = login.into();
+    }
+    Some(envelope.to_string())
+}
+
 fn save_agent_activity(
     db: &Store,
     assistant: &Mutex<String>,
@@ -1827,7 +1849,8 @@ fn save_agent_activity(
                 })
             } else {
                 bounded_tail(&mut activity.text, 8192);
-                db.message(&activity.session_id, &activity.kind, &activity.text)
+                let content = turn_failure_content(activity).unwrap_or_else(|| activity.text.clone());
+                db.message(&activity.session_id, &activity.kind, &content)
             };
             // Keep recording tool/error activity if a response write fails,
             // while still surfacing that persistence error to the turn owner.
@@ -2083,6 +2106,58 @@ pub(crate) async fn send_prompt(
     .await
 }
 
+/// Retry only a saved, still-current failure on an ordinary local desktop task.
+#[tauri::command]
+async fn retry_last_turn(
+    app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, expected_error_id: i64,
+) -> Result<()> {
+    let (retry, project_id) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let task = store.session(&session_id)?;
+        if headless::active() || task.archived || task.task_stage == "completed"
+            || send_target(&store, &session_id)? != SendTarget::Local || task.cloud.is_some()
+            || superagent::has_task_assignment_history(&store, &session_id)? {
+            return Err("Retry this task through its original authorizing host.".into());
+        }
+        let failed = store.last_failed_turn(&session_id)?.ok_or("Nothing to retry.")?;
+        if task.status != "error" || failed.error_id != expected_error_id
+            || store.has_message_after(&session_id, failed.error_id, "user")?
+            || store.has_message_after(&session_id, failed.error_id, "coordination")? {
+            return Err("The last turn did not fail.".into());
+        }
+        let (prompt, resume) = retry_turn(task.resume_id.as_deref(), &failed.text);
+        (RetryTurn { message_id: failed.message_id, error_id: failed.error_id,
+            text: failed.text, prompt, resume, resume_id: task.resume_id, provider: task.provider }, task.project_id)
+    };
+    let command = prepare_command(&state, &session_id, Some(&retry.text), Some(&app)).await?;
+    launch_operation_admitted(app, state, session_id, None, None, OperationAdmission {
+        expected_project: Some(project_id), goal: None, team: None, cloud_attach: false,
+        kind: None, command, native_claim: None, retry: Some(retry),
+    }).await
+}
+
+#[derive(Clone, Debug)]
+struct RetryTurn {
+    message_id: i64,
+    error_id: i64,
+    text: String,
+    prompt: String,
+    resume: bool,
+    resume_id: Option<String>,
+    provider: String,
+}
+
+/// What a retry of a failed turn sends to the harness: with a saved harness session it resumes
+/// it and asks to continue (the way an account-pool rotation does); with no session ever
+/// established it sends the original message again. The second value is whether the prompt must
+/// not fall through to a fresh session: a fresh one would never have the turn's context.
+fn retry_turn(resume_id: Option<&str>, saved_text: &str) -> (String, bool) {
+    match resume_id.filter(|id| !id.trim().is_empty()) {
+        Some(_) => ("Continue where you left off.".to_string(), true),
+        None => (saved_text.to_string(), false),
+    }
+}
+
 #[tauri::command]
 async fn start_task(
     app: tauri::AppHandle,
@@ -2110,6 +2185,7 @@ async fn start_task(
 
 #[derive(Default)]
 struct RunAdmission<'a> {
+    retry: Option<RetryTurn>,
     observed_desktop: Option<crate::tray::OpenEpoch>,
     native_claim: Option<&'a superagent::NativeLaunchWitness>,
     expected_project: Option<&'a str>,
@@ -2261,6 +2337,20 @@ fn prepare_task_run_in_project(
     {
         return Err("Task moved to a different project. Read its details again.".into());
     }
+    if let Some(retry) = admission.retry.as_ref() {
+        if headless::active() || session.archived || session.task_stage == "completed"
+            || send_target(&store, &session_id)? != SendTarget::Local || session.cloud.is_some()
+            || native_assignment || native_council || session.provider != retry.provider
+            || session.resume_id != retry.resume_id || session.status != "error" {
+            return Err("The task changed before retry. Read the current task again.".into());
+        }
+        let failed = store.last_failed_turn(&session_id)?.ok_or("Nothing to retry.")?;
+        if failed.error_id != retry.error_id || failed.message_id != retry.message_id || failed.text != retry.text
+            || store.has_message_after(&session_id, failed.error_id, "user")?
+            || store.has_message_after(&session_id, failed.error_id, "coordination")? {
+            return Err("The failed turn changed before retry.".into());
+        }
+    }
     // A wake turn reports the task's settled machine threads, claimed under this lock and
     // marked reported in the transaction that saves the turn.
     // A link answer stays unread until its turn is saved.
@@ -2277,6 +2367,7 @@ fn prepare_task_run_in_project(
     };
     // Resolve the saved task details under the same lock as the execution
     // claim, so Start cannot race a details edit or completion action.
+    let text = if admission.retry.is_some() { Some(String::new()) } else { text };
     let text = text
         .unwrap_or_else(|| {
             if session.task_description.trim().is_empty() {
@@ -2289,7 +2380,7 @@ fn prepare_task_run_in_project(
         .to_string();
     // Extended bot-only hook after execution admission and before history handoff.
     // All non-bot tasks and special maintenance/Architect turns retain upstream behavior.
-    let text = if admission.team.is_none() && admission.goal.is_none()
+    let text = if admission.retry.is_none() && admission.team.is_none() && admission.goal.is_none()
         && admission.kind.is_none() && admission.command.is_none()
         && slash_commands::split_command(&text).is_none()
     {
@@ -2303,10 +2394,10 @@ fn prepare_task_run_in_project(
     } else {
         text
     };
-    if text.is_empty() {
+    if admission.retry.is_none() && text.is_empty() {
         return Err("Write a message first.".into());
     }
-    if text.len() > MESSAGE_LIMIT {
+    if text.len() > MESSAGE_LIMIT || admission.retry.as_ref().is_some_and(|retry| retry.text.len() > MESSAGE_LIMIT) {
         return Err("Message and attached context must be under 16 MiB.".into());
     }
     let cwd = match native_council_checkout {
@@ -2315,11 +2406,15 @@ fn prepare_task_run_in_project(
     };
     // Discovery awaits outside the locks. Recheck the exact command and checkout
     // when claiming the task so changing its harness/project cannot run stale metadata.
-    let (prompt, skill, maintenance) = match admission.command {
+    let (prompt, skill, maintenance) = if let Some(retry) = admission.retry.as_ref().filter(|_| admission.command.is_none()) {
+        if slash_commands::split_command(&retry.text).is_some() { return Err("The task command changed. Try again to load its commands.".into()); }
+        (retry.prompt.clone(), None, false)
+    } else {
+        match admission.command {
         Some(command) => {
             if command.provider != session.provider
                 || command.cwd != cwd
-                || command.original != text
+                || command.original != admission.retry.as_ref().map(|retry| retry.text.trim()).unwrap_or(text.as_str())
             {
                 return Err("The task changed while commands were loading. Try again.".into());
             }
@@ -2343,6 +2438,7 @@ fn prepare_task_run_in_project(
             return Err("The task command changed. Try again to load its commands.".into());
         }
         None => (text.clone(), None, false),
+        }
     };
     let needs_context = context_recovery::pending(&store, &session)?;
     let goal_control = matches!(
@@ -2368,7 +2464,10 @@ fn prepare_task_run_in_project(
         context_recovery::prepare(&store, &session, &prompt)?
     };
     let turn_started = std::time::Instant::now();
-    let turn_message_id = if admission.goal.is_some() {
+    let turn_message_id = if let Some(retry) = admission.retry.as_ref() {
+        store.retry_task_turn(&session_id, retry.message_id, retry.error_id)?;
+        retry.message_id
+    } else if admission.goal.is_some() {
         if matches!(admission.goal, Some(goal_state::GoalRequest::Set { .. })) {
             store.begin_task_turn(&session_id, &text)?
         } else {
@@ -2432,7 +2531,7 @@ fn prepare_task_run_in_project(
         reviewer_boundary,
         reviewer_policy,
         native_reviewer_host: None,
-        no_fresh_resume_fallback: false,
+        no_fresh_resume_fallback: admission.retry.as_ref().is_some_and(|retry| retry.resume),
         cwd,
         resume_id: session.resume_id,
         prompt,
@@ -2567,6 +2666,7 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
         None,
         None,
         OperationAdmission {
+            retry: None,
             expected_project: None,
             goal: None,
             team: None,
@@ -2595,6 +2695,7 @@ pub(crate) async fn launch_app_turn(
         None,
         None,
         OperationAdmission {
+            retry: None,
             expected_project: None,
             goal: None,
             team: None,
@@ -2653,6 +2754,7 @@ async fn launch_operation(
         text,
         image_ids,
         OperationAdmission {
+            retry: None,
             expected_project,
             goal,
             team: None,
@@ -2680,6 +2782,7 @@ pub(crate) fn launch_team_task<'a>(
         Some(text),
         image_ids,
         OperationAdmission {
+            retry: None,
             expected_project: None,
             goal: None,
             team: Some(admission),
@@ -2708,6 +2811,7 @@ pub(crate) fn launch_team_maintenance<'a>(
         Some(text),
         image_ids,
         OperationAdmission {
+            retry: None,
             expected_project,
             goal: None,
             team: None,
@@ -2730,6 +2834,7 @@ async fn launch_native_superagent_task(
     launch_operation_admitted(
         app,state,session_id,Some(text),None,
         OperationAdmission {
+            retry: None,
             expected_project: Some(expected_project),
             goal: None,
             team: None,
@@ -2742,6 +2847,7 @@ async fn launch_native_superagent_task(
 }
 
 struct OperationAdmission<'a> {
+    retry: Option<RetryTurn>,
     expected_project: Option<String>,
     goal: Option<task_controls::GoalLaunch>,
     team: Option<architect::Admission>,
@@ -2761,6 +2867,7 @@ async fn launch_operation_admitted(
     admission: OperationAdmission<'_>,
 ) -> Result<()> {
     let OperationAdmission {
+        retry,
         expected_project,
         goal,
         team: team_admission,
@@ -2792,7 +2899,7 @@ async fn launch_operation_admitted(
     };
     let command = if prepared.is_some() {
         prepared
-    } else if goal.is_none() && team_admission.is_none() && !cloud_attach && kind.is_none() {
+    } else if retry.is_none() && goal.is_none() && team_admission.is_none() && !cloud_attach && kind.is_none() {
         prepare_command(&state, &session_id, text.as_deref(), Some(&app)).await?
     } else {
         None
@@ -2810,7 +2917,7 @@ async fn launch_operation_admitted(
         .app_cache_dir()
         .map_err(|e| e.to_string())?
         .join("browser-captures");
-    let images = image_ids
+    let mut images = image_ids
         .into_iter()
         .map(|id| {
             let parsed = uuid::Uuid::parse_str(&id)
@@ -2827,6 +2934,11 @@ async fn launch_operation_admitted(
             Ok(path)
         })
         .collect::<Result<Vec<_>>>()?;
+    if let Some(retry) = retry.as_ref().filter(|retry| !retry.resume) {
+        let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        images = crate::attachments::durable_prompt_images(&store.db, &app_data_dir, &session_id, retry.message_id);
+    }
     let (tx, rx) = unbounded_channel();
     let own_input = tx.downgrade();
     let stopped = Arc::new(AtomicBool::new(false));
@@ -2853,6 +2965,7 @@ async fn launch_operation_admitted(
         tx,
         stopped.clone(),
         RunAdmission {
+            retry,
             observed_desktop,
             native_claim,
             expected_project: expected_project.as_deref(),
@@ -5686,6 +5799,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         list_subagents,
         get_subagent,
         send_message,
+        retry_last_turn,
         list_slash_commands,
         recipes_list,
         recipes_save,

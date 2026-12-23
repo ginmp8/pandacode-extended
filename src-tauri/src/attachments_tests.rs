@@ -308,3 +308,33 @@ fn a_lock_message_raised_inside_the_transaction_is_not_retried_row_by_row() {
     assert_eq!(rows, 0);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn retry_images_only_reuse_valid_files_of_the_exact_saved_turn() {
+    let root = temp_dir("retry-attachments");
+    let store = Store::open(&root.join("db.sqlite3")).unwrap();
+    let session = task(&store, &root);
+    let other = task(&store, &root);
+    let data = root.join("data");
+    let cache = root.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let attach = |sid: &str| {
+        let row = store.start_turn_message(sid, "Attached image: screenshot.png").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        fs::write(cache.join(format!("{id}.png")), png(2, 2)).unwrap();
+        link_message_attachments(&store, sid, row, "Attached image: screenshot.png",
+            std::slice::from_ref(&id), &cache, &data).unwrap();
+        (row, id)
+    };
+    let (row, id) = attach(&session);
+    let (newer, _) = attach(&session);
+    let (foreign, _) = attach(&other);
+    let path = data.join("attachments").join(&session).join(format!("{id}.png"));
+    assert_eq!(durable_prompt_images(&store.db, &data, &session, row), vec![path.clone()]);
+    assert_eq!(durable_prompt_images(&store.db, &data, &session, newer).len(), 1);
+    assert!(durable_prompt_images(&store.db, &data, &session, foreign).is_empty());
+    assert!(durable_prompt_images(&store.db, &data, &other, row).is_empty());
+    fs::remove_file(path).unwrap();
+    assert!(durable_prompt_images(&store.db, &data, &session, row).is_empty());
+    let _ = fs::remove_dir_all(root);
+}

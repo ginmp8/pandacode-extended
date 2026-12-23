@@ -176,10 +176,13 @@ pub(crate) fn failed_turn(store: &Store, session: &str) -> Result<Option<FailedT
     if acted {
         return Ok(None);
     }
-    let errors: String = store
-        .db
-        .query_row("SELECT COALESCE(group_concat(content,'\n'),'') FROM messages WHERE session_id=?1 AND id>?2 AND role='error'", params![session, prompt_id], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    let errors = {
+        let mut query = store.db.prepare_cached("SELECT content FROM messages WHERE session_id=?1 AND id>?2 AND role='error' ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = query.query_map(params![session,prompt_id], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
+        let mut errors = Vec::new();
+        for row in rows { errors.push(crate::storage::error_text(&row.map_err(|e| e.to_string())?).into_owned()); }
+        errors.join("\n")
+    };
     let task = store.session(session)?;
     let limited = task.limited_at.filter(|limited| *limited >= at).map(|_| task.limited_until);
     Ok(Some(FailedTurn { prompt_id, text, image_ids: Vec::new(), limited, errors }))

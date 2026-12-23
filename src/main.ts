@@ -45,6 +45,7 @@ import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
 import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
 import { TRACE_HEADER } from './schedules-api';
+import { errorText as savedErrorText, retryErrorId } from './thread-errors';
 import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
@@ -2465,7 +2466,14 @@ function messageHtml(m: Message, afterTrace = false, actions = true, thread = sh
     return renderToolActivity(tool ?? m.content, tool ? 'tool:' + tool.id : 'message:' + m.id);
   }
   if (m.role === 'status') return renderToolStatus(m.content);
-  if (m.role === 'error') return `<div class="message-error">${icon('alert')}<span>${escape(m.content)}</span></div>`;
+  if (m.role === 'error') {
+    const task = session();
+    const retriable = !webMode && task?.id === m.sessionId && !task.remoteDevice && !task.cloud
+      && !task.archived && !teams.get(task.id) && !isRunning(task.id)
+      && retryErrorId(thread.messages, task.status) === m.id;
+    const retry = retriable ? `<button type="button" class="secondary-button" data-action="retry-last-turn" data-session="${escape(m.sessionId)}" data-error-id="${m.id}" aria-label="Retry the failed turn">Retry</button>` : '';
+    return `<div class="message-error">${icon('alert')}<span>${escape(savedErrorText(m.content))}</span>${retry}</div>`;
+  }
   if (m.role === 'system') return accountSwitchHtml(m) ?? `<p class="message-note">${escape(m.content)}</p>`;
   const isUser = m.role === 'user';
   const author = historicalProvider(m, thread.messages, thread.provider);
@@ -7812,6 +7820,20 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'ui-size-reset': setUiScale(1); break;
     case 'delete-task': showDeleteTask(); break;
     case 'search': showCommands(); break;
+    case 'retry-last-turn': {
+      const id = element.dataset.session, expectedErrorId = Number(element.dataset.errorId);
+      const task = session();
+      if (!id || task?.id !== id || !Number.isSafeInteger(expectedErrorId) || expectedErrorId <= 0
+          || configuringSessions.has(id) || isRunning(id) || task.archived || teams.get(id)
+          || task.remoteDevice || task.cloud || webMode || retryErrorId(state.messages, task.status) !== expectedErrorId) break;
+      configuringSessions.add(id);
+      try {
+        await call('retry_last_turn', { sessionId: id, expectedErrorId });
+        state.queueHolds.delete(id);
+        noteManualSend(id);
+      } finally { configuringSessions.delete(id); refreshComposer(task); }
+      break;
+    }
     case 'retry-response': { const id = actionTask(element)?.id ?? state.sessionId, finishing = finishingStreams.get(id); if (finishing) await finishResponse(id, finishing); break; }
     case 'settings': case 'refresh-settings': if (customizeShown) closeCustomize(false); await showSettings(); break;
     case 'settings-page': {

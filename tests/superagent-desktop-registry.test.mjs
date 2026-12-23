@@ -14,12 +14,17 @@ for (const [module, name] of [
   ['strategy', 'superagent_strategy_update'],
   ['children', 'superagent_observed_child_tree'],
   ['delivery', 'superagent_delivery_inspect'],
+  ['events', 'superagent_source_poll_authenticated'],
+  ['events', 'superagent_source_observe_check_run'],
+  ['events', 'superagent_source_link_issue_pull'],
+  ['events', 'superagent_source_unlink_thread'],
 ]) {
   test(`${name} is registered once on the guarded desktop surface`, () => {
     const definition = read(`src-tauri/src/superagent/${module}.rs`);
     assert.ok(ui.includes(`'${name}'`), 'production UI calls the command');
     assert.match(definition, new RegExp(`pub async fn ${name}\\([\\s\\S]*?\\{\\s*(?:super::)?require_main_window\\(&window\\)\\?;`));
     assert.equal(mainRegistry.split(`superagent::${module}::${name},`).length - 1, 1);
+    assert.equal(lib.split(`superagent::${module}::${name},`).length - 1, 1, 'exactly one native registration');
     assert.equal(web.includes(name), false, 'no web command exposure');
   });
 }

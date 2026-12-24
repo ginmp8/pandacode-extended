@@ -848,28 +848,60 @@ pub(crate) fn queued_prompt(attachments: &Value) -> (String, Vec<String>) {
 
 /// Answers an approval natively and clears its card in the desktop app.
 async fn answer(app: &tauri::AppHandle, session_id: &str, request_id: &str, approved: bool) -> Result<()> {
-    crate::respond_approval(app.clone(), app.state::<AppState>(), session_id.to_owned(), request_id.to_owned(), approved).await?;
+    crate::respond_nonlocal_approval(app.clone(), app.state::<AppState>(), session_id.to_owned(), request_id.to_owned(), approved).await?;
     let event = crate::providers::AgentEvent { session_id: session_id.into(), kind: "approval_cancelled".into(), text: String::new(), request_id: Some(request_id.into()), data: None, tool: None };
     let _ = app.emit("agent-event", event);
     Ok(())
+}
+
+/// Routing is not approval. A live admitted Worker leaves the request pending
+/// in its own desktop session; native history and orphan internal threads may
+/// never fall back to an ambient bot-wide rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeApprovalGate {
+    Ordinary,
+    Pending,
+    Deny,
+}
+
+pub(crate) fn native_approval_gate(store: &Store, session_id: &str) -> Result<NativeApprovalGate> {
+    if crate::superagent::has_task_assignment_history(store, session_id)? {
+        let native_worker = crate::superagent::native_worker_chat_context(store, session_id)?;
+        return Ok(if internal_approval_requires_denial(crate::superagent::CHANNEL, native_worker) {
+            NativeApprovalGate::Deny
+        } else {
+            NativeApprovalGate::Pending
+        });
+    }
+    let internal: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND channel_id=?2)",
+        rusqlite::params![session_id, crate::superagent::CHANNEL],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    Ok(if internal { NativeApprovalGate::Deny } else { NativeApprovalGate::Ordinary })
 }
 
 pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str, lasting_only: bool) {
     let state = app.state::<AppState>();
     let route = {
         state.store.lock().map_err(|error| error.to_string()).and_then(|store| {
-            if crate::superagent::has_task_assignment_history(&store, session_id)? {
-                Ok(None)
+            let gate = native_approval_gate(&store, session_id)?;
+            let owner = if gate == NativeApprovalGate::Ordinary {
+                owner_of(&store, session_id)?
             } else {
-                owner_of(&store, session_id).map(Some)
-            }
+                None
+            };
+            Ok((gate, owner))
         })
     };
     let (bot, thread) = match route {
-        Ok(Some(Some(owner))) => owner,
-        Ok(Some(None)) => return,
+        Ok((NativeApprovalGate::Ordinary, Some(owner))) => owner,
+        Ok((NativeApprovalGate::Ordinary, None)) => return,
+        // The exact native pending card belongs to the original session/request.
+        // It must never be placed into the bot-wide rule/answer queue.
+        Ok((NativeApprovalGate::Pending, _)) => return,
         // A missing or unverified native policy cannot fall back to ambient approval.
-        Ok(None) | Err(_) => {
+        Ok((NativeApprovalGate::Deny, _)) | Err(_) => {
             if let Err(error) = answer(app, session_id, request_id, false).await {
                 eprintln!("SuperAgent approval denial failed: {error}");
             }

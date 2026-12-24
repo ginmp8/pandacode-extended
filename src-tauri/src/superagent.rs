@@ -13522,6 +13522,8 @@ mod tests {
         let coordinator_owner = bots::owner_of(&store,&coordinator_session).unwrap().unwrap().0;
         assert_eq!(coordinator_owner.id, "router");
         assert!(read_only_policy(&store,&coordinator_session).unwrap().is_some());
+        assert_eq!(crate::bots::gateway::native_approval_gate(&store,&coordinator_session).unwrap(),
+            crate::bots::gateway::NativeApprovalGate::Deny);
         assert!(prepare_coordinated_worker(&mut store,&ticket.id,false).is_err());
         assert!(on_run_finished(&store,&coordinator_session,true,"Worker should inspect tests").unwrap());
         assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"queued");

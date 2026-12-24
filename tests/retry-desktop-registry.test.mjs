@@ -22,5 +22,7 @@ test('retry action is wired to the guarded desktop command and native regression
   assert.ok(/\bretry_last_turn,/.test(main), 'retry command must be registered');
   assert.match(lib, /#\[cfg\(test\)\]\s*mod retry_tests;/);
   assert.match(read('src/main.ts'), /call\('retry_last_turn',\s*\{/);
-  assert.equal(read('src-tauri/src/web_server.rs').includes('retry_last_turn'), false);
+  const web = read('src-tauri/src/web_server.rs');
+  assert.match(web.slice(web.indexOf('fn web_blocked_command'), web.indexOf('const WEB_ALLOWED_COMMANDS')), /"retry_last_turn"/);
+  assert.equal(web.slice(web.indexOf('const WEB_ALLOWED_COMMANDS'), web.indexOf('fn web_allowed_command')).includes('retry_last_turn'), false);
 });

@@ -1128,6 +1128,30 @@ impl Backend for TauriBackend {
         let app = self.app.clone();
         Box::pin(async move {
             let Some(webview) = app.get_webview_window("main") else { return Reply::NotReady };
+            if command == "respond_approval" {
+                // A browser invocation is forwarded through the main webview for ordinary
+                // commands. Approval needs an explicit origin instead of borrowing that
+                // webview's native desktop authority.
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ApprovalArgs {
+                    session_id: String,
+                    request_id: String,
+                    approved: bool,
+                }
+                let args = match serde_json::from_value::<ApprovalArgs>(args) {
+                    Ok(args) => args,
+                    Err(error) => return Reply::Error(Value::String(format!("Invalid arguments: {error}"))),
+                };
+                let Some(state) = app.try_state::<crate::AppState>() else { return Reply::NotReady };
+                return match tokio::time::timeout(INVOKE_TIMEOUT, crate::respond_nonlocal_approval(
+                    app.clone(), state, args.session_id, args.request_id, args.approved,
+                )).await {
+                    Ok(Ok(())) => Reply::Json("null".into()),
+                    Ok(Err(error)) => Reply::Error(Value::String(error)),
+                    Err(_) => Reply::TimedOut,
+                };
+            }
             let (tx, rx) = oneshot::channel();
             let request = tauri::webview::InvokeRequest {
                 cmd: command.clone(),
@@ -1969,10 +1993,11 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 38] = [
+    const DESKTOP_ONLY: [&str; 39] = [
         // Historical Git comparison is currently desktop-only.
         "git_compare",
         "git_compare_diff",
+        "retry_last_turn",
         "notifications_show",
         "browser_open",
         "browser_inspect",
@@ -2011,7 +2036,7 @@ fn web_blocked_command(command: &str) -> bool {
         "open_external_url",
         "save_debug_bundle",
     ];
-    DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
+    DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:", "superagent_"].iter().any(|prefix| command.starts_with(prefix))
 }
 
 /// Every command the main window registers (in `main_invoke_handler`) that was reviewed
@@ -4270,6 +4295,11 @@ mod tests {
             assert!(commands.iter().any(|command| command == wire), "{wire} is not registered");
             assert!(WEB_ALLOWED_COMMANDS.contains(&wire), "{wire} must be allowed for web tabs");
             assert!(!WEB_ALLOWED_COMMANDS.contains(&rust), "{rust} is a Rust name, not a wire name");
+        }
+        // Native orchestration and Retry remain explicitly desktop-only.
+        for name in ["superagent_source_fetch_thread", "superagent_source_poll_authenticated", "retry_last_turn"] {
+            assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
+            assert!(!web_allowed_command(name));
         }
         // Spot checks on the review itself.
         for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "save_debug_bundle", "git_compare", "git_compare_diff"] {

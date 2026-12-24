@@ -200,6 +200,17 @@ impl RunningAgent {
         request_id: String,
         approved: bool,
     ) -> Result<()> {
+        self.respond_approval_from(store, session_id, request_id, approved, false)
+    }
+
+    fn respond_approval_from(
+        &self,
+        store: &Mutex<Store>,
+        session_id: &str,
+        request_id: String,
+        approved: bool,
+        local_native: bool,
+    ) -> Result<()> {
         // Lock order is registry (caller) -> approvals -> pending requests -> store. A new request
         // cannot become waiting between deciding the status and persisting it.
         let mut approvals = self.approvals.lock().map_err(|error| error.to_string())?;
@@ -212,12 +223,44 @@ impl RunningAgent {
             .ok_or("This approval belongs to an earlier run.")?
             .to_string();
         let store = store.lock().map_err(|error| error.to_string())?;
-        self.send(RunInput::Approval {
-            request_id: original_id,
-            approved,
-        })
-        .map_err(|_| "Agent has stopped.".to_string())?;
+        let input = RunInput::Approval { request_id: original_id, approved };
+        use bots::gateway::NativeApprovalGate;
+        let gate = bots::gateway::native_approval_gate(&store, session_id);
+        let mut update_status = true;
+        if approved {
+            let gate = gate?;
+            match (self.native_desktop, gate) {
+                (None, NativeApprovalGate::Ordinary) => {
+                    self.send(input).map_err(|_| "Agent has stopped.".to_string())?;
+                }
+                (Some(run), NativeApprovalGate::Pending) if run.assignment && local_native => {
+                    // Recheck the same desktop epoch at the in-memory dispatch boundary.
+                    // Store stays held across the authority check and send; the epoch
+                    // visitor does not touch SQLite or acquire any secondary lock.
+                    crate::tray::with_open_epoch(|epoch| {
+                        if epoch != Some(run.epoch) {
+                            return Err("The original native desktop run is no longer open.".to_string());
+                        }
+                        self.send(input).map_err(|_| "Agent has stopped.".to_string())
+                    })?;
+                }
+                // No positive approval may cross an inactive assignment, an orphan
+                // internal thread, a read-only Coordinator or a bound Council seat.
+                _ => return Err("This task has no current native Worker approval authority.".into()),
+            }
+        } else {
+            // A denial remains deliverable even if authority was revoked in the meantime,
+            // but must not bring a revoked or detached task's persisted status back to running.
+            update_status = match (self.native_desktop, gate) {
+                (None, Ok(NativeApprovalGate::Ordinary)) => true,
+                (Some(run), Ok(NativeApprovalGate::Pending | NativeApprovalGate::Deny)) if run.assignment => run.is_current(),
+                (Some(run), Ok(NativeApprovalGate::Ordinary)) if !run.assignment => run.is_current(),
+                _ => false,
+            };
+            self.send(input).map_err(|_| "Agent has stopped.".to_string())?;
+        }
         remove_pending_request(&mut approvals, Some(&mut pending_requests), &request_id);
+        if !update_status { return Ok(()); }
         store.status(
             session_id,
             if approvals.is_empty() {
@@ -3828,11 +3871,35 @@ async fn stop_session(
 }
 #[tauri::command]
 async fn respond_approval(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     request_id: String,
     approved: bool,
+) -> Result<()> {
+    respond_approval_from(app, state, session_id, request_id, approved, window.label() == "main").await
+}
+
+/// Remote peers, browser bridge, and bot-wide replies cannot approve a
+/// native desktop Worker; an ordinary task retains its existing approval path.
+pub(crate) async fn respond_nonlocal_approval(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    request_id: String,
+    approved: bool,
+) -> Result<()> {
+    respond_approval_from(app, state, session_id, request_id, approved, false).await
+}
+
+async fn respond_approval_from(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    request_id: String,
+    approved: bool,
+    local_native: bool,
 ) -> Result<()> {
     if remote::route(&app, &state, &session_id, "approval.respond", serde_json::json!({"requestId": request_id, "approve": approved})).await?.is_some() {
         return Ok(());
@@ -3841,7 +3908,7 @@ async fn respond_approval(
     let tx = agents
         .get(&session_id)
         .ok_or("This agent is no longer running.")?;
-    tx.respond_approval(&state.store, &session_id, request_id, approved)
+    tx.respond_approval_from(&state.store, &session_id, request_id, approved, local_native)
 }
 #[tauri::command]
 async fn list_providers(app: tauri::AppHandle, force: Option<bool>, device_id: Option<String>) -> Result<serde_json::Value> {

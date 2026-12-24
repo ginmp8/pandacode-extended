@@ -365,6 +365,47 @@ mod tests {
         assert!(super::super::read_only_policy(&store,&task).unwrap().is_none());
         assert!(super::super::native_worker_chat_context(&store,&task).unwrap());
         assert!(!super::super::native_worker_chat_context(&store,&ordinary.id).unwrap());
+        use crate::bots::gateway::{native_approval_gate, NativeApprovalGate};
+        assert_eq!(native_approval_gate(&store,&task).unwrap(), NativeApprovalGate::Pending);
+        assert_eq!(native_approval_gate(&store,&ordinary.id).unwrap(), NativeApprovalGate::Ordinary);
+        // An orphan internal thread without an assignment cannot fall back to ordinary bot rules.
+        let orphan=store.create_session("project","codex","default","ask").unwrap();
+        store.db.execute(
+            "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+             VALUES('worker',?1,'orphan-approval',?2,?3)",
+            params![super::super::CHANNEL,orphan.id,storage::now()],
+        ).unwrap();
+        assert_eq!(native_approval_gate(&store,&orphan.id).unwrap(),NativeApprovalGate::Deny);
+        #[cfg(windows)]
+        {
+            use crate::{NativeDesktopRun, RunningAgent, RunInput};
+            use std::sync::{Arc, Mutex, atomic::AtomicBool};
+            let shared=Mutex::new(store);
+            let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+            let mut agent=RunningAgent::new(tx,Arc::new(AtomicBool::new(false)));
+            let epoch=crate::tray::OpenEpoch::test_value(8801);
+            agent.native_desktop=Some(NativeDesktopRun {epoch,assignment:true});
+            let scoped=format!("{}:native-worker",agent.run_id);
+            agent.approvals.lock().unwrap().insert(scoped.clone());
+            // A current Worker gets no automatic approval through the gateway.
+            assert!(rx.try_recv().is_err());
+            crate::tray::TEST_NATIVE_GATEWAY_EPOCH.sync_scope(
+                crate::tray::OpenEpoch::test_value(8802), || {
+                    assert!(agent.respond_approval_from(&shared,&task,scoped.clone(),true,true).is_err());
+                    assert!(rx.try_recv().is_err());
+                    assert!(agent.approvals.lock().unwrap().contains(&scoped));
+                },
+            );
+            crate::tray::TEST_NATIVE_GATEWAY_EPOCH.sync_scope(epoch, || {
+                assert!(agent.respond_approval(&shared,&task,scoped.clone(),true).is_err(),
+                    "nonlocal approvals cannot borrow the current native desktop");
+                assert!(rx.try_recv().is_err());
+                agent.respond_approval_from(&shared,&task,scoped.clone(),true,true).unwrap();
+                assert!(matches!(rx.try_recv().unwrap(),RunInput::Approval{request_id,approved:true} if request_id=="native-worker"));
+                assert!(agent.respond_approval_from(&shared,&task,scoped,true,true).is_err());
+            });
+            store=shared.into_inner().unwrap();
+        }
         assert_eq!(super::super::ordinary_turn_check_denial(&store,&task).unwrap(),None);
         assert!(super::super::guard_gateway_inbound(
             &store,"worker",&ticket.id,"local-user",true,
@@ -383,6 +424,22 @@ mod tests {
         assert!(super::super::guard_cloud_attach(&store,&ordinary.id).is_ok());
         super::super::stop(&store,&ticket.id).unwrap();
         assert!(super::super::native_worker_chat_context(&store,&task).is_err());
+        assert!(native_approval_gate(&store,&task).is_err());
+        // Revoked history remains fail-closed, but a pending request can still be denied.
+        let shared=std::sync::Mutex::new(store);
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+        let agent=crate::RunningAgent::new(tx,std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let scoped=format!("{}:revoked-worker",agent.run_id);
+        agent.approvals.lock().unwrap().insert(scoped.clone());
+        assert!(agent.respond_approval(&shared,&task,scoped.clone(),true).is_err());
+        assert!(rx.try_recv().is_err());
+        // The original denial remains deliverable without positive authorization.
+        let stopped_status=shared.lock().unwrap().session(&task).unwrap().status;
+        agent.respond_approval(&shared,&task,scoped,false).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(),crate::RunInput::Approval{approved:false,..}));
+        assert_eq!(shared.lock().unwrap().session(&task).unwrap().status,stopped_status,
+            "denying a revoked request must not resurrect its persisted task");
+        store=shared.into_inner().unwrap();
         assert!(super::super::ordinary_turn_check_denial(&store,&task).unwrap().is_some());
         assert!(super::super::guard_gateway_inbound(
             &store,"worker",&ticket.id,"local-user",true,

@@ -1940,7 +1940,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::Approve { session_id, request_id, approve } => {
             local_task(&state, &session_id).await?;
             allow_remote_approval(&state, &session_id, &request_id, approve, full_access).await?;
-            crate::respond_approval(app.clone(), state, session_id.clone(), request_id.clone(), approve).await?;
+            crate::respond_nonlocal_approval(app.clone(), state, session_id.clone(), request_id.clone(), approve).await?;
             answered(app, session_id, "approval_cancelled", request_id);
             Ok(json!({}))
         }

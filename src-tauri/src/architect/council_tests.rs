@@ -3920,6 +3920,7 @@ fn production_dispatch_preflight_rejections_preserve_native_state_and_staged_art
                 Some(&library),
                 true,
                 None,
+                &mut None,
             )
             .map(|result| result.0)
         } else {

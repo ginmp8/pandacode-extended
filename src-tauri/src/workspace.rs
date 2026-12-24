@@ -7610,7 +7610,7 @@ mod tests {
                 fs::read_to_string(first_path.join("unsaved.txt")).unwrap(),
                 "keep uncommitted work"
             );
-            assert_eq!(git_status(&empty_path).unwrap().branch, "kingcode/empty-task");
+            assert_eq!(git_status(&empty_path, Trust::Desktop).unwrap().branch, "kingcode/empty-task");
         }
 
         let reopened = Store::open(&database).unwrap();

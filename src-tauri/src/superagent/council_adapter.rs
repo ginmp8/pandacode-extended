@@ -2776,14 +2776,14 @@ mod tests {
             let mut worker = architect::Worker {
                 id: id.into(), session_id: reviewer_session.id, name: id.into(),
                 profile_id: "automatic".into(), provider: "codex".into(), model: "default".into(),
-                reasoning_effort: None, status: "completed".into(), assignment: "Review the task.".into(),
+                reasoning_effort: None, note: None, effort_retried: false, started_at: Some(created_at), status: "completed".into(), assignment: "Review the task.".into(),
                 summary: "Verified current task evidence.".into(), error: None, depends_on: Vec::new(),
-                files: vec!["src".into()], read_only: true, attempt: 1, created_at,
+                files: vec!["src".into()], files_truncated: false, read_only: true, attempt: 1, created_at,
                 updated_at: created_at + 1, keys: vec![format!("review-{index}")], abandoned: false,
                 result_revision: 20 + index as u64, checkpoint: None, timed_out: false, failovers: 0,
                 parent_worker: None, resume_prompt: None, tool_catalog_version: 0, nudged: false,
                 reported: false, council: Some(seat.clone()), reviewer_binding: None,
-                score_nudged: false, wrote_at: 0,
+                score_nudged: false, wrote_at: 0, design: None, admitted_checkout_token: None, queue_reason: None, queued_since: None,
             };
             let binding = architect::reviewer_security::ReviewerBinding::native(
                 &team, &worker.id, created_at, &worker.provider, &worker.model, &seat,

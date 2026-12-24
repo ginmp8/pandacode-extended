@@ -161,10 +161,11 @@ pub(crate) fn is_sandboxed_design_worker(store: &storage::Store, session_id: &st
         return Ok(false);
     };
     let team = super::load(store, &parent)?.ok_or("The worker's team is unavailable.")?;
+    let parent_mode = store.session(&parent)?.mode;
     Ok(team.workers.iter().any(|worker| {
         worker.session_id == session_id
             && !worker.read_only
-            && super::worker_permission_mode(&team, worker) == "plan"
+            && super::worker_permission_mode(&team, worker, &parent_mode) == "plan"
     }))
 }
 
@@ -1829,11 +1830,12 @@ pub(super) fn stop_sandboxed_design_workers(
             worker.updated_at = now;
         }
     }
-    let updates: Vec<(String, &'static str)> = team
+    let parent_mode = store.session(&team.session_id)?.mode;
+    let updates: Vec<(String, &str)> = team
         .workers
         .iter()
         .filter(|w| !w.read_only)
-        .map(|w| (w.session_id.clone(), super::worker_permission_mode(team, w)))
+        .map(|w| (w.session_id.clone(), super::worker_permission_mode(team, w, &parent_mode)))
         .collect();
     for (sid, mode) in updates {
         store

@@ -3,11 +3,13 @@
 //! only ever from a project's checkout so the repository is the remote's.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{path::Path, process::Command, time::Duration};
+use std::{path::Path, process::Command, sync::atomic::{AtomicBool, Ordering}, time::Duration};
 
 use crate::workspace::{checked, run_process, tool_git_env, Capture, Trust};
 
 pub(crate) const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
+const GH_INSTALL: &str = "brew install gh";
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 const OBSERVE_OUTPUT_LIMIT: usize = 64 * 1024;
 const BODY_LIMIT: usize = 4 * 1024;
 const IMPORT_BODY_LIMIT: usize = 16 * 1024;
@@ -52,6 +54,16 @@ pub struct GithubStatus {
     pub login: Option<String>,
     pub repo: Option<Repository>,
     pub error: Option<String>,
+}
+/// The GitHub CLI's own install surface, separate from [GithubStatus]: it needs no project.
+#[derive(Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GhCli {
+    pub installed: bool,
+    pub version: String,
+    pub install: String,
+    /// The detected executable; empty when gh is missing.
+    pub path: String,
 }
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -519,10 +531,65 @@ pub(crate) fn observe_event_with(
 /// A spawn failure means the CLI is absent; anything else is reported as is.
 fn start_failure(error: &str) -> String {
     if error.starts_with("Could not start") {
-        "GitHub CLI (gh) is not installed.".into()
+        format!("GitHub CLI (gh) is not installed. Install it with `{GH_INSTALL}`.")
     } else {
         error.to_string()
     }
+}
+
+/// Whether `gh` is on the machine and which version it reports, without needing a project.
+pub fn cli_status() -> GhCli {
+    let path = crate::providers::tool_path("gh");
+    let version = path.as_deref().and_then(|path| {
+        let mut command = Command::new(path);
+        command.arg("--version");
+        let output = run_process(command, "GitHub CLI", 4096, Duration::from_secs(8)).ok().filter(|output| output.status.success())?;
+        Some(crate::token_saver::version_line(&String::from_utf8_lossy(&output.stdout.bytes)))
+    });
+    GhCli {
+        installed: version.is_some(),
+        version: version.unwrap_or_default(),
+        install: GH_INSTALL.into(),
+        path: path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+    }
+}
+
+#[tauri::command]
+pub async fn gh_status() -> crate::Result<GhCli> {
+    crate::blocking(|| Ok(cli_status())).await
+}
+
+#[tauri::command]
+pub async fn gh_install() -> crate::Result<GhCli> {
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("The GitHub CLI is already being installed.".into());
+    }
+    let result = crate::blocking(|| {
+        let current = cli_status();
+        if current.installed {
+            return Ok(current);
+        }
+        let brew = crate::providers::tool_path("brew").ok_or_else(|| {
+            format!("Homebrew is needed to install the GitHub CLI. Install Homebrew from brew.sh, or run `{GH_INSTALL}` another way.")
+        })?;
+        let mut command = Command::new(brew);
+        command
+            .args(["install", "gh"])
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+            .env("HOMEBREW_NO_ENV_HINTS", "1")
+            .env("NONINTERACTIVE", "1");
+        checked(run_process(command, "Homebrew", 1024 * 1024, Duration::from_secs(600))?)
+            .map_err(|error| format!("Could not install the GitHub CLI: {}", error.lines().last().unwrap_or(&error)))?;
+        let installed = cli_status();
+        if !installed.installed {
+            return Err("Homebrew finished, but gh was not found afterwards. Check that its bin folder is on PATH.".into());
+        }
+        Ok(installed)
+    })
+    .await;
+    INSTALLING.store(false, Ordering::SeqCst);
+    result
 }
 
 /// Whether `gh` exists, who is signed in, and which repository this checkout uses.
@@ -822,8 +889,45 @@ pub fn link_states(root: &Path, repo: &Repository, links: &[(String, i64)]) -> R
         .collect())
 }
 
-/// Open a pull request for an already pushed branch.
-pub fn create_pull_request(root: &Path, title: &str, body: &str, base: &str, head: &str) -> Result<PullRequest, String> {
+/// `gh pr create`'s arguments; user text goes as `--flag=value`. `repo` (`owner/name`, the
+/// phone's) pins the repository as `--repo=…` (Round 21); the desktop passes `None`.
+fn pr_create_args(repo: Option<&str>, title: &str, body: &str, base: &str, head: &str, draft: bool) -> Vec<String> {
+    let mut args = vec!["pr".to_owned(), "create".to_owned(), flag("title", title), flag("body", body), flag("base", base), flag("head", head)];
+    args.extend(repo.map(|repo| flag("repo", repo)));
+    if draft {
+        args.push("--draft".to_owned());
+    }
+    args
+}
+
+/// The `--head` for `gh pr create`: the bare branch, unless the base `repo` is pinned (a phone)
+/// and the branch was pushed to another repository (`push`, a fork's `origin`), where GitHub
+/// needs `<pushOwner>:<branch>` to find it (Round 23).
+fn pull_head(repo: Option<&str>, push: Option<&str>, head: &str) -> String {
+    match (repo, push) {
+        (Some(repo), Some(push)) if !repo.eq_ignore_ascii_case(push) => match push.split_once('/') {
+            Some((owner, _)) => format!("{owner}:{head}"),
+            None => head.to_owned(),
+        },
+        _ => head.to_owned(),
+    }
+}
+
+/// The repository a pull request is opened in: none (gh's choice, as before) for the desktop;
+/// for a phone the checkout's base repository as `gh` resolves it (Round 22,
+/// [`crate::github_hub::base_repo`]: the `gh-resolved` remote, then `upstream`, then `origin`),
+/// pinned with `--repo=…` and refused without one (Round 21).
+pub(crate) fn pull_create_repo(root: &Path, trust: Trust) -> Result<Option<String>, String> {
+    if trust == Trust::Desktop {
+        return Ok(None);
+    }
+    crate::github_hub::base_repo(root).map(Some).ok_or_else(|| crate::github_pull::NO_GITHUB_REMOTE.to_owned())
+}
+
+/// Open a pull request (a draft with `draft`) for an already pushed branch, with the caller's
+/// trust (see [`run_gh_as`]): the phone's `pull.create` must not let `gh` run the checkout's git
+/// hooks or filters with desktop trust; the desktop passes `Trust::Desktop` (plain `run_gh`).
+pub(crate) fn create_pull_request_as(root: &Path, title: &str, body: &str, base: &str, head: &str, draft: bool, trust: Trust) -> Result<PullRequest, String> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 256 {
         return Err("Give the pull request a title of up to 256 characters.".into());
@@ -836,11 +940,10 @@ pub fn create_pull_request(root: &Path, title: &str, body: &str, base: &str, hea
             return Err("Choose valid base and head branches.".into());
         }
     }
-    let output = run_gh(
-        root,
-        &["pr", "create", &flag("title", title), &flag("body", body), &flag("base", base), &flag("head", head)],
-        Duration::from_secs(60),
-    )?;
+    let repo = pull_create_repo(root, trust)?;
+    let head = pull_head(repo.as_deref(), crate::github_hub::push_repo(root).as_deref(), head);
+    let args = pr_create_args(repo.as_deref(), title, body, base, &head, draft);
+    let output = run_gh_as(root, &args.iter().map(String::as_str).collect::<Vec<_>>(), Duration::from_secs(60), trust)?;
     let url = String::from_utf8_lossy(&output.bytes)
         .lines()
         .rev()
@@ -857,147 +960,72 @@ pub fn create_pull_request(root: &Path, title: &str, body: &str, base: &str, hea
         number,
         url,
         title: title.to_string(),
-        state: "open".into(),
+        state: if draft { "draft" } else { "open" }.into(),
     })
 }
 
-fn valid_draft_pr_repository(repository: &str) -> bool {
-    if repository.len() > 200 {
-        return false;
-    }
-    let mut parts = repository.split('/');
-    let owner = parts.next().unwrap_or_default();
-    let name = parts.next().unwrap_or_default();
-    let valid_component = |part: &str| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && part.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-            })
-    };
-    parts.next().is_none() && valid_component(owner) && valid_component(name)
+/// A pull request review's verdict, as `gh pr review` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewEvent {
+    Approve,
+    RequestChanges,
+    Comment,
 }
 
-fn valid_draft_pr_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && branch.len() <= 200
-        && !branch.starts_with('-')
-        && !branch.ends_with('.')
-        && !branch.ends_with('/')
-        && !branch.contains("..")
-        && !branch.contains("//")
-        && !branch.contains("@{")
-        && !branch.bytes().any(|byte| {
-            !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'))
-        })
-}
-
-fn encode_path_component(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push('%');
-            encoded.push_str(&format!("{byte:02X}"));
+impl ReviewEvent {
+    /// `approve`, `request_changes` or `comment` (the phone's `pull.review` `event`).
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "approve" => Some(Self::Approve),
+            "request_changes" => Some(Self::RequestChanges),
+            "comment" => Some(Self::Comment),
+            _ => None,
         }
     }
-    encoded
+
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Approve => "--approve",
+            Self::RequestChanges => "--request-changes",
+            Self::Comment => "--comment",
+        }
+    }
+
+    /// GitHub refuses a change request or a comment review without text.
+    pub(crate) fn needs_body(self) -> bool {
+        !matches!(self, Self::Approve)
+    }
 }
 
-fn branch_sha(
-    root: &Path,
-    repository: &str,
-    branch: &str,
-    run_gh: &mut impl FnMut(&Path, &[&str], Duration) -> Result<Capture, String>,
-) -> Result<String, String> {
-    let endpoint = format!(
-        "repos/{repository}/branches/{}",
-        encode_path_component(branch)
-    );
-    let value = run_gh(root, &["api", &endpoint], TIMEOUT).and_then(|capture| json(&capture))?;
-    let name = text(&value, "name");
-    let sha = value
-        .get("commit")
-        .map(|commit| text(commit, "sha"))
-        .unwrap_or_default();
-    if name != branch
-        || !(40..=64).contains(&sha.len())
-        || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("GitHub did not verify the exact branch in the selected repository.".into());
+/// `gh pr review <number> --approve|--request-changes|--comment [--body=…]`: the body only as
+/// `--body=value`, so review text never reaches the CLI's option parser.
+/// `--repo=<repo>` pins the project's `origin` repository (Round 18).
+fn pr_review_args(repo: &str, number: i64, event: ReviewEvent, body: &str) -> Vec<String> {
+    let mut args = vec!["pr".to_owned(), "review".to_owned(), number.to_string(), flag("repo", repo), event.flag().to_owned()];
+    if !body.is_empty() {
+        args.push(flag("body", body));
     }
-    Ok(sha)
+    args
 }
 
-/// Revalidate the Ticket project's actual repository and pushed head. The base
-/// must be an existing branch in that same repository. This function only
-/// performs reads; it never pushes or creates a branch.
-pub(crate) fn verify_draft_pull_request_target(
-    root: &Path,
-    repository: &str,
-    head: &str,
-    base: &str,
-) -> Result<String, String> {
-    let mut run_gh = |root: &Path, args: &[&str], timeout| run_gh(root, args, timeout);
-    verify_draft_pull_request_target_with(root, repository, head, base, &mut run_gh)
+/// Review pull request `number` with the caller's trust (see [`run_gh_as`]): the phone's
+/// `pull.review` must not let `gh` run the checkout's git hooks or filters with desktop trust.
+/// `repo` (`owner/name`) is the project's `origin`, passed as `--repo=…`.
+pub(crate) fn review_pull_as(root: &Path, repo: &str, number: i64, event: ReviewEvent, body: &str, trust: Trust) -> Result<(), String> {
+    let body = body.trim();
+    if number <= 0 {
+        return Err("Choose a pull request to review.".into());
+    }
+    if repo.trim().is_empty() {
+        return Err("This project has no GitHub remote.".into());
+    }
+    if event.needs_body() && body.is_empty() {
+        return Err("Write a comment for this review.".into());
+    }
+    let args = pr_review_args(repo, number, event, body);
+    run_gh_as(root, &args.iter().map(String::as_str).collect::<Vec<_>>(), TIMEOUT, trust)?;
+    Ok(())
 }
-
-pub(crate) fn verify_draft_pull_request_target_with(
-    root: &Path,
-    repository: &str,
-    head: &str,
-    base: &str,
-    run_gh: &mut impl FnMut(&Path, &[&str], Duration) -> Result<Capture, String>,
-) -> Result<String, String> {
-    if !valid_draft_pr_branch(head) || !valid_draft_pr_branch(base) || head == base {
-        return Err("Choose distinct valid head and base branches.".into());
-    }
-    if !valid_draft_pr_repository(repository) {
-        return Err("Provide one exact GitHub repository in owner/name form.".into());
-    }
-
-    let status = crate::workspace::git_status(root, Trust::Desktop)?;
-    if !status.is_repo || status.branch != head {
-        return Err("The head must be the active Ticket worker's current repository branch.".into());
-    }
-    if !status.files.is_empty() {
-        return Err("The active Ticket checkout must be clean before creating a draft pull request.".into());
-    }
-    let local_head = crate::workspace::checked(crate::workspace::run_git_bounded(
-        root,
-        &["rev-parse", "HEAD"],
-        256,
-        false,
-        Duration::from_secs(10),
-    )?)?;
-    let local_head = String::from_utf8(local_head.bytes)
-        .map_err(|_| "Git returned an unreadable local head commit.")?;
-    let local_head = local_head.trim();
-    if !(40..=64).contains(&local_head.len())
-        || !local_head.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("Git did not return an exact local head commit.".into());
-    }
-
-    let remote = run_gh(
-        root,
-        &["repo", "view", "--json", "nameWithOwner,defaultBranchRef,url"],
-        TIMEOUT,
-    )
-    .and_then(|capture| json(&capture))?;
-    if text(&remote, "nameWithOwner") != repository {
-        return Err("The repository must match the active Ticket project's GitHub remote.".into());
-    }
-    let pushed_head = branch_sha(root, repository, head, run_gh)?;
-    if pushed_head != local_head {
-        return Err("The active Ticket head is not pushed at its current commit.".into());
-    }
-    branch_sha(root, repository, base, run_gh)?;
-    Ok(pushed_head)
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -1361,7 +1389,24 @@ mod tests {
 
     #[test]
     fn a_missing_cli_is_named_and_other_failures_pass_through() {
-        assert_eq!(start_failure("Could not start GitHub CLI: No such file or directory"), "GitHub CLI (gh) is not installed.");
+        assert_eq!(start_failure("Could not start GitHub CLI: No such file or directory"), "GitHub CLI (gh) is not installed. Install it with `brew install gh`.");
         assert_eq!(start_failure("GitHub CLI operation timed out. Check the repository before retrying."), "GitHub CLI operation timed out. Check the repository before retrying.");
+    }
+    #[test]
+    fn the_cli_status_is_installable_and_names_the_brew_formula() {
+        let status = super::cli_status();
+        assert_eq!(status.install, "brew install gh");
+        // Installed means both the executable and the version it printed were found.
+        if status.installed {
+            assert!(!status.version.is_empty(), "{status:?}");
+            assert!(std::path::Path::new(&status.path).is_file(), "{status:?}");
+        } else {
+            assert!(status.version.is_empty(), "{status:?}");
+        }
+        // The shape serializes camelCase for the settings row.
+        let json = serde_json::to_value(&status).unwrap();
+        for key in ["installed", "version", "install", "path"] {
+            assert!(json.get(key).is_some(), "missing {key}");
+        }
     }
 }

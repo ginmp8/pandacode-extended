@@ -5152,6 +5152,7 @@ fn create_nested_child_team(
         reserved: false,
         reserved_at: now,
         kind: None,
+        unattended: true,
     });
     save(store, &mut child)?;
     save_council_child_link(store, root, worker, &child)
@@ -5740,6 +5741,7 @@ pub(crate) fn configure_channel_delivery(
         summary_limit: 0,
         lead_guidance: None,
         council: Some(council),
+        design_mode: None,
     };
     config.validate()?;
     let mut team = new_team(session_id.to_owned(), config);
@@ -5841,6 +5843,7 @@ pub(crate) fn create_inert_superagent_review_root(
         workers: Vec::new(), catalog: Vec::new(), max_parallel: 0,
         max_rounds: council.max_rounds, max_assignments: 0, workspace: "shared".into(),
         summary_limit: 0, lead_guidance: None, council: Some(council),
+        design_mode: None,
     };
     config.validate()?;
     let mut team = new_team(native.id.clone(), config);
@@ -6939,6 +6942,7 @@ fn resume_nested_child_team(store: &Store, link: &CouncilChildLink) -> Result<()
                 reserved: false,
                 reserved_at: 0,
                 kind: None,
+                unattended: true,
             });
         }
         None => {}
@@ -8461,7 +8465,7 @@ fn normalize_assignment_effort(assignment: &mut Assignment) -> Result<Option<Str
     match model_efforts::check(assignment.reasoning_effort.take()) {
         Ok(effort) => { assignment.reasoning_effort = effort; Ok(None) }
         Err(error) if assignment.provider.is_some() => Err(error.into()),
-        Err(error) => Ok(Some(error)),
+        Err(error) => Ok(Some(error.to_string())),
     }
 }
 fn normalize_file_scopes(files: &mut [String]) {
@@ -13968,7 +13972,7 @@ mod wave_tests {
             t.workers[3].abandoned = true;
             t.workers[4].read_only = true;
             t.workers[4].council = Some(CouncilSeat {
-                round: 1, lens: "Safety".into(), score: None, danger: None, started_at: 0,
+                round: 1, lens: "Safety".into(), score: None, closed_by_selection: false, started_at: 0,
             });
             save(&store, &mut t).unwrap();
             t

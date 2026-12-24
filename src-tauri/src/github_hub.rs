@@ -430,15 +430,44 @@ pub fn github_remotes(root: &Path) -> Vec<String> {
     repos
 }
 
+/// The GitHub repository `workspace::git_push` pushes the branch to: the `origin` remote, else
+/// the first remote by name (`git remote` lists them sorted). Read like [`base_repo`]; a phone's
+/// `pull.create` names the head as `<owner>:<branch>` when it differs from the base (Round 23).
+pub fn push_repo(root: &Path) -> Option<String> {
+    push_of(&remotes(&checkout_config(root)?))
+}
+
+/// Round 24: Git pushes to the remote's last `pushurl` when it has one, so the head owner comes
+/// from it before `url`.
+fn push_of(remotes: &[Remote]) -> Option<String> {
+    let remote = remotes.iter().find(|remote| remote.name == "origin").or_else(|| remotes.iter().min_by(|a, b| a.name.cmp(&b.name)))?;
+    remote.push_url.as_deref().or(remote.url.as_deref()).and_then(repo_from_remote)
+}
+
+/// The name of the remote [`base_repo`] resolved, so its `refs/remotes/<name>/HEAD` names the
+/// default branch of the repository a pull request opens in (Round 24). A `gh-resolved`
+/// `owner/name` maps to the remote whose URL names that repository; None when none does.
+pub fn base_remote(root: &Path) -> Option<String> {
+    let remotes = remotes(&checkout_config(root)?);
+    let repo = base_of(&remotes)?;
+    let url_repo = |remote: &&Remote| remote.url.as_deref().and_then(repo_from_remote);
+    let same = |remote: &&Remote| url_repo(remote).is_some_and(|found| found.eq_ignore_ascii_case(&repo));
+    remotes.iter().find(|remote| remote.resolved.is_some() && same(remote))
+        .or_else(|| ["upstream", "origin"].iter().find_map(|name| remotes.iter().find(|remote| remote.name == *name && same(remote))))
+        .or_else(|| remotes.iter().find(same))
+        .map(|remote| remote.name.clone())
+}
+
 fn checkout_config(root: &Path) -> Option<String> {
     read_bounded(&git_common_dir(root)?.join("config"))
 }
 
-/// One `[remote "<name>"]` of a Git config: its last `url` and `gh-resolved` values.
+/// One `[remote "<name>"]` of a Git config: its last `url`, `pushurl` and `gh-resolved` values.
 #[derive(Debug, Default, PartialEq)]
 struct Remote {
     name: String,
     url: Option<String>,
+    push_url: Option<String>,
     resolved: Option<String>,
 }
 
@@ -487,6 +516,8 @@ fn remotes(config: &str) -> Vec<Remote> {
         let name = name.trim();
         if name.eq_ignore_ascii_case("url") {
             remotes[at].url = key_value(line, "url", &mut lines);
+        } else if name.eq_ignore_ascii_case("pushurl") {
+            remotes[at].push_url = key_value(line, "pushurl", &mut lines);
         } else if name.eq_ignore_ascii_case("gh-resolved") {
             remotes[at].resolved = key_value(line, "gh-resolved", &mut lines);
         }
@@ -823,6 +854,43 @@ mod tests {
         assert!(!code.contains("include_path") && !code.contains("INCLUDE_DEPTH"), "Round 20: includes are not followed");
     }
 
+
+    #[test]
+    fn push_repo_is_origin_then_the_first_remote_by_name() {
+        let fork = "[remote \"upstream\"]\n\turl = https://github.com/up/stream.git\n[remote \"origin\"]\n\turl = git@github.com:me/fork.git\n";
+        assert_eq!(push_of(&remotes(fork)).as_deref(), Some("me/fork"));
+        let named = "[remote \"zed\"]\n\turl = https://github.com/z/z\n[remote \"alpha\"]\n\turl = https://github.com/a/a\n";
+        assert_eq!(push_of(&remotes(named)).as_deref(), Some("a/a"), "git remote sorts names");
+        assert_eq!(push_of(&remotes("[remote \"origin\"]\n\turl = https://gitlab.com/x/y\n")), None);
+        assert_eq!(push_of(&remotes("")), None);
+    }
+
+    #[test]
+    fn push_repo_prefers_the_push_url() {
+        let split = "[remote \"origin\"]\n\turl = https://github.com/up/stream.git\n\tpushurl = git@github.com:me/old.git\n\tPushURL = git@github.com:me/fork.git\n";
+        assert_eq!(push_of(&remotes(split)).as_deref(), Some("me/fork"), "the last pushurl wins");
+        assert_eq!(remotes(split)[0].url.as_deref(), Some("https://github.com/up/stream.git"), "url is kept apart");
+        let plain = "[remote \"origin\"]\n\turl = git@github.com:me/fork.git\n";
+        assert_eq!(push_of(&remotes(plain)).as_deref(), Some("me/fork"), "url without a pushurl");
+        let elsewhere = "[remote \"origin\"]\n\turl = https://github.com/me/fork\n\tpushurl = https://gitlab.com/me/fork\n";
+        assert_eq!(push_of(&remotes(elsewhere)), None, "a pushurl off GitHub names no head owner");
+    }
+
+    #[test]
+    fn base_remote_names_the_remote_base_repo_resolved() {
+        let base = std::env::temp_dir().join(format!("pandacode-hub-remote-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        let fork = "[remote \"origin\"]\n\turl = git@github.com:me/fork.git\n[remote \"upstream\"]\n\turl = https://github.com/up/stream.git\n";
+        std::fs::write(base.join(".git/config"), fork).unwrap();
+        assert_eq!(base_remote(&base).as_deref(), Some("upstream"));
+        std::fs::write(base.join(".git/config"), format!("{fork}[remote \"origin\"]\n\tgh-resolved = base\n")).unwrap();
+        assert_eq!(base_remote(&base).as_deref(), Some("origin"));
+        std::fs::write(base.join(".git/config"), "[remote \"mine\"]\n\turl = https://github.com/me/fork\n\tgh-resolved = up/stream\n[remote \"theirs\"]\n\turl = https://github.com/Up/Stream\n").unwrap();
+        assert_eq!(base_remote(&base).as_deref(), Some("theirs"), "a gh-resolved owner/name maps to its remote");
+        std::fs::write(base.join(".git/config"), "[remote \"mine\"]\n\turl = https://github.com/me/fork\n\tgh-resolved = other/repo\n").unwrap();
+        assert_eq!(base_remote(&base), None, "no remote names that repository");
+        std::fs::remove_dir_all(&base).ok();
+    }
 
     #[test]
     fn base_repo_follows_gh_resolved_then_upstream_then_origin() {

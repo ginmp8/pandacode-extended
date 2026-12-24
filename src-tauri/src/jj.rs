@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::workspace::{checked, run_process};
+use crate::workspace::{checked, run_process, GitOutput};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -67,10 +67,32 @@ pub fn repo_root(root: &Path) -> Option<PathBuf> {
 }
 
 pub fn status(root: &Path) -> Result<JjStatus, String> {
-    let Some(repo) = repo_root(root) else { return Ok(JjStatus::default()) };
-    let mut changes = parse_log(&run(root, &["log", "--no-graph", "-r", "@", "-T", TEMPLATE])?)?;
-    let files = parse_summary(&run(root, &["diff", "--summary", "-r", "@"])?);
+    status_with(root, repo_root(root), &[])
+}
+
+/// Global options for a phone's read-only jj call with the host's Full access switch off:
+/// no working-copy snapshot (it would write a commit, through the repository's signing
+/// program and fsmonitor), signing dropped, no watchman, no pager.
+pub const UNTRUSTED_ARGS: [&str; 7] =
+    ["--ignore-working-copy", "--config", "signing.behavior=drop", "--config", "fsmonitor.backend=none", "--config", "ui.paginate=never"];
+
+/// [`status`] for a phone with the switch off: [`UNTRUSTED_ARGS`], and only a `.jj` in
+/// `root` itself counts (never one in a parent folder outside the project).
+pub fn status_untrusted(root: &Path) -> Result<JjStatus, String> {
+    let repo = root.join(".jj").is_dir().then(|| root.to_path_buf());
+    status_with(root, repo, &UNTRUSTED_ARGS)
+}
+
+fn status_with(root: &Path, repo: Option<PathBuf>, extra: &[&str]) -> Result<JjStatus, String> {
+    let Some(repo) = repo else { return Ok(JjStatus::default()) };
+    let mut changes = parse_log(&run(root, &status_args(extra, &["log", "--no-graph", "-r", "@", "-T", TEMPLATE]))?)?;
+    let files = parse_summary(&run(root, &status_args(extra, &["diff", "--summary", "-r", "@"]))?);
     Ok(JjStatus { is_repo: true, colocated: repo.join(".git").exists(), change: changes.pop(), files })
+}
+
+/// `extra` global options before a subcommand.
+fn status_args<'a>(extra: &[&'a str], subcommand: &[&'a str]) -> Vec<&'a str> {
+    extra.iter().chain(subcommand).copied().collect()
 }
 
 pub fn diff(root: &Path, path: Option<&str>) -> Result<String, String> {
@@ -160,6 +182,30 @@ fn command(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Command,
     Ok(command)
 }
 
+/// The shared runner formats spawn errors before returning them. Match only the native
+/// file-not-found diagnostic, leaving all other spawn and process failures intact.
+fn missing_hint(output: Result<GitOutput, String>) -> Result<GitOutput, String> {
+    #[cfg(unix)]
+    const MISSING_CODES: &[i32] = &[libc::ENOENT];
+    #[cfg(windows)]
+    const MISSING_CODES: &[i32] = &[2, 3]; // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+
+    output.map_err(|error| {
+        let missing = error.strip_prefix("Could not start jj: ").is_some_and(|detail| {
+            MISSING_CODES.iter().any(|&code| detail == std::io::Error::from_raw_os_error(code).to_string())
+        });
+        if !missing {
+            return error;
+        }
+        let install = if cfg!(target_os = "macos") {
+            "Install it with `brew install jj`."
+        } else {
+            "Install Jujutsu for your platform and add `jj` to PATH."
+        };
+        format!("Jujutsu (jj) is not installed or not on PATH. {install}")
+    })
+}
+
 fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = missing_hint(run_process(command(root, args)?, "jj", OUTPUT_LIMIT, TIMEOUT))?;
     let capture = checked(output)?;
@@ -205,6 +251,7 @@ fn parse_summary(output: &str) -> Vec<JjFile> {
 
 fn renamed_to(path: &str) -> String {
     let (Some(open), Some(close)) = (path.find('{'), path.rfind('}')) else { return path.into() };
+    // Every summary line comes through here, and a file may be named `a}b{c`: a `}` before the `{` is not a rename.
     if close <= open { return path.into(); }
     let Some((_, to)) = path[open + 1..close].split_once(" => ") else { return path.into() };
     // `{ => b}/x` and `a/{x => }/y` leave doubled or leading slashes behind.
@@ -214,6 +261,23 @@ fn renamed_to(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_binary_hint_preserves_other_spawn_errors() {
+        let start_error = |error: std::io::Error| format!("Could not start jj: {error}");
+        let missing = start_error(std::io::Error::from_raw_os_error(2));
+        let hint = missing_hint(Err(missing)).err().unwrap();
+        assert!(hint.contains("not installed or not on PATH"), "{hint}");
+        assert_eq!(hint.contains("brew install jj"), cfg!(target_os = "macos"));
+
+        for error in [
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            std::io::Error::from_raw_os_error(if cfg!(windows) { 193 } else { 8 }),
+        ] {
+            let error = start_error(error);
+            assert_eq!(missing_hint(Err(error.clone())).err().as_deref(), Some(error.as_str()));
+        }
+    }
 
     #[test]
     fn parses_log_records_with_multiline_descriptions() {

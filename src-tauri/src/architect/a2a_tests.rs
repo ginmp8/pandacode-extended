@@ -733,7 +733,7 @@ fn a_pinned_workers_sub_workers_launch_unattended() {
     crate::turn_origin::set_team(&parent, Origin::Attended);
     let dispatch = |from: &str| {
         let args = json!({"assignments":[{"key":"s","profileId":"fast","name":"s","prompt":"Read the docs and report.","files":["src"],"readOnly":true}]});
-        let result = crate::architect::dispatch_as(&state, &parent, 1, Some((from, 1)), "pandacode_dispatch_workers", args, &AtomicBool::new(false), &crate::architect::routing::AutoRoutes::default()).unwrap().0;
+        let result = crate::architect::dispatch_as(&state, &parent, 1, Some((from, 1)), "pandacode_dispatch_workers", args, &AtomicBool::new(false), &crate::architect::routing::AutoRoutes::default(), None).unwrap().0;
         let id = result["workerIds"][0].as_str().unwrap().to_owned();
         load(&state.store.lock().unwrap(), &parent).unwrap().unwrap().workers.into_iter().find(|w| w.id == id).unwrap().session_id
     };

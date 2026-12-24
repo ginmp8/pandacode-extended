@@ -1600,6 +1600,7 @@ fn native_concurrent_roots_dispatch_and_settle_the_same_bot_without_state_leakag
             sid: root_a_id.clone(),
             prompt: "Build task A".into(),
             images: None,
+            queued: crate::turn_origin::Origin::Attended,
             admission: Admission {
                 parent: root_a_id.clone(),
                 generation: generation_a,
@@ -1612,6 +1613,7 @@ fn native_concurrent_roots_dispatch_and_settle_the_same_bot_without_state_leakag
             sid: root_b_id.clone(),
             prompt: "Build task B".into(),
             images: None,
+            queued: crate::turn_origin::Origin::Attended,
             admission: Admission {
                 parent: root_b_id.clone(),
                 generation: generation_b,

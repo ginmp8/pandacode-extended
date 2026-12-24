@@ -95,15 +95,12 @@ fn resolve_root(store: &crate::storage::Store, target: &Target) -> Result<PathBu
 fn checked_grep(root: &Path, request: &Grep, full: bool) -> Result<Value> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     super::workspace_image::allow_root(&root, full)?;
-    let result = crate::workspace::search_text_for_phone(
-        &root, &request.query, request.match_case, request.whole_word, request.regex,
-        |walk_root, path, limit| {
-            if walk_root != root.as_path() {
-                return None;
-            }
-            super::workspace_image::checked_search_file(walk_root, path, full, limit)
-        },
-    )?;
+    let result = super::methods::files::with_file_root_protection(full, || {
+        crate::workspace::search_text_for_phone(
+            &root, &request.query, request.match_case, request.whole_word, request.regex,
+            |rel| super::methods::files::grep_path_allowed(rel, full),
+        )
+    })?;
     let result = serde_json::to_value(result).map_err(|e| e.to_string())?;
     Ok(bound_grep(result, MAX_GREP_FILES, MAX_GREP_LINES))
 }

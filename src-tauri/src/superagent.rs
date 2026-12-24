@@ -11516,7 +11516,7 @@ mod tests {
         let team = crate::architect::TeamConfig {
             auto:true, roster_only:false, name:None, workers:Vec::new(), catalog:Vec::new(),
             max_parallel:0, max_rounds:0, max_assignments:0, workspace:"shared".into(),
-            summary_limit:0, lead_guidance:None, council:None,
+            summary_limit:0, lead_guidance:None, council:None, design_mode:None,
         };
         let state = crate::architect::test_app_state(store);
         let result = crate::architect::configure_state(&state,&session,Some(team.clone()),None,None);

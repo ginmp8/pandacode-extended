@@ -448,6 +448,7 @@ fn dispatch_schema_validation_and_critique_forces_read_only() {
         }]}),
         &AtomicBool::new(false),
         &routing::AutoRoutes::default(),
+        None,
     )
     .unwrap_err();
     assert!(sub_err.contains("Only the lead dispatches Design Mode phases"), "{sub_err}");
@@ -906,6 +907,7 @@ fn design_mode_and_council_compose_with_design_mode_gating_first() {
         target: 9.0,
         max_rounds: 3,
         reviewers: 2,
+        ..CouncilConfig::default()
     });
     let (state, sid) = setup_team(dir.path(), cfg);
 
@@ -2134,7 +2136,7 @@ fn sequential_round_two_and_three_seats_match_the_router_round() {
 fn design_escape_hatches_preserve_council_question_and_error() {
     let root = TempCheckout::new();
     let mut config = multi_model_config(Some(DesignModeConfig::default()));
-    config.council = Some(CouncilConfig { target: 9.0, max_rounds: 3, reviewers: 2 });
+    config.council = Some(CouncilConfig { target: 9.0, max_rounds: 3, reviewers: 2, ..CouncilConfig::default() });
     let (state, sid) = setup_team(root.path(), config);
     call_lead(
         &state, &sid, "pandacode_dispatch_workers",
@@ -2598,6 +2600,7 @@ fn switching_to_design_only_stops_and_abandons_incompatible_workers_and_non_plan
             nudged: false,
             reported: false,
             council: None,
+            reviewer_binding: None,
             design: None,
             admitted_checkout_token: None,
             score_nudged: false,
@@ -3971,7 +3974,7 @@ fn disabling_design_mode_mid_run_stops_sandboxed_workers_and_clears_stale_refusa
     .unwrap();
     let team_after = load_team(&state, &sid);
     let v_after = team_after.workers.iter().find(|w| w.id == v_id).unwrap();
-    assert_eq!(worker_permission_mode(&team_after, v_after), "full");
+    assert_eq!(worker_permission_mode(&team_after, v_after, &state.store.lock().unwrap().session(&sid).unwrap().mode), "full");
     {
         let store = state.store.lock().unwrap();
         assert_eq!(store.session(&v_sid).unwrap().mode, "full");
@@ -4196,6 +4199,7 @@ fn implement_workers_may_spawn_writable_subworkers_while_pre_implement_stay_sand
         }]}),
         &AtomicBool::new(false),
         &routing::AutoRoutes::default(),
+        None,
     )
     .unwrap_err();
     assert!(phil_src_err.contains("design files"), "{phil_src_err}");
@@ -4211,6 +4215,7 @@ fn implement_workers_may_spawn_writable_subworkers_while_pre_implement_stay_sand
         }]}),
         &AtomicBool::new(false),
         &routing::AutoRoutes::default(),
+        None,
     )
     .unwrap()
     .0["workerIds"][0]
@@ -4221,7 +4226,7 @@ fn implement_workers_may_spawn_writable_subworkers_while_pre_implement_stay_sand
         let team = load_team(&state, &sid);
         let sub = team.workers.iter().find(|w| w.id == phil_sub_id).unwrap();
         assert!(sub.design.is_none());
-        assert_eq!(worker_permission_mode(&team, sub), "plan");
+        assert_eq!(worker_permission_mode(&team, sub, &state.store.lock().unwrap().session(&sid).unwrap().mode), "plan");
         assert!(is_sandboxed_design_worker(&state.store.lock().unwrap(), &sub.session_id).unwrap());
     }
 
@@ -4260,6 +4265,7 @@ fn implement_workers_may_spawn_writable_subworkers_while_pre_implement_stay_sand
         }]}),
         &AtomicBool::new(false),
         &routing::AutoRoutes::default(),
+        None,
     )
     .unwrap_err();
     assert!(
@@ -4279,6 +4285,7 @@ fn implement_workers_may_spawn_writable_subworkers_while_pre_implement_stay_sand
         }]}),
         &AtomicBool::new(false),
         &routing::AutoRoutes::default(),
+        None,
     )
     .unwrap()
     .0["workerIds"][0]
@@ -4297,7 +4304,7 @@ fn implement_workers_may_spawn_writable_subworkers_while_pre_implement_stay_sand
             sub.session_id.clone()
         };
         let sub_ref = team.workers.iter().find(|w| w.id == sub_id).unwrap();
-        assert_eq!(worker_permission_mode(&team, sub_ref), "full");
+        assert_eq!(worker_permission_mode(&team, sub_ref, &store.session(&sid).unwrap().mode), "full");
         assert!(!is_sandboxed_design_worker(&store, &sub_sid).unwrap());
         save(&store, &mut team).unwrap();
         // Admission also accepts the sub-worker!
@@ -4322,6 +4329,7 @@ fn implement_workers_may_spawn_writable_subworkers_while_pre_implement_stay_sand
         json!({"action":"followup","workerId":sub_id,"key":"sub_follow","prompt":"Add hover state","files":["src/btn.tsx"]}),
         &AtomicBool::new(false),
         &routing::AutoRoutes::default(),
+        None,
     )
     .unwrap();
     assert_eq!(state.store.lock().unwrap().session(&sub_sid).unwrap().mode, "full");
@@ -6338,6 +6346,7 @@ fn checkout_switch_persisted_state_is_returned_for_emit_even_when_operation_erro
             json!({"workerId": fx.v1_id, "key": "fu1", "prompt": "Continue on B"}),
             &AtomicBool::new(false),
             &routing::AutoRoutes::default(),
+            None,
         );
         assert!(res.is_err(), "followup of old-checkout worker must return Err");
         let emitted = changed.expect("dispatch_as_outcome must return persisted snapshot on Err");
@@ -6361,6 +6370,7 @@ fn checkout_switch_persisted_state_is_returned_for_emit_even_when_operation_erro
             json!({"workerId": fx.v1_id, "key": "fu2", "prompt": "Retry on B"}),
             &AtomicBool::new(false),
             &routing::AutoRoutes::default(),
+            None,
         );
         assert!(res2.is_err());
         assert!(changed2.is_none(), "repeat refusal without checkout switch must not re-emit");
@@ -6390,6 +6400,7 @@ fn checkout_switch_persisted_state_is_returned_for_emit_even_when_operation_erro
             args,
             &AtomicBool::new(false),
             &routing::AutoRoutes::default(),
+            None,
         );
         assert!(res.is_err(), "{tool} must return Err on branch-b");
         let emitted = changed.expect("dispatch_as_outcome must return persisted snapshot on Err");

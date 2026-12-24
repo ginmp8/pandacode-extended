@@ -18,9 +18,10 @@ const CONTEXT_BEFORE: usize = 40;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 /// A new search in a folder supersedes the one still walking it; the UI only shows the latest query.
-fn generations() -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
+fn generations(phone: bool) -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
     static LATEST: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-    LATEST.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    static PHONE: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    (if phone { &PHONE } else { &LATEST }).get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[derive(Debug, Serialize)]
@@ -112,7 +113,7 @@ fn search_text_with(
         })
         .build();
     let generation = {
-        let mut latest = generations();
+        let mut latest = generations(skip_links);
         let next = latest.get(&root).copied().unwrap_or(0) + 1;
         latest.insert(root.clone(), next);
         next
@@ -121,7 +122,7 @@ fn search_text_with(
     let (mut files, mut total, mut scanned, mut entries, mut bytes_read) = (Vec::<TextFileMatches>::new(), 0, 0, 0usize, 0u64);
     for entry in walker.flatten() {
         // Directories count too, so a huge tree of empty folders still stops.
-        if generations().get(&root) != Some(&generation) {
+        if generations(skip_links).get(&root) != Some(&generation) {
             return Err("Search was replaced by a newer one.".into());
         }
         entries += 1;

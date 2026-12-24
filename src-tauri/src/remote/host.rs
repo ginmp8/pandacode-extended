@@ -4495,6 +4495,7 @@ mod tests {
             nudged: false,
             reported: false,
             council: None,
+            reviewer_binding: None,
             design: None,
             admitted_checkout_token: None,
             score_nudged: false,
@@ -4570,6 +4571,7 @@ mod tests {
             council_status: None,
             council_accepted: None,
             council_reopened: None,
+            superagent_review: None,
             design_since: 0,
             design_status: None,
             design_accepted: None,
@@ -4838,14 +4840,14 @@ mod tests {
         assert_eq!(reply["team"]["councilAccepted"], json!(false));
         assert_eq!(reply["team"]["workers"][0]["council"], Value::Null, "an ordinary worker has no seat");
 
-        team.config.council = Some(crate::architect::CouncilConfig { target: 9.5, max_rounds: 10, reviewers: 3 });
+        team.config.council = Some(crate::architect::CouncilConfig { target: 9.5, max_rounds: 10, reviewers: 3, ..crate::architect::CouncilConfig::default() });
         team.council_status = Some(crate::architect::CouncilStatus {
             state: "asking".into(), round: 2, lowest: Some(8.25), target: 9.5, stale: false,
-            notice: Some("The lead is asking how to continue.".into()), merge_danger: None,
+            notice: Some("The lead is asking how to continue.".into()),
         });
         team.council_since = 100;
         team.council_accepted = None;
-        team.workers[1].council = Some(crate::architect::CouncilSeat { round: 2, lens: "security".into(), score: Some(8.25), danger: None, started_at: 1_700_000_000_000 });
+        team.workers[1].council = Some(crate::architect::CouncilSeat { round: 2, lens: "security".into(), score: Some(8.25), closed_by_selection: false, started_at: 1_700_000_000_000 });
         let reply = remote_team_reply(&team);
         assert_eq!(reply["team"]["council"], json!({"target": 9.5, "maxRounds": 10, "reviewers": 3}));
         assert_eq!(reply["team"]["councilStatus"], json!({"state": "asking", "round": 2, "lowest": 8.25, "target": 9.5, "stale": false, "notice": "The lead is asking how to continue."}));
@@ -4861,9 +4863,9 @@ mod tests {
     #[test]
     fn a_council_notice_is_cut_to_fit_the_snapshot() {
         let mut team = team_fixture(vec![worker_fixture("w1", "running")]);
-        team.config.council = Some(crate::architect::CouncilConfig { target: 9.0, max_rounds: 3, reviewers: 0 });
+        team.config.council = Some(crate::architect::CouncilConfig { target: 9.0, max_rounds: 3, reviewers: 0, ..crate::architect::CouncilConfig::default() });
         team.council_status = Some(crate::architect::CouncilStatus {
-            state: "asking".into(), round: 1, lowest: None, target: 9.0, stale: true, notice: Some("notice ".repeat(2048)), merge_danger: None,
+            state: "asking".into(), round: 1, lowest: None, target: 9.0, stale: true, notice: Some("notice ".repeat(2048)),
         });
         let reply = remote_team_reply(&team);
         assert!(reply.to_string().len() <= PAGE_BUDGET);

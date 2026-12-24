@@ -584,6 +584,11 @@ pub async fn cloud_colab_install_cli() -> Result<super::colab::ColabConfig> {
     crate::blocking(super::colab::install_cli).await
 }
 
+/// Install uv itself with Homebrew (`brew install uv`), for colab-mcp, when `uvx` is missing.
+#[tauri::command]
+pub async fn cloud_colab_uv_install() -> Result<super::colab::UvInstall> {
+    crate::blocking(super::colab::uv_install).await
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Machines {

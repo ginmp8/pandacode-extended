@@ -1,3 +1,4 @@
+const CODEX_REFUSAL: &str = "The selected Codex model does not support this reasoning effort. Choose another effort or use harness settings.";
 use super::*;
 #[path = "council_tests.rs"]
 mod council_tests;
@@ -1040,7 +1041,9 @@ fn legacy_architect_session(db: &rusqlite::Connection, id: &str, provider: &str,
 
 fn seed_legacy_architect_snapshot(db: &rusqlite::Connection, team: &TeamSnapshot) {
     let content = serde_json::to_string(team).unwrap();
-    assert_eq!(upsert_snapshot(db, team, &content).unwrap(), 1);
+    upsert_snapshot(db, team, &content).unwrap();
+    let written: String = db.query_row("SELECT content FROM architect_teams WHERE session_id=?1", [&team.session_id], |row| row.get(0)).unwrap();
+    assert_eq!(written, content);
 }
 
 #[test]
@@ -2407,7 +2410,7 @@ fn superagent_bound_guard_preserves_ordinary_architect_resume_and_lead() {
         let mut team = load(&store, &sid).unwrap().unwrap();
         team.pending_turn = Some(PendingTurn {
             prompt: "Ordinary Architect turn".into(), images: None,
-            reserved: false, reserved_at: 0, kind: None,
+            reserved: false, reserved_at: 0, kind: None, unattended: false,
         });
         save(&store, &mut team).unwrap();
     }
@@ -2446,7 +2449,7 @@ fn superagent_bound_scheduler_never_reserves_pending_model_lead() {
             team.workers.push(review);
             team.pending_turn = Some(PendingTurn {
                 prompt: "An obsolete generic Architect turn".into(),
-                images: None, reserved: false, reserved_at: 0, kind: None,
+                images: None, reserved: false, reserved_at: 0, kind: None, unattended: false,
             });
             save(&store, &mut team).unwrap();
         }
@@ -2496,7 +2499,7 @@ fn superagent_bound_composed_scheduler_preserves_pass_and_human_hold() {
             mark_superagent_control_fixture(&mut team);
             team.pending_turn = Some(PendingTurn {
                 prompt: "An obsolete generic Architect turn".into(),
-                images: None, reserved: false, reserved_at: 0, kind: None,
+                images: None, reserved: false, reserved_at: 0, kind: None, unattended: false,
             });
             save(&store, &mut team).unwrap();
         }

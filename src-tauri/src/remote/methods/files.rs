@@ -344,7 +344,7 @@ fn directory_in_ancestors(
 }
 
 /// Applies the root identity rule to pinned directories opened below the checkout as well.
-fn with_file_root_protection<T>(full: bool, action: impl FnOnce() -> T) -> T {
+pub(crate) fn with_file_root_protection<T>(full: bool, action: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "linux")]
     if !full {
         return with_file_root_identities(home_dir().as_deref(), crate::secret_store::dir(), action);
@@ -1400,7 +1400,7 @@ struct Grep {
 
 /// Pre-read path filter for `files.grep`: rejects `.git` components and secret paths (when not
 /// Full) before any file is opened or read.
-fn grep_path_allowed(rel: &str, full: bool) -> bool {
+pub(crate) fn grep_path_allowed(rel: &str, full: bool) -> bool {
     let rel_path = Path::new(rel);
     !rel_path.components().any(|part| {
         part.as_os_str()

@@ -6453,7 +6453,7 @@ async fn run_inner_with(
     } else {
         None
     };
-    let mut command = {
+    let command = {
         let probe_config = config.clone();
         let desktop = desktop_provider_run();
         crate::blocking(move || {
@@ -6676,6 +6676,7 @@ async fn run_launched_process(
                 config.session_id.clone(),
                 sink.clone(),
                 &config.mode,
+                config.provider == "antigravity",
             )
             .await?,
         ),
@@ -11466,7 +11467,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
             std::fs::write(bin, "#!/bin/sh\nprintf 'disable=%s\\n' \"$AGY_CLI_DISABLE_AUTO_UPDATE\"\n").unwrap();
             std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let probe = |bin: &Path| cli_versions::version(bin, Duration::from_secs(5));
+        let probe = |bin: &Path| cli_versions::version(bin, Duration::from_secs(5), false);
         assert_eq!(probe(&agy).as_deref(), Some("disable=true"));
         // A non-`agy` CLI inherits whatever the parent environment sets, unchanged.
         let inherited = format!("disable={}", std::env::var("AGY_CLI_DISABLE_AUTO_UPDATE").unwrap_or_default());

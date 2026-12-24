@@ -35,7 +35,7 @@ pub use oauth::{sign_in_cancel, sign_in_start, SignInOptions};
 pub(crate) use settings::{persist, uv_install_command};
 #[cfg(test)]
 pub(crate) use settings::{apply_options, local_config, signed_in_options};
-pub use settings::{colab_mcp_command, config, connect, default_hardware, disconnect, install_cli, is_connected, native_tools_enabled, update_config, usage_summary, ColabConfig, ColabUsage};
+pub use settings::{colab_mcp_command, config, connect, default_hardware, disconnect, install_cli, is_connected, native_tools_enabled, update_config, usage_summary, uv_install, ColabConfig, ColabUsage, UvInstall};
 pub use sign_in::{SignInStarted, SignInStatus};
 
 /// The current sign-in attempt's last state, for Settings reopened mid-sign-in.

@@ -1678,6 +1678,24 @@ fn validate_mcp_council(config: &TeamConfig) -> Result<()> {
     Ok(())
 }
 
+/// The persisted setup may have been changed through the native UI between
+/// pairing and admission. A paired client never promotes those Council grants.
+fn validate_mcp_team_snapshot_mode(team: &TeamSnapshot, mode: &str) -> Result<()> {
+    use crate::local_mcp::authorization::{validate_full_access_provider,validate_mcp_provider_mode};
+    validate_mcp_council(&team.config)?;
+    for worker in &team.config.workers {
+        validate_full_access_provider(&worker.provider, mode)?;
+    }
+    if let Some(setup) = &team.pending_setup {
+        validate_mcp_council(&setup.config)?;
+        validate_mcp_provider_mode(&setup.architect.provider, mode)?;
+        for worker in &setup.config.workers {
+            validate_full_access_provider(&worker.provider, mode)?;
+        }
+    }
+    Ok(())
+}
+
 /// A setup that names no Council keeps the team's: changing the team's kind or picking a named team
 /// must not silently drop it.
 fn with_council(mut config: TeamConfig, current: &TeamConfig) -> TeamConfig {
@@ -1822,19 +1840,27 @@ pub(crate) fn start_state(
     if team.workers.iter().any(|w| stoppable(&w.status)) {
         return Err("Resume or stop the pending team before starting another request.".into());
     }
+    #[cfg(any(target_os = "windows", test))]
+    let mcp_saver_context = crate::local_mcp::turn_claim::saver_context_for(session_id);
+    #[cfg(not(any(target_os = "windows", test)))]
+    let mcp_saver_context: Option<String> = None;
+    if mcp_saver_context.is_some() {
+        validate_mcp_team_snapshot_mode(&team, &store.session(session_id)?.mode)?;
+    }
     // A stopped team's parked workers belong to the old objective.
     for worker in team.workers.iter_mut().filter(|w| w.status == "parked") {
         worker.status = "stopped".into();
     }
     apply_pending_setup(&store, &mut team)?;
+    if mcp_saver_context.is_some() {
+        validate_mcp_team_snapshot_mode(&team, &store.session(session_id)?.mode)?;
+        #[cfg(any(target_os = "windows", test))]
+        crate::local_mcp::turn_claim::validate_current(&store.db, session_id)?;
+    }
     team.status = "running".into();
     team.round = 1;
     team.generation += 1;
     team.objective = text.to_owned();
-    #[cfg(any(target_os = "windows", test))]
-    let mcp_saver_context = crate::local_mcp::turn_claim::saver_context_for(session_id);
-    #[cfg(not(any(target_os = "windows", test)))]
-    let mcp_saver_context = None;
     // Reset on a new native UI objective; resume/replacement retains this
     // objective's captured guidance without consulting the webview again.
     team.mcp_saver_context = mcp_saver_context;
@@ -2059,14 +2085,11 @@ fn resume_mcp_team_state(
     if !can_resume(&team.status) || team.superagent_review.is_some() || team.objective.trim().is_empty() {
         return Err("task_not_pending: only an existing paused, failed or interrupted native Team objective can be resumed.".into());
     }
-    validate_mcp_council(&team.config)?;
-    if let Some(setup) = &team.pending_setup {
-        validate_mcp_council(&setup.config)?;
-    }
+    validate_mcp_team_snapshot_mode(&team, &store.session(task_id)?.mode)?;
     #[cfg(not(test))]
     crate::local_mcp::receipts::guard_workspace_admission(&store, task_id, &agents.keys().cloned().collect::<Vec<_>>())?;
     resume_team_locked(&store, &agents, &mut team, true)?;
-    validate_mcp_council(&team.config)?;
+    validate_mcp_team_snapshot_mode(&team, &store.session(task_id)?.mode)?;
     // A pending native Team setup can change the lead provider. Recheck the
     // same current paired authority and mode after applying it, before commit.
     crate::local_mcp::authorization::authorize_resume_team(&store.db, request.client_id, task_id)?;

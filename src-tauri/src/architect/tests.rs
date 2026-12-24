@@ -1378,6 +1378,51 @@ fn paired_mcp_resume_cannot_activate_privileged_council_saved_by_ui() {
     assert_eq!(changed.unwrap().config.council,Some(CouncilConfig::default()));
 }
 
+#[tokio::test]
+async fn paired_mcp_new_objective_requires_team_grant_and_refuses_ui_privileged_council() {
+    use crate::local_mcp::turn_claim::{MCP_TURN_CLAIM,TurnClaim};
+    let (state,sid)=state_fixture();
+    let paused=control_state(&state,&sid,"pause").unwrap();
+    let (client,project,previous)={
+        let mut store=state.store.lock().unwrap();
+        let (client,_)=crate::local_mcp::pairing::store::issue_pending(&mut store.db,"Fixture",1).unwrap();
+        let project=store.session(&sid).unwrap().project_id;
+        store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[&client]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'submitTurns')",[&client]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,?3,0)",params![sid,client,project]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_receipts VALUES(?1,'submit_turn','new','hash','pending',NULL,0,0)",[&client]).unwrap();
+        let previous=crate::local_mcp::turn_claim::latest_turn(&store.db,&sid).unwrap();
+        (client,project,previous)
+    };
+    let claim=TurnClaim{client_id:client.clone(),task_id:sid.clone(),project_id:project,receipt_key:"new".into(),payload_hash:"hash".into(),previous_turn_id:previous,saver_context:"guidance".into(),attachment_images_supplied:0};
+    let denied=MCP_TURN_CLAIM.scope(claim.clone(),async{start_state(&state,&sid,"New goal",None,None)}).await;
+    assert!(denied.unwrap_err().starts_with("capability_required:"));
+    {
+        let store=state.store.lock().unwrap();
+        assert_eq!(load(&store,&sid).unwrap().unwrap().generation,paused.generation);
+        store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'teams')",[&client]).unwrap();
+        let mut team=load(&store,&sid).unwrap().unwrap();
+        team.config.council=Some(CouncilConfig{post_acceptance_issue:Some(council::PostAcceptanceIssue{authorization_id:"ui-authority".into(),repository:"owner/repo".into()}),..Default::default()});
+        save(&store,&mut team).unwrap();
+    }
+    let denied=MCP_TURN_CLAIM.scope(claim.clone(),async{start_state(&state,&sid,"New goal",None,None)}).await;
+    assert!(denied.unwrap_err().starts_with("permission_denied:"));
+    {
+        let store=state.store.lock().unwrap();
+        let mut team=load(&store,&sid).unwrap().unwrap();
+        assert_eq!(team.generation,paused.generation);
+        assert_eq!(team.objective,paused.objective);
+        assert_eq!(crate::local_mcp::turn_claim::latest_turn(&store.db,&sid).unwrap(),previous);
+        assert_eq!(store.db.query_row("SELECT state FROM local_mcp_receipts WHERE client_id=?1 AND receipt_key='new'",[&client],|r|r.get::<_,String>(0)).unwrap(),"pending");
+        team.config.council=Some(CouncilConfig::default());
+        save(&store,&mut team).unwrap();
+    }
+    let (accepted,_)=MCP_TURN_CLAIM.scope(claim,async{start_state(&state,&sid,"New goal",None,None)}).await.unwrap();
+    assert_eq!(accepted.generation,paused.generation+1);
+    assert_eq!(accepted.objective,"New goal");
+    assert_eq!(accepted.mcp_saver_context.as_deref(),Some("guidance"));
+}
+
 fn call(state: &AppState, sid: &str, name: &str, args: Value) -> Result<Value> {
     let gen = load(&state.store.lock().unwrap(), sid)?.unwrap().generation;
     dispatch_state(state, sid, gen, name, args, &AtomicBool::new(false)).map(|x| x.0)

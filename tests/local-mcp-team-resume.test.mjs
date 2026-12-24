@@ -25,8 +25,21 @@ test('MCP resumes the exact existing native Team generation without submitting a
 test('native Team recovery refuses privileged Council state before committing', () => {
   const architect = read('src-tauri/src/architect.rs');
   const body = architect.slice(architect.indexOf('fn resume_mcp_team_state('),architect.indexOf('pub(crate) fn mcp_resume_team('));
-  assert.ok(body.indexOf('validate_mcp_council(&team.config)') >= 0 && body.indexOf('validate_mcp_council(&team.config)') < body.indexOf('resume_team_locked('));
-  assert.ok(body.includes('validate_mcp_council(&setup.config)'));
-  assert.ok(body.lastIndexOf('validate_mcp_council(&team.config)') > body.indexOf('resume_team_locked('));
+  assert.ok(body.indexOf('validate_mcp_team_snapshot_mode(&team') >= 0 && body.indexOf('validate_mcp_team_snapshot_mode(&team') < body.indexOf('resume_team_locked('));
+  const validator = architect.slice(architect.indexOf('fn validate_mcp_team_snapshot_mode('),architect.indexOf('/// A setup that names no Council'));
+  assert.ok(validator.includes('validate_mcp_council(&team.config)'));
+  assert.ok(validator.includes('validate_mcp_council(&setup.config)'));
+  assert.ok(body.lastIndexOf('validate_mcp_team_snapshot_mode(&team') > body.indexOf('resume_team_locked('));
   assert.ok(body.includes('guard_workspace_admission('));
+});
+
+test('new MCP objectives enforce Team grants and privileged Council policy before changing state', () => {
+  const architect = read('src-tauri/src/architect.rs');
+  const claim = read('src-tauri/src/local_mcp/turn_claim.rs');
+  const start = architect.slice(architect.indexOf('pub(crate) fn start_state('),architect.indexOf('fn text_check('));
+  assert.ok(start.indexOf('validate_mcp_team_snapshot_mode(&team') >= 0);
+  assert.ok(start.indexOf('validate_mcp_team_snapshot_mode(&team') < start.indexOf('apply_pending_setup('));
+  assert.ok(start.indexOf('validate_current(') < start.indexOf('apply_pending_setup('));
+  assert.ok(claim.includes('"teams", Some(&project), mode == "full"'));
+  assert.ok(claim.includes('validate_mcp_provider_mode(&provider, &mode)'));
 });

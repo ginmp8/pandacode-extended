@@ -40,18 +40,23 @@ fn validate(db: &Connection, claim: &TurnClaim, task_id: &str) -> Result<(), Str
     if claim.task_id != task_id {
         return Err("task_not_owned: MCP turn claim does not match the native task.".into());
     }
-    let owner: Option<(String, String)> = db.query_row(
-        "SELECT s.project_id,s.mode FROM sessions s JOIN local_mcp_tasks t ON t.session_id=s.id
-         WHERE s.id=?1 AND t.client_id=?2",
-        params![task_id,claim.client_id], |row| Ok((row.get(0)?,row.get(1)?))
+    let owner: Option<(String, String, String, bool)> = db.query_row(
+        "SELECT s.project_id,s.mode,s.provider,EXISTS(SELECT 1 FROM architect_teams WHERE session_id=s.id)
+         FROM sessions s JOIN local_mcp_tasks t ON t.session_id=s.id
+         WHERE s.id=?1 AND t.client_id=?2 AND t.project_id=s.project_id",
+        params![task_id,claim.client_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
     ).optional().map_err(|error| error.to_string())?;
-    let Some((project, mode)) = owner else {
+    let Some((project, mode, provider, has_team)) = owner else {
         return Err("task_not_owned: the admitted MCP task no longer belongs to this client.".into());
     };
     if project != claim.project_id {
         return Err("project_not_granted: the MCP task changed projects before admission.".into());
     }
     super::authorization::authorize(db, &claim.client_id, "submitTurn", Some(&project), mode == "full")?;
+    super::authorization::validate_mcp_provider_mode(&provider, &mode)?;
+    if has_team {
+        super::authorization::authorize(db,&claim.client_id, "teams", Some(&project), mode == "full")?;
+    }
     if latest_turn(db, task_id)? != claim.previous_turn_id {
         return Err("task_not_pending: a different native turn was admitted first.".into());
     }

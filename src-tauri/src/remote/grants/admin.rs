@@ -139,7 +139,7 @@ mod tests {
     }
 
     fn peer(id: &str, fingerprint: &str) -> Peer {
-        Peer { id: id.into(), name: format!("Device {id}"), platform: "linux".into(), fingerprint: fingerprint.into(), online: true, offer: None }
+        Peer { id: id.into(), name: format!("Device {id}"), platform: "linux".into(), fingerprint: fingerprint.into(), online: true }
     }
 
     /// A running host as `grants::with` drives it: re-read, decide, save if changed.

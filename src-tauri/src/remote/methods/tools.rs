@@ -97,8 +97,9 @@ impl Run for ChecksRun {
             // The repo's check commands run with no approval step, like `runScript.start`.
             super::terminal::require_full_access_to(ctx.full_access, super::terminal::RUN_CHECKS)?;
             let root = task_root(&ctx.state(), &self.session_id).await?;
-            // Bounded by checks.rs (120 s, 64 KiB of output, a 4 KB tail in the reply).
-            crate::blocking(move || Ok(crate::checks::turn_report(&root))).await
+            // Bounded by checks.rs (120 s, 64 KiB of output, a 4 KB tail in the reply). Unattended:
+            // isolated while computer use is on, or refused.
+            crate::blocking_as(true, move || Ok(crate::checks::turn_report(&root))).await
         })
     }
 }
@@ -229,7 +230,7 @@ async fn run_recipe(ctx: Ctx<'_>, this: RecipesRun) -> Result<Value> {
                     return Ok(true);
                 }
             }
-            crate::send_message(ctx.app.clone(), ctx.state(), session_id.clone(), text, None, None).await?;
+            crate::send_prompt(ctx.app.clone(), ctx.state(), session_id.clone(), text, None, crate::turn_origin::Origin::Unattended).await?;
             Ok(false)
         }
         .await;
@@ -426,7 +427,7 @@ impl Run for RunScriptStart {
             // Resolving first refuses bot workspaces and mirrored tasks.
             let (project_id, _) = resolve(&ctx.state(), &self.target).await?;
             let (project_id, session_id) = ids(&self.target, project_id);
-            let terminal_id = crate::start_run_script_terminal(ctx.app.clone(), ctx.state(), project_id, session_id, None, SCRIPT_COLS, SCRIPT_ROWS).await?;
+            let terminal_id = crate::start_run_script_terminal(ctx.app.clone(), ctx.state(), project_id, session_id, None, SCRIPT_COLS, SCRIPT_ROWS, Some(false)).await?;
             Ok(json!({"status": "started", "terminalId": terminal_id}))
         })
     }

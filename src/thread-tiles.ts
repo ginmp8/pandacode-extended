@@ -1,8 +1,112 @@
 import './thread-tiles.css';
-import { escape, icon } from './dom';
+import { loomCompileSegment, nativeDesktop } from './bridge';
+import { escape, icon, unobserveCodeScrollIn } from './dom';
+import { releaseOnEnd } from './motion';
+import { afterTypingQuiet, cancelStreamWork, scheduleStreamWork } from './stream-priority';
 import { ROWS_MARGIN } from './transcript-rows';
 import { MAX_TILES, tileAt, tileRects, tilesThatFit, type TileRect } from './tile-layout';
 import { animateMotion, prefersReducedMotion } from './reduced-motion';
+import { disposeStreamMarkdown, scanBlocks, streamMarkdown } from './streaming-markdown';
+
+// Keep only the identity of this run of appends, never the stream or a second
+// copy of its growing source in a DOM attribute. A trimmed tail moves its start.
+type TileReply = {
+  epoch: object; start: number; end: number; settled: number;
+  checked?: number; blankAt?: number;
+  tail?: HTMLElement; pending?: { text: string }; fallback?: boolean;
+};
+const painted = new WeakMap<HTMLElement, TileReply>();
+
+// Only send paragraphs, simple emphasis and ATX headings shared by the two
+// parsers. Keep links, entities, math, HTML, fences and containers with md4c.
+function simpleBlocks(value: string): boolean {
+  if (/:\/\/|www\./i.test(value)) return false;
+  return value.split('\n').every(line => {
+    if (!line) return true;
+    if (/^\s|\s$|^[-+=]|^\d+[.)]\s|^#(?!#{0,3} \S)| #+$/.test(line)) return false;
+    return !line.replace(/(\*\*?)\b[^*\n]+?\b\1/g, '').includes('*');
+  });
+}
+
+// Check only new characters until a full line follows a blank line. At that
+// point a simple paragraph must split. Leave anything else (including loose
+// lists) to the incremental renderer instead of rescanning an open block.
+function simpleBoundary(state: TileReply, rest: string): number | undefined {
+  const from = state.checked ?? 0;
+  if (rest.length <= 65_536 && !/[\0\r\t$<>\\`~_\[\]&|@^]/.test(rest.slice(from))) {
+    state.checked = rest.length;
+    const blank = state.blankAt ?? rest.indexOf('\n\n', Math.max(0, from - 1));
+    if (blank < 0) return;
+    state.blankAt = blank;
+    if (rest.indexOf('\n', Math.max(from, blank + 2)) < 0) return;
+    const boundary = scanBlocks(rest).offsets.at(-1);
+    if (boundary && simpleBlocks(rest.slice(0, boundary))) return boundary;
+  }
+  state.fallback = true;
+}
+
+function paintRemainder(output: HTMLElement, scroller: HTMLElement, state: TileReply, text: string, append: boolean): void {
+  // One request per mirror. Appends that arrive during IPC share the same
+  // immutable prefix and replace only the queued tail.
+  if (state.pending) { state.pending.text = text; return; }
+  const rest = text.slice(state.settled);
+  const boundary = nativeDesktop && !state.fallback && simpleBoundary(state, rest);
+  if (!boundary) {
+    streamMarkdown(state.tail ?? output, rest, scroller, { append });
+    return;
+  }
+  const pending = state.pending = { text };
+  const finish = (fragment?: DocumentFragment) => {
+    clearTimeout(timer);
+    if (painted.get(output) !== state || state.pending !== pending || !output.isConnected) return;
+    state.pending = undefined;
+    if (fragment) {
+      disposeStreamMarkdown(state.tail ?? output);
+      if (!state.tail) {
+        state.tail = document.createElement('div');
+        state.tail.style.display = 'contents';
+        output.replaceChildren(state.tail);
+      }
+      output.insertBefore(fragment, state.tail);
+      state.settled += boundary;
+      state.checked = state.blankAt = undefined;
+    } else state.fallback = true;
+    paintRemainder(output, scroller, state, pending.text, false);
+  };
+  // A slow or unavailable accelerator must never hold up the live reply.
+  const timer = setTimeout(() => finish(), 150);
+  void Promise.all([import('./render-segment'), loomCompileSegment(rest.slice(0, boundary))])
+    .then(([{ decodeRenderSegment, renderSegmentToFragment }, bytes]) => {
+      if (painted.get(output) !== state || state.pending !== pending || !output.isConnected) return;
+      const fragment = renderSegmentToFragment(decodeRenderSegment(bytes));
+      if (!fragment.firstChild) return;
+      for (const node of fragment.children) node.setAttribute('dir', 'auto');
+      return fragment;
+    }).then(finish, () => finish());
+}
+
+export function paintTileReply(output: HTMLElement, scroller: HTMLElement, text: string, epoch: object, end: number): void {
+  const previous = painted.get(output), start = end - text.length;
+  const append = previous?.epoch === epoch && previous.start === start && end >= previous.end;
+  if (append && end === previous.end) return;
+  if (!append && previous?.tail) {
+    disposeStreamMarkdown(previous.tail);
+    output.replaceChildren();
+  }
+  const state = append ? previous : { epoch, start, end, settled: 0 };
+  state.end = end;
+  painted.set(output, state);
+  paintRemainder(output, scroller, state, text, append);
+}
+
+export function releaseTileReply(rows: HTMLElement): void {
+  const output = rows.querySelector<HTMLElement>('.thread-mirror-live .turn-card-reply .message-content');
+  const state = output && painted.get(output);
+  if (output && state) {
+    painted.delete(output);
+    disposeStreamMarkdown(state.tail ?? output);
+  }
+}
 
 /** Up to six threads tiled in the thread area (`.work-area`). The focused tile is the real thread: the one
  * `.conversation-pane`, placed over its tile, with every composer, approval and streaming path as it always was. The
@@ -41,7 +145,8 @@ const DRAW_MS = 250;
 
 interface Tile {
   el: HTMLElement; bar: HTMLElement; mirror: HTMLElement; scroller: HTMLElement; rows: HTMLElement;
-  scene: ReturnType<TileHost['scene']>; stick: boolean; resize: ResizeObserver; timer: number;
+  scene: ReturnType<TileHost['scene']>; stick: boolean; resize: ResizeObserver; rowsChanged: MutationObserver;
+  onScreen: boolean; dirty: boolean | 'handoff'; cancelPaint?: () => void;
 }
 const still = (): boolean => document.hidden || prefersReducedMotion() || !document.documentElement.hasAttribute('data-ready');
 
@@ -68,6 +173,25 @@ export function mountThreadTiles(host: TileHost) {
   const narrow = matchMedia('(max-width: 650px)');
   const available = (): boolean => !narrow.matches && !workspace.matches('.board-view,.github-view,.settings-open');
   const size = (): { width: number; height: number } => ({ width: area.clientWidth, height: area.clientHeight });
+  const visibility = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const id = (entry.target as HTMLElement).dataset.tile!, tile = tiles.get(id);
+      if (tile?.el !== entry.target) continue;
+      tile.onScreen = entry.isIntersecting;
+      if (tile.onScreen) { follow(tile); queuePaint(id, tile); }
+      else cancelPaint(tile);
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    for (const [id, tile] of tiles) {
+      if (document.hidden) cancelPaint(tile);
+      else queuePaint(id, tile);
+    }
+  });
+
+  function follow(tile: Tile): void {
+    if (tile.stick && tile.onScreen && !document.hidden && !tile.mirror.hidden) tile.scroller.scrollTop = tile.scroller.scrollHeight;
+  }
 
   function make(id: string): Tile {
     const el = document.createElement('section');
@@ -77,14 +201,14 @@ export function mountThreadTiles(host: TileHost) {
     // The rows are the scroller's own children, as in the real transcript, so its CSS applies; each is inert (`quiet`), the scroller is not, so the wheel still scrolls.
     const scroller = el.querySelector<HTMLElement>('.transcript')!, rows = scroller;
     area.append(el);
-    const tile: Tile = { el, bar, mirror, scroller, rows, scene: host.scene(el, id), stick: true, timer: 0,
+    const tile: Tile = { el, bar, mirror, scroller, rows, scene: host.scene(el, id), stick: true, onScreen: false, dirty: false,
       // Rows grow as Markdown lands; a view at its end stays there.
-      resize: new ResizeObserver(() => { if (tile.stick) scroller.scrollTop = scroller.scrollHeight; }) };
-    const quiet = new MutationObserver(() => {
-      for (const child of scroller.children) if (!child.hasAttribute('inert')) { child.setAttribute('inert', ''); tile.resize.observe(child); }
-      if (tile.stick) scroller.scrollTop = scroller.scrollHeight;
-    });
-    quiet.observe(scroller, { childList: true });
+      resize: new ResizeObserver(() => follow(tile)),
+      rowsChanged: new MutationObserver(() => {
+        for (const child of scroller.children) if (!child.hasAttribute('inert')) { child.setAttribute('inert', ''); tile.resize.observe(child); }
+        follow(tile);
+      }) };
+    tile.rowsChanged.observe(scroller, { childList: true });
     tile.resize.observe(scroller);
     scroller.addEventListener('scroll', () => { tile.stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48; if (!tile.stick && scroller.scrollTop < ROWS_MARGIN) host.more(id, rows, scroller); }, { passive: true });
     el.addEventListener('click', event => {
@@ -101,37 +225,44 @@ export function mountThreadTiles(host: TileHost) {
       event.dataTransfer.setData('application/x-pandacode-thread', id);
     });
     tiles.set(id, tile);
+    visibility.observe(el);
     tile.scene.setThread(id);
-    host.draw(id, rows, scroller);
+    if (id !== focused) host.draw(id, rows, scroller);
     return tile;
   }
   function drop(id: string): void {
     const tile = tiles.get(id);
     if (!tile) return;
-    clearTimeout(tile.timer); tile.resize.disconnect(); tile.scene.dispose(); tile.el.remove(); tiles.delete(id);
+    // Nothing outlives the tile: its sky's WebGL context, canvases and still go with `dispose`, and its mirrored rows are
+    // emptied so no row (or what a row holds on to) stays reachable once the tile is gone.
+    cancelPaint(tile); visibility.unobserve(tile.el); tile.rowsChanged.disconnect(); tile.resize.disconnect();
+    releaseTileReply(tile.rows);
+    tile.scene.dispose(); unobserveCodeScrollIn(tile.rows); tile.rows.replaceChildren(); tile.el.remove(); tiles.delete(id);
   }
   function bars(): void {
-    for (const [id, tile] of tiles) {
-      const title = host.title(id), signal = host.signal(id), isFocused = id === focused;
-      tile.el.setAttribute('aria-label', title);
-      tile.el.toggleAttribute('data-focused', isFocused);
-      tile.el.toggleAttribute('data-running', host.running(id));
-      tile.el.toggleAttribute('data-ghost', preview?.id === id && !ids.includes(id));
-      tile.bar.dataset.status = signal.status;
-      tile.bar.querySelector('.thread-tile-name')!.textContent = title;
-      tile.bar.querySelector('.thread-tile-word')!.textContent = signal.word;
-      const button = tile.bar.querySelector<HTMLElement>('.thread-tile-title')!;
-      button.setAttribute('aria-label', `${isFocused ? 'Focused' : 'Focus'}: ${title}${signal.label ? `, ${signal.label}` : ''}`);
-      button.setAttribute('aria-current', String(isFocused));
-      tile.mirror.hidden = isFocused;
-    }
+    for (const [id, tile] of tiles) paintBar(id, tile);
+  }
+  function paintBar(id: string, tile: Tile): void {
+    const title = host.title(id), signal = host.signal(id), isFocused = id === focused;
+    tile.el.setAttribute('aria-label', title);
+    tile.el.toggleAttribute('data-focused', isFocused);
+    tile.el.toggleAttribute('data-running', host.running(id));
+    tile.el.toggleAttribute('data-ghost', preview?.id === id && !ids.includes(id));
+    tile.bar.dataset.status = signal.status;
+    tile.bar.querySelector('.thread-tile-name')!.textContent = title;
+    tile.bar.querySelector('.thread-tile-word')!.textContent = signal.word;
+    const button = tile.bar.querySelector<HTMLElement>('.thread-tile-title')!;
+    button.setAttribute('aria-label', `${isFocused ? 'Focused' : 'Focus'}: ${title}${signal.label ? `, ${signal.label}` : ''}`);
+    button.setAttribute('aria-current', String(isFocused));
+    if (isFocused && !tile.mirror.hidden) releaseTileReply(tile.rows);
+    tile.mirror.hidden = isFocused;
   }
 
   /** Places everything at once; a tile that moved slides from where it was, and its text reflows only the once. */
   function layout(animate: boolean): void {
     const list = shown();
-    const { width, height } = size();
-    const rects = list.length > 1 && available() ? tileRects(list.length, width, height) : null;
+    // One thread (the usual open) needs no size: reading it would force a layout of the thread being drawn.
+    const rects = list.length > 1 && available() ? tileRects(list.length, area.clientWidth, area.clientHeight) : null;
     const before = new Map<string, DOMRect>();
     if (animate && !still()) for (const [id, tile] of tiles) before.set(id, tile.el.getBoundingClientRect());
     for (const id of [...tiles.keys()]) if (!list.includes(id)) drop(id);
@@ -139,7 +270,9 @@ export function mountThreadTiles(host: TileHost) {
       // One thread, the board, or a pane too small for the tiles: the thread is the plain pane. The tiles stay in `ids`.
       for (const id of [...tiles.keys()]) drop(id);
       delete area.dataset.tiles;
-      pane.removeAttribute('style'); ring.hidden = true;
+      // Untouched attributes are not written again: each write would restyle the pane on every thread switch.
+      if (pane.hasAttribute('style')) pane.removeAttribute('style');
+      if (!ring.hidden) ring.hidden = true;
       clipWallpaper(null);
       return;
     }
@@ -150,7 +283,7 @@ export function mountThreadTiles(host: TileHost) {
       if (id === focused) { place(pane, { ...rect, top: rect.top + BAR_HEIGHT, height: rect.height - BAR_HEIGHT }); place(ring, rect); ring.hidden = false; }
       if (!animate || still()) return;
       const old = before.get(id);
-      if (fresh) animateMotion(tile.el, [{ opacity: 0, scale: .98 }, { opacity: 1, scale: 1 }], { duration: ARRIVE_MS, easing: EASE });
+      if (fresh) releaseOnEnd(animateMotion(tile.el, [{ opacity: 0, scale: .98 }, { opacity: 1, scale: 1 }], { duration: ARRIVE_MS, easing: EASE }));
       else if (old) slide(tile.el, old, id === focused);
     });
     clipWallpaper(rects);
@@ -161,7 +294,7 @@ export function mountThreadTiles(host: TileHost) {
   function clipWallpaper(rects: TileRect[] | null): void {
     const layer = document.querySelector<HTMLElement>('.workspace-wallpaper');
     if (!layer) return;
-    if (!rects) { layer.style.removeProperty('clip-path'); return; }
+    if (!rects) { if (layer.style.clipPath) layer.style.removeProperty('clip-path'); return; }
     const from = layer.getBoundingClientRect(), to = area.getBoundingClientRect();
     const radius = parseFloat(getComputedStyle(tiles.values().next().value?.el ?? area).borderTopLeftRadius) || 0;
     const paths = rects.map(rect => roundedPath(rect.left + to.left - from.left, rect.top + to.top - from.top, rect.width, rect.height, radius));
@@ -177,13 +310,25 @@ export function mountThreadTiles(host: TileHost) {
     const now = el.getBoundingClientRect(), dx = old.left - now.left, dy = old.top - now.top;
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
     const frames = [{ translate: `${dx}px ${dy}px` }, { translate: '0 0' }], timing = { duration: MOVE_MS, easing: EASE };
-    animateMotion(el, frames, timing);
-    if (withPane) { animateMotion(pane, frames, timing); animateMotion(ring, frames, timing); }
+    releaseOnEnd(animateMotion(el, frames, timing));
+    if (withPane) { releaseOnEnd(animateMotion(pane, frames, timing)); releaseOnEnd(animateMotion(ring, frames, timing)); }
   }
-  function redraw(id: string): void {
-    const tile = tiles.get(id);
-    if (!tile || id === focused || tile.timer) return;
-    tile.timer = window.setTimeout(() => { tile.timer = 0; if (tiles.get(id) === tile) host.draw(id, tile.rows, tile.scroller); }, DRAW_MS);
+  function cancelPaint(tile: Tile): void {
+    cancelStreamWork(tile);
+    tile.cancelPaint?.();
+    tile.cancelPaint = undefined;
+  }
+  function queuePaint(id: string, tile: Tile): void {
+    if (!tile.dirty || tile.cancelPaint || !tile.onScreen || document.hidden || !available()) return;
+    const paint = () => {
+      tile.cancelPaint = undefined;
+      if (!tile.onScreen || document.hidden || !available()) return;
+      tile.dirty = false;
+      paintBar(id, tile);
+      if (!tile.mirror.hidden) host.draw(id, tile.rows, tile.scroller);
+    };
+    if (tile.dirty === 'handoff') scheduleStreamWork(tile, paint);
+    else tile.cancelPaint = afterTypingQuiet(paint, id === focused ? 0 : DRAW_MS);
   }
   function focus(id: string, toPrompt = false): void {
     const tile = tiles.get(id);
@@ -231,6 +376,12 @@ export function mountThreadTiles(host: TileHost) {
       save();
     }
     focused = id;
+    if (previous !== id) {
+      for (const changed of [previous, id]) {
+        const tile = tiles.get(changed);
+        if (tile) { cancelPaint(tile); tile.dirty = false; }
+      }
+    }
     layout(false);
     if (previous && previous !== id) { const tile = tiles.get(previous); if (tile) host.draw(previous, tile.rows, tile.scroller); }
     bars();
@@ -273,7 +424,7 @@ export function mountThreadTiles(host: TileHost) {
     const now = performance.now();
     if (preview && now - preview.at < PREVIEW_SETTLE_MS) { settling = window.setTimeout(() => previewTo(x, y), PREVIEW_SETTLE_MS - (now - preview.at)); return; }
     preview = { id: dragId, list, at: now };
-    layout(true); bars();
+    layout(true);
   };
   const dragOver = (event: DragEvent): void => {
     if (!dragId || !event.dataTransfer?.types.includes('application/x-pandacode-thread')) return;
@@ -291,7 +442,7 @@ export function mountThreadTiles(host: TileHost) {
     clearTimeout(settling);
     if (!preview) return;
     preview = null;
-    layout(true); bars();
+    layout(true);
   };
   area.addEventListener('dragleave', event => { if (!area.contains(event.relatedTarget as Node | null)) endPreview(); });
   area.addEventListener('drop', event => {
@@ -333,8 +484,16 @@ export function mountThreadTiles(host: TileHost) {
     open, sync,
     /** Whether this thread has a tile already. */
     has: (id: string): boolean => ids.includes(id),
-    /** An agent event: only views that are not the real pane need redrawing. */
-    event(id: string): void { if (tiles.has(id)) { redraw(id); bars(); } },
+    /** An agent event only repaints a visible tile. The real pane handles its own transcript. */
+    event(id: string, handoff = false): void {
+      const tile = tiles.get(id);
+      if (!tile) return;
+      if (handoff && tile.dirty !== 'handoff') {
+        cancelPaint(tile);
+        tile.dirty = 'handoff';
+      } else tile.dirty ||= true;
+      queuePaint(id, tile);
+    },
     /** Sidebar data changed (titles, statuses, deletes). */
     refresh(): void {
       if (!ids.length) return;

@@ -12,11 +12,26 @@
 //!
 //! Off in debug builds unless `PANDACODE_CRASH_GUARD=1`; `PANDACODE_NO_CRASH_GUARD=1` turns
 //! it off anywhere. The Settings switch (`crash-restart.json`) arms or disarms it live.
+//!
+//! Unguarded startup window (desktop only): the guard process is spawned `DESKTOP_GUARD_DELAY`
+//! (2 s) after `start`, not at once. The guard is a second copy of the app binary; its exit
+//! watch (`exit_watch`, a kqueue `NOTE_EXIT` or pidfd) is near-free to register, but only from
+//! a running guard, and starting that process (exec, dyld, its frameworks) would compete with
+//! the first window's launch. So a crash in the first 2 s after setup is not relaunched and no
+//! agent groups are stopped by a guard; the panic hook (installed at once) still writes the
+//! local panic report. `serve` has no window and spawns its guard immediately. Lines sent in
+//! the window are dropped (`Sent::NoGuard`) and the state is replayed to the first guard.
 
 pub(crate) mod commands;
+#[cfg(unix)]
+mod exit_watch;
 mod files;
 mod guard;
+// The core-daemon boundary is independent of the crash guard pipe. No
+// production daemon endpoint is opened by the desktop crash supervisor.
+pub(crate) mod journal;
 mod link;
+pub(crate) mod os_exec;
 mod panic_hook;
 mod policy;
 mod process;
@@ -28,7 +43,7 @@ mod spawn;
 mod startup;
 mod state;
 mod systemd;
-mod webview;
+pub(crate) mod webview;
 mod wrapper;
 mod writer;
 #[cfg(all(test, unix))]
@@ -92,13 +107,21 @@ pub fn app_data_dir() -> Option<PathBuf> {
     dirs::data_dir().map(|dir| dir.join(IDENTIFIER))
 }
 
+/// How long after setup the desktop app spawns its guard: a crash before then is not relaunched
+/// (the unguarded startup window in the module notes). Arming at once would mean spawning the
+/// guard process during the first window's load, which this delay exists to avoid.
+const DESKTOP_GUARD_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Starts the guard for this process. The desktop app calls it once the single-instance
 /// plugin has let this process go on; `serve` once the app is built, before its run loop.
 pub fn start(mode: Mode) {
     let dir = app_data_dir();
     // Whether or not a guard runs: old reports and logs must not outlive their age limit.
     if let Some(dir) = &dir {
-        prune_if_due(dir);
+        // Initial pruning runs on the setup thread. Never change its QoS.
+        if prune_due(&LAST_PRUNE, guard::now_ms()) {
+            prune_old_files(dir);
+        }
         #[cfg(unix)]
         if mode == Mode::Serve {
             relaunch::keep_serve_log_capped(dir);
@@ -123,7 +146,11 @@ pub fn start(mode: Mode) {
     };
     let enabled = state::load::<Settings>(&dir.join(state::SETTINGS_FILE)).enabled;
     ENABLED.store(enabled, Ordering::SeqCst);
-    let connected = link::connect(mode, dir.clone(), enabled, wrapper);
+    // The desktop guard (a second copy of the app binary) starts once the first window has had
+    // its launch to itself; `serve` has no window to wait for. Until it starts (2 s), a desktop
+    // crash is reported locally by the panic hook but NOT relaunched: see the module notes.
+    let delay = if mode == Mode::Desktop { DESKTOP_GUARD_DELAY } else { std::time::Duration::ZERO };
+    let connected = link::connect_after(delay, mode, dir.clone(), enabled, wrapper);
     // Not set up (no relaunch target): `crash_recovery_take` hands nothing out in this run.
     if let Some(pending) = take_notice(mode, &dir, connected.setup, guard::now_ms(), relaunch::restart_mark(std::env::args_os().filter_map(|arg| arg.into_string().ok()))) {
         commands::hold_notice(pending);
@@ -188,10 +215,11 @@ fn prune_due(last: &AtomicU64, now: u64) -> bool {
     due && last.compare_exchange(before, now, Ordering::SeqCst, Ordering::SeqCst).is_ok()
 }
 
-/// Prunes at startup (the first call) and then about once a day. Cheap when nothing is due
+/// Prunes on background threads about once a day after startup. Cheap when nothing is due
 /// (one atomic load), so the guard's 15 s check calls it every time.
 fn prune_if_due(dir: &std::path::Path) {
     if prune_due(&LAST_PRUNE, guard::now_ms()) {
+        let _scope = os_exec::ScopedBackgroundQoS::enter().ok();
         prune_old_files(dir);
     }
 }
@@ -199,9 +227,12 @@ fn prune_if_due(dir: &std::path::Path) {
 /// The daily prune for a run without the guard's periodic check (the guard is off, or did
 /// not start): a `serve` host under systemd stays up for months.
 fn keep_pruning(dir: PathBuf) {
-    let pruner = std::thread::Builder::new().name("crash-files-prune".into()).spawn(move || loop {
-        std::thread::sleep(PRUNE_CHECK);
-        prune_if_due(&dir);
+    let pruner = std::thread::Builder::new().name("crash-files-prune".into()).spawn(move || {
+        let _ = os_exec::set_background_qos();
+        loop {
+            std::thread::sleep(PRUNE_CHECK);
+            prune_if_due(&dir);
+        }
     });
     if let Err(error) = pruner {
         eprintln!("Old crash reports are only removed at startup: {error}");

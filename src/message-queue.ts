@@ -1,5 +1,6 @@
 /** The queue above the composer: follow-ups typed while an agent works, delivered in order. */
-import { escape, icon } from './dom.ts';
+import { escape, icon } from './dom';
+import { unattendedMarks } from './app-mentions';
 
 export interface QueuedMessage {
   id: string;
@@ -10,6 +11,8 @@ export interface QueuedMessage {
   attachments: QueuedAttachment[];
   createdAt: number;
   updatedAt: number;
+  /** Nobody at this Mac queued it (native sets it; a value sent back is ignored). */
+  unattended?: boolean;
 }
 export type QueuedAttachment = { kind: 'path'; path: string } | ({ kind: 'image' | 'document' | 'folder' | 'sketch' } & Record<string, unknown>);
 
@@ -48,7 +51,6 @@ function attachmentLabel(entry: QueuedMessage): string {
 }
 
 function row(entry: QueuedMessage, index: number, view: QueueView): string {
-  const last = index === view.entries.length - 1;
   if (entry.id === view.editingId) {
     return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" aria-label="Edit queued message" rows="2">${escape(entry.text)}</textarea>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" data-action="queue-cancel">Cancel edit</button><button type="button" class="primary-button" data-action="queue-save">Save</button></div></li>`;
@@ -58,14 +60,27 @@ function row(entry: QueuedMessage, index: number, view: QueueView): string {
     return `<li class="queue-row steering" data-queue-id="${escape(entry.id)}" aria-busy="true"><span class="queue-index" aria-hidden="true">${icon('spark')}</span>
     <span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || '(attachments only)')}</span><span class="queue-status" role="status">${SPINNER}Steering…</span></li>`;
   }
-  const steer = view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="Steer message" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';
-  const sendNow = view.sendable && !view.busy ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${!view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="Send now: ${preview}">${icon('forward')}<span>Send now</span></button>` : '';
   const failure = view.notSteered?.get(entry.id);
-  const badge = failure !== undefined ? `<span class="queue-badge warn" title="${escape(failure)}" tabindex="0">Not steered</span>` : '';
+  // Pre-upgrade rows read as unattended (column DEFAULT 1): the mark means something only while computer use is on
+  // (the switch alone: computer tools are offered without Accessibility, and a steer into such a run is refused).
+  // ponytail: read at render time, so a flip shows on the composer's next render, not at once.
+  const marks = entry.unattended === true ? unattendedMarks()?.(entry.id, failure) : undefined;
+  const steer = !marks?.refused && view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="${marks?.steerTitle ?? 'Steer message'}" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';
+  // Refused into this run: Send now could only repeat the refusal. The badge's help says how to send it as the user's.
+  const sendNow = view.sendable && !view.busy && !(marks?.refused && view.running) ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${!view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="Send now: ${preview}">${icon('forward')}<span>Send now</span></button>` : '';
   const movable = !view.busy && view.entries.length > 1;
-  return `<li class="queue-row" data-queue-id="${escape(entry.id)}" draggable="${movable ? 'true' : 'false'}" tabindex="0" aria-label="Queued message ${index + 1}: ${preview}"${movable ? ' aria-description="Drag to reorder, or press Alt with an arrow key." aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''}><span class="queue-index" aria-hidden="true">${icon('spark')}${movable ? icon('grip', 'queue-grip') : ''}</span>
-    <span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || '(attachments only)')}</span>${attachmentLabel(entry)}${badge}
+  const reorder = movable ? 'Drag to reorder, or press Alt with an arrow key.' : '';
+  // The "Not started here" badge already carries the refusal in its help text.
+  const description = failure === undefined || marks ? reorder : `Not steered. ${failure} ${reorder}`.trim();
+  const feedback = marks ? `<span class="queue-feedback">${marks.badge}</span>` : failure === undefined ? '' : `<span class="queue-feedback"><span class="queue-badge warn" title="${escape(failure)}" tabindex="0" aria-description="${escape(failure)}">${icon('alert')}Not steered</span><span class="queue-reason">${escape(failure)}</span></span>`;
+  return `<li class="queue-row" data-queue-id="${escape(entry.id)}" draggable="${movable ? 'true' : 'false'}" tabindex="0" aria-label="Queued message ${index + 1}${marks ? ', not started here' : ''}: ${preview}"${description ? ` aria-description="${escape(description)}"` : ''}${movable ? ' aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''}><span class="queue-index" aria-hidden="true">${icon('spark')}${movable ? icon('grip', 'queue-grip') : ''}</span>
+    <span class="queue-content"><span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || '(attachments only)')}</span>${attachmentLabel(entry)}${feedback}</span>
     <span class="queue-actions">${steer}${sendNow}<button type="button" class="icon-button" data-action="queue-edit" aria-label="Edit queued message ${index + 1}" title="Edit message" ${view.busy ? 'disabled' : ''}>${icon('edit')}</button><button type="button" class="icon-button" data-action="queue-remove" aria-label="Remove queued message ${index + 1}" title="Delete message" data-held="${view.hold ? '1' : ''}" ${view.busy ? 'disabled' : ''}>${icon('trash')}</button></span></li>`;
+}
+
+/** The running queue's status markup; main.ts patches it in place with the same markup when the agent's name lands. */
+export function waitingStatus(agentName?: string): string {
+  return agentName ? `Waiting<span class="queue-agent"> – ${escape(agentName)} is working</span>` : 'Sends when the agent finishes';
 }
 
 /** Markup for the queue panel, or an empty string when nothing is queued. */
@@ -76,7 +91,7 @@ export function queuePanel(view: QueueView): string {
   // Native bot queues have no window-side Resume path; do not offer an inert button.
   const resume = view.hold === 'limited' || !view.resumable ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${view.running ? 'Resume after this run' : 'Resume'}</button>`;
   const status = view.hold ? `<span class="queue-hold">${HOLD_LABEL[view.hold]}</span>${resume}`
-    : `<span class="queue-next">${view.running ? (view.agentName ? `Waiting – ${escape(view.agentName)} is working` : 'Sends when the agent finishes') : view.busy ? `${SPINNER}Sending next…` : 'Queued for delivery'}</span>`;
+    : `<span class="queue-next">${view.running ? waitingStatus(view.agentName) : view.busy ? `${SPINNER}Sending next…` : 'Queued for delivery'}</span>`;
   return `<section class="queue-panel" aria-label="Queued messages"><header class="queue-heading"><strong>Queued</strong><span class="queue-count">${count}</span>${status}</header><ol class="queue-list" data-queue-session-id="${escape(view.entries[0].sessionId)}">${view.entries.map((entry, index) => row(entry, index, view)).join('')}</ol></section>`;
 }
 

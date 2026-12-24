@@ -1,7 +1,8 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -28,10 +29,33 @@ pub const DEFAULT_PERMISSION_MODE: &str = "full";
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: String,
+    /// The folder name; never changed by a display name.
     pub name: String,
     pub path: String,
+    /// A custom name shown only in the app, keyed by project id. `None` uses `name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// When the project was added, as an increasing number (its rowid): the sidebar's Added sort.
     pub added_order: i64,
+}
+/// The longest custom project name accepted by `rename_project`; keep it equal to
+/// `MAX_PROJECT_DISPLAY_NAME` in src/project-title.ts.
+pub const MAX_PROJECT_DISPLAY_NAME: usize = 80;
+
+/// Trims a typed project name. Empty or whitespace-only clears it; control characters and
+/// names longer than [`MAX_PROJECT_DISPLAY_NAME`] code points are refused.
+pub(crate) fn normalize_project_display_name(name: &str) -> Result<Option<String>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().any(char::is_control) {
+        return Err("A project name cannot contain control characters.".into());
+    }
+    if name.chars().count() > MAX_PROJECT_DISPLAY_NAME {
+        return Err(format!("A project name can be at most {MAX_PROJECT_DISPLAY_NAME} characters."));
+    }
+    Ok(Some(name.to_owned()))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,6 +181,15 @@ pub struct MessagePage {
     pub messages: Vec<Message>,
     pub has_older: bool,
 }
+/// A `get_messages` page: at most this many rows, within `PAGE_MAX_BYTES` of text and summaries.
+pub const PAGE_LIMIT: usize = 100;
+pub const PAGE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// The tail a thread opens with (`open_thread`, `bootstrap_state`) unless the window asks for
+/// another: enough to fill the view; earlier rows load through `get_messages` on scroll.
+pub const OPEN_PAGE_LIMIT: usize = 50;
+pub const OPEN_PAGE_MAX_BYTES: usize = 512 * 1024;
+/// The smallest byte budget a caller may ask for: one capped preview (128 KiB) fits it.
+pub const MIN_PAGE_BYTES: usize = 160 * 1024;
 
 /// A saved error row's `turn_failure` envelope (version 1, lib.rs `turn_failure_content`):
 /// a classified failure's text with its class and sign-in command. `None` for a plain row.
@@ -198,6 +231,7 @@ pub struct LastFailedTurn {
 pub struct Store {
     pub db: Connection,
     pub path: PathBuf,
+    pub(crate) bot_startup_recovery: std::cell::OnceCell<Result<()>>,
     /// Tasks this open marked `restart_interrupted` (running or waiting when the previous
     /// process ended, and not stopped by the user). The crash notice reads it.
     pub restart_interrupted: usize,
@@ -208,6 +242,7 @@ pub struct Store {
     /// on the same data folder): team reads fall back to the snapshots until the next open.
     team_trackers_disabled: AtomicBool,
     model_audit_usable: bool,
+    strata_cursor: Arc<AtomicUsize>,
 }
 type Result<T> = std::result::Result<T, String>;
 /// The WAL size limit (64 MiB) after a reset, set by `Store::open`.
@@ -224,14 +259,20 @@ mod display;
 mod helpers;
 mod messages;
 pub(crate) mod model_audit;
+mod pandaos_lock;
+mod project_icons;
+mod queued_unattended;
 mod schema_v38;
 mod superagent_schema;
 #[cfg(test)]
 pub(crate) mod historical_superagent_fixture;
 mod sessions;
 mod sql;
+// Opt-in sidecar API. v37 continues to own all historical payloads.
+pub(crate) mod strata_guardian;
 mod subagents;
 pub(crate) use display::ListedProject;
+pub(crate) use messages::ListedMessagePage;
 pub(crate) use subagents::ListedChildRow;
 use helpers::{recover_after_restart, set_steady_storage_pragmas, tracked_recovery};
 pub(crate) use helpers::with_migration_pragmas;
@@ -293,10 +334,55 @@ fn require_reconciled_superagent_lineage(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// For stock additive repairs, check under the acquired writer transaction. A
+/// concurrent migration to a newer schema never receives DDL from this build.
+pub(crate) fn additive_schema_repair_allowed(db: &Connection) -> Result<bool> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > SCHEMA_VERSION {
+        return Ok(false);
+    }
+    require_reconciled_superagent_lineage(db)?;
+    Ok(true)
+}
+
 /// Most error rows one dismiss call may remove; the same limit as `DISMISS_BATCH` in src/thread-errors.ts (keep the two equal).
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 /// The error every lookup of a task that has no row returns.
 pub(crate) const SESSION_NOT_FOUND: &str = "Conversation not found.";
+pub(crate) const LOCAL_ON_CLOUD_ERROR: &str =
+    "Local models run on this computer and cannot be used on a cloud task.";
+
+const DOCK_CANDIDATE_FILTER: &str = "WHERE draft IS NOT 1
+    AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=sessions.id)
+    AND id IN (
+        SELECT id FROM sessions WHERE status IN ('running','waiting')
+        UNION ALL
+        SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting')
+        UNION ALL
+        SELECT value FROM json_each(?1)
+    )";
+
+const DOCK_CANDIDATE_FALLBACK_FILTER: &str = "WHERE draft IS NOT 1
+    AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=sessions.id)
+    AND id IN (
+        SELECT id FROM sessions WHERE status IN ('running','waiting')
+        UNION ALL
+        SELECT session_id FROM architect_teams WHERE json_valid(content) AND json_extract(content,'$.status') IN ('running','waiting')
+        UNION ALL
+        SELECT value FROM json_each(?1)
+    )";
+
+/// The connection-local guard covers direct provider updates from team and
+/// session code. Install it when the store contains its first task.
+pub(crate) fn protect_cloud_provider_updates(db: &Connection) -> Result<()> {
+    db.execute_batch(&format!(
+        "CREATE TEMP TRIGGER IF NOT EXISTS local_provider_requires_local_task
+           BEFORE UPDATE OF provider, cloud ON main.sessions
+           WHEN NEW.provider = 'local' AND NEW.cloud IS NOT NULL
+           BEGIN SELECT RAISE(ABORT, '{LOCAL_ON_CLOUD_ERROR}'); END;"
+    )).map_err(|error| error.to_string())
+}
 /// The `architect_teams` triggers that hard-reference `architect_team_meta`. A repair run by
 /// another PandaCode build on the same data folder can drop the table and leave these behind;
 /// `architect::write_snapshot` drops them so team saves keep working until the next open.
@@ -340,6 +426,21 @@ fn launch_path_patterns(cwd: &Path, resolved: &Path) -> [String; 6] {
     ]
 }
 
+/// Verify one stripe per idle tick. Never create the directory or hold its
+/// writer lock between ticks.
+pub(crate) fn scrub_strata_sidecar_at(dir: &Path, cursor: &AtomicUsize) {
+    let result = strata_guardian::Strata::open_existing(dir)
+        .and_then(|mut sidecar| sidecar.scrub_next(cursor));
+    match result {
+        Ok(Some(repair)) => eprintln!(
+            "Strata repaired {:?} ({}) damaged copy: {:?}", repair.path, repair.cause, repair.damaged
+        ),
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock) =>
+            eprintln!("Strata idle scrub failed: {e}"),
+        _ => {}
+    }
+}
+
 impl Store {
     /// Builds a Store around an explicitly prepared in-memory test fixture.
     #[cfg(test)]
@@ -347,6 +448,8 @@ impl Store {
         Self {
             db,
             path: PathBuf::from(":memory:"),
+            bot_startup_recovery: Default::default(),
+            strata_cursor: Default::default(),
             restart_interrupted: 0,
             trackers_usable: false,
             team_trackers_disabled: AtomicBool::new(false),
@@ -368,7 +471,10 @@ impl Store {
         return Err(format!("Database schema {version} differs from expected {}; open PandaCode to migrate it.", SCHEMA_VERSION));
     }
     require_reconciled_superagent_lineage(&db)?;
-    Ok(Self { db, path: database_path.into(), model_audit_usable: false, restart_interrupted: 0, trackers_usable: false, team_trackers_disabled: AtomicBool::new(false) })
+    protect_cloud_provider_updates(&db)?;
+    Ok(Self { db, path: database_path.into(), bot_startup_recovery: Default::default(),
+        strata_cursor: Default::default(), model_audit_usable: false, restart_interrupted: 0,
+        trackers_usable: false, team_trackers_disabled: AtomicBool::new(false) })
     }
 
     /// Launch lookups must never migrate or repair the database behind the live Store.
@@ -389,10 +495,12 @@ impl Store {
         Ok(Self {
             db,
             path: path.into(),
+            bot_startup_recovery: Default::default(),
             restart_interrupted: 0,
             trackers_usable: false,
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable: false,
+            strata_cursor: Default::default(),
         })
     }
 
@@ -405,6 +513,16 @@ impl Store {
     /// dropped the table, and `repair_v38_objects` rebuilds it at the next open.
     pub(crate) fn disable_team_trackers(&self) {
         self.team_trackers_disabled.store(true, Ordering::Relaxed);
+    }
+
+    /// Writes a team snapshot into `architect_teams`; `architect_team_meta` triggers sync its status.
+    #[cfg(test)]
+    pub(crate) fn save_team(&self, sid: &str, content: &str, _status: &str) -> Result<()> {
+        self.db
+            .prepare_cached("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET content=excluded.content")
+            .and_then(|mut query| query.execute(params![sid, content]))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn launch_session_project(&self, sid: &str) -> Result<Option<(String, String)>> {
@@ -454,6 +572,73 @@ impl Store {
         Ok(None)
     }
 
+    /// Best-effort idle maintenance. Never wait for a writer, enter a caller's
+    /// transaction, or analyze a newer schema installed by another build.
+    pub fn optimize_planner_stats(&self) {
+        if !self.trackers_usable || !self.db.is_autocommit() {
+            return;
+        }
+        let setting = |name| self.db.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+        let (Ok(timeout), Ok(limit)) = (setting("busy_timeout"), setting("analysis_limit")) else {
+            return;
+        };
+        if self.db.busy_timeout(std::time::Duration::ZERO).is_err() {
+            return;
+        }
+        let _ = self.in_transaction_immediate(|| {
+            if setting("user_version").map_err(|e| e.to_string())? == SCHEMA_VERSION {
+                self.db.execute_batch("PRAGMA analysis_limit=400; PRAGMA optimize;")
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+        let _ = self.db.execute_batch(&format!("PRAGMA analysis_limit={limit}; PRAGMA busy_timeout={timeout};"));
+    }
+
+    /// Capture only the target. Filesystem IO must wait until both the store
+    /// and agent registry locks have been released.
+    pub(crate) fn strata_sidecar_target(&self) -> Option<(PathBuf, Arc<AtomicUsize>)> {
+        if !self.trackers_usable || !self.db.is_autocommit() || self.db.path().is_none_or(str::is_empty) {
+            return None;
+        }
+        Some((self.path.with_added_extension("strata"), self.strata_cursor.clone()))
+    }
+
+    /// Checkpoints available WAL frames and releases unpinned pager pages, keeping cached statements.
+    pub(crate) fn release_memory(&self) -> rusqlite::Result<()> {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+
+        self.optimize_planner_stats();
+        // PASSIVE never invokes the busy handler. The result row can report a partial
+        // checkpoint under contention, and a busy or locked database can be retried later.
+        let checkpoint = self.db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+        self.db.execute_batch("PRAGMA shrink_memory")?;
+        self.db.release_memory()?;
+        match checkpoint {
+            Err(error) if matches!(error.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked)) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Approximate bytes used by SQLite pager caches and prepared statements for diagnostics.
+    pub(crate) fn memory_usage(&self) -> (Option<i32>, Option<i32>) {
+        use rusqlite::ffi;
+
+        let bytes = |kind| {
+            let (mut current, mut highwater) = (0, 0);
+            // SAFETY: the connection is live and Store is serialized by its caller.
+            // The output pointers are writable and this call does not reset any counters.
+            let result = unsafe {
+                ffi::sqlite3_db_status(self.db.handle(), kind, &mut current, &mut highwater, 0)
+            };
+            (result == ffi::SQLITE_OK).then_some(current)
+        };
+        (
+            bytes(ffi::SQLITE_DBSTATUS_CACHE_USED),
+            bytes(ffi::SQLITE_DBSTATUS_STMT_USED),
+        )
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_before_recovery(path, || {})
     }
@@ -470,15 +655,19 @@ impl Store {
         db.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         db.execute_batch(concat!("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0; ", journal_size_limit_pragma!())).map_err(|e| e.to_string())?;
         set_steady_storage_pragmas(&db)?;
-        let version: i64 = db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        let opened_version = if version < SCHEMA_VERSION {
-            Self::migrate(&db)?
-        } else {
-            version
-        };
-        repair_v38_objects(&mut db, opened_version)?;
+        let mut version = db.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|e| e.to_string())?;
+        if version < SCHEMA_VERSION {
+            version = Self::migrate(&db)?;
+        }
+        // A core repair error must stop this open before recovery can use stale trackers.
+        repair_v38_objects(&mut db, version)?;
+        // Stock additive metadata does not replace the Extended schema version or
+        // lineage stamp. Never repair a future schema, even if a column is absent.
+        if version <= SCHEMA_VERSION {
+            pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
+            queued_unattended::ensure_column(&mut db)?;
+            crate::schedules::ensure_agent_columns(&mut db)?;
+        }
         before_recovery();
         // Native recovery and effect dispatch use the same cross-process fence.
         let _recovery_fence = if path == Path::new(":memory:") || crate::headless::active() {
@@ -487,14 +676,23 @@ impl Store {
             Some(crate::superagent::effects::lock_dispatch(path)?)
         };
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
+        let has_sessions: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions)", [], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        // A newer schema opens without DDL, temp objects included; writes install the guard later.
+        if has_sessions && recovery_version <= SCHEMA_VERSION {
+            protect_cloud_provider_updates(&db)?;
+        }
         drop(_recovery_fence);
         let store = Self {
             db,
             path: path.to_path_buf(),
+            bot_startup_recovery: Default::default(),
             restart_interrupted,
             trackers_usable: recovery_version <= SCHEMA_VERSION,
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable,
+            strata_cursor: Default::default(),
         };
         store.finish_startup_recovery(recovery_version)?;
         Ok(store)
@@ -1054,6 +1252,196 @@ impl Store {
         }
         Ok(())
     }
+    pub(crate) fn add_canonical_project(&self, path: &Path) -> Result<Project> {
+        let path_str = path.to_string_lossy().to_string();
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path_str.clone());
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO projects(id,name,path) VALUES (?1,?2,?3)",
+                params![id(), name, path_str],
+            )
+            .map_err(|e| e.to_string())?;
+        self.db
+            .query_row(
+                "SELECT id,name,path,display_name,rowid FROM projects WHERE path=?1",
+                [path_str],
+                |r| {
+                    Ok(Project {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        path: r.get(2)?,
+                        display_name: r.get(3)?,
+                        added_order: r.get(4)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn prepare_project_relink(path: &Path) -> Result<(PathBuf, PathBuf)> {
+        if !path.is_absolute() {
+            return Err("Choose an absolute folder path.".into());
+        }
+        let path = path
+            .canonicalize()
+            .map_err(|e| format!("Cannot open folder: {e}"))?;
+        if !path.is_dir() {
+            return Err("Choose a folder.".into());
+        }
+        let chats = crate::chats::root();
+        let chats = chats.canonicalize().unwrap_or(chats);
+        Ok((path, chats))
+    }
+
+    pub(crate) fn relink_canonical_project(
+        &self,
+        project_id: &str,
+        path: &Path,
+        chats: &Path,
+    ) -> Result<Project> {
+        let project = self.project(project_id)?;
+        // Chat folders are PandaCode-managed and cannot be relinked.
+        if Path::new(&project.path).parent() == Some(chats) || path.starts_with(chats) {
+            return Err("Chat folders cannot be relinked.".into());
+        }
+        let path_str = path.to_string_lossy().to_string();
+        if path_str == project.path {
+            return Ok(project);
+        }
+        let taken: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE path=?1 AND id<>?2)",
+                params![path_str, project_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if taken {
+            return Err("Another project already uses this folder.".into());
+        }
+        // The project's name follows its folder's, as it did when the folder was added.
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| project.name.clone());
+        self.db
+            .execute(
+                "UPDATE projects SET name=?2,path=?3 WHERE id=?1",
+                params![project_id, name, path_str],
+            )
+            .map_err(|e| e.to_string())?;
+        self.project(project_id)
+    }
+    /// Narrow candidate query for the Running agents dock: only sessions whose SQLite status is
+    /// running/waiting, whose architect team is active, or whose id is in `running_ids`.
+    /// Preserves sidebar ordering without loading idle rows or `task_links`.
+    pub(crate) fn dock_candidate_sessions(&self, running_ids: &[&str]) -> Result<Vec<Session>> {
+        let running_json = serde_json::to_string(running_ids).map_err(|e| e.to_string())?;
+        let filter = if self.team_meta_usable() {
+            DOCK_CANDIDATE_FILTER
+        } else {
+            DOCK_CANDIDATE_FALLBACK_FILTER
+        };
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,CASE WHEN typeof(task_description)='text' THEN substr(task_description,1,512) ELSE task_description END,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud \
+             FROM sessions {filter} \
+             ORDER BY {SIDEBAR_ORDER} LIMIT 500"
+        )).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([running_json], display::session)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn session_preview(&self, sid: &str) -> Result<Session> {
+        let mut session = self
+            .db
+            .prepare_cached(
+                "SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,CASE WHEN typeof(task_description)='text' THEN substr(task_description,1,512) ELSE task_description END,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE id=?1",
+            )
+            .and_then(|mut statement| statement.query_row([sid], display::session))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| String::from(SESSION_NOT_FOUND))?;
+        self.attach_links(std::slice::from_mut(&mut session))?;
+        Ok(session)
+    }
+
+    pub fn discard_empty_drafts_before(&self, cutoff: i64) -> Result<usize> {
+        let sql = format!("{} AND typeof(created_at)='integer' AND created_at<?1", sql::DISCARD_EMPTY_DRAFTS_SQL);
+        self.db.execute(&sql, [cutoff]).map_err(|e| e.to_string())
+    }
+
+    /// All published Full-access tasks that run on this computer, including workers hidden
+    /// from the sidebar and archived tasks (they can be unarchived and resumed). Cloud
+    /// tasks are left out: their agent runs on the cloud machine, which after its first
+    /// upload receives only commits from the local mirror worktree, never uncommitted files
+    /// such as a new comment pin.
+    pub(crate) fn full_mode_sessions(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, project_id, worktree_path FROM sessions WHERE mode = 'full' AND draft = 0 AND cloud IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn attach_canonical_worktree(
+        &self,
+        sid: &str,
+        path: &Path,
+        branch: &str,
+    ) -> Result<Session> {
+        crate::terminal::refuse_live_harness(sid)?;
+        let changed = self.db.execute(
+            "UPDATE sessions SET worktree_path=?2,worktree_branch=?3,updated_at=?4 WHERE id=?1 AND worktree_path IS NULL AND resume_id IS NULL AND status NOT IN ('running','waiting') AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1)",
+            params![sid, path.to_string_lossy(), branch, now()],
+        ).map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("This conversation already started. Create a new task in a worktree instead.".into());
+        }
+        self.session(sid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cloud_json_for_test(&self, session_id: &str, json: &str) {
+        self.db
+            .execute(
+                "UPDATE sessions SET cloud=?2 WHERE id=?1",
+                rusqlite::params![session_id, json],
+            )
+            .unwrap();
+    }
+
+    pub(crate) fn resolve_workspace_paths(
+        (project_path, worktree): (PathBuf, Option<PathBuf>),
+    ) -> Result<PathBuf> {
+        resolve_workspace_root(project_path, worktree)
+    }
+
+    pub(crate) fn create_canonical_worktree_session(
+        &self,
+        source: &Session,
+        path: &Path,
+        branch: Option<&str>,
+    ) -> Result<Session> {
+        self.project(&source.project_id)?;
+        protect_cloud_provider_updates(&self.db)?;
+        let sid = id();
+        let t = now();
+        self.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,worktree_path,reasoning_effort,worktree_branch,title_origin)
+            VALUES (?1,?2,'New conversation',?3,?4,?8,'idle',?5,?5,?6,?7,?9,'auto')",
+            params![sid,source.project_id,source.provider,source.model,t,path.to_string_lossy(),source.reasoning_effort,source.mode,branch])
+            .map_err(|e| e.to_string())?;
+        self.session(&sid)
+    }
 }
 
 /// `missing_sessions` input limits (the `sessions_missing` IPC).
@@ -1069,6 +1457,8 @@ mod tests_display;
 #[cfg(test)]
 mod tests_messages;
 #[cfg(test)]
+mod tests_project_icons;
+#[cfg(test)]
 mod tests_migrations;
 #[cfg(test)]
 mod tests_sessions;
@@ -1076,3 +1466,147 @@ mod tests_sessions;
 mod tests_subagents;
 #[cfg(test)]
 mod tests_upgrade_safety;
+
+#[cfg(test)]
+mod ademark_tests {
+    use super::*;
+
+    #[test]
+    fn release_optimizes_used_indexes_only_on_supported_writable_schema() {
+        let directory = std::env::temp_dir().join(format!("pandacode-stats-{}", id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("store.sqlite");
+        let store = Store::open(&path).unwrap();
+        store.db.execute_batch(
+            "PRAGMA busy_timeout=123; PRAGMA analysis_limit=77;
+             CREATE TABLE planner_probe(value INTEGER);
+             CREATE INDEX planner_index ON planner_probe(value);
+             INSERT INTO planner_probe VALUES(1),(2),(3);
+             SELECT * FROM planner_probe WHERE value=2;"
+        ).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        reader.optimize_planner_stats();
+        drop(reader);
+        store.db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        store.optimize_planner_stats();
+        let pragma = |name| store.db.pragma_query_value(None, name, |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(pragma("user_version"), SCHEMA_VERSION + 1);
+        let stats = || store.db.query_row("SELECT COUNT(*) FROM sqlite_stat1 WHERE idx='planner_index'", [], |r| r.get::<_, i64>(0));
+        assert_eq!(stats().unwrap_or(0), 0);
+        store.db.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+        store.release_memory().unwrap();
+        assert_eq!(stats().unwrap(), 1);
+        assert_eq!(pragma("user_version"), SCHEMA_VERSION);
+        assert_eq!(pragma("analysis_limit"), 77);
+        assert_eq!(pragma("busy_timeout"), 123);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn release_memory_checkpoints_wal_with_no_writer_and_tolerates_a_busy_writer() {
+        let directory = std::env::temp_dir().join(format!("pandacode-release-wal-{}", id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("store.sqlite");
+        let store = Store::open(&path).unwrap();
+        store.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        store.db.execute_batch(
+            "CREATE TABLE release_probe (data BLOB);
+             INSERT INTO release_probe VALUES (zeroblob(65536));",
+        ).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store.release_memory().unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+        store.release_memory().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > before);
+        drop(writer);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn release_memory_evicts_file_pages_and_preserves_cached_statements() {
+        let directory = std::env::temp_dir().join(format!("pandacode-release-memory-{}", id()));
+        std::fs::create_dir(&directory).unwrap();
+        let store = Store::open(&directory.join("store.sqlite")).unwrap();
+        let cache_before: i64 = store
+            .db
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TABLE release_probe (data BLOB);
+                 INSERT INTO release_probe VALUES (zeroblob(65536));",
+            )
+            .unwrap();
+        let sql = "SELECT sum(length(data)) FROM release_probe";
+        let query = || -> i64 {
+            store
+                .db
+                .prepare_cached(sql)
+                .unwrap()
+                .query_row([], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(query(), 65536);
+        let (pager_before, statements_before) = store.memory_usage();
+        store.release_memory().unwrap();
+        let (pager_after, statements_after) = store.memory_usage();
+        assert!(pager_after.unwrap() < pager_before.unwrap());
+        assert!(statements_before.unwrap() > 0);
+        assert_eq!(statements_after, statements_before);
+        assert_eq!(query(), 65536);
+        let cache_after: i64 = store
+            .db
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_after, cache_before);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn dock_candidates_use_active_indexes_and_preserve_sidebar_order() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+        store.db.execute(
+            "WITH RECURSIVE counter(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM counter WHERE i<5000)
+             INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+             SELECT 'idle-'||i,?1,'Idle','codex','default','ask','idle',0,0 FROM counter",
+            [&task.project_id],
+        ).unwrap();
+        store.db.execute(
+            "UPDATE sessions SET status=CASE id WHEN 'idle-1' THEN 'running' ELSE 'waiting' END, created_at=1
+             WHERE id IN ('idle-1','idle-2','idle-6','idle-7')",
+            [],
+        ).unwrap();
+        store.mark_draft("idle-6").unwrap();
+        store.save_team("idle-3", r#"{"status":"waiting"}"#, "waiting").unwrap();
+        store.pin_session("idle-3", true).unwrap();
+        store.db.execute(
+            r#"INSERT INTO architect_teams(session_id,content) VALUES('idle-4','{"status":"running"}')"#,
+            [],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES('idle-3','worker','idle-7')",
+            [],
+        ).unwrap();
+        let candidates = store.dock_candidate_sessions(&["idle-1", "idle-5", "missing"]).unwrap();
+        let ids: Vec<_> = candidates.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["idle-3", "idle-1", "idle-2", "idle-4", "idle-5"]);
+
+        let mut query = store.db.prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM sessions {DOCK_CANDIDATE_FILTER} ORDER BY {SIDEBAR_ORDER} LIMIT 500",
+        )).unwrap();
+        let plan = query.query_map(["[]"], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(plan.iter().any(|step| step.contains("SEARCH sessions USING INDEX sessions_active_status")), "{plan:?}");
+        assert!(plan.iter().any(|step| step.contains("architect_team_meta_status")), "{plan:?}");
+        assert!(plan.iter().any(|step| step.contains("SEARCH sessions") && step.contains("(id=?)")), "{plan:?}");
+        assert!(!plan.iter().any(|step| step.starts_with("SCAN sessions")), "{plan:?}");
+    }
+}

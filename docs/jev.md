@@ -27,6 +27,17 @@ project rules and opening reports never call a model. Reports persist locally;
 **Use report in prompt** appends a draft for you to send. Source diff links open
 the immutable saved snapshot, including from older reports.
 
+Preparation is deterministic and self-describing. Every source considered for
+packing appears in a coverage manifest with its provenance (source kind, whether
+it is a state fact, a human/model claim, a tool observation, or an assertion),
+its original size, and — when it was shortened or left out — the exact reason.
+Omitted sources are named, never silently dropped, and their content is not
+sent. Review evidence includes failed browser checks before ordinary excerpts;
+work review packs the latest saved browser run by default, and the native
+prepare/run contract accepts a specific saved run ID instead. The packing policy
+version is bound into the preview fingerprint and recorded on each report, so a
+future packing change invalidates stale previews and labels older reports.
+
 These are probability-based judgments, not tests or proof of correctness. An
 uncertain answer stays uncertain. Worker selection does not automatically change
 models, dispatch work, or claim a cost saving. Context matching preserves the
@@ -57,15 +68,19 @@ background evaluation or required startup network call is introduced.
 
 **OpenRouter (optional).** In **Set up Jev** you can send decisions to OpenRouter
 instead of TypeSafe, which stays the default. The adapter builds the same bounded
-state and typed questions, posts them to
-`https://openrouter.ai/api/v1/chat/completions` as a JSON-mode chat completion at
-temperature 0, and holds the model's answers to the same validation rules as
-TypeSafe's. The OpenRouter key is kept in the app secret store (never in the
-webview or `settings.json`). The model menu lists `jev-1.13.0` for TypeSafe; for
-OpenRouter it fetches the public `https://openrouter.ai/api/v1/models` catalog
-(no key sent) only when you open the menu or press Refresh, keeping models whose
-`supported_parameters` include `response_format` or `structured_outputs`.
-Nothing contacts OpenRouter until you pick it.
+state and typed questions, posts them to OpenRouter's System One / Decisions API
+(`https://openrouter.ai/api/v1/decisions`), and holds the model's typed answers
+to the same probability validation rules as TypeSafe's (failing closed on refusals
+or malformed distributions). The OpenRouter key is kept in the app secret store
+(never in the webview or `settings.json`). The model menu lists `jev-1.13.0` for
+TypeSafe; for OpenRouter it fetches the public
+`https://openrouter.ai/api/v1/models?output_modalities=decisions` catalog (no key
+sent) only when you open the menu or press Refresh, keeping text-input decision
+models served by a decisions endpoint (excluding text-only LLMs and
+extraction-only models). Nothing contacts OpenRouter until you pick it. This
+choice applies to decision assistance only: a browser test's own decision calls
+go to TypeSafe or your Local Laya server, so an OpenRouter-only setup needs a
+saved TypeSafe key before browser tests can decide at all.
 
 **Local Laya (optional).** Decision assistance can also call a decision server
 you run on this device instead of a hosted provider. Choose **Local Laya**, keep

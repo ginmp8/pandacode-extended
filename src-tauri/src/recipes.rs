@@ -414,7 +414,7 @@ mod tests {
             let reports = dry_run(&r, provider, &[]).unwrap();
             assert_eq!(reports[0].status, "supported", "{provider} takes a message mid-turn");
         }
-        for provider in ["kimi", "grok", "deepseek", "commandcode", "cline", "antigravity", "github-copilot", "hermes", "cursor"] {
+        for (provider, _) in crate::providers::PROVIDERS.into_iter().filter(|(provider, _)| !STEERING.contains(provider)) {
             let reports = dry_run(&r, provider, &[]).unwrap();
             assert_eq!(reports[0].status, "fallback", "{provider} holds the message until the run ends");
         }

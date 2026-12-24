@@ -427,3 +427,93 @@ test('cloud sandboxes: reopened Settings picks up a running Google Colab sign-in
   await expect(card.getByRole('button', { name: 'Disconnect Google Colab', exact: true })).toBeVisible();
   await expect(card.locator('.cloud-colab-signin')).toBeHidden();
 });
+
+test('cloud sandboxes: Colab shows the uv prerequisite and pinned CLI setup before sign-in', async ({ page }) => {
+  await openCloud(page, '/?uv=missing');
+  const colab = page.locator('[data-provider="colab"]');
+  await expect(colab.getByRole('button', { name: SIGN_IN })).toBeVisible();
+  await expect(colab.getByText('brew install uv', { exact: true })).toBeVisible();
+  await expect(colab.getByText('uv tool install google-colab-cli==0.8.0', { exact: true })).toBeVisible();
+  await expect(colab.getByLabel('Google Colab default hardware')).toBeHidden();
+  await colab.getByRole('button', { name: 'Install uv', exact: true }).click();
+  await expect(colab.getByText('uv installed.', { exact: true })).toBeVisible();
+  await expect(colab.getByText('brew install uv', { exact: true })).toBeHidden();
+  await colab.getByRole('button', { name: 'Install Colab CLI', exact: true }).click();
+  await expect(colab.getByText('Colab CLI ready', { exact: true })).toBeVisible();
+});
+
+/* Settings → Agents → Cloud sandboxes: the Docker card's engine picker (src/cloud-settings.ts).
+ * The picker is native radios under a trackSegment thumb; each engine shows only the fields it
+ * takes, and Apple Containers is offered on macOS only (src/platform.ts). */
+const picker = (page: Page) => page.locator('.cloud-engine-picker');
+async function openDockerForm(page: Page) {
+  const settings = await openCloud(page);
+  await settings.getByRole('button', { name: 'Connect Docker', exact: true }).click();
+  return settings;
+}
+
+test('the container engine picker swaps the fields each engine needs', async ({ page }) => {
+  const settings = await openDockerForm(page);
+  const form = settings.getByRole('form', { name: 'Connect Docker' });
+  const options = picker(page).locator('label');
+  await expect(options).toHaveCount(4);
+  const hint = form.locator('[data-engine-hint]');
+  const endpoint = form.locator('[data-field="endpoint"]');
+  const tls = form.locator('[data-field="tlsCa"]');
+  await expect(endpoint).toBeVisible();
+  await expect(tls).toBeVisible();
+  await expect(hint).toBeVisible();
+  await expect(endpoint.locator('input')).toHaveAttribute('placeholder', /tcp:\/\/host:2376/);
+  await options.filter({ hasText: 'Apple' }).click();
+  await expect(endpoint).toBeHidden();
+  await expect(endpoint.locator('input')).toBeDisabled();
+  await expect(tls).toBeHidden();
+  await expect(hint).toContainText('this Mac only');
+  await options.filter({ hasText: 'Podman' }).click();
+  await expect(endpoint).toBeVisible();
+  await expect(tls).toBeHidden();
+  await expect(endpoint.locator('span')).toHaveText('Podman host');
+  await expect(endpoint.locator('input')).toHaveAccessibleName('Docker Podman host');
+  await expect(endpoint.locator('input')).toHaveAttribute('placeholder', /ssh:\/\/user@host/);
+  await expect(hint).toContainText('ssh://');
+  await options.filter({ hasText: 'LXC' }).click();
+  await expect(endpoint).toBeHidden();
+  await expect(hint).toContainText('lxc remote add');
+  await options.filter({ hasText: 'Docker' }).click();
+  await expect(endpoint).toBeVisible();
+  await expect(tls).toBeVisible();
+  await expect(endpoint.locator('span')).toHaveText('Docker host');
+});
+
+test('the container engine picker hides Apple off the Mac', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'Win32' }));
+  const settings = await openDockerForm(page);
+  const options = picker(page).locator('label');
+  await expect(options).toHaveCount(3);
+  await expect(options.filter({ hasText: 'Apple' })).toHaveCount(0);
+});
+
+test('the container engine picker sends the picked engine when connecting', async ({ page }) => {
+  const settings = await openDockerForm(page);
+  await picker(page).locator('label', { hasText: 'Podman' }).click();
+  await settings.getByRole('form', { name: 'Connect Docker' }).locator('[type="submit"]').click();
+  await expect(settings.getByRole('button', { name: 'Disconnect Docker', exact: true })).toBeVisible();
+  const sent = await page.evaluate(() => (window as any).__cloudConnects?.at(-1));
+  expect(sent.provider).toBe('docker');
+  expect(sent.options.engine).toBe('podman');
+});
+
+test('the container engine picker preselects the saved engine', async ({ page }) => {
+  const settings = await openDockerForm(page);
+  await picker(page).locator('label', { hasText: 'Podman' }).click();
+  await settings.getByRole('form', { name: 'Connect Docker' }).locator('[type="submit"]').click();
+  const card = page.locator('.cloud-provider[data-provider="docker"]');
+  await expect(card.locator('.cloud-detail')).toHaveText('Connected · this machine (Podman)');
+  await page.getByRole('button', { name: 'Back to the workspace', exact: true }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Connections' }).click();
+  await card.getByRole('button', { name: 'Disconnect Docker', exact: true }).click();
+  await card.getByRole('button', { name: 'Connect Docker', exact: true }).click();
+  await expect(picker(page).locator('input[value="podman"]')).toBeChecked();
+  await expect(card.locator('[data-field="endpoint"] span')).toHaveText('Podman host');
+});

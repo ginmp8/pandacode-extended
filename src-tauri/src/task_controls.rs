@@ -58,12 +58,33 @@ async fn live_goal(
         .map_err(|_| "The agent stopped.".to_string())?
 }
 
+/// The running agent's input for a goal request, checked under the agents lock: a web tab's
+/// (`attended: false`) or an unflagged change never reaches a run with computer tools; only the
+/// window's (`attended: true`) does. Get always passes.
+fn running_goal_input(
+    state: &AppState,
+    session_id: &str,
+    request: &GoalRequest,
+    attended: Option<bool>,
+) -> Result<Option<UnboundedSender<RunInput>>> {
+    let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let Some(agent) = agents.get(session_id) else { return Ok(None) };
+    if !matches!(request, GoalRequest::Get) {
+        crate::message_queue::refuse_unattended_into_computer_run(
+            session_id,
+            crate::turn_origin::goal_origin(attended),
+        )?;
+    }
+    Ok(Some(agent.input.clone()))
+}
+
 #[tauri::command]
 pub(super) async fn task_goal(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     request: GoalRequest,
+    attended: Option<bool>,
 ) -> Result<Option<GoalState>> {
     if !matches!(request, GoalRequest::Get) {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -88,13 +109,7 @@ pub(super) async fn task_goal(
             return Err("Enter a goal under 32 KiB and an optional positive token budget.".into());
         }
     }
-    let running = state
-        .agents
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(&session_id)
-        .map(|a| a.input.clone());
-    if let Some(input) = running {
+    if let Some(input) = running_goal_input(&state, &session_id, &request, attended)? {
         return live_goal(input, request).await;
     }
     if matches!(request, GoalRequest::Get) {
@@ -137,15 +152,15 @@ pub(super) async fn task_goal(
         GoalRequest::Set { objective, .. } => objective.clone(),
         _ => "Goal control".into(),
     };
+    let origin = crate::turn_origin::goal_request_origin(&session_id, &request, attended);
     let (tx, rx) = oneshot::channel();
     launch_operation(
         app,
         state,
         session_id,
-        Some(text),
-        None,
-        None,
-        Some(GoalLaunch { request, reply: tx }),
+        text,
+        GoalLaunch { request, reply: tx },
+        origin,
     )
     .await?;
     tokio::time::timeout(std::time::Duration::from_secs(45), rx)
@@ -162,14 +177,18 @@ pub(super) async fn codex_command(
     state: State<'_, AppState>,
     session_id: String,
     request: command_operations::Request,
+    attended: Option<bool>,
 ) -> Result<Value> {
-    let (_, cwd) = context(&state, &session_id)?;
-    if matches!(request, command_operations::Request::Logout)
-        && !state.agents.lock().map_err(|e| e.to_string())?.is_empty()
-    {
-        return Err("Stop running tasks before signing out.".into());
-    }
-    command_operations::execute(&cwd, request).await
+    crate::tab_scoped(attended, async {
+        let (_, cwd) = context(&state, &session_id)?;
+        if matches!(request, command_operations::Request::Logout)
+            && !crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.is_empty()
+        {
+            return Err("Stop running tasks before signing out.".into());
+        }
+        command_operations::execute(&cwd, request).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -250,14 +269,16 @@ pub(super) async fn set_task_preference(
     if terminal::harness_running(&state.terminals, &session_id)? {
         return Err("Close this task's harness console before changing its settings here.".into());
     }
-    {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id)?.provider == "claude" {
+    if state.store.lock().map_err(|e| e.to_string())?.session(&session_id)?.provider == "claude" {
+        // Claude reads fast mode at launch, so the choice applies from the next turn.
+        let delta = json!({"serviceTier": claude_tier(request)?});
+        let session = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
             crate::architect::check_manual(&store, &session_id)?;
-            // Claude reads fast mode at launch, so the choice applies from the next turn.
-            let delta = json!({"serviceTier": claude_tier(request)?});
-            return save_preference(&store, &session_id, &delta);
-        }
+            save_preference(&store, &session_id, &delta)?
+        };
+        crate::providers::discard_warm_agent(&session_id);
+        return Ok(session);
     }
     let running = state
         .agents
@@ -383,6 +404,7 @@ impl TaskLease {
                     .into(),
             );
         }
+        crate::refuse_worktree_op(sid)?;
         {
             let store = state.store.lock().map_err(|e| e.to_string())?;
             crate::architect::check_manual(&store, sid)?;
@@ -411,6 +433,24 @@ impl Drop for TaskLease {
     }
 }
 
+pub(crate) fn fork_saved_task(
+    store: &std::sync::Mutex<Store>,
+    session_id: &str,
+    message_id: i64,
+    exclusive: bool,
+) -> Result<Session> {
+    let _mode_gate = crate::task_mode_gate::write();
+    let paths = {
+        let store = store.lock().map_err(|error| error.to_string())?;
+        let source = store.session(session_id)?;
+        store.message_content(session_id, message_id)?;
+        store.workspace_paths(&source.project_id, Some(session_id))?
+    };
+    Store::resolve_workspace_paths(paths)?;
+    let store = store.lock().map_err(|error| error.to_string())?;
+    crate::conversation_fork::copy(&store, session_id, message_id, exclusive)
+}
+
 #[tauri::command]
 pub(super) async fn fork_session_at_message(
     app: tauri::AppHandle,
@@ -421,12 +461,7 @@ pub(super) async fn fork_session_at_message(
 ) -> Result<Session> {
     let store = state.store.clone();
     let task = blocking(move || {
-        let store = store.lock().map_err(|e| e.to_string())?;
-        if exclusive == Some(true) {
-            crate::conversation_fork::before_message(&store, &session_id, message_id)
-        } else {
-            crate::conversation_fork::at_message(&store, &session_id, message_id)
-        }
+        fork_saved_task(&store, &session_id, message_id, exclusive.unwrap_or(false))
     })
     .await?;
     let _ = app.emit("sessions-changed", ());
@@ -452,8 +487,9 @@ pub(super) async fn fork_codex_task(
     state: State<'_, AppState>,
     session_id: String,
     remote_id: Option<String>,
+    attended: Option<bool>,
 ) -> Result<Session> {
-    fork_codex(&state, session_id, remote_id).await
+    crate::tab_scoped(attended, fork_codex(&state, session_id, remote_id)).await
 }
 
 /// `/fork`: the task lease refuses a team worker's session, and so does this explicitly, so a
@@ -482,7 +518,7 @@ async fn fork_codex(state: &AppState, session_id: String, remote_id: Option<Stri
     } else {
         Vec::new()
     };
-    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let store = crate::task_mode_gate::write_then_lock(&state.store)?;
     crate::architect::check_manual(&store, &session_id)?;
     if adopting {
         if let Some(existing) = existing_codex_task(&store, &fork.id)? {
@@ -569,22 +605,25 @@ fn existing_codex_task(store: &Store, remote_id: &str) -> Result<Option<String>>
 pub(super) async fn archive_codex_task(
     state: State<'_, AppState>,
     session_id: String,
+    attended: Option<bool>,
 ) -> Result<()> {
-    let _lease = TaskLease::acquire(&state, &session_id)?;
-    let (task, cwd) = context(&state, &session_id)?;
-    if let Some(remote) = task.resume_id {
-        command_operations::mutate_thread(
-            &cwd,
-            &remote,
-            command_operations::ThreadMutation::Archive,
-        )
-        .await?;
-    }
-    state
-        .store
+    crate::tab_scoped(attended, async {
+        let _lease = TaskLease::acquire(&state, &session_id)?;
+        let (task, cwd) = context(&state, &session_id)?;
+        if let Some(remote) = task.resume_id {
+            command_operations::mutate_thread(&cwd, &remote, command_operations::ThreadMutation::Archive).await?;
+        }
+        mark_archived(&state.store, &session_id)
+    })
+    .await
+}
+
+fn mark_archived(store: &Mutex<Store>, session_id: &str) -> Result<()> {
+    let _gate = crate::task_mode_gate::write();
+    store
         .lock()
         .map_err(|e| e.to_string())?
-        .update(&session_id, None, Some(true), None, None)
+        .update(session_id, None, Some(true), None, None)
 }
 
 #[tauri::command]
@@ -749,13 +788,15 @@ pub(super) async fn rename_task(state: &AppState, sid: &str, title: &str) -> Res
         .update(sid, Some(title.into()), None, None, None)
 }
 
-#[tauri::command]
-pub(super) async fn start_harness_terminal(
+/// A harness console for `origin`: one a web tab opened (unattended) starts isolated while
+/// computer use is on, or is refused (`disclaim::launching_as`).
+pub(super) async fn start_harness_terminal_as(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     cols: u16,
     rows: u16,
+    origin: crate::turn_origin::Origin,
 ) -> Result<String> {
     let (lease, task, cwd) = console_task(&state, &session_id)?;
     let store = state.store.clone();
@@ -776,41 +817,66 @@ pub(super) async fn start_harness_terminal(
     // the resumed CLI does not contend on the harness's SQLite/conversation store.
     crate::providers::end_lingering(&session_id).await;
     blocking(move || {
-        let active = lease.agents.lock().map_err(|error| error.to_string())?;
-        if app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
-            return Err("PandaCode is shutting down.".into());
-        }
-        if active
-            .get(&session_id)
-            .is_none_or(|agent| agent.run_id != lease.run_id)
-            || terminal::harness_running(&terms, &session_id)?
-        {
+        // Prepare the checkout pin and harness command before acquiring any global lock.
+        let expected_paths = {
+            let db = store.lock().map_err(|error| error.to_string())?;
+            let current = verify_console_task(&db, &task)?;
+            ensure_console_goal_inactive(current.goal_state.as_ref())?;
+            db.workspace_paths(&current.project_id, Some(&session_id))?
+        };
+        if Store::resolve_workspace_paths(expected_paths.clone())? != cwd {
             return Err(
-                "This task changed ownership while its console was opening. Try again.".into(),
+                "This task changed checkout while its console was opening. Try again.".into(),
             );
         }
-        let current = {
-            let db = store.lock().map_err(|error| error.to_string())?;
-            verify_console_task(&db, &task)?
+        let pinned = crate::checkout::open_checkout_dir(&cwd)?;
+        let context = terminal::HarnessContext {
+            session_id: &session_id,
+            provider: &task.provider,
+            resume_id: task.resume_id.as_deref(),
+            model: Some(&task.model),
+            reasoning_effort: task.reasoning_effort.as_deref(),
+            mode: &task.mode,
         };
-        ensure_console_goal_inactive(current.goal_state.as_ref())?;
-        // Keep the reservation until the terminal is in the registry. The new
-        // console becomes its owner before the lease releases the agent slot.
-        terminal::start_harness(
-            app,
-            terms,
-            &cwd,
-            terminal::HarnessContext {
-                session_id: &session_id,
-                provider: &current.provider,
-                resume_id: current.resume_id.as_deref(),
-                model: Some(&current.model),
-                reasoning_effort: current.reasoning_effort.as_deref(),
-                mode: &current.mode,
-            },
-            cols,
-            rows,
-        )
+        let cmd = crate::disclaim::launching_as(origin.is_unattended(), || terminal::prepare_harness_command(&context, &cwd))?;
+        // Register the pending live harness under a brief `agents` -> `task_mode_gate::write`
+        // -> `store` -> `terms` -> `LIVE_HARNESSES` critical section so Connect fail-closes
+        // immediately with zero TOCTOU window, then drop every global lock before spawning
+        // the PTY or verifying the child's cwd.
+        let reserved = {
+            let active = crate::run_requests::lock_agents(&lease.agents)
+                .map_err(|error| error.to_string())?;
+            if app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
+                return Err("PandaCode is shutting down.".into());
+            }
+            if active
+                .get(&session_id)
+                .is_none_or(|agent| agent.run_id != lease.run_id)
+            {
+                return Err(
+                    "This task changed ownership while its console was opening. Try again.".into(),
+                );
+            }
+            crate::refuse_worktree_op(&session_id)?;
+            let _mode_gate = crate::task_mode_gate::write();
+            let current = {
+                let db = store.lock().map_err(|error| error.to_string())?;
+                let current = verify_console_task(&db, &task)?;
+                ensure_console_goal_inactive(current.goal_state.as_ref())?;
+                let paths = db.workspace_paths(&current.project_id, Some(&session_id))?;
+                if paths != expected_paths {
+                    return Err(
+                        "This task changed checkout while its console was opening. Try again."
+                            .into(),
+                    );
+                }
+                current
+            };
+            terminal::reserve_live_harness(&terms, &session_id, &current.mode, &cwd, pinned)?
+        };
+        // Keep the task lease alive until the terminal is in the registry, with no global
+        // locks held across PTY spawn, `verify_child_cwd`, or error-path kill/reap.
+        terminal::start_reserved_harness(app, terms, &cwd, cmd, reserved, cols, rows)
     })
     .await
 }
@@ -825,7 +891,11 @@ fn console_task(state: &AppState, session_id: &str) -> Result<(TaskLease, Sessio
     if crate::context_recovery::pending(&db, &task)? {
         return Err(crate::context_recovery::RECOVERY_REQUIRED.into());
     }
-    let cwd = db.workspace_root(&task.project_id, Some(session_id))?;
+    let paths = db.workspace_paths(&task.project_id, Some(session_id))?;
+    drop(db);
+    let cwd = Store::resolve_workspace_paths(paths)?;
+    // The lease already owns this conversation. Retire its spare before the console can resume it.
+    crate::providers::discard_warm_agent(session_id);
     Ok((lease, task, cwd))
 }
 
@@ -865,6 +935,79 @@ mod command_tests {
             shutdown: AtomicU8::new(0),
         }
     }
+    #[test]
+    fn a_web_tab_goal_change_never_reaches_a_live_computer_run() {
+        let state = state();
+        let task = uuid::Uuid::new_v4().to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.agents.lock().unwrap().insert(task.clone(), RunningAgent::new(tx, Arc::new(AtomicBool::new(false))));
+        let _run = crate::turn_origin::computer_run(&task, true);
+        let set = GoalRequest::Set { objective: "Ship".into(), token_budget: None };
+        for request in [set.clone(), GoalRequest::Pause, GoalRequest::Resume, GoalRequest::Clear] {
+            let refused = running_goal_input(&state, &task, &request, Some(false)).err().unwrap();
+            assert!(refused.starts_with("Not delivered"), "{refused}");
+        }
+        assert!(rx.try_recv().is_err(), "nothing reached the agent");
+        assert!(running_goal_input(&state, &task, &set, None).unwrap_err().starts_with("Not delivered"), "a missing flag is unattended");
+        assert!(running_goal_input(&state, &task, &set, Some(true)).unwrap().is_some());
+        assert!(running_goal_input(&state, &task, &GoalRequest::Get, Some(false)).unwrap().is_some());
+        let input = running_goal_input(&state, &task, &set, Some(true)).unwrap().unwrap();
+        let (reply, _) = oneshot::channel();
+        input.send(RunInput::Goal { request: set, reply }).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(RunInput::Goal { request: GoalRequest::Set { .. }, .. })));
+        drop(_run);
+        crate::turn_origin::forget_session(&task);
+    }
+
+    #[test]
+    fn archive_waits_for_design_mutation_authorization() {
+        let state = state();
+        let task = {
+            let store = state.store.lock().unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            store
+                .create_session(&project.id, "codex", "default", "ask")
+                .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let gate = crate::task_mode_gate::read();
+            let (started, ready) = std::sync::mpsc::channel();
+            let (finished, result) = std::sync::mpsc::channel();
+            let store = &state.store;
+            let session_id = &task.id;
+            let worker = scope.spawn(move || {
+                started.send(()).unwrap();
+                finished.send(mark_archived(store, session_id)).unwrap();
+            });
+            ready.recv().unwrap();
+            assert!(matches!(
+                result.recv_timeout(std::time::Duration::from_millis(20)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(
+                !state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .session(&task.id)
+                    .unwrap()
+                    .archived
+            );
+            drop(gate);
+            worker.join().unwrap();
+            result.recv().unwrap().unwrap();
+        });
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .session(&task.id)
+                .unwrap()
+                .archived
+        );
+    }
+
     /// A team with one worker session in full access under an "ask" lead.
     fn worker_state() -> (AppState, String, String) {
         let state = state();
@@ -899,6 +1042,21 @@ mod command_tests {
         assert!(error.contains("managed by its architect"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn taking_console_ownership_discards_the_warm_spare_and_pending_prewarm() {
+        let state = state();
+        let task = {
+            let store = state.store.lock().unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            store.create_session(&project.id, "claude", "default", "ask").unwrap()
+        };
+        crate::providers::test_archive_discards_warm_spare(&task.id, || {
+            let (_lease, leased, _) = console_task(&state, &task.id).unwrap();
+            assert_eq!(leased.id, task.id);
+        }).await;
+    }
+
     #[tokio::test]
     async fn a_worker_session_cannot_be_forked_into_a_users_task() {
         let (state, _lead, worker) = worker_state();
@@ -924,6 +1082,30 @@ mod command_tests {
         copy_task_messages(&store, &source.id, &target.id).unwrap();
         let count: i64 = store.db.query_row("SELECT COUNT(*) FROM messages WHERE session_id=?1", [&target.id], |r| r.get(0)).unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn live_full_console_refuses_a_mode_change_or_worktree_attach() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store
+            .create_session(&project.id, "codex", "default", "full")
+            .unwrap();
+        let live = terminal::register_test_harness(&task.id, "full", Path::new(&project.path));
+        let mode = || store.update(&task.id, None, None, None, Some("ask".into()));
+        {
+            let _gate = crate::task_mode_gate::write();
+            assert!(mode().unwrap_err().contains("Close the harness console"));
+            assert!(store
+                .attach_canonical_worktree(&task.id, Path::new(&project.path), "test")
+                .unwrap_err()
+                .contains("Close the harness console"));
+            assert_eq!(store.session(&task.id).unwrap().mode, "full");
+        }
+        drop(live);
+        let _gate = crate::task_mode_gate::write();
+        mode().unwrap();
+        assert_eq!(store.session(&task.id).unwrap().mode, "ask");
     }
 
     #[test]

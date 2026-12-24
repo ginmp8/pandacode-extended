@@ -27,3 +27,5 @@ temp/*
 .temp/*
 *.log
 .agents/skills/autonomous-feature-delivery/*
+/evals/results/*
+!/evals/results/.gitkeep

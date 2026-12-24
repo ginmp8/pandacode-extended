@@ -121,6 +121,8 @@ pub(super) fn models() -> Vec<ModelInfo> {
     ]
     .into_iter()
     .map(|(id, name, description)| ModelInfo {
+        local: None,
+        max_output_tokens: None,
         speed_tiers: Vec::new(),
         id: id.into(),
         name: name.into(),
@@ -128,6 +130,7 @@ pub(super) fn models() -> Vec<ModelInfo> {
         reasoning_efforts: Vec::new(),
         default_reasoning_effort: None,
         context_window: None,
+        ..ModelInfo::default()
     })
     .collect()
 }

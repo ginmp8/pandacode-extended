@@ -1,5 +1,6 @@
 import { expect, test as base, type Page } from '@playwright/test';
 import { PREVIEW_FIXTURE_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
+import { computerUiArmed } from './computer-use-helpers';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -12,8 +13,13 @@ const emit = (page: Page, event: Record<string, unknown>) => page.evaluate(event
 }, event);
 
 // Preview boot is a fixture precondition, not part of the queue interaction budget.
-const test = base.extend<{ queueReady: void }>({
-  queueReady: [async ({ page }, use) => {
+const test = base.extend<{ appearance: { theme: string; scale: number } | null; queueReady: void }>({
+  appearance: [null, { option: true }],
+  queueReady: [async ({ page, appearance }, use) => {
+    if (appearance) await page.addInitScript(({ theme, scale }) => {
+      localStorage.setItem('pandacode.theme', theme);
+      localStorage.setItem('pandacode.uiScale', String(scale));
+    }, appearance);
     await page.route('**/src/preview.ts*', async route => {
       const response = await route.fetch(), source = await response.text();
       const marker = /switch\s*\(command\)\s*\{/;
@@ -118,6 +124,78 @@ test('queues a steer the running turn rejects', async ({ page }) => {
   await prompt(page).press('ControlOrMeta+Enter');
   await expect(page.locator('#toast')).toContainText('Queued instead');
   await expect(rows(page).locator('.queue-text')).toHaveText(['Steer attempt']);
+});
+
+for (const theme of ['light', 'dark']) for (const scale of [1, 1.6]) test.describe(`${theme}, ${scale * 100}%`, () => {
+  test.use({ appearance: { theme, scale }, viewport: { width: 1700, height: 540 }, reducedMotion: 'reduce' });
+
+  test('rejected steer stays readable and independent of the draft', async ({ page, browserName }) => {
+    const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    test.slow();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    expect(await prompt(page).evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(16 * scale, 2);
+    await startRun(page);
+    await page.evaluate(() => { (window as any).__rejectSteer = true; });
+    const rejected = 'Check the narrow layout.', draft = 'Keep the sidebar open.';
+    await prompt(page).fill(rejected);
+    await prompt(page).press('ControlOrMeta+Enter');
+    const message = rows(page).locator('.queue-text');
+    await expect(message).toHaveText([rejected]);
+    await prompt(page).fill(draft);
+
+    const form = page.locator('#composer');
+    const badge = rows(page).getByText('Not steered', { exact: true });
+    const reason = rows(page).getByText('No live run to steer.', { exact: true });
+    const actions = [`Steer now: ${rejected}`, `Send now: ${rejected}`, 'Edit queued message 1', 'Remove queued message 1'];
+    for (const width of [420, 419, 421, 360, 890, 298]) await test.step(`${width}px form`, async () => {
+      // The desktop composer has two 30px gutters outside the form.
+      await page.locator('#composer-area').evaluate((area, px) => { area.style.width = `${px + 60}px`; }, width);
+      await expect(form).toHaveCSS('width', `${width}px`);
+      await expect(message).toBeInViewport({ ratio: 1 });
+      // Text content survives ellipsis even when sibling actions squeeze the preview to a few pixels.
+      const size = await message.evaluate(el => ({
+        width: el.clientWidth, height: el.clientHeight, textWidth: el.scrollWidth, textHeight: el.scrollHeight,
+      }));
+      if (width <= 421) expect(size.width).toBeGreaterThanOrEqual(width - 60);
+      expect(size.width).toBeGreaterThanOrEqual(size.textWidth);
+      expect(size.height).toBeGreaterThanOrEqual(size.textHeight);
+      await expect(reason).toBeInViewport({ ratio: 1 });
+      await rows(page).focus();
+      await page.keyboard.press(tab);
+      await expect(badge).toBeFocused();
+      for (const name of actions) {
+        const button = rows(page).getByRole('button', { name, exact: true });
+        await page.keyboard.press(tab);
+        await expect(button).toBeFocused();
+        await expect(button).toBeInViewport({ ratio: 1 });
+        await expect(button).toBeEnabled();
+      }
+      await expect(prompt(page)).toHaveValue(draft);
+      await expect(prompt(page)).toBeInViewport({ ratio: 1 });
+      for (const name of ['Edit draft', 'Steer the running turn', 'Clear draft', 'Stop task']) {
+        const button = form.getByRole('button', { name, exact: true });
+        await expect(button).toBeInViewport({ ratio: 1 });
+        await expect(button).toBeEnabled();
+      }
+      for (const selector of ['#model-picker-trigger', '#mode-picker-trigger']) {
+        await expect(form.locator(selector)).toBeDisabled();
+      }
+    });
+
+    // From Remove, go back to Edit and discard a change to the queued text only.
+    await page.keyboard.press(`Shift+${tab}`);
+    await page.keyboard.press('Enter');
+    const editor = panel(page).getByRole('textbox', { name: 'Edit queued message' });
+    await expect(editor).toBeFocused();
+    await expect(editor).toHaveValue(rejected);
+    await editor.fill('Temporary change');
+    await expect(prompt(page)).toHaveValue(draft);
+    await panel(page).getByRole('button', { name: 'Cancel edit' }).press('Enter');
+    await expect(message).toHaveText([rejected]);
+    await expect(prompt(page)).toHaveValue(draft);
+    expect((await calls(page, 'steer_task')).map(c => c.args.text)).toEqual([rejected]);
+    expect(await calls(page, 'stop_session')).toEqual([]);
+  });
 });
 
 test('keeps every message when typing quickly while the queue is being saved', async ({ page }) => {
@@ -354,4 +432,70 @@ test('a delayed native queue snapshot cannot restore a removed entry', async ({ 
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
   });
   await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
+});
+
+test('an unattended queued entry is marked Not started here only while computer use is on', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('From a schedule');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+  // Pre-upgrade rows read as unattended: with computer use off (the preview default) that means nothing to the user.
+  const markUnattended = () => page.evaluate(() => {
+    const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+    localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
+    (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
+  });
+  await markUnattended();
+  await expect(rows(page).first()).toHaveAccessibleName('Queued message 1: From a schedule');
+  await expect(rows(page).first().getByText('Not started here')).toHaveCount(0);
+  await computerUiArmed(page);
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
+  // The composer hint follows the same state.
+  await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
+  await markUnattended();
+  await expect(rows(page).first().getByText('Not started here', { exact: true })).toBeVisible();
+  await expect(rows(page).first()).toHaveAccessibleName('Queued message 1, not started here: From a schedule');
+});
+
+test('an unattended queued entry is marked Not started here with computer use on but Accessibility missing', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('From a schedule');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+  await computerUiArmed(page);
+  // Computer tools need only the switch: a steer into such a run is refused, so the badge says so without Accessibility.
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, accessibility: false }));
+  await expect(async () => {
+    await page.evaluate(() => {
+      const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+      localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
+      (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
+    });
+    await expect(rows(page).first().getByText('Not started here', { exact: true })).toBeVisible({ timeout: 1000 });
+  }).toPass();
+  await expect(prompt(page)).not.toHaveAttribute('aria-description', /running app/);
+});
+
+test('after a refusal, an unattended entry offers no Send now and says how to send it as yours', async ({ page }) => {
+  await startRun(page);
+  await computerUiArmed(page);
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
+  await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
+  await prompt(page).fill('From a schedule');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+  await page.evaluate(() => {
+    const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+    localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
+    (window as any).__previewComputerRuns = [entries[0].sessionId];
+    (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
+  });
+  const row = rows(page).first();
+  await expect(row.getByText('Not started here', { exact: true })).toBeVisible();
+  await row.getByRole('button', { name: 'Send now: From a schedule' }).click();
+  await expect(page.locator('#toast')).toContainText('To send it now as yours, copy it into the composer.');
+  await expect(row.getByRole('button', { name: 'Send now: From a schedule' })).toHaveCount(0);
+  await expect(row.getByRole('button', { name: 'Steer now: From a schedule' })).toHaveCount(0);
+  await expect(row.locator('.queue-badge')).toHaveAccessibleDescription(/To send it now as yours, copy it into the composer\.$/);
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
 });

@@ -185,6 +185,112 @@ fn relinking_refuses_missing_taken_file_and_chat_folders() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A custom name is trimmed, validated, cleared by an empty value and never touches the folder.
+#[test]
+fn a_project_display_name_is_trimmed_validated_and_cleared() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let root = std::env::temp_dir().join(format!("pandacode-display-{}", id()));
+    let folder = root.join("Workbench");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = store.add_project(&folder).unwrap();
+    assert_eq!(project.name, "Workbench");
+    assert_eq!(project.display_name, None);
+
+    let renamed = store.set_project_display_name(&project.id, "  Workbench HQ  ").unwrap();
+    assert_eq!(renamed.display_name.as_deref(), Some("Workbench HQ"));
+    // The folder name and the path on disk stay exactly as they were.
+    assert_eq!(renamed.name, "Workbench");
+    assert_eq!(renamed.path, project.path);
+    assert_eq!(Path::new(&renamed.path).file_name().unwrap(), "Workbench");
+    assert!(folder.is_dir());
+    assert_eq!(store.projects().unwrap()[0].display_name.as_deref(), Some("Workbench HQ"));
+
+    // Empty and whitespace-only values clear it, so the folder name is used again.
+    assert_eq!(store.set_project_display_name(&project.id, "   ").unwrap().display_name, None);
+    assert_eq!(store.set_project_display_name(&project.id, "\n\t ").unwrap().display_name, None);
+
+    // Control characters and overlong names are refused and keep the current value.
+    assert!(store.set_project_display_name(&project.id, "Work\nbench").is_err());
+    assert!(store.set_project_display_name(&project.id, "Work\u{0007}bench").is_err());
+    let longest = "x".repeat(MAX_PROJECT_DISPLAY_NAME);
+    assert_eq!(store.set_project_display_name(&project.id, &longest).unwrap().display_name.as_deref(), Some(longest.as_str()));
+    assert!(store.set_project_display_name(&project.id, &"x".repeat(MAX_PROJECT_DISPLAY_NAME + 1)).is_err());
+    assert_eq!(store.project(&project.id).unwrap().display_name.as_deref(), Some(longest.as_str()));
+    assert!(store.set_project_display_name("missing", "Name").is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_rename_rolls_back_if_the_updated_project_cannot_be_read() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    store.set_project_display_name(&project.id, "Previous").unwrap();
+    store.db.execute("UPDATE projects SET name=x'ff' WHERE id=?1", [&project.id]).unwrap();
+
+    assert!(store.set_project_display_name(&project.id, "Replacement").is_err());
+    let saved: String = store.db.query_row(
+        "SELECT display_name FROM projects WHERE id=?1", [&project.id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(saved, "Previous");
+}
+
+/// The name is keyed by project id: re-adding the same path keeps it, but a removed project's
+/// name is not inherited by the new row a fresh add creates.
+#[test]
+fn a_readded_folder_does_not_inherit_a_removed_projects_display_name() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let root = std::env::temp_dir().join(format!("pandacode-display-readd-{}", id()));
+    let folder = root.join("Workbench");
+    std::fs::create_dir_all(&folder).unwrap();
+    let first = store.add_project(&folder).unwrap();
+    store.set_project_display_name(&first.id, "First").unwrap();
+    // The same path re-added is the same project row, so its custom name stays.
+    let again = store.add_project(&folder).unwrap();
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.display_name.as_deref(), Some("First"));
+    // Removing and re-adding makes a new id, which starts from the folder name.
+    store.remove_project(&first.id).unwrap();
+    let second = store.add_project(&folder).unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.display_name, None);
+    assert_eq!(second.name, "Workbench");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The name persists across restarts, and a later writable open restores the additive column
+/// without bumping `user_version`.
+#[test]
+fn a_project_display_name_persists_and_the_additive_column_is_repaired() {
+    let root = std::env::temp_dir().join(format!("pandacode-display-persist-{}", id()));
+    let folder = root.join("Workbench");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = root.join("db.sqlite");
+    let project_id = {
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(&folder).unwrap();
+        store.set_project_display_name(&project.id, "Workbench HQ").unwrap();
+        project.id
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.project(&project_id).unwrap().display_name.as_deref(), Some("Workbench HQ"));
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    drop(store);
+
+    // Simulate a database written by a release without the additive column.
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE projects DROP COLUMN display_name;").unwrap();
+        let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='display_name')", [], |r| r.get(0)).unwrap();
+        assert!(!present);
+    }
+    let store = Store::open(&path).unwrap();
+    let present: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='display_name')", [], |r| r.get(0)).unwrap();
+    assert!(present, "a writable open restores the additive column");
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    assert_eq!(store.project(&project_id).unwrap().name, "Workbench");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn a_draft_open_during_a_reorder_stays_unranked_and_publishes_to_the_top() {
     let (store, first) = empty_session();
@@ -849,11 +955,13 @@ fn empty_draft_cleanup_keeps_unknown_routes_and_mistyped_history_keys() {
     store.db.execute("UPDATE sessions SET remote_device=X'FF' WHERE id=?1", [&task.id]).unwrap();
     assert!(!store.is_empty_draft(&task.id).unwrap());
     assert_eq!(store.discard_empty_drafts().unwrap(), 0);
+    assert_eq!(store.discard_empty_drafts_before(i64::MAX).unwrap(), 0);
     store.db.execute("UPDATE sessions SET remote_device=NULL WHERE id=?1", [&task.id]).unwrap();
     store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
     store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(CAST(?1 AS BLOB),'assistant','saved',1)", [&task.id]).unwrap();
     assert!(!store.is_empty_draft(&task.id).unwrap());
     assert_eq!(store.discard_empty_drafts().unwrap(), 0);
+    assert_eq!(store.discard_empty_drafts_before(i64::MAX).unwrap(), 0);
 }
 
 #[test]
@@ -863,4 +971,63 @@ fn missing_session_lookup_refuses_a_mistyped_identity() {
     store.db.execute("UPDATE sessions SET id=CAST(id AS BLOB) WHERE id=?1", [&task.id]).unwrap();
     assert!(store.missing_sessions(&[task.id.clone(), "missing".into()]).is_err());
     assert_eq!(store.missing_sessions(&["missing".into()]).unwrap(), ["missing"]);
+}
+
+#[test]
+fn local_provider_can_be_saved_and_selected() {
+    let (store, task) = empty_session();
+    let local = store
+        .create_session(&task.project_id, "local", "ollama/test", "review")
+        .unwrap();
+    assert_eq!(local.provider, "local");
+    assert_eq!(local.mode, "review");
+    let configured = store.configure(&task.id, "local", "ollama/test", None).unwrap();
+    assert_eq!(configured.provider, "local");
+}
+
+#[test]
+fn local_history_only_includes_prior_conversation_in_order() {
+    let (store, task) = empty_session();
+    let other = store.create_session(&task.project_id, "local", "ollama/test", "ask").unwrap();
+    store.message(&task.id, "user", "First prompt").unwrap();
+    store.message(&task.id, "tool", "Tool output").unwrap();
+    store.message(&other.id, "assistant", "Other conversation").unwrap();
+    store.message(&task.id, "assistant", "First response").unwrap();
+    let current = store.begin_task_turn(&task.id, "First prompt").unwrap();
+    store.message(&task.id, "assistant", "Current response").unwrap();
+    let history = store.local_model_history(&task.id, current).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["role"], "user");
+    assert_eq!(history[0]["content"], "First prompt");
+    assert_eq!(history[1]["role"], "assistant");
+    assert_eq!(history[1]["content"], "First response");
+    assert!(history.iter().all(|row| row["createdAt"].as_i64().is_some()));
+}
+
+#[test]
+fn storage_refuses_local_provider_changes_on_cloud_bound_sessions() {
+    let (store, session) = empty_session();
+    store.db.execute("UPDATE sessions SET cloud='{}' WHERE id=?1", [&session.id]).unwrap();
+    assert_eq!(store.configure(&session.id, "local", "model", None).unwrap_err(), LOCAL_ON_CLOUD_ERROR);
+    assert_eq!(
+        store.db.execute("UPDATE sessions SET provider='local' WHERE id=?1", [&session.id])
+            .unwrap_err().to_string(),
+        LOCAL_ON_CLOUD_ERROR,
+    );
+    assert_eq!(store.session(&session.id).unwrap().provider, session.provider);
+    store.db.execute("UPDATE sessions SET cloud=NULL WHERE id=?1", [&session.id]).unwrap();
+    assert_eq!(store.configure(&session.id, "local", "model", None).unwrap().provider, "local");
+}
+
+#[test]
+fn deadline_cleanup_only_discards_older_empty_drafts() {
+    let (store, old) = empty_session();
+    let recent = store.create_session(&old.project_id, "codex", "gpt-5", "auto").unwrap();
+    store.mark_draft(&old.id).unwrap();
+    store.mark_draft(&recent.id).unwrap();
+    store.db.execute("UPDATE sessions SET created_at=1 WHERE id=?1", [&old.id]).unwrap();
+    store.db.execute("UPDATE sessions SET created_at=2 WHERE id=?1", [&recent.id]).unwrap();
+    assert_eq!(store.discard_empty_drafts_before(2).unwrap(), 1);
+    assert!(store.session(&old.id).is_err());
+    assert!(store.session(&recent.id).is_ok());
 }

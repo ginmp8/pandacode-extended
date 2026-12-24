@@ -1,6 +1,6 @@
 /* What main.ts hands the windowed transcript (transcript-view.ts) beyond drawing rows: the folds a reader set in a row (tools, account notes),
  * the lazy bodies of saved tools, Find's in-memory counts for turns not drawn yet, and a thread's details landing after
- * its rows. Each piece takes what it reads from main.ts as callbacks, so it holds no state of the app's own. */
+ * its rows. Each piece takes what it reads from main.ts as callbacks. */
 import { fileIconsReady, markdownCache } from './dom';
 import { drawnText, exactCount, replyCount, type ReplyText } from './thread-find';
 import { decodeToolActivity, renderToolActivity } from './tool-activity';
@@ -129,6 +129,65 @@ export interface FindCountHost {
 /** How long working out tools' text for Find may hold the main thread before it lets a frame through. */
 const COUNT_SLICE_MS = 8;
 
+/** Rendered reply text for the current Find session, in least-recently-used order. The source
+ * keys refer to existing replies. Count each rendered UTF-16 code unit, and at least one per entry. */
+const FIND_RENDERED_LIMIT = 2 * 1024 * 1024;
+const findRendered = new Map<string, string>();
+let findRenderedSize = 0;
+const textSize = (text: string): number => Math.max(1, text.length);
+let activeQuery = '';
+let findSession = new AbortController();
+const resetFindSession = (): void => { findSession.abort(); findSession = new AbortController(); };
+/** Exact counts for the active query survive eviction of both the HTML and the rendered text. */
+const activeQueryCounts = new Map<string, number>();
+
+export function setFindQuery(query: string): void {
+  if (query === activeQuery) return;
+  activeQuery = query;
+  activeQueryCounts.clear();
+  resetFindSession();
+}
+
+export function exactFindReplyCount(source: string, query: string): number | undefined {
+  const scoped = query === activeQuery && query !== '';
+  const count = scoped ? activeQueryCounts.get(source) : undefined;
+  if (count !== undefined) return count;
+  const text = findRendered.get(source);
+  if (text === undefined) return undefined;
+  findRendered.delete(source);
+  findRendered.set(source, text);
+  const matches = exactCount(text, query);
+  if (scoped) activeQueryCounts.set(source, matches);
+  return matches;
+}
+
+export function rememberFindRendered(source: string, html: string): string {
+  const text = drawnText(`<article class="message"><div class="message-content">${html}</div></article>`);
+  if (activeQuery) activeQueryCounts.set(source, exactCount(text, activeQuery));
+  const previous = findRendered.get(source);
+  if (previous !== undefined) {
+    findRendered.delete(source);
+    findRenderedSize -= textSize(previous);
+  }
+  const size = textSize(text);
+  if (size > FIND_RENDERED_LIMIT) return text;
+  for (const [oldest, rendered] of findRendered) {
+    if (findRenderedSize + size <= FIND_RENDERED_LIMIT) break;
+    findRendered.delete(oldest);
+    findRenderedSize -= textSize(rendered);
+  }
+  findRendered.set(source, text);
+  findRenderedSize += size;
+  return text;
+}
+export function forgetFindRendered(): void {
+  activeQuery = '';
+  activeQueryCounts.clear();
+  resetFindSession();
+  findRendered.clear();
+  findRenderedSize = 0;
+}
+
 /** How many times Find would match a query in a message or a turn once drawn (thread-find.ts): a reply or narration by
  *  its formatted text once known, else its Markdown source (replyCount); a user's message and a tool's body by the text
  *  they draw (an attached file shows as its chip, a tool's name sits in its summary row, which Find does not search);
@@ -145,9 +204,17 @@ export function findCounter(host: FindCountHost) {
   };
   function count(message: Message, query: string, exact = false): number {
     if (message.role === 'assistant') {
+      const source = message.content, matches = exactFindReplyCount(source, query);
+      if (matches !== undefined) return matches;
+      const html = markdownCache.get(source);
+      if (html !== undefined) {
+        const text = rememberFindRendered(source, html);
+        if (query === activeQuery) return activeQueryCounts.get(source) ?? exactCount(text, query);
+        return exactCount(text, query);
+      }
       let known = replies.get(message);
       if (!known) replies.set(message, known = {});
-      return replyCount(known, message.content, markdownCache.get(message.content), query);
+      return replyCount(known, source, query);
     }
     if (message.role === 'tool') {
       const text = tools.get(message) ?? (exact ? toolText(message) : undefined);
@@ -163,44 +230,107 @@ export function findCounter(host: FindCountHost) {
     return exactCount(known.text, query);
   }
   /** Works out, a slice a task, the text of the tools in `turns` not known yet; undefined when every one is known. */
-  function prepare(turns: readonly TranscriptTurn[]): Promise<void> | undefined {
+  function prepare(turns: readonly TranscriptTurn[], signal?: AbortSignal): Promise<void> | undefined {
+    const abortSignal = signal ?? findSession.signal;
+    if (abortSignal.aborted) return undefined;
     const pending = turns.flatMap(turn => turn.activity).filter(message => message.role === 'tool' && !tools.has(message));
     if (!pending.length) return undefined;
     return new Promise(resolve => {
-      let at = 0;
-      const slice = (): void => {
-        const start = performance.now();
-        while (at < pending.length && performance.now() - start < COUNT_SLICE_MS) { if (!tools.has(pending[at])) toolText(pending[at]); at++; }
-        if (at < pending.length) setTimeout(slice); else resolve();
+      let at = 0, timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (): void => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        abortSignal.removeEventListener('abort', done);
+        resolve();
       };
-      setTimeout(slice);
+      const slice = (): void => {
+        timer = undefined;
+        if (abortSignal.aborted) { done(); return; }
+        const start = performance.now();
+        while (at < pending.length && !abortSignal.aborted && performance.now() - start < COUNT_SLICE_MS) { if (!tools.has(pending[at])) toolText(pending[at]); at++; }
+        if (at < pending.length && !abortSignal.aborted) timer = setTimeout(slice); else done();
+      };
+      abortSignal.addEventListener('abort', done, { once: true });
+      timer = setTimeout(slice);
     });
   }
   return {
     count, prepare,
+    setToolOutput(message: Message, html: string) { tools.set(message, drawnText(html)); },
     turn: (turn: TranscriptTurn, query: string): number => turnMessages(turn).reduce((total, message) => message ? total + count(message, query) : total, 0),
   };
 }
 
-/** A saved tool's body, drawn the first time it is needed from the messages of the view it is in (`messagesOf`). */
-export function fillToolBody(tool: HTMLDetailsElement, messages: readonly Message[]): void {
-  const body = tool.querySelector<HTMLElement>(':scope > [data-tool-body]');
-  const id = body?.dataset.toolBody;
-  const message = id === undefined ? undefined : messages.find(item => String(item.id) === id);
-  if (!body || !message) return;
-  const [drawn] = parseRow(renderToolActivity(decodeToolActivity(message.content) ?? message.content, tool.dataset.toolKey!)).nodes;
-  body.removeAttribute('data-tool-body');
-  body.replaceChildren(...((drawn as Element).querySelector(':scope > .tool-activity-body')?.childNodes ?? []));
+const pendingOutputs = new WeakMap<Message, Promise<string | null>>();
+const hydratedOutput = new WeakMap<Message, string>();
+const hydration = new WeakMap<HTMLDetailsElement, { message: Message; complete: boolean }>();
+
+/** Find can remount the exact snapshot it counted. Opening a running tool
+ * always asks for a fresh output, even if Find has already drawn its body. */
+export async function hydrateToolBody(tool: HTMLDetailsElement, messages: readonly Message[],
+  fetchOutput?: (session: string, id: number) => Promise<string | null>,
+  onHydrated?: (message: Message, html: string) => void): Promise<void> {
+  const previous = hydration.get(tool);
+  hydration.delete(tool);
+  const body = tool.querySelector<HTMLElement>(':scope > .tool-activity-body');
+  const id = tool.dataset.toolMsgId ?? body?.dataset.toolBody;
+  if (!body || !id) return;
+  const message = messages.find(item => String(item.id) === id);
+  if (!message) return;
+  // A click and its open toggle share one body, potentially several MiB.
+  const same = previous?.message === message && body.dataset.toolBody === undefined;
+  const attempt = { message, complete: same && previous.complete };
+  hydration.set(tool, attempt);
+  if (attempt.complete) return;
+  const activity = decodeToolActivity(message.content);
+  const paint = (limit?: number) => {
+    const html = renderToolActivity(activity ?? message.content, tool.dataset.toolKey!, undefined, id, limit);
+    const [drawn] = parseRow(html).nodes;
+    body.removeAttribute('data-tool-body');
+    body.replaceChildren(...((drawn as Element).querySelector(':scope > .tool-activity-body')?.childNodes ?? []));
+    return html;
+  };
+  // On a reused disclosure, replace another snapshot's full output with the
+  // current preview before awaiting IPC. A failed or null fetch stays retryable.
+  const needsPreview = body.dataset.toolBody !== undefined || (previous && !same);
+  if (!activity?.outputDeferred) {
+    if (needsPreview) paint();
+    attempt.complete = true;
+    return;
+  }
+  const running = activity.status === 'running';
+  let output = running && fetchOutput ? undefined : hydratedOutput.get(message);
+  if (output === undefined) {
+    if (needsPreview) paint();
+    if (!fetchOutput) return;
+    let pending = pendingOutputs.get(message);
+    if (!pending) {
+      pending = fetchOutput(message.sessionId, message.id).catch(() => null);
+      if (!running) pendingOutputs.set(message, pending);
+    }
+    const text = await pending;
+    pendingOutputs.delete(message);
+    if (text === null || hydration.get(tool) !== attempt || !tool.isConnected) return;
+    if (!running || onHydrated) hydratedOutput.set(message, text);
+    output = text;
+  }
+  activity.output = output;
+  const html = paint(Infinity);
+  attempt.complete = !running;
+  onHydrated?.(message, html);
 }
 
-/** Draws the lazy body of every drawn tool in `root` whose body holds `query`, so Find reaches text inside a closed tool. */
+/** Remount matching lazy bodies and eager previews with a previously counted tail. */
 export function fillMatchingToolBodies(root: HTMLElement, query: string, messages: readonly Message[], count: (message: Message, query: string) => number): void {
-  const empty = root.querySelectorAll<HTMLElement>('[data-tool-body]');
-  if (!empty.length) return;
+  const bodies = root.querySelectorAll<HTMLElement>('[data-tool-body], details[data-tool-msg-id] > .tool-activity-body');
+  if (!bodies.length) return;
   const byId = new Map(messages.map(message => [String(message.id), message]));
-  for (const body of empty) {
-    const message = byId.get(body.dataset.toolBody!), tool = body.parentElement;
-    if (message && tool instanceof HTMLDetailsElement && count(message, query)) fillToolBody(tool, messages);
+  for (const body of bodies) {
+    const tool = body.parentElement;
+    if (!(tool instanceof HTMLDetailsElement)) continue;
+    const message = byId.get(body.dataset.toolBody ?? tool.dataset.toolMsgId!);
+    if (!message || (body.dataset.toolBody === undefined &&
+        (!hydratedOutput.has(message) || hydration.get(tool)?.message === message))) continue;
+    if (count(message, query)) void hydrateToolBody(tool, messages);
   }
 }
 

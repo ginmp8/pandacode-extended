@@ -2,7 +2,7 @@
 //! assignments use each member's ordinary desktop task and the existing gateway queue.
 
 use super::{collaboration, gateway, Bot, DESKTOP};
-use crate::{message_queue, storage::Store, AppState, Result};
+use crate::{message_queue, storage::{RollbackGuard, Store}, AppState, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -606,12 +606,16 @@ fn status_label(status: String) -> String {
 /// after it (Continue or Reassign), and a post left with no deliveries (its bot was deleted) is
 /// stopped, so it can be continued.
 pub(crate) fn message_status(store: &Store, message_id: &str) -> Result<String> {
+    message_status_raw(store, message_id).map(str::to_owned).map_err(|error| error.to_string())
+}
+
+fn message_status_raw(store: &Store, message_id: &str) -> rusqlite::Result<&'static str> {
     let rows: Vec<(String, i64, i64)> = {
-        let mut statement = store.db.prepare_cached(MESSAGE_DELIVERIES_SQL).map_err(|e| e.to_string())?;
-        let rows=statement.query_map([message_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
-        rows.collect::<rusqlite::Result<_>>().map_err(|e|e.to_string())?
+        let mut statement = store.db.prepare_cached(MESSAGE_DELIVERIES_SQL)?;
+        let rows = statement.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
     };
-    if rows.is_empty() { return Ok("stopped".into()); }
+    if rows.is_empty() { return Ok("stopped"); }
     let statuses: Vec<&str> = rows.iter()
         .filter(|(status, _, ended_at)| !matches!(status.as_str(), "stopped" | "failed") || !rows.iter().any(|(_, created, _)| created > ended_at))
         .map(|(status, _, _)| status.as_str()).collect();
@@ -620,12 +624,17 @@ pub(crate) fn message_status(store: &Store, message_id: &str) -> Result<String> 
         else if statuses.contains(&"failed") { "failed" }
         else if statuses.contains(&"stopped") { "stopped" }
         else { "completed" };
-    Ok(status.into())
+    Ok(status)
 }
 
 pub(crate) fn update_message_status(store: &Store, message_id: &str) -> Result<()> {
-    let status = message_status(store, message_id)?;
-    store.db.execute("UPDATE bot_shared_channel_messages SET status=?2 WHERE id=?1", params![message_id,status]).map_err(|e| e.to_string())?;
+    settle_post(store, message_id).map_err(|error| error.to_string())
+}
+
+fn settle_post(store: &Store, message_id: &str) -> rusqlite::Result<()> {
+    let status = message_status_raw(store, message_id)?;
+    store.db.prepare_cached("UPDATE bot_shared_channel_messages SET status=?2 WHERE id=?1")?
+        .execute(params![message_id, status])?;
     Ok(())
 }
 
@@ -661,16 +670,50 @@ pub(super) fn council_scope_active(store: &Store, delivery_id: &str) -> Result<b
 /// Runs are not restored for bot deliveries, so a process restart must not leave
 /// old assignments permanently marked as active.
 pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
-    // An external GitHub issue might already have been created before a crash.
-    // The 'sending' claim is never retried automatically; retain a truthful
-    // uncertain status so the same authorized delivery cannot publish twice.
-    store.db.execute(
-        "UPDATE extended_channel_council_followups
-         SET state='unknown',error='GitHub issue creation was interrupted; the result is unknown. Check the repository before retrying manually.',updated_at=?1
-         WHERE state='sending'",
-        [crate::storage::now()],
-    ).map_err(|e| e.to_string())?;
-    store.db.execute("UPDATE bot_messages SET status='failed',result='Interrupted when PandaCode closed.',updated_at=?1 WHERE status='in_progress'", [crate::storage::now()]).map_err(|e| e.to_string())?;
+    let direct = store.in_transaction_immediate(|| {
+        // An external GitHub issue might already have been created before a crash.
+        // The 'sending' claim is never retried automatically; retain a truthful
+        // uncertain status so the same authorized delivery cannot publish twice.
+        store.db.execute(
+            "UPDATE extended_channel_council_followups
+             SET state='unknown',error='GitHub issue creation was interrupted; the result is unknown. Check the repository before retrying manually.',updated_at=?1
+             WHERE state='sending'",
+            [crate::storage::now()],
+        ).map_err(|e| e.to_string())?;
+        store.db.execute("UPDATE bot_messages SET status='failed',result='Interrupted when PandaCode closed.',updated_at=?1 WHERE status='in_progress'", [crate::storage::now()]).map_err(|e| e.to_string())
+    });
+    // Commit interrupted deliveries and their posts before decoding any queued messages.
+    let interrupted = store.in_transaction_immediate(|| reconcile_interrupted_deliveries(store));
+    let queued = store.in_transaction_immediate(|| reconcile_queued_deliveries(store));
+    let recovery_error = |result: Result<Vec<String>>| match result {
+        Ok(errors) if errors.is_empty() => None,
+        Ok(errors) => Some(errors.join("; ")),
+        Err(error) => Some(error),
+    };
+    let errors: Vec<_> = [
+        ("direct bot messages", direct.err()),
+        ("interrupted shared-channel deliveries", recovery_error(interrupted)),
+        ("queued shared-channel deliveries", recovery_error(queued)),
+    ].into_iter().filter_map(|(phase, error)| error.map(|error| (phase, error))).collect();
+    match errors.as_slice() {
+        [] => Ok(()),
+        [(_, error)] => Err(error.clone()),
+        _ => Err(errors.into_iter().map(|(phase, error)| format!("{phase}: {error}")).collect::<Vec<_>>().join("; ")),
+    }
+}
+
+fn reconcile_interrupted_deliveries(store: &Store) -> Result<Vec<String>> {
+    let rollback = RollbackGuard::new(&store.db);
+    let mut errors = Vec::new();
+    let posts = recovery_posts(
+        store,
+        "SELECT id FROM bot_shared_channel_messages WHERE kind='user'
+         AND (status='in_progress' OR id IN (
+             SELECT message_id FROM bot_shared_channel_deliveries WHERE status='in_progress'
+         ))",
+        &rollback,
+        &mut errors,
+    )?;
     // The Architect persists its Council before callback admission. Recover
     // those deliveries from that *native* verdict, not from a missing process:
     // an active/at-limit review stays pending, a verified terminal review wins
@@ -704,35 +747,125 @@ pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
             }
         }
     }
-    // Legacy ordinary deliveries never had a persistent reviewer cycle and
-    // cannot be re-executed merely because an app restarted.
-    store.db.execute(
-        "UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?1
-         WHERE status='in_progress'
-           AND id NOT IN (SELECT delivery_id FROM extended_channel_council_required_deliveries)",
-        [crate::storage::now()],
-    ).map_err(|e| e.to_string())?;
+    store.db.execute("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?1
+         WHERE status='in_progress' AND id NOT IN (SELECT delivery_id FROM extended_channel_council_required_deliveries)", [crate::storage::now()]).map_err(|e| e.to_string())?;
+    settle_recovery_posts(store, posts, errors)
+}
+
+fn reconcile_queued_deliveries(store: &Store) -> Result<Vec<String>> {
+    let rollback = RollbackGuard::new(&store.db);
+    let mut session_errors = Vec::new();
     // A queued assignment whose queue entry is gone was taken just before PandaCode closed.
     let queued: Vec<(String,String,String,String)> = {
         let mut statement = store.db.prepare("SELECT d.id,d.session_id,c.name,m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.status='queued'").map_err(|e| e.to_string())?;
         let rows = statement.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+        collect_recovery_rows(rows, &rollback, &mut session_errors)?
     };
     for (id, session_id, name, text) in queued {
+        let queue = match message_queue::list(store, Some(&session_id)) {
+            Ok(queue) => queue,
+            // list returns strings. Only rusqlite row-decoding errors are safe to skip.
+            Err(error) if !rollback.rolled_back()
+                && (error.starts_with("Invalid column type ")
+                    || error.starts_with("Conversion error from type ")) =>
+            {
+                session_errors.push(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let prefix = format!("Work requested in #{name}:");
-        if !message_queue::list(store, Some(&session_id))?.iter().any(|item| prompt_matches(&item.text, &prefix, &text)) {
-            store.db.execute("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1", params![id,crate::storage::now()]).map_err(|e| e.to_string())?;
+        if !queue.iter().any(|item| prompt_matches(&item.text, &prefix, &text)) {
+            store.db.prepare_cached("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1").and_then(|mut statement| statement.execute(params![id,crate::storage::now()])).map_err(|e| e.to_string())?;
         }
     }
-    let messages = {
-        let mut statement = store.db.prepare("SELECT id FROM bot_shared_channel_messages WHERE kind='user' AND status IN ('queued','in_progress')").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
-    };
-    for id in messages { update_message_status(store, &id)?; }
-    Ok(())
+    let posts = recovery_posts(
+        store,
+        "SELECT id FROM bot_shared_channel_messages WHERE kind='user' AND status IN ('queued','in_progress')",
+        &rollback,
+        &mut session_errors,
+    )?;
+    settle_recovery_posts(store, posts, session_errors)
 }
 
+fn settle_recovery_posts(store: &Store, posts: Vec<String>, mut errors: Vec<String>) -> Result<Vec<String>> {
+    // Keep SQLite failures distinct from malformed delivery fields.
+    for id in posts {
+        match settle_post(store, &id) {
+            Ok(()) => {}
+            Err(error @ (rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..)))
+                if !store.db.is_autocommit() => errors.push(format!("Post {id}: {error}")),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(errors)
+}
+
+fn recovery_posts(store: &Store, sql: &str, rollback: &RollbackGuard<'_>, errors: &mut Vec<String>) -> Result<Vec<String>> {
+    let mut statement = store.db.prepare(sql).map_err(|error| error.to_string())?;
+    let rows = statement.query_map([], |row| row.get(0)).map_err(|error| error.to_string())?;
+    collect_recovery_rows(rows, rollback, errors)
+}
+
+fn collect_recovery_rows<T>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    rollback: &RollbackGuard<'_>,
+    errors: &mut Vec<String>,
+) -> Result<Vec<T>> {
+    let mut decoded = Vec::new();
+    for row in rows {
+        match row {
+            Ok(row) => decoded.push(row),
+            Err(error @ (rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..)))
+                if !rollback.rolled_back() => errors.push(error.to_string()),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(decoded)
+}
+
+#[cfg(test)]
+#[path = "shared_channels_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn deferred_bot_start_preserves_deliveries_created_after_startup_recovery() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('bot','Scout',?1,'claude','default','ask',1,1)", [&project.id],
+        ).unwrap();
+        let channel = create(&store, "launch", &["bot".into()]).unwrap();
+        let start_delivery = |id: &str| {
+            store.db.execute(
+                "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+                 VALUES(?1,?2,'user','draft it','in_progress',1)", params![id, channel.id],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+                 VALUES(?1,?2,?1,'bot',?3,'in_progress',1,1)", params![id, channel.id, session.id],
+            ).unwrap();
+        };
+        let status = |id: &str| store.db.query_row(
+            "SELECT status FROM bot_shared_channel_deliveries WHERE id=?1", [id], |r| r.get::<_, String>(0),
+        ).unwrap();
+
+        start_delivery("previous");
+        super::super::recover_at_startup(&store).unwrap();
+        assert_eq!(status("previous"), "failed");
+        start_delivery("current");
+        // The deferred scheduler startup checks recovery through the same entry point.
+        super::super::recover_at_startup(&store).unwrap();
+        assert_eq!(status("current"), "in_progress");
+    }
+}
 /// The post, then the channel's latest other posts and replies, so the assigned bot can build on
 /// what the user and other members already said.
 fn text_for_assignment(channel: &SharedChannel, text: &str, history: &str) -> String {
@@ -841,7 +974,7 @@ pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: 
     // (`promote_taken`), so a finished run is credited only to the work it actually ran.
     let delivery_id = crate::storage::id();
     let (channel, bot, prompt, thread) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         provision_channel_delivery(&store, channel_id, message_id, bot_id, text, ChannelDeliveryAdmission { created_at, depth }, &delivery_id)?
     };
     let inbound = gateway::Inbound { bot_id: bot.id.clone(), channel_id: DESKTOP.into(), thread, sender_id: format!("channel:{channel_id}"), sender_name: format!("#{}", channel.name), text: prompt, trusted: true, image_ids: None, moodboard_ids: None };
@@ -887,7 +1020,7 @@ pub(crate) async fn deliver_bot_message(app: &tauri::AppHandle, source: &Bot, so
     let state = app.state::<AppState>();
     let id = crate::storage::id();
     let (session_id, target_thread) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         bot_message_target(&store, source, target, &id, fresh_context)?
     };
     // Queued until the gateway launches its turn (`promote_taken`).
@@ -1049,7 +1182,7 @@ pub(super) fn settle_channel_delivery(
     successful: bool, reply: &str,
 ) -> Result<Option<bool>> {
     let (delivery_id, channel_id, message_id, bot_id) = delivery;
-    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    store.in_transaction_immediate(|| {
     // Re-read under the same SQLite transaction as the terminal claim:
     // a changed review/revision must not pass on a stale pre-gateway decision.
     let current: bool = store.db.query_row(
@@ -1150,10 +1283,10 @@ pub(super) fn settle_channel_delivery(
         ).map_err(|e| e.to_string())?;
     }
     update_message_status(store, message_id)?;
-    transaction.commit().map_err(|e| e.to_string())?;
     // Ordinary collaboration reports failures to its origin; Council-enabled
     // deliveries only forward an approved, successful terminal result.
     Ok(Some(matches!(gate, super::ChannelCouncilOutcome::Ordinary) || approved))
+    })
 }
 
 /// Claim one post-acceptance GitHub issue attempt. A crash after 'sending'

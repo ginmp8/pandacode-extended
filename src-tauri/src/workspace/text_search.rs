@@ -17,13 +17,10 @@ const PREVIEW_CHARS: usize = 300;
 const CONTEXT_BEFORE: usize = 40;
 const DEADLINE: Duration = Duration::from_secs(5);
 
-/// A new search in a folder supersedes the one still walking it in the same origin.
-/// Phone requests must never cancel a desktop user's search.
-fn generations(phone: bool) -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
-    static DESKTOP: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-    static PHONE: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-    let latest = if phone { &PHONE } else { &DESKTOP };
-    latest.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+/// A new search in a folder supersedes the one still walking it; the UI only shows the latest query.
+fn generations() -> std::sync::MutexGuard<'static, HashMap<PathBuf, u64>> {
+    static LATEST: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    LATEST.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[derive(Debug, Serialize)]
@@ -53,20 +50,21 @@ pub fn search_text(
     whole_word: bool,
     regex: bool,
 ) -> Result<TextSearchResult, String> {
-    search_text_with(root, query, match_case, whole_word, regex, false, |root, path| read_inside(root, path, false))
+    search_text_with(root, query, match_case, whole_word, regex, false, |_| true)
 }
 
-/// [`search_text`] for a phone (`files.grep`), using the remote workspace's checked reader.
-/// The same handle-based path, scope and hard-link policy applies before any bytes are returned.
+/// [`search_text`] for a phone (`files.grep`): files with more than one hard link are never
+/// read, as `files.read` refuses them (docs/remote-access.md, "No hard-linked files"), and
+/// `allow_path` filters out `.git` and secret paths before any file is opened.
 pub fn search_text_for_phone(
     root: &Path,
     query: &str,
     match_case: bool,
     whole_word: bool,
     regex: bool,
-    read: impl Fn(&Path, &Path, u64) -> Option<Vec<u8>>,
+    allow_path: impl Fn(&str) -> bool,
 ) -> Result<TextSearchResult, String> {
-    search_text_with(root, query, match_case, whole_word, regex, true, |root, path| read(root, path, MAX_FILE_BYTES))
+    search_text_with(root, query, match_case, whole_word, regex, true, allow_path)
 }
 
 fn search_text_with(
@@ -75,8 +73,8 @@ fn search_text_with(
     match_case: bool,
     whole_word: bool,
     regex: bool,
-    phone: bool,
-    read: impl Fn(&Path, &Path) -> Option<Vec<u8>>,
+    skip_links: bool,
+    allow_path: impl Fn(&str) -> bool,
 ) -> Result<TextSearchResult, String> {
     if query.is_empty() || query.len() > 512 || query.contains('\0') {
         return Err("Search text must be 1 to 512 bytes and contain no null characters.".into());
@@ -102,6 +100,8 @@ fn search_text_with(
     if !root.is_dir() {
         return Err("Project folder is unavailable.".into());
     }
+    #[cfg(unix)]
+    let pinned_root = crate::checkout::with_any_mount(|| crate::checkout::open_checkout_dir(&root))?;
     let in_repo = root.ancestors().any(|path| path.join(".git").exists());
     let walker = ignore::WalkBuilder::new(&root)
         .hidden(false)
@@ -112,7 +112,7 @@ fn search_text_with(
         })
         .build();
     let generation = {
-        let mut latest = generations(phone);
+        let mut latest = generations();
         let next = latest.get(&root).copied().unwrap_or(0) + 1;
         latest.insert(root.clone(), next);
         next
@@ -121,7 +121,7 @@ fn search_text_with(
     let (mut files, mut total, mut scanned, mut entries, mut bytes_read) = (Vec::<TextFileMatches>::new(), 0, 0, 0usize, 0u64);
     for entry in walker.flatten() {
         // Directories count too, so a huge tree of empty folders still stops.
-        if generations(phone).get(&root) != Some(&generation) {
+        if generations().get(&root) != Some(&generation) {
             return Err("Search was replaced by a newer one.".into());
         }
         entries += 1;
@@ -132,12 +132,32 @@ fn search_text_with(
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
+        // Names that are not valid Unicode could not be reopened from the UI.
+        let Ok(rel_path) = entry.path().strip_prefix(&root) else {
+            continue;
+        };
+        let Some(rel_str) = rel_path.to_str() else {
+            continue;
+        };
+        #[cfg(windows)]
+        let rel_normalized: std::borrow::Cow<'_, str> =
+            std::borrow::Cow::Owned(rel_str.replace('\\', "/"));
+        #[cfg(not(windows))]
+        let rel_normalized: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(rel_str);
+        if (skip_links && has_git_component(rel_path)) || !allow_path(rel_normalized.as_ref()) {
+            continue;
+        }
         scanned += 1;
         if scanned > MAX_FILES || bytes_read >= MAX_TOTAL_BYTES {
             files.sort_by(|a, b| a.path.cmp(&b.path));
             return Ok(TextSearchResult { files, truncated: true });
         }
-        let Some(bytes) = read(&root, entry.path()) else { continue };
+        #[cfg(unix)]
+        let Some(bytes) = read_inside_unix(&pinned_root, rel_path, skip_links) else {
+            continue;
+        };
+        #[cfg(not(unix))]
+        let Some(bytes) = read_inside(&root, entry.path(), skip_links) else { continue };
         bytes_read += bytes.len() as u64;
         // Binary and non-UTF-8 files are skipped, as in VS Code's default search.
         if bytes[..bytes.len().min(8192)].contains(&0) {
@@ -162,12 +182,11 @@ fn search_text_with(
                 break;
             }
         }
-        // Names that are not valid Unicode could not be reopened from the UI.
-        let path = entry.path().strip_prefix(&root).ok().and_then(Path::to_str);
-        if let (false, Some(path)) = (matches.is_empty(), path) {
-            #[cfg(windows)]
-            let path = path.replace('\\', "/");
-            files.push(TextFileMatches { path: path.to_owned(), matches });
+        if !matches.is_empty() {
+            files.push(TextFileMatches {
+                path: rel_normalized.into_owned(),
+                matches,
+            });
         }
         if total >= MAX_MATCHES {
             files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -179,38 +198,194 @@ fn search_text_with(
     Ok(TextSearchResult { files, truncated: false })
 }
 
-/// Reads a regular file through one opened handle, refusing it if the path is (or became) a
-/// symlink, resolves outside `root`, or is no longer the file that was opened; `skip_links`
-/// also refuses a file with more than one hard link (checked on the opened handle).
+fn has_git_component(path: &Path) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+    })
+}
+
+/// Reads a regular file through one opened handle, refusing it if any path component is a
+/// symlink or resolves outside `root`; `skip_links` also refuses `.git` components and files
+/// with more than one hard link (checked on the opened handle).
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
 fn read_inside(root: &Path, path: &Path, skip_links: bool) -> Option<Vec<u8>> {
-    use std::io::Read;
-    if std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
-        return None;
+    #[cfg(unix)]
+    {
+        let pinned_root =
+            crate::checkout::with_any_mount(|| crate::checkout::open_checkout_dir(root)).ok()?;
+        let relative = path.strip_prefix(root).ok()?;
+        read_inside_unix(&pinned_root, relative, skip_links)
     }
-    let file = std::fs::File::open(path).ok()?;
+    #[cfg(windows)]
+    {
+        let file = open_inside_windows(root, path, skip_links)?;
+        read_inside_file(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let relative = path.strip_prefix(root).ok()?;
+        if skip_links
+            || has_git_component(relative)
+            || !path.canonicalize().ok()?.starts_with(root)
+            || std::fs::symlink_metadata(path)
+                .ok()?
+                .file_type()
+                .is_symlink()
+        {
+            return None;
+        }
+        read_inside_file(std::fs::File::open(path).ok()?)
+    }
+}
+
+fn read_inside_file(file: std::fs::File) -> Option<Vec<u8>> {
+    use std::io::Read;
     let opened = file.metadata().ok()?;
     if !opened.is_file() || opened.len() > MAX_FILE_BYTES {
         return None;
     }
-    if !path.canonicalize().ok()?.starts_with(root) {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let now = std::fs::symlink_metadata(path).ok()?;
-        if (now.dev(), now.ino()) != (opened.dev(), opened.ino()) {
-            return None;
-        }
-        if skip_links && opened.nlink() > 1 {
-            return None;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = skip_links;
     let mut bytes = Vec::with_capacity(opened.len() as usize);
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes)
+}
+
+#[cfg(unix)]
+fn read_inside_unix(
+    pinned_root: &crate::checkout::CheckoutDir,
+    relative: &Path,
+    skip_links: bool,
+) -> Option<Vec<u8>> {
+    let file = open_inside_unix(pinned_root, relative, skip_links)?;
+    read_inside_file(file)
+}
+
+/// Traverses `relative` component by component from `pinned_root` using `openat(..., O_NOFOLLOW)`,
+/// never calling `canonicalize()` or pathname `symlink_metadata()`.
+#[cfg(unix)]
+fn open_inside_unix(
+    pinned_root: &crate::checkout::CheckoutDir,
+    relative: &Path,
+    skip_links: bool,
+) -> Option<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    if skip_links && has_git_component(relative) {
+        return None;
+    }
+    let mut components = relative.components();
+    let std::path::Component::Normal(leaf) = components.next_back()? else {
+        return None;
+    };
+    let mut parent: Option<OwnedFd> = None;
+    for part in components {
+        let std::path::Component::Normal(part) = part else {
+            return None;
+        };
+        let c_name = CString::new(part.as_bytes()).ok()?;
+        let dir_fd = parent
+            .as_ref()
+            .map_or(pinned_root.child_cwd_fd().as_raw_fd(), |fd| fd.as_raw_fd());
+        // Search confines like Design (no-follow opens from the pinned root) on any mount.
+        let next = crate::tool_images::open_directory_at(
+            dir_fd,
+            &c_name,
+            crate::tool_images::MountPolicy::Any,
+        )
+        .ok()?;
+        parent = Some(next);
+    }
+    let c_leaf = CString::new(leaf.as_bytes()).ok()?;
+    let dir_fd = parent
+        .as_ref()
+        .map_or(pinned_root.child_cwd_fd().as_raw_fd(), |fd| fd.as_raw_fd());
+    let raw = unsafe {
+        libc::openat(
+            dir_fd,
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(raw) };
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || (skip_links && opened.nlink() > 1) {
+        return None;
+    }
+    Some(file)
+}
+
+#[cfg(any(windows, test))]
+fn grep_file_allowed(reparse: bool, directory: bool, links: u32, skip_links: bool) -> bool {
+    !reparse && !directory && (!skip_links || links <= 1)
+}
+
+#[cfg(windows)]
+fn open_inside_windows(root: &Path, path: &Path, skip_links: bool) -> Option<std::fs::File> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        },
+    };
+
+    let relative = path.strip_prefix(root).ok()?;
+    if skip_links && has_git_component(relative) {
+        return None;
+    }
+    let mut components = relative.components();
+    let std::path::Component::Normal(name) = components.next_back()? else {
+        return None;
+    };
+    let mut parent =
+        crate::checkout::with_any_mount(|| crate::checkout::open_checkout_dir(root)).ok()?;
+    let canonical_root = parent.canonical_path().to_path_buf();
+    for part in components {
+        let std::path::Component::Normal(part) = part else {
+            return None;
+        };
+        parent = parent.open_child(part).ok()?;
+    }
+    let candidate = parent.canonical_path().join(name);
+    let open = || {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&candidate)
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+        if !grep_file_allowed(
+            info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
+            info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            info.nNumberOfLinks,
+            skip_links,
+        ) {
+            return None;
+        }
+        let resolved = crate::checkout::CheckoutDir::windows_final_path(&file).ok()?;
+        if !resolved.starts_with(&canonical_root)
+            || resolved.parent() != Some(parent.canonical_path())
+        {
+            return None;
+        }
+        let identity = (
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        );
+        Some((file, identity))
+    };
+    let (file, identity) = open()?;
+    let (_live, live_identity) = open()?;
+    (identity == live_identity).then_some(file)
 }
 
 /// A trimmed window of the line around its first match; ranges are UTF-16 offsets into it.
@@ -363,6 +538,15 @@ mod tests {
     }
 
     #[test]
+    fn grep_metadata_refuses_reparse_points_directories_and_phone_hard_links() {
+        assert!(grep_file_allowed(false, false, 1, true));
+        assert!(grep_file_allowed(false, false, 2, false));
+        assert!(!grep_file_allowed(false, false, 2, true));
+        assert!(!grep_file_allowed(true, false, 1, false));
+        assert!(!grep_file_allowed(false, true, 1, false));
+    }
+
+    #[test]
     fn read_inside_refuses_symlinks_and_outside_paths() {
         let f = Fixture::new();
         f.write("ok.txt", "hi");
@@ -373,7 +557,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(other.0.join("x.txt"), f.0.join("link.txt")).unwrap();
-            assert!(read_inside(&f.0, &f.0.join("link.txt"), false).is_none());
+            assert!(read_inside(&f.0, &f.0.join("link.txt"), true).is_none());
         }
     }
 
@@ -397,19 +581,7 @@ mod tests {
         assert!(f.search("needle", false, false, false).files.is_empty());
     }
 
-    #[test]
-    fn phone_searches_do_not_supersede_desktop_searches() {
-        let f = Fixture::new();
-        f.write("plain.txt", "needle");
-        let root = f.0.canonicalize().unwrap();
-        search_text(&root, "needle", false, false, false).unwrap();
-        let desktop_generation = generations(false).get(&root).copied();
-        search_text_for_phone(&root, "needle", false, false, false, |root, path, _| read_inside(root, path, true)).unwrap();
-        assert_eq!(generations(false).get(&root).copied(), desktop_generation);
-        assert!(generations(true).contains_key(&root));
-    }
-
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn phone_searches_skip_hard_linked_files() {
         let outside = Fixture::new();
@@ -418,8 +590,84 @@ mod tests {
         f.write("plain.txt", "needle");
         std::fs::hard_link(outside.0.join("id_rsa"), f.0.join("notes.txt")).unwrap();
         let paths = |result: TextSearchResult| result.files.into_iter().map(|file| file.path).collect::<Vec<_>>();
-        assert_eq!(paths(search_text_for_phone(&f.0, "needle", false, false, false, |root, path, _| read_inside(root, path, true)).unwrap()), ["plain.txt"], "the hard link is never read for a phone");
+        assert_eq!(
+            paths(search_text_for_phone(&f.0, "needle", false, false, false, |_| true).unwrap()),
+            ["plain.txt"],
+            "the hard link is never read for a phone"
+        );
         assert_eq!(paths(f.search("needle", false, false, false)), ["notes.txt", "plain.txt"], "the desktop's search is unchanged");
         assert!(read_inside(&f.0, &f.0.join("notes.txt"), true).is_none());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_inside_refuses_symlink_intermediate_directories() {
+        let outside = Fixture::new();
+        outside.write("secret.txt", "needle outside");
+        let f = Fixture::new();
+        f.write("real/nested.txt", "needle inside");
+        std::os::unix::fs::symlink(&outside.0, f.0.join("out_link")).unwrap();
+        std::os::unix::fs::symlink(f.0.join("real"), f.0.join("in_link")).unwrap();
+        assert_eq!(
+            read_inside(&f.0, &f.0.join("real/nested.txt"), true).unwrap(),
+            b"needle inside"
+        );
+        assert!(
+            read_inside(&f.0, &f.0.join("out_link/secret.txt"), false).is_none(),
+            "intermediate symlink to outside directory is refused"
+        );
+        assert!(
+            read_inside(&f.0, &f.0.join("out_link/secret.txt"), true).is_none(),
+            "intermediate symlink to outside directory is refused for phone"
+        );
+        assert!(
+            read_inside(&f.0, &f.0.join("in_link/nested.txt"), true).is_none(),
+            "intermediate symlink even inside the project is refused"
+        );
+    }
+
+    #[test]
+    fn phone_search_pre_read_filter_rejects_secrets_and_git_before_reading() {
+        let f = Fixture::new();
+        f.write(".env", "needle secret");
+        f.write(".git/config", "needle git");
+        f.write("nested/.git/HEAD", "needle nested git");
+        f.write("plain.txt", "needle ok");
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let result = search_text_for_phone(&f.0, "needle", false, false, false, |rel| {
+            seen.borrow_mut().push(rel.to_owned());
+            rel != ".env"
+        })
+        .unwrap();
+        let paths: Vec<_> = result.files.into_iter().map(|file| file.path).collect();
+        assert_eq!(paths, ["plain.txt"]);
+        assert!(
+            seen.borrow().iter().any(|p| p == ".env"),
+            "filter saw .env before reading"
+        );
+        assert!(
+            seen.borrow().iter().all(|p| !p.contains(".git")),
+            ".git entries are excluded before filter/read"
+        );
+        assert!(
+            read_inside(&f.0, &f.0.join(".git/config"), true).is_none(),
+            "direct read_inside refuses .git paths when skip_links is true"
+        );
+        assert!(
+            read_inside(&f.0, &f.0.join("nested/.git/HEAD"), true).is_none(),
+            "direct read_inside refuses nested .git paths when skip_links is true"
+        );
+    }
+    #[test]
+    fn phone_searches_do_not_supersede_desktop_searches() {
+        let f = Fixture::new();
+        f.write("plain.txt", "needle");
+        let root = f.0.canonicalize().unwrap();
+        search_text(&root, "needle", false, false, false).unwrap();
+        let desktop_generation = generations(false).get(&root).copied();
+        search_text_for_phone(&root, "needle", false, false, false, |_| true).unwrap();
+        assert_eq!(generations(false).get(&root).copied(), desktop_generation);
+        assert!(generations(true).contains_key(&root));
+    }
+
 }

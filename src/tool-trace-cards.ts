@@ -9,7 +9,7 @@ import { basename, clip, isRecord } from './tool-text.ts';
 import { toolImageCardHtml } from './tool-images.ts';
 import { lex } from './shell-intent-lex.ts';
 import { describeShell, testSummary } from './shell-intent.ts';
-import { INTERRUPTED_NOTE, blockedNoteHtml, editFailureHtml, editFailureReason, isInterruptedOutput, stripToolError, withoutInterrupt } from './tool-trace-errors.ts';
+import { INTERRUPTED_NOTE, blockedNoteHtml, editFailureHtml, editFailureReason, isInterruptedOutput, isolationHintHtml, stripToolError, withoutInterrupt } from './tool-trace-errors.ts';
 import { pandacodeImage, specialCard, testSummaryCard } from './tool-trace-intent.ts';
 import { harnessUnstarted } from './tool-trace-refusal.ts';
 import type { Tool, TraceKind } from './tool-trace.ts';
@@ -50,7 +50,8 @@ export function head(main: string, meta = ''): string {
   return `<div class="tool-trace-card-head">${main}${meta ? `<span class="tool-trace-card-meta">${escape(meta)}</span>` : ''}</div>`;
 }
 export function linesPre(value: string[], label: string): string {
-  return value.length ? `${value.some(line => line.length > 400) ? PARTIAL : ''}<pre class="tool-trace-lines" tabindex="0" aria-label="${escape(label)}">${escape(value.map(line => line.slice(0, 400)).join('\n'))}</pre>` : '';
+  const clipped = value.map(line => line.slice(0, (line.codePointAt(399) ?? 0) > 0xffff ? 399 : 400));
+  return value.length ? `${value.some(line => line.length > 400) ? PARTIAL : ''}<pre class="tool-trace-lines" tabindex="0" aria-label="${escape(label)}">${escape(clipped.join('\n'))}</pre>` : '';
 }
 export type ListItem = { title: string; meta?: string; hint?: string; badge?: string };
 export function list(items: ListItem[], total = items.length): string {
@@ -413,8 +414,9 @@ function neverStarted(raw: Tool, normal: Tool): boolean {
 /** A Devin edit cut at 4 KB before its new text (tool-trace-legacy.ts): what is left is only the old lines. */
 const UNRECORDED = '<p class="tool-trace-note">Before (after was not recorded)</p>';
 
-/** Structured, escaped result card for an expanded row; empty when there is nothing better than the raw record. */
-export function toolPreview(raw: Tool): string {
+/** Structured, escaped result card for an expanded row; empty when there is nothing better than the raw record.
+ *  `projectPath`, the run's project or worktree path when the caller knows it, decides the forced isolation hint. */
+export function toolPreview(raw: Tool, projectPath?: string): string {
   const normal = withReportedFailure(normalizeTool(raw));
   const kind = traceKind(normal);
   if (toolBlocked(normal)) return blockedCard(kind, normal, fieldsOf(normal.input));
@@ -432,8 +434,12 @@ export function toolPreview(raw: Tool): string {
   // A failed edit or write says why it wrote nothing in its row (`· string to replace not found`); its card leads with
   // the error only when the row could not name a reason.
   const failedFile = tool.status === 'failed' && (kind === 'edit' || kind === 'write');
-  const why = (failedFile && !editFailureReason(withoutInterrupt(tool.output)) ? editFailureHtml(tool.output) : '')
-    + (kind === 'edit' && fields._unrecorded === true ? UNRECORDED : '');
+  const failure = failedFile && !editFailureReason(withoutInterrupt(tool.output)) ? editFailureHtml(tool.output, projectPath) : '';
+  // macOS's `Operation not permitted` gets the Isolate agents hint once (editFailureHtml may already carry it).
+  // A VM command ran in another machine: the Mac's isolation never applies to it.
+  const inVm = kind === 'shell' && pandacodeTool(tool.name) === 'vm_exec';
+  const hint = tool.status === 'failed' && !inVm && !failure.includes('tool-trace-isolation-hint') ? isolationHintHtml(tool.output, projectPath) : '';
+  const why = failure + hint + (kind === 'edit' && fields._unrecorded === true ? UNRECORDED : '');
   // A progress snapshot's row already carries its image as a thumbnail; the card holds its note and marks only.
   const cardShot = kind === 'mcp' && pandacodeTool(tool.name) === 'progress_snapshot' ? '' : shot;
   const body = why + (cardShot ? toolImageCardHtml(cardShot) : '') + previewBody(kind, tool, fields, output);

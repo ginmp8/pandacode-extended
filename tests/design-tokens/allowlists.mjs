@@ -227,13 +227,16 @@ export const STYLE_EXEMPT = [
   { file: 'src/simulator-3d.ts', api: 'canvas-font', receivers: ['paint'], reason: 'The 3D device screen texture paints its label in texture pixels sized to the canvas; page type tokens cannot reach a WebGL texture.' },
   { file: 'src/motion.ts', api: 'computed-radius', reason: 'The dialog exit ghost copies the plate radius already computed from the token.' },
   { file: 'src/token-saver-panel.ts', api: 'setAttribute-style', reason: 'Restores the segmented track inline style saved before morph() so the thumb slides from its prior offset.' },
-  { file: 'src/generative-ui-components.ts', api: 'setAttribute-style', reason: 'DOMPurify sanitizer rewrites a sanitized custom-view element style attribute through scrubCss().' },
   { file: 'src/tray-popover.ts', api: 'dynamic-setProperty', reason: 'Applies the computed palette accent tokens onto the tray popover root.' },
   { file: 'src/motion.ts', api: 'dynamic-setProperty', reason: 'Publishes computed spring easing and duration custom properties onto the root.' },
   { file: 'src/palette.ts', api: 'dynamic-setProperty', reason: 'Writes the computed palette token map onto the document root.' },
   { file: 'src/overlay.ts', api: 'dynamic-setProperty', reason: 'Applies the computed palette accent tokens onto the launcher overlay root.' },
   { file: 'src/brand-mark.ts', api: 'dynamic-setProperty', reason: 'Caches per-frame transform and --brand-wipe style writes on the animated desktop panda.' },
+  { file: 'src/design-canvas-frames.ts', api: 'dynamic-setProperty', reason: 'The in-place artboard text editor copies computed typography and border-radius values from the selected artboard element onto its overlay textbox.' },
+  { file: 'src/design-canvas-input.ts', api: 'dynamic-setProperty', reason: 'Quick style applies validated CSS properties and values onto the selected artboard element inside an inert source template, not app UI.' },
+  { file: 'src/design-canvas-panels.ts', api: 'dynamic-setProperty', reason: 'scopeTokens scopes user artboard color tokens and extra aliases onto individual .design-token-swatch preview elements.' },
   { file: 'src/bot-avatars.ts', api: 'dynamic-html-style', reason: 'Avatar and color pickers interpolate swatch background and --panda-bg color fragments into inline style attributes.' },
+  { file: 'src/design-canvas-frames.ts', api: 'dynamic-html-style', reason: 'Artboard overlay marks interpolate --pin-* edge coordinates and outline-offset fragments into inline style attributes.' },
   { file: 'src/progress-marks.ts', api: 'dynamic-html-style', reason: 'Progress-snapshot annotation marks interpolate the --i stagger order variable into inline style attributes.' },
 ];
 
@@ -279,9 +282,11 @@ export const REDEFINES = [
   { file: 'src/overlay-model-picker.css', name: '--fill-selected', reason: 'The launcher model picker remaps fills onto the launcher palette.' },
 ];
 
-/** Sample product HTML in the design-canvas preview, not app UI. */
+/** Sample product HTML or user artboard token/template markup in Design Studio, not app UI. */
 export const MOCK_CONTENT = [
   { file: 'src/preview-design.ts', reason: 'Artboard HTML (44px hero, 16px and 15px page fonts, 8px button) is sample product markup, not app UI.' },
+  { file: 'src/design-canvas-history.ts', reason: 'NEW_BOARD_HTML is the starter user artboard document using Design Studio artboard tokens (--font-body, --text-xl), not app UI.' },
+  { file: 'src/design-tokens.ts', reason: 'Compiles Design Studio artboard tokens.css and injects sandboxed artboard preamble <style> blocks; all generated CSS targets user artboards, never app UI.' },
 ];
 
 /**
@@ -302,7 +307,6 @@ const CHIP = 'Standalone code chip (path, command or pairing code) that keeps th
 const DESC_CODE = 'Code in a component description, never inside a pre; only the pre code sample reaches it.';
 const outside = (file, reason, selectors) => selectors.map(selector => ({ file, selector, reason }));
 export const MARKDOWN_OUTSIDE = [
-  { file: 'src/agent-input.css', selector: '.agent-input h3', reason: 'The request title h3; option and legend Markdown is inline-only.' },
   { file: 'src/architect.css', selector: '.architect-section-label h3', reason: `Section label h3 ${OWN}.` },
   { file: 'src/architect.css', selector: '.architect-worker-meta strong', reason: `Worker name ${OWN}.` },
   { file: 'src/architect.css', selector: '.architect-worker-meta .architect-worker-copy strong', reason: `Worker name ${OWN}.` },
@@ -311,6 +315,7 @@ export const MARKDOWN_OUTSIDE = [
   { file: 'src/generative-ui.css', selector: '.gu-code pre', reason: 'The code view pre is highlighted source, not Markdown.' },
   { file: 'src/generative-ui.css', selector: '.gu-failed pre', reason: 'The failed-render pre shows raw source, not Markdown.' },
   ...outside('src/generative-ui.css', WRAPPER, ['.gu-checklist ul', '.gu-tree ul', '.gu-compare ul', '.gu-table table']),
+  { file: 'src/file-mentions.css', selector: '.file-mention-option.file-mention-hint strong', reason: `The @ picker's hint label ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-empty b', reason: `Empty-state title ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-title h2', reason: `Hub title ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-repo-name b', reason: `Repository name ${OWN}.` },
@@ -339,7 +344,7 @@ export const MARKDOWN_OUTSIDE = [
   ...outside('src/agent-usage.css', HEADING, ['.usage-section h3', '.usage-card-heading h3', '.usage-account-title h4']),
   ...outside('src/agent-usage.css', LABEL, ['.usage-agent-copy strong', '.cost-chart-value strong', '.usage-window-heading strong']),
   ...outside('src/agents-dock.css', LABEL, ['.agents-dock-head strong', '.agents-dock-window-head strong']),
-  ...outside('src/approval-bar.css', LABEL, ['.approval-group .approval-summary strong']),
+  ...outside('src/approval-bar.css', LABEL, ['.approval-head strong', '.approval-group .approval-summary strong']),
   ...outside('src/bots-settings.css', COPY, ['.bs-panel-head p']),
   ...outside('src/bots-settings.css', HEADING, ['.bs-panel-head h2', '.bots-detail .bots-panel h4', '.bp-avatar-pop h5']),
   ...outside('src/bots-settings.css', LABEL, ['.bs-row-text strong', '.bp-rule-options strong']),
@@ -386,10 +391,9 @@ export const MARKDOWN_OUTSIDE = [
   ...outside('src/provider-settings.css', COPY, ['.connection-card p']),
   ...outside('src/recipes.css', CHROME, ['.recipe-steps th']),
   ...outside('src/recipes.css', HEADING, ['.recipe-detail h3']),
-  ...outside('src/redesign/bots.css', COPY, ['html[data-theme] .bots-panel-start p']),
+  ...outside('src/redesign/bots.css', COPY, ['html[data-theme] .bots-panel-start p', 'html[data-theme] .bot-failover p']),
   ...outside('src/redesign/bots.css', HEADING, ['html[data-theme] .bs-panel-head h2']),
   ...outside('src/redesign/bots.css', LABEL, ['html[data-theme] .bot-crumb strong', 'html[data-theme] .bots-row-text b']),
-  ...outside('src/redesign/conversation.css', HEADING, ['.conversation-pane .agent-input h3']),
   ...outside('src/redesign/conversation.css', LABEL, ['.conversation-pane .composer-tray .composer-saver-button b']),
   ...outside('src/redesign/inspector.css', LABEL, ['#inspector .vm-empty strong']),
   ...outside('src/redesign/settings.css', LABEL, ['html[data-theme] .diag-actions-text strong', 'html[data-theme] .diag-event b']),
@@ -449,11 +453,10 @@ export const CONTROLS = [
   { file: 'src/styles.css', selector: '.breadcrumb>.bot-crumb-settings', reason: 'The crumb settings control is a button.' },
   { file: 'src/styles.css', selector: '.bot-jump', reason: 'Jump is a button.' },
   { file: 'src/styles.css', selector: '.queue-now', reason: 'Send now is a button.' },
-  { file: 'src/styles.css', selector: '.remote-note-action', reason: 'The remote note action is a text button.' },
   { file: 'src/task-board.css', selector: '.board-card-start', reason: 'Start is a button on the card.' },
   { file: 'src/turn-card.css', selector: '.turn-card-more', reason: 'Read more is a button.' },
   { file: 'src/turn-changes.css', selector: '.turn-changes-open,.turn-changes-run', reason: 'Open and Run are buttons.' },
-  { file: 'src/usage-limit.css', selector: '.limit-continue', reason: 'Continue is a button.' },
+  { file: 'src/usage-limit.css', selector: '.limit-banner .limit-continue', reason: 'Continue is a button.' },
   { file: 'src/machine-orchestration.css', selector: ':is(.machine-quiet,.machine-primary)', reason: 'Quiet and primary are 24px buttons.' },
   { file: 'src/token-saver.css', selector: '.saver-tighten', reason: 'Tighten is a text button.' },
   { file: 'src/redesign/conversation.css', selector: '.conversation-pane .composer-tray :is(.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button)', reason: 'Model and mode pickers are composer-tray buttons alongside the other tray buttons.' },

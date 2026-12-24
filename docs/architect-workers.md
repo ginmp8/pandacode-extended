@@ -113,8 +113,11 @@ authority, so the backend (`src-tauri/src/worker_approvals.rs`) answers a worker
 Worker sessions stay out of manual use, so their full access never carries into a user's own
 chat:
 
-- `readOnly` is advisory, not enforced: it shapes the worker's rules and lets read-only work
-  run alongside writers, but a read-only worker still has full access.
+- Read-only workers, including Design mode Critique and Council seats, run in their provider's
+  Plan/read-only mode. A lead in Plan mode can dispatch only read-only workers.
+- Writable workers in pre-implementation Design phases and in Design-only cycles also use the
+  provider's read-only `plan` sandbox. They can write through `pandacode_design_*` tools within
+  their assigned design paths.
 - A worker session cannot be continued by hand, during or after its team: `architect::check_manual`
   refuses messages, settings changes and Codex commands that change the conversation.
 - **Console:** opening a worker's harness console is refused (checked when it opens and again
@@ -305,6 +308,60 @@ Usage values keep native statuses and units (measured, provider-estimated, calcu
 
 Shared Channel posts can also carry `CouncilConfig.composition` from the visible schema-v1 editor; the composition is forwarded with that message and does not become a channel or task default. Selected direct or nested reviewers come from the channel's current member bots, and every selected bot is required. Up to eight member bots can be selected. Automatic reviewers can be `Auto` or a fixed count from 1–8; total root seats must be 2–8. A nested reviewer may use 2–8 child reviewers, at a target from 1–10 and 1–100 rounds. Root target is 1–10 and rounds are 1–100. User criteria are capped at 64, with IDs and lenses up to 80 characters and descriptions up to 4,096 characters. The channel plan fixes `maxDepth: 2` (one child level), `maxRootSeats: 8`, `maxConcurrentLeaves: 64`, `maxLeafReviewsPerRound: 128`, `timeoutMs: 86,400,000` (24 hours) and `maxEstimatedCostMicros: 1,000,000`. The selected strategy is forwarded per message, and native revalidates it before scheduling.
 
+## Design mode
+
+With Design mode on (`src-tauri/src/architect/design_mode.rs`), the team runs a structured
+multi-agent, multi-model design workflow built on checkout-root `DESIGN.md` and
+[Design Studio](design-canvas.md): authoring `DESIGN.md` and design tokens first, exploring
+parallel multi-model artboard variations, refining the shared design philosophy across rounds,
+and then implementing the finalized design in project code.
+
+- **Configuration and scope.** `DesignModeConfig` holds `variations` (`2–6`, default `3`
+  variation agents per round), `rounds` (`1–5`, default `2` exploration and philosophy refinement
+  rounds), and `implement` (default `true`; when `false`, the workflow finishes after design
+  convergence). Like Council, Design mode is **per task**: saved default setups and saved team
+  profiles never carry it. The composer's Design mode popover stores remembered defaults per
+  window in `localStorage` (`pandacode.designMode`), including **Turn on for new threads**, and
+  updates the task through `architect_set_design_mode`.
+- **Pipeline stages.** Native reports authoritative progress in `TeamSnapshot.designStatus`
+  (`DesignModeStatus`) across the 5-stage pipeline (starting from `waiting` before the cycle
+  begins): `philosophy` → `exploring` → `refining` → `implementing` → `complete` (or `accepted`
+  when the user accepts early). Each active cycle is scoped by `designSince`.
+- **Dispatch fields and read-only critique.** `pandacode_dispatch_workers` accepts `designPhase`
+  (`philosophy | system | variation | critique | implement`) and `designLabel`
+  (`TOOL_CATALOG_VERSION` 14; older Codex contexts refresh atomically via the existing bounded
+  conversation handoff). Dispatching a `critique` worker forces `readOnly: true` so critiques
+  inspect and evaluate artboards without mutating them. `variation` workers may only scope design
+  files (`DESIGN.md` or `.pandacode/design/*`); project source files require
+  `designPhase: "implement"`. With `implement: false` (**Design only**), every non-design
+  source scope is refused.
+- **Dispatch and finish gating.** Native enforces stage prerequisites at both dispatch and
+  `finish_team`:
+  1. A structurally valid `<root>/DESIGN.md` and valid `.pandacode/design/tokens.json` are
+     required before dispatching `variation` workers. `has_tokens` requires a verified token
+     file that parses and compiles successfully. Starter tokens shown in the Studio and a
+     rules-only `system.md` do not satisfy this gate. Workers initializing or updating tokens
+     through `pandacode_design_system` must scope `.pandacode/design/tokens.json`,
+     `.pandacode/design/tokens.css`, and `system.md`.
+  2. Completing the configured exploration rounds and refining `DESIGN.md` are required before
+     entering implementation. The gate compares SHA-256 hashes of verified document content and
+     raw artboard bytes. Timestamp-only changes leave progress unchanged.
+  3. When `implement: true`, `finish_team` requires non-design project code changes made at or
+     after both the last exploration round and the refinement of the current `DESIGN.md`.
+- **Multi-model diversity.** In `architect/routing.rs`, routed design batches prefer distinct
+  models within a batch and prefer fresh, unused models across consecutive rounds so parallel
+  variations and critiques bring genuinely different model perspectives, falling back gracefully
+  when only a single model is installed.
+- **Escape hatches.** The composer's Design mode progress strip drawer (`src/design-mode-panel.ts`)
+  exposes two explicit user overrides: **Skip to implement** (`architect_design_mode_advance`,
+  available when `implement` is on and the cycle has not yet entered implementation or settled;
+  moves `DesignModeStatus.stage` to `"implementing"` and sets `skippedToImplement: true` in the
+  lead's `designMode` review payload) and **Accept & finish** (`architect_design_mode_accept`,
+  which marks the cycle `accepted` and lifts remaining Design mode gates).
+- **Composition with Council.** Design mode and Council compose cleanly on the same task: the
+  Design mode gate runs first, and once Design mode is complete (or accepted), Council reviews
+  the finished work as usual.
+
 ## Saved setups and profiles
 
 **Save setup** remembers the complete team for this task and future tasks, across
@@ -363,9 +420,10 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
   Follow-ups inherit the previous scope and access unless explicitly changed.
   The architect batches independent work and can reuse the same model profile for
   several assignments. Queued workers explain dependency, slot, or edit-scope waits
-  in the team panel and worker tools. These are advisory task
-  boundaries, not an operating-system filesystem sandbox. Workers run with full
-  access (see above). Other apps and terminals can still edit files.
+  in the team panel and worker tools. The architect enforces scope at dispatch and follow-up,
+  and PandaCode Studio tools check each mutation against the calling worker's scope and
+  `readOnly` setting. Provider-native shell and file tools run under the worker's harness
+  permissions, typically full access as described above.
 - Dependencies refer to already-created assignments. The scheduler launches work
   only when its dependencies have completed. Assignment keys prevent a retried
   tool call from creating the same worker twice within one objective; a new

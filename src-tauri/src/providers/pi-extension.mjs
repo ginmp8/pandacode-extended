@@ -2,17 +2,33 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// PandaCode app tools that only read state stay available in Plan mode; every other app tool is blocked.
+// PandaCode app tools that only read state or coordinate within the caller's own team
+// stay available in Plan mode (matching mcp_host::is_plan_safe_host_tool); Design tools
+// pass through to mcp_host where plan_design_tool_policy and live agent checks gate them.
+// Every other app tool is blocked in Plan mode.
 const PLAN_APP_TOOLS = new Set([
-  'pandacode_title', 'pandacode_team_directory', 'pandacode_read_team_mailbox',
+  'pandacode_title',
+  // Team coordination tools (TEAM_TOOLS in architect.rs — architect enforces team/role policy).
+  'pandacode_dispatch_workers', 'pandacode_route_models', 'pandacode_list_workers', 'pandacode_read_worker',
+  'pandacode_followup_worker', 'pandacode_cancel_worker', 'pandacode_finish_team',
+  'pandacode_team_directory', 'pandacode_send_team_message', 'pandacode_read_team_mailbox',
+  'pandacode_checkpoint_worker', 'pandacode_team_notes', 'pandacode_sub_workers',
+  // Read-only host tools.
   'pandacode_list_tasks', 'pandacode_read_task', 'pandacode_search_tasks', 'pandacode_list_projects',
-  'pandacode_list_workers', 'pandacode_read_worker', 'pandacode_list_subagents', 'pandacode_list_queue',
+  'pandacode_list_subagents', 'pandacode_list_queue',
   'pandacode_list_local_servers', 'pandacode_list_moodboards', 'pandacode_read_moodboard', 'pandacode_read_moodboard_image',
+  'pandacode_code_search', 'pandacode_list_schedules',
   'pandacode_vm_list', 'pandacode_vm_screenshot', 'pandacode_simulator_devices', 'pandacode_simulator_describe',
-  'pandacode_simulator_screenshot', 'pandacode_jev_read', 'pandacode_jev_list', 'pandacode_jev_screenshot',
-  'pandacode_jev_assessments', 'pandacode_bot_recall', 'pandacode_bot_list_schedules', 'pandacode_code_search',
+  'pandacode_simulator_screenshot', 'pandacode_jev_read', 'pandacode_jev_wait', 'pandacode_jev_list', 'pandacode_jev_screenshot',
+  'pandacode_jev_assessments', 'pandacode_bot_recall', 'pandacode_bot_list_schedules',
+  'pandacode_machine_list', 'pandacode_machine_capabilities', 'pandacode_machine_wait', 'pandacode_machine_read',
+  // computer::tools::READ_ONLY: status and snapshot only read; handoff only asks the user.
+  'pandacode_computer_status', 'pandacode_computer_snapshot', 'pandacode_computer_handoff',
 ]);
-
+const DESIGN_APP_TOOLS = new Set([
+  'pandacode_design_list', 'pandacode_design_system', 'pandacode_design_write', 'pandacode_design_generate', 'pandacode_design_patch',
+  'pandacode_design_inspect', 'pandacode_design_screenshot', 'pandacode_design_comments', 'pandacode_design_resolve',
+]);
 const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
 
 const PLAIN_DOT_NAMES = new Set(['.github', '.gitignore', '.gitattributes', '.editorconfig']);
@@ -437,9 +453,11 @@ export function isSafePlanReadTool(
 }
 
 export default async function (pi) {
-  const config = JSON.parse(process.env.PANDACODE_PI_BRIDGE);
-  // The bearer token must not reach the commands Pi runs (they inherit this environment).
-  delete process.env.PANDACODE_PI_BRIDGE;
+  // PandaCode writes the config (with the bearer token) to a 0600 file; the environment
+  // carries only its path, and the commands Pi runs don't inherit even that.
+  const file = process.env.PANDACODE_PI_BRIDGE_FILE;
+  delete process.env.PANDACODE_PI_BRIDGE_FILE;
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
   const request = async (method, params, signal) => {
     const response = await fetch(config.url, {
       method: 'POST',
@@ -472,7 +490,7 @@ export default async function (pi) {
   pi.on('session_start', (_event, ctx) => ctx.ui.setStatus('pandacode-bridge', 'ready'));
   pi.on('tool_call', async (event, ctx) => {
     const app = names.has(event.toolName);
-    if (app && PLAN_APP_TOOLS.has(event.toolName)) return;
+    if (app && (PLAN_APP_TOOLS.has(event.toolName) || DESIGN_APP_TOOLS.has(event.toolName))) return;
     if (READ_TOOLS.has(event.toolName)) {
       if (config.mode !== 'plan') return;
       if (isSafePlanReadTool(event.toolName, event.input, config.cwd)) return;

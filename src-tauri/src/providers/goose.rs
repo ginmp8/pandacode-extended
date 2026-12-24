@@ -343,6 +343,10 @@ mod tests {
             "params":{"sessionId":"ses_goose_test","toolCall":read,
             "options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}});
         assert_eq!(p.receive(request.clone()).unwrap().write[0]["result"]["outcome"]["optionId"], "yes");
+        let mut ambiguous = request.clone();
+        ambiguous["params"]["options"] = json!([{"kind":"allow_once","optionId":"q0_opt_0"},{"kind":"allow_once","optionId":"q0_opt_1"},{"kind":"reject_once","optionId":"no"}]);
+        assert_eq!(p.receive(ambiguous).unwrap().write[0]["result"]["outcome"]["optionId"], "no");
+
         for (key, bad) in [
             ("locations", Value::Null), ("locations", json!([])), ("locations", json!("providers.rs")),
             ("locations", json!([{"path":"lib.rs"}])), ("rawInput", json!({})),

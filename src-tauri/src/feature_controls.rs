@@ -74,6 +74,7 @@ pub async fn feature_controls_set(
     let _turn = OPERATIONS.get_or_init(Default::default).lock().await;
     let (settings, changed) = update(&key, enabled)?;
     if changed && key == "botsPaused" {
+        crate::bots::schedule::notify();
         if enabled {
             crate::bots::pause_all(&app).await;
         } else {

@@ -1,3 +1,4 @@
+import { projectTitle, normalizeProjectDisplayName } from './project-title';
 import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } from './crash-restart-settings';
 import { mountToolHealthPanel } from './tool-health-panel';
 import './settings.css';
@@ -9,7 +10,9 @@ import { infoMark } from './tooltip';
 import { providerLogo } from './provider-logos';
 import { uiSizeControls } from './ui-size';
 import { mountReadingWidthControl, readingWidthControl } from './reading-width';
+import { modelLimits } from './model-catalog';
 import { SOLID_SURFACES_CHANGE, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { USER_STYLESHEET_CHANGE, loadUserStylesheet, setUserStylesheetEnabled, userStylesheetEnabled, userStylesheetState, userStylesheetStatusText } from './user-stylesheet';
 import { reducedMotionEnabled, setReducedMotionEnabled } from './reduced-motion';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
@@ -22,8 +25,10 @@ import { mountResourceUsage, resourceUsageHtml } from './resource-usage-settings
 import { mountModelRouting } from './model-routing';
 import { mountAgentTeams, type AgentTeamsOptions } from './agent-teams';
 import { mountCloudSettings, type CloudSettingsHost } from './cloud-settings';
+import { mountComputerSettings } from './computer-settings';
+import { mountBambooedSettings } from './bambooed-settings';
 import { mountSkillsLibrary, type SkillsLibraryHost } from './skills-library';
-import { call, subscribe } from './bridge';
+import { call, subscribe, webMode, nativeDesktop } from './bridge';
 import { settleIn, trackSegment } from './motion';
 import { mount as mountCapabilities } from './capabilities-panel';
 import { mountRemoteSettings } from './remote-settings';
@@ -35,6 +40,9 @@ import type { AgentsDockPreferences } from './agents-dock';
 import { SECTIONS, type SettingsPage, type SettingsSection } from './settings-sections';
 import { mountRecommended } from './recommended-settings';
 import { enabled as turnChecksEnabled } from './turn-checks';
+import { prewarmEnabled, prewarmPersistFailed, setPrewarmEnabled } from './prewarm';
+import { APPEARANCE_CHANGE_EVENT, setWindowGlass, WINDOW_GLASS_EVENT, windowAppearanceFailed, windowAppearancePending, windowGlassOn } from './appearance';
+import { isMac } from './platform';
 
 /** Panels that live elsewhere and are embedded here: each mounts into a host and returns its cleanup. */
 type Embed = (host: HTMLElement) => Promise<() => void>;
@@ -55,10 +63,12 @@ interface SettingsOptions {
   section?: SettingsSection;
   discover(): Promise<Provider[]>;
   versionPending?(id: ProviderId): boolean;
+  listPending?(): boolean;
   /** Mounts the optional GitHub row; returns its cleanup. */
   github?(host: HTMLElement): () => void;
-  /** Projects listed under General; remove() rejects with the native refusal text. */
-  projects?: { list(): Project[]; remove(id: string): Promise<void> };
+  /** Projects listed under General; remove() rejects with the native refusal text, rename() changes only the in-app label.
+   *  relocate() repoints a project at a folder picked on disk; null when the picker was cancelled. */
+  projects?: { list(): Project[]; remove(id: string): Promise<void>; rename?(id: string, name: string): Promise<Project>; relocate?(id: string): Promise<Project | null> };
   /** Named agent teams and the classic Team setup switch. */
   teams?: Omit<AgentTeamsOptions, 'providers'>;
   /** Settings → Schedules: an optional editor intent, and how a row opens its thread. */
@@ -69,10 +79,12 @@ interface SettingsOptions {
   skills?: SkillsLibraryHost & Pick<SkillManagerHost, 'activeProject'>;
   /** PandaCode Connect: sign-in, remote control and devices. */
   remote?: RemoteHost;
-  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed; commitMessage?: Embed };
-  /** Leaves Settings for the workspace. */
+  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; localModels: Embed; openCodeModels: Embed; harnessPrivacy: Embed; commitMessage?: Embed };
+  /** Settings › General › Crash recovery: removes the saved composer drafts. */
   clearDrafts?(): void;
+  /** Settings › General › Crash recovery: Keep unsent drafts. */
   keepDrafts?: KeepDrafts;
+  /** Leaves Settings for the workspace. */
   close(): void;
 }
 export interface SettingsView { show(section: SettingsSection): void; providersChanged(providers: Provider[]): void; dispose(): void }
@@ -80,7 +92,9 @@ export interface SettingsView { show(section: SettingsSection): void; providersC
 const sectionOf = (page: SettingsPage) => SECTIONS.find(section => section.pages.some(item => item.id === page))!;
 
 /** Key-based plans that run through Claude Code; they are set up under Providers, not listed as agents. */
-const PLANS = new Set<ProviderId>(['glm', 'mimo']);
+/** How long a shortcut into another page waits for the part it points at (a page may draw it late). */
+const REVEAL_WAIT_MS = 10_000;
+const PLANS = new Set<ProviderId>(['glm', 'mimo', 'alibaba']);
 
 /** A row: title, its control, then the info mark named after it (after the control in Tab order); the help's
  * text stays in the DOM for screen readers. */
@@ -88,6 +102,34 @@ export const settingRow = (title: string, control: string, detail = '') =>
   `<div class="setting-row"><div><strong>${title}</strong>${detail ? `<span class="sr-only">${detail}</span>` : ''}</div>${control}${detail ? infoMark(detail, `About ${title}`) : ''}</div>`;
 export const switchRow = (id: string, title: string, detail: string, checked: boolean) =>
   settingRow(title, `<input type="checkbox" class="settings-switch" id="${id}" aria-label="${title}" ${checked ? 'checked' : ''}>`, detail);
+/** The translucent window is a macOS material; a browser tab has no window to make translucent. The first-launch
+ *  default is decided by appearance.rs seed_window_glass_default on macOS and appearance.ts migrateWindowGlass in the
+ *  browser preview. */
+const WINDOW_GLASS_DETAIL = 'A solid window draws faster. Turn on for the translucent macOS glass window (enabling it from a solid session takes effect after relaunch; Solid surfaces overrides it).';
+const WINDOW_GLASS_SOLID_NOTE = 'Overridden by Solid surfaces.';
+const WINDOW_GLASS_RELAUNCH_NOTE = 'Takes effect after relaunch.';
+const WINDOW_GLASS_UNAVAILABLE_NOTE = 'Window glass is unavailable in this session.';
+const WINDOW_GLASS_SYSTEM_SOLID_NOTE = 'Solid while macOS Reduce transparency or Increase contrast is on.';
+const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce)';
+const INCREASED_CONTRAST_QUERY = '(prefers-contrast: more)';
+const systemForcesSolidWindow = (): boolean =>
+  window.matchMedia(REDUCED_TRANSPARENCY_QUERY).matches || window.matchMedia(INCREASED_CONTRAST_QUERY).matches;
+const windowGlassNoteText = (solid = solidSurfacesEnabled()): string => {
+  if (solid) return WINDOW_GLASS_SOLID_NOTE;
+  if (windowGlassOn() && document.documentElement.dataset.nativeMaterial === 'solid') {
+    if (systemForcesSolidWindow()) return WINDOW_GLASS_SYSTEM_SOLID_NOTE;
+    // The native reply decides the material; a note now would flash before it lands.
+    if (windowAppearancePending()) return '';
+    return windowAppearanceFailed() ? WINDOW_GLASS_UNAVAILABLE_NOTE : WINDOW_GLASS_RELAUNCH_NOTE;
+  }
+  return '';
+};
+const windowGlassRow = () => {
+  if (!isMac || webMode) return '';
+  const solid = solidSurfacesEnabled();
+  const note = windowGlassNoteText(solid);
+  return `<div class="setting-row"><div><strong>Window glass</strong><small id="window-glass-note"${note ? '' : ' hidden'}>${note}</small><span class="sr-only">${WINDOW_GLASS_DETAIL}</span></div><input type="checkbox" class="settings-switch" id="window-glass" aria-label="Window glass"${note ? ' aria-describedby="window-glass-note"' : ''}${solid ? ' disabled' : ''} ${windowGlassOn() ? 'checked' : ''}>${infoMark(WINDOW_GLASS_DETAIL, 'About Window glass')}</div>`;
+};
 /** A closed fold; what it holds mounts the first time it opens. */
 const fold = (title: string, body: string) => `<details class="settings-fold"><summary><h3>${title}</h3>${icon('chevron')}</summary>${body}</details>`;
 
@@ -150,6 +192,8 @@ function mountAgentsDockSettings(host: HTMLElement): () => void {
 
 function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
   const defaultName = options.providers.find(provider => provider.id === options.defaultProvider)?.name ?? options.defaultProvider;
+  const defaultModel = options.providers.find(provider => provider.id === options.defaultProvider)?.models.find(model => model.id === options.defaultModel);
+  const defaultLimits = defaultModel ? modelLimits(defaultModel) : '';
   switch (id) {
     case 'recommended': return '<div id="recommended-settings"></div>';
     case 'voice': return '<div id="voice-settings"></div>';
@@ -162,22 +206,29 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
         ${switchRow('reduce-motion', 'Reduce animations', 'Stop the interface’s animations and transitions. Your system Reduce Motion setting applies on its own either way.', reducedMotionEnabled())}
         ${switchRow('daily-wallpapers', 'Wallpapers', 'Off, the thread shows a live sky that follows the time of day.', options.wallpapers)}
         ${switchRow('still-sky', 'Still sky', 'Keep the live sky as a still frame without animating clouds or pointer motion.', stillSkyEnabled())}
+        ${windowGlassRow()}
+        ${switchRow('user-stylesheet', 'Custom stylesheet', 'Load user.css from your app data folder after the app’s own styles. CSS only: no scripts and no network requests.', userStylesheetEnabled())}
+        ${settingRow('Stylesheet file', `<button type="button" class="secondary-button" data-action="reload-user-stylesheet">${icon('refresh')}Reload</button>`, 'Changes apply when you reload. Turning the switch off removes the rules at once.')}
+        <p class="settings-preview-note" id="user-stylesheet-status" role="status" aria-live="polite"></p>
         ${settingRow('Reading width', readingWidthControl(), 'Comfortable keeps thread lines near 100 characters. Wide fits more code and tables, at longer lines.')}
       </div>
       <h3 class="settings-heading">Colors</h3><div class="settings-embed settings-colors" data-embed="colors"></div>
       <div class="settings-wallpapers" ${options.wallpapers ? '' : 'hidden'}><h3 class="settings-heading">Wallpapers</h3><div class="settings-embed" data-embed="wallpapers"></div></div>`;
     case 'agents': return `<div class="settings-group">
         <div class="setting-row settings-default-row"><div><strong>Default agent</strong></div><button type="button" id="default-provider" class="settings-select" data-action="default-provider" aria-label="Default agent for new tasks" aria-haspopup="dialog" aria-expanded="false">${providerLogo(options.defaultProvider)}<span>${escape(defaultName)}</span>${icon('down')}</button></div>
-        <div class="setting-row settings-default-row"><div><strong>Default model</strong></div><button type="button" id="default-model" class="settings-select" data-action="default-model" aria-label="Default model for new tasks" aria-haspopup="dialog" aria-expanded="false"><span>${escape(options.defaultModel)}</span>${icon('down')}</button></div>
+        <div class="setting-row settings-default-row"><div><strong>Default model</strong>${defaultLimits ? `<small>${escape(defaultLimits)}</small>` : ''}</div><button type="button" id="default-model" class="settings-select" data-action="default-model" aria-label="Default model for new tasks" aria-haspopup="dialog" aria-expanded="false"><span>${escape(options.defaultModel)}</span>${icon('down')}</button></div>
         <div class="setting-row"><div><strong>Agent updates</strong></div><button type="button" class="secondary-button" data-action="agent-updates" aria-haspopup="dialog">Check updates</button></div>
         ${switchRow('turn-checks', 'Project checks after turns', 'When a turn ends, runs the project’s own test or check command with your environment (your shell, PATH and credentials); a failure queues one fix.', options.turnChecks)}
+        ${nativeDesktop ? switchRow('prewarm-claude', 'Warm up Claude ahead of time', 'Starts Claude Code and your configured MCP servers in the background before you send, so replies begin sooner. Off, they start when you send.', prewarmEnabled()) +
+          `<small id="prewarm-claude-warning" class="settings-embed-error" role="alert"${prewarmPersistFailed() ? '' : ' hidden'}>Your Claude warm-up choice applies for this session but couldn’t be saved to storage.</small>` : ''}
       </div>
       <div class="settings-heading settings-agents-heading"><h3>Installed agents</h3><button type="button" class="settings-refresh" aria-label="Refresh agents" title="Refresh agents">${icon('refresh')}</button></div>
       <div class="settings-provider-status" role="status" hidden></div>
       <div class="provider-diagnostics settings-group"></div>
       ${options.preview ? '<p class="settings-preview-note">Browser preview · sample agent availability.</p>' : ''}
       ${fold('Advanced', '<h3 class="settings-heading">Privacy</h3><div class="settings-embed" data-embed="harnessPrivacy"></div><h3 class="settings-heading">OpenCode models</h3><div class="settings-embed" data-embed="openCodeModels"></div>')}`;
-    case 'providers': return '<div class="settings-embed" data-embed="providerConnections"></div>';
+    case 'local-models': return '<div class="settings-embed" data-embed="localModels"></div>';
+    case 'providers': return '<div id="bambooed-settings"></div><div class="settings-embed" data-embed="providerConnections"></div>';
     case 'teams': return '<div id="agent-teams-settings"></div>';
     case 'routing': return '<div id="model-routing-settings"></div>';
     case 'tools': return `<div class="settings-group">
@@ -190,6 +241,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'features': return '<div id="feature-controls-settings"></div>';
     case 'skills': return '<div id="skill-manager"></div>';
     case 'rules': return '<div id="skills-library"></div>';
+    case 'computer': return '<div id="computer-settings"></div>';
     case 'cloud': return '<div id="cloud-settings"></div>';
     case 'remote': return '<div id="remote-settings"></div>';
     case 'commits': return '<div class="settings-embed" data-embed="commitMessage"></div>';
@@ -249,10 +301,12 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       // answers no version reports "", so it reads as any other installed agent.
       const antigravityAcpOnly = provider.id === 'antigravity' && provider.version.trim() === 'ACP';
       row.querySelector('.settings-installed')!.textContent = provider.installed ? (antigravityAcpOnly ? 'ACP installed' : 'Installed') : 'Not installed';
+      const listing = provider.installed && !provider.path && Boolean(options.listPending?.());
       const version = row.querySelector('.settings-provider-version')!;
-      const versionText = provider.version || (provider.installed && options.versionPending?.(provider.id) ? 'Checking…' : 'Not reported');
+      const versionText = provider.version || (provider.installed && (listing || options.versionPending?.(provider.id)) ? 'Checking…' : 'Not reported');
       if (version.textContent !== versionText) version.textContent = versionText;
-      row.querySelector('code')!.textContent = provider.path || 'Install the agent, then refresh.';
+      const location = row.querySelector('code')!, locationText = provider.id === 'local' ? 'Settings → Local Models' : provider.path || (listing ? 'Checking…' : 'Install the agent, then refresh.');
+      if (location.textContent !== locationText) location.textContent = locationText;
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       rows.delete(provider.id);
     }
@@ -265,7 +319,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     try {
       const providers = await options.discover();
       if (!live()) return;
-      updateProviders(providers); discovered = true;
+      updateProviders(providers); mountRouting(); mountTeams(); discovered = true;
       status.textContent = ''; status.hidden = true;
     } catch {
       if (!live()) return;
@@ -275,25 +329,51 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
 
   /** Projects: each row removes its project after an inline confirmation; the folder stays on disk. */
   function mountProjects(slot: HTMLElement, projects: NonNullable<SettingsOptions['projects']>): () => void {
-    let confirming = '', error = '';
+    let confirming = '', editing = '', error = '', renameError = '', folderError: { id: string; message: string } | null = null;
     const draw = () => {
       const rows = projects.list();
-      slot.innerHTML = rows.length ? rows.map(project => confirming === project.id
-        ? `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Remove ${escape(project.name)}?</strong><small>Its tasks are removed from PandaCode. The folder stays on disk.</small>${error ? `<small class="settings-embed-error" role="alert">${escape(error)}</small>` : ''}</div><div class="project-row-actions"><button type="button" class="secondary-button" data-project-cancel>Cancel</button><button type="button" class="secondary-button" data-project-confirm>Remove project</button></div></div>`
-        : `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(project.name)}</strong><small class="project-path">${escape(project.path)}</small></div><button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(project.name)}">Remove</button></div>`).join('')
-        : '<div class="setting-row"><div><small>No projects yet.</small></div></div>';
+      slot.innerHTML = rows.length ? rows.map(project => {
+        if (confirming === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Remove ${escape(projectTitle(project))}?</strong><small>Its tasks are removed from PandaCode. The folder stays on disk.</small>${error ? `<small class="settings-embed-error" role="alert">${escape(error)}</small>` : ''}</div><div class="project-row-actions"><button type="button" class="secondary-button" data-project-cancel>Cancel</button><button type="button" class="secondary-button" data-project-confirm>Remove project</button></div></div>`;
+        if (editing === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Display name for ${escape(projectTitle(project))}</strong><small>The folder stays ${escape(project.name)}; only this label changes.</small>${renameError ? `<small class="settings-embed-error" role="alert">${escape(renameError)}</small>` : ''}</div><div class="project-row-actions"><input type="text" name="displayName" aria-label="Display name" placeholder="${escape(project.name)}" value="${escape(project.displayName ?? '')}" spellcheck="false"><button type="button" class="primary-button" data-project-rename-save>Save</button><button type="button" class="secondary-button" data-project-cancel>Cancel</button>${project.displayName ? '<button type="button" class="secondary-button" data-project-use-folder>Use folder name</button>' : ''}</div></div>`;
+        const rowError = folderError?.id === project.id ? folderError.message : '';
+        return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(projectTitle(project))}</strong><small class="project-path">${escape(project.path)}</small>${rowError ? `<small class="settings-embed-error" role="alert">${escape(rowError)}</small>` : ''}</div><div class="project-row-actions">${projects.rename ? `<button type="button" class="secondary-button" data-project-rename aria-label="Rename ${escape(projectTitle(project))}">Rename</button>` : ''}${projects.relocate ? `<button type="button" class="secondary-button" data-project-change-folder aria-label="Change folder for ${escape(projectTitle(project))}">Change folder…</button>` : ''}<button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(projectTitle(project))}">Remove</button></div></div>`;
+      }).join('') : '<div class="setting-row"><div><small>No projects yet.</small></div></div>';
     };
     const onClick = async (event: MouseEvent) => {
       const target = event.target instanceof Element ? event.target : null;
-      const id = target?.closest<HTMLElement>('[data-project]')?.dataset.project;
+      const row = target?.closest<HTMLElement>('[data-project]');
+      const id = row?.dataset.project;
       if (!target || !id) return;
-      if (target.closest('[data-project-remove]')) { confirming = id; error = ''; draw(); }
-      else if (target.closest('[data-project-cancel]')) { confirming = ''; error = ''; draw(); }
+      if (target.closest('[data-project-remove]')) { confirming = id; editing = ''; error = ''; renameError = ''; folderError = null; draw(); }
+      else if (target.closest('[data-project-rename]')) {
+        editing = id; confirming = ''; error = ''; renameError = ''; folderError = null; draw();
+        Array.from(slot.querySelectorAll<HTMLElement>('[data-project]')).find(r => r.dataset.project === id)?.querySelector<HTMLInputElement>('input[name="displayName"]')?.focus();
+      }
+      else if (target.closest('[data-project-cancel]')) { confirming = ''; editing = ''; error = ''; renameError = ''; folderError = null; draw(); }
       else if (target.closest('[data-project-confirm]')) {
         const button = target.closest<HTMLButtonElement>('button')!;
         button.disabled = true;
         try { await projects.remove(id); confirming = ''; error = ''; }
         catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+        if (live()) draw();
+      } else if (target.closest('[data-project-change-folder]')) {
+        if (!projects.relocate) return;
+        const button = target.closest<HTMLButtonElement>('button')!;
+        button.disabled = true; folderError = null;
+        try { await projects.relocate(id); }
+        catch (failure) { folderError = { id, message: failure instanceof Error ? failure.message : String(failure) }; }
+        if (live()) draw();
+      } else if (target.closest('[data-project-rename-save]') || target.closest('[data-project-use-folder]')) {
+        if (!projects.rename) return;
+        const clear = Boolean(target.closest('[data-project-use-folder]'));
+        const button = target.closest<HTMLButtonElement>('button')!;
+        let name = '';
+        try {
+          if (!clear) name = normalizeProjectDisplayName(row?.querySelector<HTMLInputElement>('input[name="displayName"]')?.value ?? '') ?? '';
+          button.disabled = true;
+          await projects.rename(id, name);
+          editing = ''; renameError = '';
+        } catch (failure) { renameError = failure instanceof Error ? failure.message : String(failure); }
         if (live()) draw();
       }
     };
@@ -322,6 +402,40 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   };
   let recommended: ReturnType<typeof mountRecommended> | undefined;
 
+  let routing: ReturnType<typeof mountModelRouting> | undefined;
+  let teamsCleanup: (() => void) | undefined;
+  let teamsKey = '';
+  const providerRosterKey = (all: Provider[]) => options.listPending?.()
+    ? 'pending'
+    : `ready:${all.map(p => `${p.id}:${p.installed ? 1 : 0}:${p.name}`).join('\n')}`;
+
+  function mountRouting(): void {
+    if (!options.teams || !mounted.has('routing')) return;
+    const slot = panels.get('routing')!.querySelector<HTMLElement>('#model-routing-settings')!;
+    if (options.listPending?.()) {
+      if (!routing) slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
+      return;
+    }
+    if (routing) routing.refresh(providersNow);
+    else routing = mountModelRouting(slot, { ...options.teams, providers: providersNow });
+  }
+
+  function mountTeams(): void {
+    if (!options.teams || !mounted.has('teams')) return;
+    const slot = panels.get('teams')!.querySelector<HTMLElement>('#agent-teams-settings')!;
+    const key = providerRosterKey(providersNow);
+    if (key === 'pending') {
+      if (!teamsCleanup) slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
+      return;
+    }
+    if (teamsCleanup && teamsKey === key) return;
+    // Keep an open team edit form intact until the editor closes or the tab is revisited.
+    if (teamsCleanup && slot.querySelector('.agent-team-editor:not([hidden])')) return;
+    teamsCleanup?.();
+    teamsCleanup = mountAgentTeams(slot, { ...options.teams, providers: providersNow });
+    teamsKey = key;
+  }
+
   /** A group's live parts mount the first time it opens, and stay mounted while Settings is open. */
   function mountSection(id: SettingsPage): void {
     if (mounted.has(id)) return;
@@ -343,15 +457,63 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       syncVisibility();
       cleanups.push(() => observer.disconnect());
       stillSky.addEventListener('change', () => setStillSkyEnabled(stillSky.checked));
+      // Saved, then re-sent via appearance.ts (enabling glass from a solid launch stays solid until relaunch).
+      const windowGlass = panel.querySelector<HTMLInputElement>('#window-glass');
+      const windowGlassNote = panel.querySelector<HTMLElement>('#window-glass-note');
+      windowGlass?.addEventListener('change', () => setWindowGlass(windowGlass.checked));
       const solidSurfaces = panel.querySelector<HTMLInputElement>('#solid-surfaces')!;
       solidSurfaces.addEventListener('change', () => setSolidSurfacesEnabled(solidSurfaces.checked));
       const reduceMotion = panel.querySelector<HTMLInputElement>('#reduce-motion')!;
       reduceMotion.addEventListener('change', () => setReducedMotionEnabled(reduceMotion.checked));
-      // The app menu's Solid Surfaces checkbox can change it while this page is open.
-      const syncSolid = () => { solidSurfaces.checked = solidSurfacesEnabled(); };
-      window.addEventListener(SOLID_SURFACES_CHANGE, syncSolid);
-      cleanups.push(() => window.removeEventListener(SOLID_SURFACES_CHANGE, syncSolid));
+      // The app menu's Solid Surfaces checkbox, Window glass toggles, and native material updates keep this row in sync.
+      const syncWindowGlass = () => {
+        const solid = solidSurfacesEnabled();
+        const note = windowGlassNoteText(solid);
+        solidSurfaces.checked = solid;
+        if (windowGlass) {
+          windowGlass.disabled = solid;
+          windowGlass.checked = windowGlassOn();
+          if (note) windowGlass.setAttribute('aria-describedby', 'window-glass-note');
+          else windowGlass.removeAttribute('aria-describedby');
+        }
+        if (windowGlassNote) {
+          windowGlassNote.hidden = !note;
+          windowGlassNote.textContent = note;
+        }
+      };
+      const reducedTransparency = window.matchMedia(REDUCED_TRANSPARENCY_QUERY);
+      const increasedContrast = window.matchMedia(INCREASED_CONTRAST_QUERY);
+      syncWindowGlass();
+      window.addEventListener(SOLID_SURFACES_CHANGE, syncWindowGlass);
+      window.addEventListener(WINDOW_GLASS_EVENT, syncWindowGlass);
+      window.addEventListener(APPEARANCE_CHANGE_EVENT, syncWindowGlass);
+      reducedTransparency.addEventListener('change', syncWindowGlass);
+      increasedContrast.addEventListener('change', syncWindowGlass);
+      const materialObserver = new MutationObserver(syncWindowGlass);
+      materialObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-native-material'] });
+      cleanups.push(() => {
+        window.removeEventListener(SOLID_SURFACES_CHANGE, syncWindowGlass);
+        window.removeEventListener(WINDOW_GLASS_EVENT, syncWindowGlass);
+        window.removeEventListener(APPEARANCE_CHANGE_EVENT, syncWindowGlass);
+        reducedTransparency.removeEventListener('change', syncWindowGlass);
+        increasedContrast.removeEventListener('change', syncWindowGlass);
+        materialObserver.disconnect();
+      });
+      const userStylesheet = panel.querySelector<HTMLInputElement>('#user-stylesheet')!;
+      const userStylesheetStatus = panel.querySelector<HTMLElement>('#user-stylesheet-status')!;
+      const describeUserStylesheet = () => { userStylesheetStatus.textContent = userStylesheetStatusText(userStylesheetState()); };
+      userStylesheet.addEventListener('change', () => { setUserStylesheetEnabled(userStylesheet.checked); describeUserStylesheet(); });
+      const reloadUserStylesheet = panel.querySelector<HTMLButtonElement>('[data-action="reload-user-stylesheet"]')!;
+      reloadUserStylesheet.addEventListener('click', () => { void loadUserStylesheet().then(describeUserStylesheet); });
+      window.addEventListener(USER_STYLESHEET_CHANGE, describeUserStylesheet);
+      cleanups.push(() => window.removeEventListener(USER_STYLESHEET_CHANGE, describeUserStylesheet));
+      describeUserStylesheet();
       cleanups.push(mountReadingWidthControl(panel));
+    }
+    if (id === 'agents') {
+      const prewarm = panel.querySelector<HTMLInputElement>('#prewarm-claude');
+      const warning = panel.querySelector<HTMLElement>('#prewarm-claude-warning');
+      if (prewarm && warning) prewarm.addEventListener('change', () => { warning.hidden = setPrewarmEnabled(prewarm.checked); });
     }
     if (id === 'general') {
       cleanups.push(mountOverlaySettings(panel.querySelector<HTMLElement>('#launcher-settings')!));
@@ -362,8 +524,8 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     if (id === 'remote' && options.remote) cleanups.push(mountRemoteSettings(panel.querySelector<HTMLElement>('#remote-settings')!, options.remote));
     if (id === 'general' && options.projects) cleanups.push(mountProjects(panel.querySelector<HTMLElement>('#projects-settings')!, options.projects));
     if (id === 'github' && options.github) cleanups.push(options.github(panel.querySelector<HTMLElement>('#github-settings')!));
-    if (id === 'routing' && options.teams) cleanups.push(mountModelRouting(panel.querySelector<HTMLElement>('#model-routing-settings')!, { ...options.teams, providers: options.providers }).dispose);
-    if (id === 'teams' && options.teams) cleanups.push(mountAgentTeams(panel.querySelector<HTMLElement>('#agent-teams-settings')!, { ...options.teams, providers: options.providers }));
+    if (id === 'routing' && options.teams) mountRouting();
+    if (id === 'teams' && options.teams) mountTeams();
     if (id === 'schedules') cleanups.push(mountSchedulesSettings(panel.querySelector<HTMLElement>('#schedules-settings')!, options.schedules ?? { openThread: () => {} }));
     if (id === 'tools') {
       const slot = panel.querySelector<HTMLElement>('#capabilities-settings')!;
@@ -372,6 +534,10 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     if (id === 'features') cleanups.push(mountFeatureControls(panel.querySelector<HTMLElement>('#feature-controls-settings')!));
     if (id === 'skills' && options.skills) cleanups.push(mountSkillManager(panel.querySelector<HTMLElement>('#skill-manager')!, options.skills));
     if (id === 'rules' && options.skills) cleanups.push(mountSkillsLibrary(panel.querySelector<HTMLElement>('#skills-library')!, options.skills));
+    // Computer use drives the PandaCode Mac's own apps: a browser tab or another OS gets a note instead of failing computer_* calls.
+    if (id === 'computer' && (webMode || !isMac)) panel.querySelector<HTMLElement>('#computer-settings')!.innerHTML = `<div class="settings-group"><div class="setting-row"><div><strong>Computer use</strong><small>${webMode ? 'Computer use controls apps on the PandaCode machine and is only available in the desktop app.' : 'Computer use is only available on macOS.'}</small></div></div></div>`;
+    else if (id === 'computer') cleanups.push(mountComputerSettings(panel.querySelector<HTMLElement>('#computer-settings')!));
+    if (id === 'providers') cleanups.push(mountBambooedSettings(panel.querySelector<HTMLElement>('#bambooed-settings')!));
     if (id === 'cloud' && options.cloud) cleanups.push(mountCloudSettings(panel.querySelector<HTMLElement>('#cloud-settings')!, options.cloud));
     if (id === 'about') {
       cleanups.push(mountSupportDetails(panel.querySelector<HTMLDetailsElement>('.support-details')!));
@@ -405,6 +571,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     subnavs.forEach(subnav => { subnav.hidden = subnav.dataset.sectionPages !== section.id; });
     panels.forEach((panel, key) => { panel.hidden = key !== page; });
     if (page === 'recommended' && mounted.has(page)) recommended?.refresh();
+    if (page === 'teams' && mounted.has(page)) mountTeams();
     mountSection(page);
     const selected = pageTabs.find(tab => tab.dataset.section === page);
     if (selected) trackSegment(selected.parentElement!, selected);
@@ -426,6 +593,26 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       const fold = [...panels.get(target.dataset.section as SettingsPage)!.querySelectorAll<HTMLDetailsElement>('details.settings-fold')].find(item => item.querySelector('summary')?.textContent?.trim() === target.dataset.fold);
       if (fold) { fold.open = true; fold.scrollIntoView({ block: 'nearest' }); }
     }
+    if (target.dataset.reveal) reveal(panels.get(target.dataset.section as SettingsPage)!, target.dataset.reveal, target.dataset.revealMissing);
+  };
+  /** Scrolls to and focuses `selector` on the page just shown, waiting up to 10 s for a page that draws it late. If it
+   * never comes and the page is still shown, `missing` is said politely and focus goes to the page's heading. */
+  const reveal = (panel: HTMLElement, selector: string, missing?: string) => {
+    const go = () => { const found = panel.querySelector<HTMLElement>(selector); found?.scrollIntoView({ block: 'start' }); found?.focus({ preventScroll: true }); return !!found; };
+    if (go()) return;
+    const watch = new MutationObserver(() => { if (go()) { watch.disconnect(); window.clearTimeout(giveUp); } });
+    watch.observe(panel, { childList: true, subtree: true });
+    const giveUp = window.setTimeout(() => {
+      watch.disconnect();
+      if (!missing || panel.hidden) return;
+      let note = panel.querySelector<HTMLElement>('[data-reveal-note]');
+      if (!note) { note = document.createElement('p'); note.className = 'sr-only'; note.setAttribute('role', 'status'); note.setAttribute('aria-live', 'polite'); note.dataset.revealNote = ''; panel.append(note); }
+      const heading = panel.querySelector<HTMLElement>('.settings-panel-head h2');
+      if (heading) { heading.tabIndex = -1; heading.focus(); }
+      // Set after the region is in place, so it is announced.
+      const text = missing;
+      window.setTimeout(() => { note!.textContent = text; }, 50);
+    }, REVEAL_WAIT_MS);
   };
   /** The section list moves like a native sidebar and a section's pages like a segmented control: arrows, Home and End. */
   const keydown = (event: KeyboardEvent) => {
@@ -458,10 +645,11 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   show(options.section ?? 'recommended', true);
   return {
     show: id => show(id, true),
-    providersChanged: providers => { if (!disposed) updateProviders(providers); },
+    providersChanged: providers => { if (!disposed) { updateProviders(providers); mountRouting(); mountTeams(); } },
     dispose: () => {
       if (disposed) return;
       disposed = true; readinessCleanup.forEach(cleanup => cleanup());
+      routing?.dispose(); teamsCleanup?.();
       cleanups.forEach(cleanup => cleanup());
       host.removeEventListener('click', click); host.removeEventListener('keydown', keydown);
       refreshButton.removeEventListener('click', refresh);

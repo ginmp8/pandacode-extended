@@ -27,6 +27,7 @@ impl Grants {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &gone {
+            self.advance_revision(id);
             self.store.devices.remove(id);
             self.announced.retain(|key| !key.starts_with(&format!("{id}|")));
         }
@@ -44,11 +45,11 @@ mod tests {
     use serde_json::Value;
 
     fn peer(id: &str, fingerprint: &str) -> Peer {
-        Peer { id: id.into(), name: format!("Device {id}"), platform: "macos".into(), fingerprint: fingerprint.into(), online: false, offer: None }
+        Peer { id: id.into(), name: format!("Device {id}"), platform: "macos".into(), fingerprint: fingerprint.into(), online: false }
     }
 
     fn device(id: &str) -> Device {
-        Device { id: id.into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null, host_grant: None }
+        Device { id: id.into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null }
     }
 
     #[test]

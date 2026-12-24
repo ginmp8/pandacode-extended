@@ -190,6 +190,109 @@ test.describe('architect teams', () => {
     await expect(summary).not.toContainText('Earlier-cycle finding.');
   });
 
+  test('hydrates suppressed worker text and joins overlapping deltas received during the read', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2') });
+    const key = 'session-2:build';
+    const prefix = 'Checking 🐼 worker output';
+    const end = ' before publishing.';
+    await page.evaluate(({ key, prefix }) => {
+      const fixture = (window as any).__architectTest;
+      fixture.histories[key] = { messages: [], hasOlder: false, liveText: prefix, liveMsgSeq: 100 };
+      fixture.hold[key] = true;
+    }, { key, prefix });
+    await openWorkers(page).click();
+    await row(page, 'build').click();
+    const waiting = () => page.evaluate(key => (window as any).__architectTest.release[key]?.length ?? 0, key);
+    await expect.poll(waiting).toBe(1);
+    await page.evaluate(prefix => {
+      const fixture = (window as any).__architectTest;
+      const send = (text: string, liveOffset: number) => fixture.event({ sessionId: 'worker-build', kind: 'text', text, liveMsgSeq: 100, liveOffset });
+      const overlap = prefix.indexOf('worker');
+      send(prefix.slice(overlap) + ' before', overlap);
+      send(' publishing.', prefix.length + ' before'.length);
+    }, prefix);
+    await nextPaint(page);
+    await expect(live(page)).toBeEmpty();
+    await page.evaluate(key => {
+      const fixture = (window as any).__architectTest;
+      delete fixture.hold[key];
+      fixture.release[key].shift()();
+    }, key);
+    await expect(live(page)).toHaveText(prefix + end);
+
+    await page.evaluate(({ key, prefix, end }) => {
+      const fixture = (window as any).__architectTest;
+      const text = prefix + end;
+      fixture.histories[key] = { hasOlder: false, messages: [{ id: 101, sessionId: 'worker-build', role: 'assistant', content: text, createdAt: 1 }] };
+      fixture.event({ sessionId: 'worker-build', kind: 'tool', text: '', tool: { id: 'verify', name: 'verify', status: 'running', input: '', output: '' } });
+    }, { key, prefix, end });
+    await expect(panel(page).locator('.architect-worker-history .markdown')).toHaveText(prefix + end);
+    await expect(live(page)).toBeEmpty();
+    await page.evaluate(({ prefix, end }) => {
+      (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'text', text: end, liveMsgSeq: 100, liveOffset: prefix.length });
+    }, { prefix, end });
+    await nextPaint(page);
+    await expect(live(page)).toBeEmpty();
+  });
+
+  test('keeps newer worker text when an old boundary and snapshot arrive late', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2') });
+    const key = 'session-2:build';
+    await page.evaluate(key => {
+      const fixture = (window as any).__architectTest;
+      fixture.histories[key] = { messages: [], hasOlder: false, liveText: 'Previous reply', liveMsgSeq: 100 };
+      fixture.hold[key] = true;
+    }, key);
+    await openWorkers(page).click();
+    await row(page, 'build').click();
+    await expect.poll(() => page.evaluate(key => (window as any).__architectTest.release[key]?.length ?? 0, key)).toBe(1);
+    await page.evaluate(() => {
+      const fixture = (window as any).__architectTest;
+      fixture.event({ sessionId: 'worker-build', kind: 'text', text: 'Current reply', liveMsgSeq: 101, liveOffset: 0 });
+      fixture.event({ sessionId: 'worker-build', kind: 'message_start', text: '', liveMsgSeq: 100, liveOffset: 'Previous reply'.length });
+    });
+    await expect(live(page)).toHaveText('Current reply');
+    await page.evaluate(key => {
+      const fixture = (window as any).__architectTest;
+      delete fixture.hold[key];
+      fixture.release[key].shift()();
+    }, key);
+    await expect.poll(async () => (await calls(page, 'architect_worker_messages')).length).toBe(2);
+    await expect(live(page)).toHaveText('Current reply');
+  });
+
+  test('reports only the open worker transcript for live text and tools', async ({ page }) => {
+    const snapshot = team('session-2');
+    await installArchitect(page, { 'session-2': snapshot });
+    await openWorkers(page).click();
+    const visibleWorkers = async () => (await calls(page, 'set_visible_session')).at(-1)?.args.extraSessionIds ?? [];
+    await expect.poll(visibleWorkers).toEqual([]);
+    await row(page, 'build').click();
+    await expect.poll(visibleWorkers).toEqual(['worker-build']);
+
+    await page.evaluate(() => {
+      const fixture = (window as any).__architectTest;
+      const visible = fixture.calls.findLast((call: any) => call.command === 'set_visible_session').args.extraSessionIds;
+      // The preview normally forwards every event. Model the native visibility gate here.
+      for (const sessionId of ['worker-build', 'worker-review']) {
+        if (!visible.includes(sessionId)) continue;
+        fixture.event({ sessionId, kind: 'text', text: 'Worker is checking the result.' });
+        fixture.event({ sessionId, kind: 'tool', text: '', tool: { id: 'check', name: 'Bash', status: 'completed', input: 'echo verified', output: 'verified' } });
+      }
+    });
+    await expect(live(page)).toHaveText('Worker is checking the result.');
+    await expect(panel(page).locator('.architect-worker-tools [data-tool-key]')).toHaveCount(1);
+
+    await publish(page, { ...snapshot, revision: 2, workers: [worker('build', { sessionId: 'worker-retry' }), worker('review')] });
+    await expect.poll(visibleWorkers).toEqual(['worker-retry']);
+    await panel(page).getByRole('button', { name: 'Back to workers' }).click();
+    await expect.poll(visibleWorkers).toEqual([]);
+    await row(page, 'review').click();
+    await expect.poll(visibleWorkers).toEqual(['worker-review']);
+    await panel(page).getByRole('button', { name: 'Close workers' }).click();
+    await expect.poll(visibleWorkers).toEqual([]);
+  });
+
   for (const theme of ['light', 'dark'] as const) for (const view of ['conversation', 'board'] as const) {
     test(`workers are one solid surface and keep detail sharp in ${theme} ${view}`, async ({ page, browserName }) => {
       await page.setViewportSize({ width: 1280, height: 820 });
@@ -204,10 +307,19 @@ test.describe('architect teams', () => {
       await openWorkers(page).click();
       await expect(panel(page)).toBeVisible();
       await expect(panel(page)).toHaveCSS('opacity', '1'); await expect(panel(page)).toHaveCSS('filter', 'none');
-      // The Agents flyout around the panel is the app's glass: translucent over a blur, with no gradient or border.
+      // The Agents flyout around the panel is the app's glass, with no gradient or border. The team's run is on screen
+      // (#transcript[data-running] sets html[data-streaming], src/scenes/page-state.ts), and while a stream shows every glass
+      // takes its solid fill with no blur (src/motion.css), since a blur re-renders on each streamed frame behind it.
+      await expect(page.locator('html')).toHaveAttribute('data-streaming', '');
       const material = await workerSurface(page.locator('#agents-flyout'));
-      expect(material.alpha).toBeLessThan(1); expect(material.image).toBe('none');
-      expect(material.blur).toContain('blur');
+      expect(material.alpha).toBe(1); expect(material.image).toBe('none');
+      expect(material.blur).toBe('none');
+      // At rest (no stream on screen) it is translucent over a blur again.
+      await page.evaluate(() => document.documentElement.removeAttribute('data-streaming'));
+      const resting = await workerSurface(page.locator('#agents-flyout'));
+      expect(resting.alpha).toBeLessThan(1); expect(resting.image).toBe('none');
+      expect(resting.blur).toContain('blur');
+      await page.evaluate(() => document.documentElement.setAttribute('data-streaming', ''));
       await expect(panel(page)).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
       const normalRow = await row(page, 'build').evaluate(node => getComputedStyle(node).backgroundColor);
       await row(page, 'build').hover();
@@ -353,6 +465,223 @@ test.describe('architect teams', () => {
     await expect(checkpoint).toBeHidden();
   });
 
+  test('a local lean snapshot hydrates team and worker detail, and a newer lean revision keeps only matching full text', async ({ page }) => {
+    const long = (head: string, tail: string) => `${head}${'x'.repeat(3000)} ${tail}`;
+    const full = (revision: number, error: string, assignment: string, changes: Partial<TeamSnapshot> = {}) => team('session-2', {
+      revision, status: 'paused', error,
+      workers: [worker('build', { status: 'paused', assignment, files: ['src/a.ts', 'src/b.ts'] }), worker('review', { status: 'paused' })], ...changes,
+    });
+    // As native's event payload does: cut text keeps a prefix and the suffix, and long scopes are left out.
+    const cut = (text: string) => `${text.slice(0, 2048)}\n[Truncated]`;
+    const lean = (snapshot: TeamSnapshot): TeamSnapshot => ({ ...snapshot, error: cut(snapshot.error!),
+      workers: snapshot.workers.map(member => member.id === 'build' ? { ...member, assignment: cut(member.assignment), files: ['src/a.ts'], filesTruncated: true } : member) });
+    // The event carries the lean snapshot while `architect_get` (held until released) answers the saved one.
+    const publishLean = (snapshot: TeamSnapshot) => page.evaluate(snapshot => {
+      const fixture = (window as any).__architectTest; fixture.hold['session-2'] = true;
+      fixture.publish(snapshot.lean); fixture.snapshots['session-2'] = snapshot.full;
+    }, { lean: lean(snapshot), full: snapshot });
+    const release = () => page.evaluate(() => {
+      const fixture = (window as any).__architectTest; fixture.hold['session-2'] = false;
+      for (const resolve of fixture.release['session-2']?.splice(0) ?? []) resolve();
+    });
+    await installArchitect(page, { 'session-2': full(1, 'Team paused. Short.', 'Short assignment.') });
+    await seedHistory(page, 'session-2', 'build');
+    await openWorkers(page).click();
+    const note = panel(page).locator('.architect-panel-error');
+    await expect(note).toHaveText('Team paused. Short.');
+    // Revision 2's text differs from the full revision 1 held here: its preview shows until the full read lands.
+    const second = full(2, long('Team paused. ', 'ERROR-TWO-END'), long('Assignment two ', 'ASSIGNMENT-TWO-END'));
+    await publishLean(second);
+    await expect(note).toContainText('[Truncated]');
+    await expect(note).not.toContainText('Short.');
+    // A local team's lean cut is not a mirror's: no note sends the reader to another computer.
+    await expect(note).not.toContainText('other computer');
+    await release();
+    await expect(note).toContainText('ERROR-TWO-END');
+    await expect(note).not.toContainText('[Truncated]');
+    await row(page, 'build').click();
+    const assignment = panel(page).locator('.architect-assignment');
+    await expect(assignment.locator('p')).toContainText('ASSIGNMENT-TWO-END');
+    await expect(assignment.locator('small')).toHaveText('Write scope: src/a.ts, src/b.ts');
+    // A newer lean revision of the same text keeps the full text on screen (no flash of the preview), with its other changes.
+    await publishLean(full(3, second.error!, second.workers[0].assignment, { round: 3 }));
+    await expect(panel(page).locator('.architect-panel-count')).toHaveAttribute('title', 'Round 3');
+    await expect(note).toContainText('ERROR-TWO-END');
+    await expect(assignment.locator('p')).toContainText('ASSIGNMENT-TWO-END');
+    await expect(assignment.locator('small')).toHaveText('Write scope: src/a.ts, src/b.ts');
+    // The borrowed text is still checked against the saved revision.
+    expect((await calls(page, 'architect_get')).filter((call: any) => call.args.sessionId === 'session-2')).toHaveLength(3);
+    await release();
+    // A newer revision with different text never shows the older full text under its revision.
+    await publishLean(full(4, long('Team paused. Another ', 'ERROR-FOUR-END'), long('Assignment four ', 'ASSIGNMENT-FOUR-END')));
+    await expect(note).toContainText('Team paused. Another');
+    await expect(note).not.toContainText('ERROR-TWO-END');
+    await expect(assignment.locator('p')).toContainText('Assignment four');
+    await expect(assignment.locator('p')).not.toContainText('ASSIGNMENT-TWO-END');
+    await release();
+    await expect(note).toContainText('ERROR-FOUR-END');
+    await expect(assignment.locator('p')).toContainText('ASSIGNMENT-FOUR-END');
+  });
+
+  test('a burst of lean revisions during a held full read asks for one more read, and the latest revision is shown', async ({ page }) => {
+    const full = (revision: number) => team('session-2', {
+      revision, round: revision, status: 'paused', error: `Team paused. Revision ${revision} ${'x'.repeat(3000)} ERROR-${revision}-END`,
+      config: { ...config(), maxRounds: 10 },
+    });
+    const lean = (snapshot: TeamSnapshot): TeamSnapshot => ({ ...snapshot, error: `${snapshot.error!.slice(0, 2048)}\n[Truncated]` });
+    const reads = async () => (await calls(page, 'architect_get')).filter((call: any) => call.args.sessionId === 'session-2').length;
+    const held = () => page.evaluate(() => (window as any).__architectTest.release['session-2']?.length ?? 0);
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'paused', error: 'Team paused. Short.', config: { ...config(), maxRounds: 10 } }) });
+    await openWorkers(page).click();
+    const note = panel(page).locator('.architect-panel-error');
+    const count = panel(page).locator('.architect-panel-count');
+    await expect(note).toHaveText('Team paused. Short.');
+    const before = await reads();
+    // Revision 2's lean event starts the one full read, which is held until released.
+    await page.evaluate(({ lean, full }) => {
+      const fixture = (window as any).__architectTest; fixture.hold['session-2'] = true;
+      fixture.publish(lean); fixture.snapshots['session-2'] = full;
+    }, { lean: lean(full(2)), full: full(2) });
+    await expect.poll(held).toBe(1);
+    expect(await reads()).toBe(before + 1);
+    // Revisions 3 to 8 arrive while it is held: each shows its preview, none starts another read.
+    for (let revision = 3; revision <= 8; revision++) {
+      await page.evaluate(({ lean, full }) => {
+        const fixture = (window as any).__architectTest;
+        fixture.publish(lean); fixture.snapshots['session-2'] = full;
+      }, { lean: lean(full(revision)), full: full(revision) });
+      await expect(count).toHaveAttribute('title', `Round ${revision}`);
+      await expect(note).toContainText(`Team paused. Revision ${revision}`);
+      await expect(note).toContainText('[Truncated]');
+    }
+    expect(await held()).toBe(1);
+    expect(await reads()).toBe(before + 1);
+    // Releasing answers revision 2's full team, older than shown: it never replaces revision 8, and one follow-up read does.
+    await page.evaluate(() => {
+      const fixture = (window as any).__architectTest; fixture.hold['session-2'] = false;
+      for (const resolve of fixture.release['session-2']?.splice(0) ?? []) resolve();
+    });
+    await expect(note).toContainText('ERROR-8-END');
+    await expect(note).not.toContainText('[Truncated]');
+    await expect(note).not.toContainText('Revision 2 ');
+    await expect(count).toHaveAttribute('title', 'Round 8');
+    await nextPaint(page);
+    expect(await reads()).toBe(before + 2);
+  });
+
+  test('team setup never saves back lead guidance cut by a lean snapshot that raced its read', async ({ page }) => {
+    const guidance = `${'Plan carefully. '.repeat(200)}GUIDANCE-END`;
+    const saved = (revision: number) => team('session-2', { revision, status: 'paused', config: { ...config(), leadGuidance: guidance } });
+    const lean = (revision: number) => team('session-2', { revision, status: 'paused', config: { ...config(), leadGuidance: `${guidance.slice(0, 2048)}\n[Truncated]` } });
+    await installArchitect(page, { 'session-2': saved(1) });
+    await openWorkers(page).click();
+    // The setup's team read is held while a lean event for a newer revision arrives, so the read answers the cached lean team.
+    const race = async (revision: number, failFullRead: boolean) => {
+      await page.evaluate(() => { (window as any).__architectTest.hold['session-2'] = true; });
+      await panel(page).getByRole('button', { name: 'View team setup', exact: true }).click();
+      await expect.poll(() => page.evaluate(() => (window as any).__architectTest.release['session-2']?.length ?? 0)).toBe(1);
+      await page.evaluate(({ lean, full, failFullRead }) => {
+        const fixture = (window as any).__architectTest;
+        fixture.publish(lean); fixture.snapshots['session-2'] = full;
+        if (failFullRead) fixture.failures.architect_get = 'offline';
+        fixture.hold['session-2'] = false;
+        for (const resolve of fixture.release['session-2'].splice(0)) resolve();
+      }, { lean: lean(revision), full: saved(revision), failFullRead });
+      await expect(setup(page)).toBeVisible();
+      await expect(setup(page).locator('#team-guidance')).toBeVisible();
+    };
+    // The tall guidance can push the footer below a small viewport: submit the form as its button does.
+    const submit = () => setup(page).locator('form.architect-setup').evaluate(form => (form as HTMLFormElement).requestSubmit());
+    await race(2, false);
+    await expect(setup(page).locator('#team-guidance')).toHaveValue(guidance);
+    await submit();
+    await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(1);
+    expect((await calls(page, 'architect_configure')).at(-1).args.config.leadGuidance).toBe(guidance);
+    await page.keyboard.press('Escape');
+    await expect(setup(page)).toHaveCount(0);
+    if (!(await panel(page).isVisible())) await openWorkers(page).click();
+    // When the full read fails, the cut guidance is shown but not saved back.
+    await race(3, true);
+    await expect(setup(page).locator('#team-guidance')).toHaveValue(/\n\[Truncated\]$/);
+    await submit();
+    const refused = 'The lead guidance did not load in full. Close and reopen setup, or replace the cut text, before saving.';
+    await expect(setup(page).locator('.architect-setup-error')).toHaveText(refused);
+    expect(await calls(page, 'architect_configure')).toHaveLength(1);
+    // Nor is it saved as a team profile: the profile library's own error explains why, by mouse or keyboard.
+    const library = setup(page).locator('.team-library');
+    const profileError = library.locator('.team-library-error');
+    const name = library.locator('.team-library-editor input');
+    await library.locator('.team-library-create').click();
+    await name.fill('Reviewed team');
+    await library.locator('.team-library-confirm').click();
+    await expect(profileError).toHaveText(refused);
+    await expect(library.locator('.team-library-editor')).toBeVisible();
+    await page.evaluate(() => { document.querySelector<HTMLElement>('.team-library-error')!.hidden = true; });
+    await name.press('Enter');
+    await expect(profileError).toHaveText(refused);
+    // An edit that keeps the cut text is still the cut text.
+    const guidanceField = setup(page).locator('#team-guidance');
+    const cutValue = await guidanceField.inputValue();
+    await guidanceField.fill(`Edited. ${cutValue}`);
+    await name.press('Enter');
+    await expect(profileError).toHaveText(refused);
+    expect(await calls(page, 'architect_save_profile')).toHaveLength(0);
+    // Replacing the cut text saves the profile from the keyboard.
+    await guidanceField.fill('Edited guidance.');
+    await name.press('Enter');
+    await expect.poll(async () => (await calls(page, 'architect_save_profile')).length).toBe(1);
+    expect((await calls(page, 'architect_save_profile')).at(-1).args.setup.config.leadGuidance).toBe('Edited guidance.');
+    await expect(profileError).toBeHidden();
+    // Putting the cut text back makes the saved profile modified, and Update profile refuses it too.
+    await guidanceField.fill(cutValue);
+    const updateProfile = library.locator('.team-library-update');
+    await expect(updateProfile).toBeVisible();
+    await updateProfile.click();
+    await expect(profileError).toHaveText(refused);
+    expect(await calls(page, 'architect_save_profile')).toHaveLength(1);
+    // A reset clears the guidance on Apply setup.
+    await setup(page).getByRole('button', { name: 'Reset to default', exact: true }).click();
+    await submit();
+    await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(2);
+    expect((await calls(page, 'architect_configure')).at(-1).args.config.leadGuidance).toBeNull();
+  });
+
+  test('team setup saves lead guidance that only ends like a cut once it is read in full', async ({ page }) => {
+    const guidance = 'Quote logs as they are.\n[Truncated]';
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'paused', config: { ...config(), leadGuidance: guidance } }) });
+    await openWorkers(page).click();
+    await panel(page).getByRole('button', { name: 'View team setup', exact: true }).click();
+    const field = setup(page).locator('#team-guidance');
+    await expect(field).toHaveValue(guidance);
+    // The setup read the team in full, so the text is the user's own: saved as a profile by mouse, then applied.
+    expect((await calls(page, 'architect_get')).filter((call: any) => call.args.sessionId === 'session-2').length).toBeGreaterThan(0);
+    const library = setup(page).locator('.team-library');
+    await library.locator('.team-library-create').click();
+    await library.locator('.team-library-editor input').fill('Log team');
+    await library.locator('.team-library-confirm').click();
+    await expect.poll(async () => (await calls(page, 'architect_save_profile')).length).toBe(1);
+    expect((await calls(page, 'architect_save_profile')).at(-1).args.setup.config.leadGuidance).toBe(guidance);
+    await expect(library.locator('.team-library-error')).toBeHidden();
+    await setup(page).locator('form.architect-setup').evaluate(form => (form as HTMLFormElement).requestSubmit());
+    await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(1);
+    expect((await calls(page, 'architect_configure')).at(-1).args.config.leadGuidance).toBe(guidance);
+    await expect(setup(page).locator('.architect-setup-error')).toBeHidden();
+  });
+
+  test('only a mirror\'s cut team sends the reader to the other computer', async ({ page }) => {
+    await installArchitect(page);
+    await page.evaluate(() => (window as any).__previewMirrorTeam());
+    await page.locator('.task-item[data-id="mirror-team"]').click();
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'mirror-team');
+    await openWorkers(page).click();
+    const note = panel(page).locator('.architect-panel-error');
+    await expect(note).toHaveText('Messages between teammates stay on the other computer.');
+    // The host cut a worker's write scope to fit its reply.
+    await page.evaluate(() => (window as any).__mirrorTeamWorker({ id: 'w1', files: ['src/a.ts'], filesTruncated: true }));
+    await expect(note).toContainText('Some agent details were left out to fit. Open this task on the other computer to see them.');
+    await expect(note).toContainText('Messages between teammates stay on the other computer.');
+  });
+
   test('a parked worker only waits on sub-workers while its team runs', async ({ page }) => {
     const snapshot = team('session-2', { workers: [worker('build', { status: 'parked' }), worker('review', { status: 'running', parentWorker: 'build' })] });
     await installArchitect(page, { 'session-2': snapshot });
@@ -489,6 +818,8 @@ test.describe('architect teams', () => {
     await expect(trigger(page)).not.toHaveAttribute('data-on');
     await expect(page.locator('[data-team-model-label]')).toBeHidden();
     expect((await calls(page, 'architect_configure')).at(-1).args).toMatchObject({ sessionId: 'session-2', config: null, profileId: null });
+    // Let deferred module and worker fetches settle before reloading so WebKit does not abort an in-flight module script.
+    await page.waitForLoadState('networkidle');
     await page.reload(); await selectTask(page, 'session-2');
     await expect(openWorkers(page)).toBeHidden();
     await expect(page.locator('#prompt')).toBeEnabled();
@@ -1103,6 +1434,8 @@ test.describe('architect teams', () => {
         await expect(cards).toHaveCount(1); await expect(cards).toContainText('2 changed filesacross 2 runs+17');
       };
       await verify();
+      // Let deferred module and worker fetches settle before reloading so WebKit does not abort an in-flight module script.
+      await page.waitForLoadState('networkidle');
       await page.reload();
       await selectTask(page, 'session-2', view);
       await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-2');
@@ -2065,8 +2398,10 @@ test.describe('compact workers states', () => {
     await item.getByRole('button', { name: 'Open transcript', exact: true }).hover();
     expect(await item.getByRole('button', { name: 'Open transcript', exact: true }).evaluate(button => getComputedStyle(button).backgroundColor)).toMatch(/rgba\(0, 0, 0, 0\)|transparent/);
     await page.mouse.move(2, 2);
-    await page.keyboard.press('Shift');
-    await panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-row').focus();
+    // Real keyboard navigation (WebKit ignores a bare modifier press as keyboard modality): arrow from the open row to the next.
+    await row(page, 'build').focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(row(page, 'review')).toBeFocused();
     const caret = panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-expand');
     // One focus indicator: the row's ring; the caret only brightens (no ring of its own).
     const idle = await panel(page).locator('.architect-worker-item[data-worker-id="build"] .architect-worker-expand').evaluate(element => getComputedStyle(element).color);
@@ -2109,3 +2444,793 @@ test.describe('compact workers order', () => {
   });
 });
 
+test.describe('workers full access note', () => {
+  // Workers always run with full access and auto-approval; the panel says so while the lead is in another mode.
+  async function pickMode(page: Page, name: string): Promise<void> {
+    await page.locator('#mode-picker-trigger').click();
+    await page.getByRole('dialog', { name: 'Permissions', exact: true }).getByRole('menuitemradio', { name, exact: true }).click();
+    await expect(page.locator('#mode-picker-trigger')).toHaveText(name);
+    if (!(await panel(page).isVisible())) await page.locator('#agents-toggle').click();
+    await expect(panel(page)).toBeVisible();
+  }
+  test('shows one quiet line for a lead in Standard (ask), and none in Full access', async ({ page }) => {
+    await openShowcase(page);
+    await expect(page.locator('#mode-picker-trigger')).toHaveAttribute('data-mode', 'ask');
+    const note = panel(page).locator('.architect-panel-access');
+    // While an (older host's) approval waits on the user, the line would contradict it: hidden until it is answered.
+    await expect(statusOf(compactItem(page, 'styles'))).toHaveText('Needs you: approval');
+    await expect(note).toBeHidden();
+    // Answered in the worker's transcript (the one place for it), the line comes back.
+    await compactItem(page, 'styles').locator('.architect-worker-row').click();
+    await panel(page).locator('.architect-worker-approvals .approval-card').getByRole('button', { name: 'Approve', exact: true }).click();
+    await panel(page).getByRole('button', { name: 'Back to workers' }).click();
+    await expect(note).toBeVisible();
+    // One visible line; the deploy and scheduling exception is the tip and accessible name of its leading info button
+    // (shown on hover and keyboard focus; also on the setup screen).
+    const text = note.locator('.architect-panel-access-text');
+    expect(await text.evaluate(element => [...element.childNodes].filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join(''))).toBe('Workers have full access; only the lead needs approval.');
+    const exception = "Approvals are granted under the lead's authority, whatever its own mode. Deploy and scheduling tools are the exception: they are declined, and the worker hands them back to the lead.";
+    // The standard info mark: a short name, the exception as its description (read once), and the tip.
+    const mark = note.getByRole('button', { name: 'Deploy and scheduling exception', exact: true });
+    await expect(mark).toHaveAccessibleDescription(exception);
+    await expect(mark).toHaveAttribute('data-tip', exception);
+    await expect(mark).toHaveClass(/info-mark/);
+    await expect(mark.locator('.icon')).toHaveCount(1);
+    // Measured once the panel's open spring has settled (a scale in flight shrinks every box).
+    await panelSettled(page);
+    await expect.poll(() => mark.locator('.icon').evaluate(icon => { const box = icon.getBoundingClientRect(); return [box.width, box.height]; })).toEqual([12, 12]);
+    // A 24px hit area around the 12px glyph.
+    await expect.poll(() => mark.evaluate(element => { const box = element.getBoundingClientRect(); return box.width >= 24 && box.height >= 24; })).toBe(true);
+    await mark.hover();
+    await expect(page.locator('.tip-bubble')).toHaveText(exception);
+    await expect(note).not.toHaveAttribute('title', /.+/);
+    // A click (or tap) pins the tip, a second one hides it; Enter or Space toggles it from the keyboard.
+    await mark.click();
+    await expect(page.locator('.tip-bubble')).toHaveText(exception);
+    await expect(mark).toHaveAttribute('aria-expanded', 'true');
+    await page.mouse.move(0, 0);
+    await expect(page.locator('.tip-bubble')).toHaveText(exception);
+    await mark.click();
+    await expect(page.locator('.tip-bubble')).toHaveCount(0);
+    await expect(mark).toHaveAttribute('aria-expanded', 'false');
+    await mark.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.tip-bubble')).toHaveText(exception);
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.tip-bubble')).toHaveCount(0);
+    await page.keyboard.press('Space');
+    await expect(page.locator('.tip-bubble')).toHaveText(exception);
+    // Tab moves on and takes the tip with it.
+    await page.keyboard.press('Tab');
+    await expect(page.locator('.tip-bubble')).toHaveCount(0);
+    await expect(mark).toHaveAttribute('aria-expanded', 'false');
+    // Pinned, a press elsewhere dismisses it.
+    await mark.click();
+    await expect(page.locator('.tip-bubble')).toHaveText(exception);
+    await text.click();
+    await expect(page.locator('.tip-bubble')).toHaveCount(0);
+    // Its press does not flash a fill over the padded box.
+    await mark.hover(); await page.mouse.down();
+    expect(await mark.evaluate(element => getComputedStyle(element).backgroundColor)).toBe('rgba(0, 0, 0, 0)');
+    await page.mouse.up();
+    // One line at the default width (two would be ~38px with the note's bottom padding).
+    await expect.poll(() => text.evaluate(element => element.getBoundingClientRect().height)).toBeLessThanOrEqual(20);
+    // In a narrow panel it wraps rather than being cut.
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '220px'; });
+    expect(await text.evaluate(span => getComputedStyle(span).textOverflow !== 'ellipsis' && span.scrollWidth <= span.clientWidth + 1)).toBe(true);
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = ''; });
+  });
+  test('follows the lead\'s mode: hidden in Full access, back in Standard', async ({ page }) => {
+    // A settled team, so the lead's mode picker is free to change.
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'completed', workers: [worker('build', { status: 'completed' })] }) });
+    await openWorkers(page).click();
+    const note = panel(page).locator('.architect-panel-access');
+    await pickMode(page, 'Full access');
+    await expect(note).toBeHidden();
+    // A Plan (Codex: Read only) or Standard lead cannot edit freely itself: the note says its workers still can.
+    await pickMode(page, 'Read only');
+    await expect(note.locator('.architect-panel-access-text')).toContainText('Workers run read-only, like this lead.');
+    expect(await note.evaluate(element => element.getBoundingClientRect().height)).toBeLessThanOrEqual(28);
+    await pickMode(page, 'Standard');
+    await expect(note).toBeVisible();
+    await expect(note.locator('.architect-panel-access-text')).toContainText('Workers have full access; only the lead needs approval.');
+    // Like the tally, it belongs to the list: hidden while a worker's transcript is open.
+    await row(page, 'build').click();
+    await expect(panel(page).locator('.architect-worker-detail')).toBeVisible();
+    await expect(note).toBeHidden();
+    // The transcript's sticky header is matched by scroll padding, so a control focused at the top is not hidden under it.
+    await expect.poll(() => panel(page).locator('.architect-panel-scroll').evaluate(element => {
+      const meta = element.querySelector<HTMLElement>('.architect-worker-meta')!;
+      return meta.offsetHeight > 0 && parseFloat(getComputedStyle(element).scrollPaddingTop) === meta.offsetHeight;
+    })).toBe(true);
+    await panel(page).getByRole('button', { name: 'Back to workers' }).click();
+    await expect(note).toBeVisible();
+    // Dismissed, it stays away for this team for the session (reopening the panel too).
+    const dismiss = note.getByRole('button', { name: 'Dismiss the full-access note' });
+    expect(await dismiss.evaluate(element => { const box = element.getBoundingClientRect(); return box.width >= 24 && box.height >= 24; })).toBe(true);
+    await dismiss.click();
+    await expect(note).toBeHidden();
+    // Focus moves on to the first worker row, not up to Close.
+    await expect(row(page, 'build')).toBeFocused();
+    await panel(page).getByRole('button', { name: 'Close workers' }).click();
+    await openWorkers(page).click();
+    await expect(panel(page).locator('.architect-panel-access')).toBeHidden();
+  });
+  test('dismissed with a council present, focus goes to the worker list\'s row, not a council row above it', async ({ page }) => {
+    const seat = (id: string, lens: string) => ({ ...worker('review', { status: 'completed', council: { round: 1, lens, score: 9 } }), id, sessionId: `worker-${id}`, createdAt: 1_800_000_000_020 });
+    await installArchitect(page, { 'session-2': team('session-2', {
+      status: 'completed', config: { ...config(), council: { target: 9.5, maxRounds: 3, reviewers: 2 } },
+      councilSince: 1_800_000_000_010, councilStatus: { state: 'waiting', round: 1, lowest: 9, target: 9.5, stale: false },
+      workers: [worker('build', { status: 'completed' }), seat('correct', 'Correctness'), seat('secure', 'Security')],
+    }) });
+    await openWorkers(page).click();
+    await pickMode(page, 'Standard');
+    const note = panel(page).locator('.architect-panel-access');
+    await expect(note).toBeVisible();
+    await expect(panel(page).locator('.council-row').first()).toBeVisible();
+    await note.getByRole('button', { name: 'Dismiss the full-access note' }).click();
+    await expect(note).toBeHidden();
+    await expect(panel(page).locator('.architect-worker-list .architect-worker-row[tabindex="0"]')).toBeFocused();
+  });
+  test('Escape on a pinned tip hides only the tip; a second Escape closes the flyout', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'completed', workers: [worker('build', { status: 'completed' })] }) });
+    await openWorkers(page).click();
+    await pickMode(page, 'Standard');
+    const mark = panel(page).locator('.architect-panel-access').getByRole('button', { name: 'Deploy and scheduling exception', exact: true });
+    // Clickable, so the button cursor rather than help.
+    expect(await mark.evaluate(element => getComputedStyle(element).cursor)).toBe('pointer');
+    // Pinned from the keyboard (WebKit does not focus a clicked button), so focus is on the mark.
+    await mark.focus();
+    await page.keyboard.press('Enter');
+    await expect(mark).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator('.tip-bubble')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.tip-bubble')).toHaveCount(0);
+    await expect(mark).toHaveAttribute('aria-expanded', 'false');
+    await expect(panel(page)).toBeVisible();
+    await expect(mark).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+  });
+  test('a tip pinned in a hover-opened flyout goes when the flyout closes', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'completed', workers: [worker('build', { status: 'completed' })] }) });
+    await openWorkers(page).click();
+    await pickMode(page, 'Standard');
+    await openWorkers(page).click();
+    await expect(panel(page)).toBeHidden();
+    await page.mouse.move(0, 0);
+    await openWorkers(page).hover();
+    await expect(panel(page)).toBeVisible();
+    const mark = panel(page).locator('.architect-panel-access').getByRole('button', { name: 'Deploy and scheduling exception', exact: true });
+    // Clicked (WebKit leaves focus where it was, so no focusout follows the flyout closing).
+    await mark.click();
+    await expect(mark).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator('.tip-bubble')).toBeVisible();
+    // While pinned, hovering another tip target replaces it rather than being blocked.
+    await panel(page).locator('.architect-panel-access-text').evaluate(text => text.insertAdjacentHTML('beforeend', ' <span class="other-tip" data-tip="Another tip">?</span>'));
+    await panel(page).locator('.other-tip').hover();
+    await expect(page.locator('.tip-bubble')).toHaveText('Another tip');
+    await expect(mark).toHaveAttribute('aria-expanded', 'false');
+    await mark.click();
+    await expect(mark).toHaveAttribute('aria-expanded', 'true');
+    await page.mouse.move(0, 0);
+    await expect(panel(page)).toBeHidden();
+    await expect(page.locator('.tip-bubble')).toHaveCount(0);
+  });
+  test('a pinned tip goes when the team goes away or a repaint hides its note, and its mark controls the bubble', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'completed', workers: [worker('build', { status: 'completed' })] }) });
+    await openWorkers(page).click();
+    await pickMode(page, 'Standard');
+    // By class: hidden, the mark leaves the accessibility tree.
+    const mark = panel(page).locator('.architect-panel-access .info-mark-toggle');
+    await mark.focus();
+    await page.keyboard.press('Enter');
+    // While pinned, the mark names the visible bubble it controls.
+    const id = await mark.getAttribute('aria-controls');
+    expect(id).toBeTruthy();
+    await expect(page.locator(`#${id}[role="tooltip"]`)).toBeVisible();
+    // A repaint hides the note with no user event: the tip goes with it.
+    await panel(page).locator('.architect-panel-access').evaluate(note => { (note as HTMLElement).hidden = true; });
+    await expect(page.locator('.tip-bubble')).toHaveCount(0);
+    await expect(mark).not.toHaveAttribute('aria-controls', /.*/);
+    await expect(mark).toHaveAttribute('aria-expanded', 'false');
+    await panel(page).locator('.architect-panel-access').evaluate(note => { (note as HTMLElement).hidden = false; });
+    // Pinned again, then the team goes away from code: the panel closes and takes the tip.
+    await mark.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.tip-bubble')).toBeVisible();
+    await page.evaluate(() => (window as any).__architectTest.publish({ sessionId: 'session-2', removed: true }));
+    await expect(panel(page)).toBeHidden();
+    await expect(page.locator('.tip-bubble')).toHaveCount(0);
+  });
+});
+
+test.describe('workers key hint', () => {
+  for (const width of [320, 400]) test(`a ${width}px flyout wraps the key hint rather than cutting it`, async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'queued', dependsOn: ['build'] })] }) });
+    await openWorkers(page).click();
+    await page.evaluate(width => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = `${width}px`; }, width);
+    await row(page, 'build').focus();
+    await page.keyboard.press('ArrowDown');
+    const hint = panel(page).locator('.architect-worker-keyhint');
+    await expect(hint).toBeVisible();
+    await expect(hint).not.toHaveAttribute('title', /.*/);
+    const box = await hint.evaluate(element => {
+      const style = getComputedStyle(element), line = parseFloat(style.lineHeight);
+      const rows = element.parentElement!.querySelector('.architect-worker-list')!.getBoundingClientRect(), own = element.getBoundingClientRect();
+      return { lines: Math.round((element.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)) / line), cut: element.scrollWidth > element.clientWidth, ellipsis: style.textOverflow === 'ellipsis', below: own.top >= rows.bottom - 0.5 };
+    });
+    expect(box.cut).toBe(false);
+    expect(box.ellipsis).toBe(false);
+    expect(box.below).toBe(true);
+    if (width === 320) expect(box.lines).toBeGreaterThanOrEqual(2);
+  });
+});
+
+test.describe('compact workers focus on filled buttons', () => {
+  test('a row\'s inset focus ring clears its elapsed time', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' })] }) });
+    await openWorkers(page).click();
+    const target = row(page, 'build');
+    // Home is the list's own keyboard navigation; a real key press (not a bare modifier) is keyboard modality in WebKit too.
+    await target.focus();
+    await page.keyboard.press('Home');
+    await expect(target).toBeFocused();
+    const box = await target.evaluate(element => {
+      const style = getComputedStyle(element), rect = element.getBoundingClientRect();
+      const elapsed = element.querySelector('.architect-worker-elapsed')!.getBoundingClientRect();
+      // The ring is drawn inside the row: its inner edge sits offset + width in from the row's right edge.
+      const ringInner = rect.right + parseFloat(style.outlineOffset) - parseFloat(style.outlineWidth);
+      return { visible: element.matches(':focus-visible'), height: (element as HTMLElement).offsetHeight, clear: elapsed.width === 0 || elapsed.right <= ringInner };
+    });
+    expect(box).toEqual({ visible: true, height: 38, clear: true });
+  });
+  test('the progress track keeps an outline in forced colors', async ({ page }) => {
+    await page.emulateMedia({ forcedColors: 'active' });
+    await openShowcase(page);
+    expect(await panel(page).locator('.architect-progress').evaluate(element => ({ style: getComputedStyle(element).outlineStyle, width: getComputedStyle(element).outlineWidth }))).toEqual({ style: 'solid', width: '1px' });
+  });
+  test('Approve (a filled button) gets an outer focus ring', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' })] }) });
+    await openWorkers(page).click();
+    await row(page, 'build').click();
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval', requestId: 'ring-build', text: 'Run the worker verification command?' }));
+    const card = panel(page).locator('.architect-worker-approvals .approval-card');
+    const approve = card.getByRole('button', { name: 'Approve', exact: true });
+    const deny = card.getByRole('button', { name: 'Deny', exact: true });
+    // Option+Tab moves to every control, as macOS WebKit's plain Tab skips buttons without Full Keyboard Access.
+    await deny.focus();
+    await page.keyboard.press('Alt+Tab');
+    await expect(approve).toBeFocused();
+    expect(await approve.evaluate(button => ({ visible: button.matches(':focus-visible'), offset: getComputedStyle(button).outlineOffset, style: getComputedStyle(button).outlineStyle }))).toEqual({ visible: true, offset: '2px', style: 'solid' });
+    await page.keyboard.press('Alt+Shift+Tab');
+    await expect(deny).toBeFocused();
+    expect(await deny.evaluate(button => ({ visible: button.matches(':focus-visible'), offset: getComputedStyle(button).outlineOffset }))).toEqual({ visible: true, offset: '-2px' });
+  });
+});
+
+test.describe('compact workers round 9', () => {
+  test('needs-you and failed changes are announced with a transcript open', async ({ page }) => {
+    const start = team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'running' })] });
+    await installArchitect(page, { 'session-2': start });
+    await openWorkers(page).click();
+    await row(page, 'build').click();
+    await expect(panel(page).locator('.architect-worker-detail')).toBeVisible();
+    await expect(panel(page).locator('.architect-panel-tally')).toBeHidden();
+    const live = panel(page).locator('.architect-panel-live');
+    // The live region sits outside anything a transcript hides.
+    expect(await live.evaluate(element => !element.closest('[hidden]') && element.parentElement!.classList.contains('architect-panel'))).toBe(true);
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 2, workers: [worker('build', { status: 'running' }), worker('review', { status: 'failed' })] });
+    await expect(live).toHaveText('1 failed · 1 working');
+  });
+  test('a failed answer shows a plain sentence and logs the details', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' })] }) });
+    await openWorkers(page).click();
+    const logged: string[] = [];
+    page.on('console', message => { if (message.type() === 'error') logged.push(message.text()); });
+    await page.evaluate(() => { (window as any).__architectTest.failures.respond_approval = 'worker run not found'; });
+    await row(page, 'build').click();
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval', requestId: 'gone-build', text: 'Run the worker verification command?' }));
+    const approval = panel(page).locator('.architect-worker-approvals .approval-card');
+    await approval.getByRole('button', { name: 'Approve', exact: true }).click();
+    await expect(approval.locator('small[role="alert"]')).toHaveText('Couldn’t send your answer. The worker may have stopped.');
+    await expect(approval.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
+    await expect.poll(() => logged.some(text => text.includes('Could not answer the worker approval'))).toBe(true);
+  });
+  test('a sub-worker keeps its indent outside its hover fill', async ({ page }) => {
+    const child = { ...worker('build', { status: 'running' }), id: 'build-child', name: 'Build helper', sessionId: 'worker-build-child', parentWorker: 'build' };
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' }), child] }) });
+    await openWorkers(page).click();
+    const parent = panel(page).locator('.architect-worker-item[data-worker-id="build"]'), sub = panel(page).locator('.architect-worker-item[data-worker-id="build-child"]');
+    await sub.hover();
+    const [parentLeft, subLeft] = await Promise.all([parent.evaluate(element => element.getBoundingClientRect().left), sub.evaluate(element => element.getBoundingClientRect().left)]);
+    expect(Math.round(subLeft - parentLeft)).toBe(22);
+  });
+  test('a worker approval notifies only while that worker\'s run is active', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'completed' }), worker('review', { status: 'running' })] }) });
+    // A cold Vite dev server can take longer than the default 5 s to show the Agents toggle.
+    await expect(openWorkers(page)).toBeVisible({ timeout: 15_000 });
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval', requestId: 'late-build', text: 'Run the worker verification command?' }));
+    await page.waitForTimeout(300);
+    await expect(page.locator('#toast')).not.toContainText('A worker needs your approval');
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-review', kind: 'approval', requestId: 'live-review', text: 'Run the worker verification command?' }));
+    await expect(page.locator('#toast')).toContainText('A worker needs your approval');
+  });
+  test('notifications share the panel\'s definition of an active worker (queued counts; unknown counts)', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'queued' })] }) });
+    // A cold Vite dev server can take longer than the default 5 s to show the Agents toggle.
+    await expect(openWorkers(page)).toBeVisible({ timeout: 15_000 });
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-review', kind: 'approval', requestId: 'queued-review', text: 'Run the worker verification command?' }));
+    await expect(page.locator('#toast')).toContainText('A worker needs your approval');
+  });
+});
+
+test.describe('compact workers round 13', () => {
+  test('working and failed rows give their name the room a status word would take', async ({ page }) => {
+    const name = 'Rewrite the search index loader so it streams partial results quickly';
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running', name }), worker('review', { status: 'stopped', name }), { ...worker('review', { status: 'failed', name }), id: 'fix', sessionId: 'worker-fix' }] }) });
+    await openWorkers(page).click();
+    const width = (id: string) => panel(page).locator(`.architect-worker-item[data-worker-id="${id}"] .architect-worker-copy strong`).evaluate(element => element.clientWidth);
+    // Same name: working and failed rows have no status word (the glyph says it), so they show clearly more of the
+    // name than the stopped one.
+    expect(await width('build')).toBeGreaterThan(await width('review') + 20);
+    expect(await width('fix')).toBeGreaterThan(await width('review') + 20);
+    await expect(statusOf(row(page, 'build'))).toHaveText('Working');
+    await expect(statusOf(row(page, 'fix'))).toHaveText('Failed');
+    await expect(row(page, 'fix').locator('.architect-worker-state:not(.sr-only)')).toHaveCount(0);
+    await expect(row(page, 'review').locator('.architect-worker-state:not(.sr-only) [aria-hidden="true"]')).toHaveText('Stopped');
+  });
+  test('done and failed marks are cut out of the disc, not painted in the panel colour', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'completed' }), worker('review', { status: 'failed' })] }) });
+    await openWorkers(page).click();
+    for (const id of ['build', 'review']) {
+      const glyph = row(page, id).locator('.architect-worker-glyph');
+      expect(await glyph.innerHTML()).not.toContain('var(--panel)');
+      await expect(glyph.locator('path[fill-rule="evenodd"]')).toHaveCount(1);
+    }
+  });
+  test('a settled or skipped worker never shows a request', async ({ page }) => {
+    const start = team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'completed' })] });
+    await installArchitect(page, { 'session-2': start });
+    await openWorkers(page).click();
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-review', kind: 'approval', requestId: 'stale-review', text: 'Run the worker verification command?' }));
+    await expect(statusOf(row(page, 'review'))).toHaveText('Done');
+    await expect(panel(page).locator('.architect-panel-tally-readable')).toHaveText('1 working · 1 done');
+    await row(page, 'review').click();
+    await expect(panel(page).locator('.architect-worker-detail')).toBeVisible();
+    await expect(panel(page).locator('.architect-worker-approvals .approval-card')).toHaveCount(0);
+    await panel(page).getByRole('button', { name: 'Back to workers' }).click();
+    // Skipped (abandoned) too, even while its status still says running.
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 2, workers: [worker('build', { status: 'running', abandoned: true }), worker('review', { status: 'completed' })] });
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval', requestId: 'skipped-build', text: 'Run the worker verification command?' }));
+    await expect(statusOf(row(page, 'build'))).toHaveText('Skipped');
+    await expect(panel(page).locator('.architect-tally-asking')).toHaveCount(0);
+  });
+});
+
+test.describe('compact workers round 14', () => {
+  test('an adjusted effort is marked, with its note in the title and "adjusted" for screen readers', async ({ page }) => {
+    await openShowcase(page);
+    const adjusted = compactItem(page, 'index').locator('.architect-worker-effort');
+    await expect(adjusted).toHaveAttribute('data-adjusted', '');
+    await expect(adjusted).toHaveAttribute('title', 'Reasoning effort: medium. Asked for high effort; this model ran at medium.');
+    await expect(adjusted.locator('.sr-only')).toHaveText('reasoning effort medium, adjusted');
+    // On a failed row the reason wins the space: the effort label is off screen (kept for screen readers) and the
+    // title and details say it instead. Rows that did not fail say it in words (round 18).
+    await expect(adjusted.locator('[aria-hidden="true"]')).toHaveText('medium');
+    expect(await adjusted.evaluate(element => element.getBoundingClientRect().width)).toBeLessThanOrEqual(1);
+    await expect(compactItem(page, 'index').locator('.architect-worker-adjusted')).toBeHidden();
+    const plain = compactItem(page, 'search').locator('.architect-worker-effort');
+    await expect(plain).not.toHaveAttribute('data-adjusted');
+    await expect(plain.locator('.sr-only')).toHaveText('reasoning effort high');
+  });
+  test('tally buttons are at least 24px tall, and the progress bar is legible', async ({ page }) => {
+    await openShowcase(page);
+    // Measured once the panel's open spring has settled (it scales the bar while it runs).
+    await panelSettled(page);
+    // Narrow enough that the line ends with "+N more" (at the default width every count fits).
+    await page.evaluate(() => new Promise<void>(resolve => {
+      (document.querySelector('.agents-flyout') as HTMLElement).style.width = '300px';
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    const tally = panel(page).locator('.architect-panel-tally-text');
+    for (const button of [tally.locator('.architect-tally-asking'), tally.locator('.architect-tally-more')]) {
+      await expect(button).toBeVisible();
+      // 24px in CSS; the drawn box may be a hair under while the panel's open spring settles.
+      expect(await button.evaluate(element => parseFloat(getComputedStyle(element).height))).toBeGreaterThanOrEqual(24);
+      expect(Math.round(await button.evaluate(element => element.getBoundingClientRect().height))).toBeGreaterThanOrEqual(24);
+    }
+    const bar = await panel(page).locator('.architect-progress').evaluate(element => element.getBoundingClientRect());
+    expect(bar.width).toBeGreaterThanOrEqual(40); expect(bar.height).toBeGreaterThanOrEqual(4);
+    expect(await tally.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+  });
+});
+
+test.describe('compact workers round 17', () => {
+  test('the row\'s computed description brings back its meta line: model, adjusted effort, failure reason', async ({ page }) => {
+    await openShowcase(page);
+    // The aria-label names the row; the description (computed, not just DOM) carries what the label replaces.
+    await expect(compactItem(page, 'search').locator('.architect-worker-row')).toHaveAccessibleDescription(/^GPT-6-Astra reasoning effort high Details hidden$/);
+    const failed = compactItem(page, 'index').locator('.architect-worker-row');
+    await expect(failed).toHaveAccessibleDescription(/^The sample build step failed: index\.ts has a type error\. reasoning effort medium, adjusted attempt 2 Details hidden/);
+    // At the default width the reason wins the space on its one line: no harness logo beside it, and its effort and
+    // attempt labels are off screen (still in the description above, the title and the details below).
+    const reason = compactItem(page, 'index').locator('.architect-worker-meta-line small');
+    const lines = await reason.evaluate(element => Math.round(element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight)));
+    expect(lines).toBe(1);
+    expect(await compactItem(page, 'index').locator('.architect-worker-row').evaluate(row => row.getBoundingClientRect().height)).toBeLessThanOrEqual(38);
+    await expect(compactItem(page, 'index').locator('.architect-worker-meta-line .architect-worker-logo')).toHaveCount(0);
+    // The attempt and effort labels are off screen: a bare effort word after the error would read like a severity.
+    for (const label of ['attempt', 'effort']) expect(await compactItem(page, 'index').locator(`.architect-worker-meta-line .architect-worker-${label}`).evaluate(element => element.getBoundingClientRect().width)).toBeLessThanOrEqual(1);
+    await expect(compactItem(page, 'index').locator('.architect-worker-row')).toHaveAttribute('title', /Effort: medium \(adjusted\) · Attempt 2$/);
+    // Meaningful text shows: at least 30 characters are visible.
+    const visible = await reason.evaluate(element => {
+      const text = element.firstChild!, box = element.getBoundingClientRect(), range = document.createRange();
+      let count = 0;
+      for (let at = 0; at < text.textContent!.length; at++) { range.setStart(text, at); range.setEnd(text, at + 1); const rect = range.getBoundingClientRect(); if (rect.bottom <= box.bottom + 1 && rect.right <= box.right + 1) count++; }
+      return count;
+    });
+    expect(visible).toBeGreaterThanOrEqual(30);
+    // Open, the meta line trades the cut reason (now whole in the details) for the model, effort and attempt.
+    await compactItem(page, 'index').locator('.architect-worker-expand').click();
+    // The same words as the closed row's labels: "(adjusted)" and "×2", with "attempt 2" for screen readers.
+    await expect.poll(() => drawnText(compactItem(page, 'index').locator('.architect-worker-meta-line small'))).toMatch(/^Claude Sonnet .* · medium \(adjusted\) · ×2$/);
+    await expect(compactItem(page, 'index').locator('.architect-worker-meta-line small .sr-only')).toHaveText('attempt 2');
+    await expect(compactItem(page, 'index').locator('.architect-worker-more .architect-worker-error')).toContainText('The sample build step failed');
+    // The facts already say the effort and attempt: no labels repeat them after the meta.
+    await expect(compactItem(page, 'index').locator('.architect-worker-meta-line :is(.architect-worker-effort, .architect-worker-attempt)')).toHaveCount(0);
+    // Rows that did not fail keep the words.
+    await expect(compactItem(page, 'styles').locator('.architect-worker-effort [aria-hidden="true"]')).toHaveText('x-high');
+  });
+  test('a failed row says why on its meta line; its full error is in the title and details', async ({ page }) => {
+    const error = 'The build step failed: index.ts has a type error.\nSee the full log for the stack trace.';
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'failed', error })] }) });
+    await openWorkers(page).click();
+    const item = panel(page).locator('.architect-worker-item[data-worker-id="review"]');
+    const reason = item.locator('.architect-worker-meta-line small');
+    await expect(reason).toHaveText('The build step failed: index.ts has a type error.');
+    await expect(reason).toHaveAttribute('title', error);
+    await item.locator('.architect-worker-expand').click();
+    const details = item.locator('.architect-worker-error');
+    await expect(details).toContainText('See the full log for the stack trace.');
+    // The live region announces failures; the error paragraph is not a status region of its own.
+    await expect(details).not.toHaveAttribute('role');
+    // Opened, the sticky header says why in the danger tone, wrapped and clamped to three lines, full text in its title.
+    await item.locator('.architect-worker-row').click();
+    const head = panel(page).locator('.architect-worker-meta .architect-worker-error');
+    await expect(head).toHaveText(error);
+    await expect(head).toHaveAttribute('title', error);
+    const style = await head.evaluate(element => { const css = getComputedStyle(element); const probe = document.createElement('i'); probe.style.color = 'var(--ds-danger)'; element.append(probe); const danger = getComputedStyle(probe).color; probe.remove(); return { color: css.color, danger, wrap: css.whiteSpace, clamp: css.webkitLineClamp, lineHeight: parseFloat(css.lineHeight) || parseFloat(css.fontSize) * 1.2, height: element.getBoundingClientRect().height }; });
+    expect(style.color).toBe(style.danger);
+    expect(style.wrap).toBe('normal');
+    expect(style.clamp).toBe('3');
+    expect(style.height).toBeGreaterThan(style.lineHeight * 1.5);
+  });
+  test('the panel error uses the contrast-adjusted danger tone', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'failed', error: 'The lead could not start.', workers: [worker('build', { status: 'running' })] }) });
+    await openWorkers(page).click();
+    await expect(panel(page).locator('.architect-panel-error')).toHaveText('The lead could not start.');
+    const tones = await panel(page).locator('.architect-panel-error').evaluate(element => { const probe = document.createElement('i'); probe.style.color = 'var(--ds-danger)'; element.parentElement!.append(probe); const danger = getComputedStyle(probe).color; probe.remove(); return { color: getComputedStyle(element).color, danger }; });
+    expect(tones.color).toBe(tones.danger);
+  });
+  test('a finished worker\'s elapsed time stays put when it is updated later', async ({ page }) => {
+    const start = team('session-2', { workers: [worker('build', { status: 'completed', createdAt: 1_800_000_000_000, updatedAt: 1_800_006_300_000 })] });
+    await installArchitect(page, { 'session-2': start });
+    await openWorkers(page).click();
+    const elapsed = row(page, 'build').locator('.architect-worker-elapsed');
+    await expect(elapsed).toHaveText('2h');
+    await expect(elapsed).toHaveAttribute('title', 'ran 1 hour 45 minutes');
+    // A later snapshot (a summary arriving hours afterwards) does not make the run look longer.
+    await page.evaluate(snapshot => (window as any).__architectTest.publish(snapshot), { ...start, revision: 2, workers: [worker('build', { status: 'completed', summary: 'All done.', createdAt: 1_800_000_000_000, updatedAt: 1_800_014_400_000 })] });
+    await row(page, 'build').locator('xpath=..').locator('.architect-worker-expand').click();
+    await expect(panel(page).locator('.architect-worker-item[data-worker-id="build"] .architect-worker-more')).toContainText('All done.');
+    await expect(elapsed).toHaveText('2h');
+    await expect(elapsed).toHaveAttribute('title', 'ran 1 hour 45 minutes');
+  });
+});
+
+test.describe('compact workers round 18', () => {
+  test('a working row with an adjusted effort says it in words', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running', note: 'Asked for x-high; this model ran at high.' })] }) });
+    await openWorkers(page).click();
+    const adjusted = row(page, 'build').locator('.architect-worker-effort');
+    await expect(adjusted.locator('[aria-hidden="true"]')).toHaveText('high');
+    await expect(row(page, 'build').locator('.architect-worker-adjusted')).toHaveText('(adjusted)');
+    await expect(row(page, 'build').locator('.architect-worker-adjusted')).toHaveAttribute('title', 'Reasoning effort: high. Asked for x-high; this model ran at high.');
+    await expect(row(page, 'build')).toHaveAccessibleDescription(/reasoning effort high, adjusted/);
+  });
+  test('a narrow row cuts "(adjusted)" before the model name', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running', model: 'claude-sonnet-4-5', reasoningEffort: 'high', note: 'Asked for x-high; this model ran at high.' })] }) });
+    await openWorkers(page).click();
+    const meta = row(page, 'build').locator('.architect-worker-meta-line');
+    const widths = () => meta.evaluate(line => {
+      const model = line.querySelector('small')!, marker = line.querySelector('.architect-worker-adjusted') as HTMLElement;
+      return { modelCut: model.scrollWidth > model.clientWidth, marker: marker.getBoundingClientRect().width, markerCut: marker.scrollWidth > marker.clientWidth };
+    });
+    // Wide: both whole.
+    await expect.poll(widths).toEqual({ modelCut: false, marker: expect.any(Number), markerCut: false });
+    // Narrower: the marker ellipsizes while the model name is still whole.
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '290px'; });
+    await expect.poll(async () => { const now = await widths(); return !now.modelCut && now.markerCut && now.marker > 0; }).toBe(true);
+    // Narrowest: the marker is gone before the name gives way; the effort word stays.
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '220px'; });
+    await expect.poll(async () => { const now = await widths(); return now.modelCut && now.marker === 0; }).toBe(true);
+    await expect(row(page, 'build').locator('.architect-worker-effort [aria-hidden="true"]')).toBeVisible();
+  });
+});
+
+test.describe('compact workers round 19', () => {
+  test('a long assignment scrolls in a labelled region with a hint, by keyboard too', async ({ page }) => {
+    const assignment = Array.from({ length: 30 }, (_, line) => `Step ${line + 1}: check the search index, then report what changed.`).join('\n');
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running', assignment }), worker('review', { status: 'running' })] }) });
+    await openWorkers(page).click();
+    const item = panel(page).locator('.architect-worker-item[data-worker-id="build"]');
+    await item.locator('.architect-worker-expand').click();
+    const box = item.locator('.architect-worker-more-text[data-scroll-label="Assignment"]');
+    await expect(box).toHaveRole('region');
+    await expect(box).toHaveAccessibleName('Assignment (scroll for more)');
+    await expect(box).toHaveAttribute('tabindex', '0');
+    await expect(item.locator('.architect-worker-scroll-hint')).toBeVisible();
+    await expect(item.locator('.architect-worker-scroll-hint')).toHaveText('Scroll for more');
+    await box.focus();
+    await page.keyboard.press('End');
+    await expect.poll(() => box.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+    // A short one is plain text: no region, no Tab stop, no hint.
+    const other = panel(page).locator('.architect-worker-item[data-worker-id="review"]');
+    await other.locator('.architect-worker-expand').click();
+    const short = other.locator('.architect-worker-more-text[data-scroll-label="Assignment"]');
+    await expect(short).not.toHaveAttribute('role');
+    await expect(short).not.toHaveAttribute('tabindex');
+    await expect(other.locator('.architect-worker-scroll-hint')).toBeHidden();
+  });
+});
+
+test.describe('compact workers round 22', () => {
+  test('the setup note\'s info mark stays inline with its text', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'completed', workers: [worker('build', { status: 'completed' })] }) });
+    await openWorkers(page).click();
+    await panel(page).getByRole('button', { name: 'View team setup' }).click();
+    const note = setup(page).locator('.architect-workspace-note', { hasText: 'Next architect turn' });
+    await expect(note).toBeVisible();
+    const layout = await note.evaluate(element => {
+      const mark = element.querySelector('.info-mark') as HTMLElement, box = element.getBoundingClientRect(), markBox = mark.getBoundingClientRect();
+      return { display: getComputedStyle(mark).display, sameLine: markBox.top < box.top + parseFloat(getComputedStyle(element).lineHeight) };
+    });
+    expect(layout).toEqual({ display: 'inline-flex', sameLine: true });
+  });
+  test('a follow-up run measures its elapsed time from its own start', async ({ page }) => {
+    const now = Date.now();
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running', createdAt: now - 2 * 3_600_000, startedAt: now - 5 * 60_000 })] }) });
+    await openWorkers(page).click();
+    await expect(row(page, 'build').locator('.architect-worker-elapsed')).toHaveText(/^[56]m$/);
+  });
+  test('row keys show only while a row has keyboard focus; queued and failed rows drop the logo', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'queued', dependsOn: ['build'] }), { ...worker('review', { status: 'failed', error: 'The build step failed.' }), id: 'fix', sessionId: 'worker-fix' }] }) });
+    await openWorkers(page).click();
+    const hint = panel(page).locator('.architect-worker-keyhint');
+    await expect(hint).toBeHidden();
+    // Pointer focus: no hint.
+    await panel(page).locator('.architect-panel-summary').click();
+    await row(page, 'build').focus();
+    await expect(hint).toBeHidden();
+    // Keyboard focus: the hint shows.
+    await page.keyboard.press('ArrowDown');
+    await expect(hint).toBeVisible();
+    await expect(hint).toHaveText('↑↓ move · → shows details · ← hides · Enter opens');
+    // It fits the default 400px panel without being cut.
+    expect(await hint.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+    await expect(hint).toHaveAttribute('aria-hidden', 'true');
+    // A queue reason and a failure reason stand without the harness logo.
+    await expect(panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-logo')).toHaveCount(0);
+    await expect(panel(page).locator('.architect-worker-item[data-worker-id="fix"] .architect-worker-logo')).toHaveCount(0);
+    const color = (id: string) => panel(page).locator(`.architect-worker-item[data-worker-id="${id}"] .architect-worker-meta-line small`).evaluate(element => getComputedStyle(element).color);
+    // One tone for the whole meta line (state tones stay on the leading icon).
+    expect(await color('fix')).toBe(await color('build'));
+  });
+});
+
+test.describe('compact workers round 23', () => {
+  test('a council reviewer that finished below target has its own mark, not the queued ring or the done check', async ({ page }) => {
+    const seat = (id: string, lens: string, score: number, createdAt: number) => ({ ...worker('review', { status: 'completed', council: { round: 1, lens, score } }), id, sessionId: `worker-${id}`, createdAt });
+    await installArchitect(page, { 'session-2': team('session-2', {
+      config: { ...config(), council: { target: 9.5, maxRounds: 3, reviewers: 2 } },
+      // An earlier cycle's reviewers are rows (the current cycle's sit in the Council scorecard).
+      councilSince: 1_800_000_000_010, councilStatus: { state: 'waiting', round: 0, lowest: null, target: 9.5, stale: false },
+      workers: [seat('low', 'Correctness', 8, 1_800_000_000_000), seat('high', 'Security', 9.5, 1_800_000_000_002), worker('build', { status: 'queued' })],
+    }) });
+    await openWorkers(page).click();
+    const glyph = (id: string) => compactItem(page, id).locator('.architect-worker-glyph');
+    await expect(compactItem(page, 'low').locator('.architect-worker-state:not(.sr-only) > [aria-hidden="true"]')).toHaveText('Below');
+    // A verdict, not a request: muted and regular, unlike the needs-you words.
+    await expect(compactItem(page, 'low').locator('.architect-worker-state:not(.sr-only)')).not.toHaveClass(/architect-worker-state-attention/);
+    await expect(glyph('low')).toHaveAttribute('data-glyph', 'below');
+    await expect(glyph('low')).toHaveAttribute('data-state-tone', 'worker-idle');
+    await expect(glyph('high')).toHaveAttribute('data-glyph', 'completed');
+    // Unlike the dashed ring of work that has not started, and the green check of a passing reviewer.
+    const markup = (id: string) => glyph(id).innerHTML();
+    expect(await markup('low')).not.toBe(await markup('build'));
+    expect(await markup('low')).not.toBe(await markup('high'));
+  });
+  test('a long assignment fades until scrolled to its end, ends on text, and keeps its hint right under it', async ({ page }) => {
+    const assignment = Array.from({ length: 30 }, (_, line) => `Step ${line + 1}: check the search index.`).join('\n') + '\n\n\n';
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running', assignment })] }) });
+    await openWorkers(page).click();
+    const item = panel(page).locator('.architect-worker-item[data-worker-id="build"]');
+    await item.locator('.architect-worker-expand').click();
+    const box = item.locator('.architect-worker-more-text[data-scroll-label="Assignment"]');
+    expect(await box.evaluate(element => element.textContent!.endsWith('Step 30: check the search index.'))).toBe(true);
+    await expect(box).toHaveAttribute('data-overflowing', '');
+    expect(await box.evaluate(element => getComputedStyle(element).maskImage || getComputedStyle(element).webkitMaskImage)).not.toBe('none');
+    const gap = await item.evaluate(element => element.querySelector('.architect-worker-scroll-hint')!.getBoundingClientRect().top - element.querySelector('.architect-worker-more-text')!.getBoundingClientRect().bottom);
+    expect(gap).toBeGreaterThanOrEqual(0); expect(gap).toBeLessThanOrEqual(6);
+    await box.evaluate(element => { element.scrollTop = element.scrollHeight; });
+    await expect(box).toHaveAttribute('data-at-end', '');
+    expect(await box.evaluate(element => getComputedStyle(element).maskImage || getComputedStyle(element).webkitMaskImage)).toBe('none');
+  });
+  test('an open failed row stays compact, and its transcript header uses the row\'s words with the effort', async ({ page }) => {
+    await openShowcase(page);
+    const failed = compactItem(page, 'index');
+    await failed.locator('.architect-worker-expand').click();
+    // Open, its meta line shows model · effort · attempt (no empty line), the full error is below, and the facts are
+    // not repeated in the details.
+    const metaLine = failed.locator('.architect-worker-meta-line small');
+    await expect(metaLine).toBeVisible();
+    // The whole meta line, as drawn: the effort once, the attempt not cut.
+    await expect.poll(() => drawnText(failed.locator('.architect-worker-meta-line'))).toMatch(/^Claude Sonnet [^·]* · medium \(adjusted\) · ×2$/);
+    expect(await metaLine.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+    await expect(metaLine).toHaveAttribute('title', /^Claude Sonnet .* · medium \(adjusted\) · attempt 2\. Asked for high effort; this model ran at medium\.$/);
+    await expect(failed.locator('.architect-worker-more .architect-worker-more-model')).toHaveCount(0);
+    await expect(failed.locator('.architect-worker-more .architect-worker-error')).toBeVisible();
+    // Folded again, the reason returns.
+    await failed.locator('.architect-worker-expand').click();
+    await expect(metaLine).toHaveText(/^The sample build step failed/);
+    await failed.locator('.architect-worker-expand').click();
+    // Bounded: the row, the full error (two lines here), the assignment capped at three lines, the footer.
+    expect(await failed.evaluate(element => element.getBoundingClientRect().height)).toBeLessThan(250);
+    // Its transcript header: model, effort (adjusted) and the row's own status word.
+    await failed.locator('.architect-worker-row').click();
+    await expect(panel(page).locator('.architect-worker-meta small').first()).toHaveText(/^Claude Sonnet .* · medium \(adjusted\) · Failed$/);
+  });
+  test('a narrow tally never cuts its "+N more" button', async ({ page }) => {
+    await openShowcase(page);
+    await panelSettled(page);
+    const tally = panel(page).locator('.architect-panel-tally-text');
+    // Swept across widths (300, 376, 436 and 515px once cut it): whenever the button is there it is whole, and the
+    // line is never ellipsized.
+    test.setTimeout(60_000);
+    // The once-bad widths plus a coarse sweep (a 2px sweep took longer than the default timeout under load).
+    const widths = [...new Set([300, 376, 436, 515, ...Array.from({ length: 28 }, (_, index) => 250 + index * 10)])];
+    for (const width of widths) {
+      await page.evaluate(px => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = `${px}px`; }, width);
+      await expect.poll(() => tally.evaluate(element => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+        const button = element.querySelector('.architect-tally-more')?.getBoundingClientRect(), box = element.getBoundingClientRect();
+        resolve(element.scrollWidth <= element.clientWidth && (!button || (button.width > 0 && button.left >= box.left && button.right <= box.right)));
+      })))), { message: `width ${width}px` }).toBe(true);
+      expect(tallySum(await visibleTally(tally)), `width ${width}px`).toBe(6);
+    }
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '300px'; });
+    await expect(tally.locator('.architect-tally-more')).toBeVisible();
+    // Words first, glyphs as the fallback: a wide panel shows every bucket in words; narrower (the default 400px), the
+    // minor buckets (queued, stopped) fold into "+N more" while failed, working and done keep their words; narrower
+    // still, those go compact ("needs you" keeps its words), then are cut.
+    const shape = () => tally.evaluate(element => ({ worded: element.querySelectorAll('.architect-tally-count[data-worded]').length, counts: element.querySelectorAll('.architect-tally-count').length, more: Boolean(element.querySelector('.architect-tally-more')) }));
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '400px'; });
+    await expect.poll(shape).toEqual({ worded: 3, counts: 3, more: true });
+    expect(await visibleTally(tally)).toEqual(['1 needs you', '1 failed', '1 working', '1 done', '2 more: 1 queued, 1 stopped']);
+    const seen = new Set<string>();
+    for (const width of [...widths, 560, 600, 640]) {
+      await page.evaluate(px => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = `${px}px`; }, width);
+      await tally.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const now = await shape();
+      seen.add(`${now.worded ? 'worded' : 'compact'}${now.more ? '+more' : ''}`);
+      // Never a mix: the shown counts are all worded or all compact.
+      expect(now.worded === 0 || now.worded === now.counts, `width ${width}px`).toBe(true);
+      if (now.worded && !now.more) expect(now, `width ${width}px`).toEqual({ worded: 5, counts: 5, more: false });
+    }
+    expect([...seen].sort()).toEqual(['compact+more', 'worded', 'worded+more']);
+    await expect(tally.locator('.architect-tally-asking')).toHaveText('1 needs you');
+  });
+  test('the keyboard hint sits after the rows, in view for a lower row, and never hides the tally', async ({ page }) => {
+    await openShowcase(page);
+    const hint = panel(page).locator('.architect-worker-keyhint');
+    const tally = panel(page).locator('.architect-panel-tally-text');
+    // Directly after the rows (before Team messages), not over the tally line.
+    expect(await hint.evaluate(element => element.closest('.architect-panel-scroll') !== null && element.previousElementSibling?.matches('.architect-worker-list') && (element.nextElementSibling?.matches('.team-messages') ?? true))).toBe(true);
+    await expect(panel(page).locator('.architect-worker-keyhint + .team-messages')).toHaveCount(1);
+    // Hidden, it takes no space.
+    await expect(hint).toHaveCSS('display', 'none');
+    // Measure once the panel's open spring has settled.
+    await panelSettled(page);
+    const tallyBox = await panel(page).locator('.architect-panel-tally').boundingBox();
+    const listTop = await panel(page).locator('.architect-worker-list').boundingBox();
+    await page.keyboard.press('Shift');
+    await compactItem(page, 'styles').locator('.architect-worker-row').focus();
+    await page.keyboard.press('End');
+    await expect(compactItem(page, 'tests').locator('.architect-worker-row')).toBeFocused();
+    await expect(hint).toBeVisible();
+    await expect(hint).toBeInViewport();
+    // The tally keeps every count (and "needs you") in view, and nothing above the hint moves.
+    await expect(tally).toHaveCSS('visibility', 'visible');
+    await expect(tally.locator('.architect-tally-asking')).toBeVisible();
+    const tallyNow = (await panel(page).locator('.architect-panel-tally').boundingBox())!;
+    for (const key of ['x', 'y', 'width', 'height'] as const) expect(Math.abs(tallyNow[key] - tallyBox![key])).toBeLessThanOrEqual(1);
+    expect(Math.abs((await panel(page).locator('.architect-worker-list').boundingBox())!.y - listTop!.y)).toBeLessThanOrEqual(1);
+    const lastRow = (await compactItem(page, 'tests').boundingBox())!, hintBox = (await hint.boundingBox())!;
+    expect(hintBox.y).toBeGreaterThanOrEqual(lastRow.y + lastRow.height - 1);
+  });
+});
+
+test.describe('access mark hit area, key hint pairs, pinned tip, error tones', () => {
+  const standardTeam = async (page: Page) => {
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'completed', workers: [worker('build', { status: 'completed' })] }) });
+    await openWorkers(page).click();
+    await page.locator('#mode-picker-trigger').click();
+    await page.getByRole('dialog', { name: 'Permissions', exact: true }).getByRole('menuitemradio', { name: 'Standard', exact: true }).click();
+    if (!(await panel(page).isVisible())) await page.locator('#agents-toggle').click();
+    await expect(panel(page).locator('.architect-panel-access')).toBeVisible();
+    await panelSettled(page);
+    return panel(page).locator('.architect-panel-access .info-mark-toggle');
+  };
+  test('the access note\'s info mark takes the pointer across its whole 24px box', async ({ page }) => {
+    const mark = await standardTeam(page);
+    await expect.poll(() => mark.evaluate(element => { const box = element.getBoundingClientRect(); return [box.width, box.height]; })).toEqual([24, 24]);
+    const hits = await mark.evaluate(element => {
+      const box = element.getBoundingClientRect(), midX = box.left + box.width / 2, midY = box.top + box.height / 2;
+      const points: Record<string, [number, number]> = {
+        // Its top and bottom 2px and its left and right edges (the corners are rounded off).
+        top: [midX, box.top + 1], bottom: [midX, box.bottom - 1.5], left: [box.left + 0.5, midY], right: [box.right - 1, midY],
+      };
+      return Object.fromEntries(Object.entries(points).map(([name, [x, y]]) => { const hit = document.elementFromPoint(x, y); return [name, !!hit && (hit === element || element.contains(hit))]; }));
+    });
+    expect(hits).toEqual({ top: true, bottom: true, left: true, right: true });
+  });
+  test('at 320px the key hint wraps only between key/action pairs', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' }), worker('review', { status: 'queued', dependsOn: ['build'] })] }) });
+    await openWorkers(page).click();
+    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '320px'; });
+    await row(page, 'build').focus();
+    await page.keyboard.press('ArrowDown');
+    const hint = panel(page).locator('.architect-worker-keyhint');
+    await expect(hint).toBeVisible();
+    await panelSettled(page);
+    const layout = await hint.evaluate(element => {
+      const pairs = [...element.querySelectorAll(':scope > span')];
+      return { pairs: pairs.map(span => span.textContent), lines: pairs.map(span => span.getClientRects().length), tops: new Set(pairs.map(span => Math.round(span.getBoundingClientRect().top))).size };
+    });
+    expect(layout.pairs).toEqual(['↑↓ move', '→ shows details', '← hides', 'Enter opens']);
+    expect(layout.lines).toEqual([1, 1, 1, 1]);
+    // It does wrap at this width (so the check above is a real one).
+    expect(layout.tops).toBeGreaterThanOrEqual(2);
+  });
+  test('a pinned tip opens below its mark and leaves the heading\'s buttons clear', async ({ page }) => {
+    const mark = await standardTeam(page);
+    await mark.focus();
+    await page.keyboard.press('Enter');
+    await expect(mark).toHaveAttribute('aria-expanded', 'true');
+    const bubble = page.locator('.tip-bubble');
+    await expect(bubble).toBeVisible();
+    await expect.poll(async () => {
+      const markBox = (await mark.boundingBox())!, tip = (await bubble.boundingBox())!;
+      return tip.y >= markBox.y + markBox.height - 0.5;
+    }).toBe(true);
+    const tip = (await bubble.boundingBox())!;
+    const buttons = panel(page).locator('.architect-panel-heading button:visible');
+    expect(await buttons.count()).toBeGreaterThan(0);
+    for (const box of await buttons.evaluateAll(list => list.map(button => { const r = button.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }))) {
+      const overlaps = tip.x < box.x + box.width && box.x < tip.x + tip.width && tip.y < box.y + box.height && box.y < tip.y + tip.height;
+      expect(overlaps).toBe(false);
+    }
+  });
+  test('team library and setup errors use the design-system danger tone', async ({ page }) => {
+    await standardTeam(page);
+    // Rendered into the panel (architect.css is loaded with it): the rule's colour, against a --ds-danger probe.
+    const tones = await panel(page).evaluate(host => {
+      const tone = (className: string) => { const element = document.createElement('p'); element.className = className; element.textContent = 'Error'; host.append(element); const color = getComputedStyle(element).color; element.remove(); return color; };
+      const probe = document.createElement('i'); probe.style.color = 'var(--ds-danger)'; host.append(probe); const danger = getComputedStyle(probe).color; probe.remove();
+      return { library: tone('team-library-error'), setup: tone('architect-setup-error'), danger };
+    });
+    expect(tones.danger).not.toBe('');
+    expect(tones.library).toBe(tones.danger);
+    expect(tones.setup).toBe(tones.danger);
+  });
+});

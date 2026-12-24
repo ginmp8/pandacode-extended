@@ -5,7 +5,7 @@ import { fieldsOf, normalizeTool } from './tool-names.ts';
 import { parseFields, type Fields } from './tool-fields.ts';
 import { ROW_TEXT, basename, clip, lines, strings, unwrapHarness } from './tool-text.ts';
 import {
-  blockedVerb, editFailureReason, isBlockedOutput, isDeniedOutput, isInterruptedOutput, unavailableToolName, withoutInterrupt,
+  blockedVerb, computer, computerOutcome, computerTool, type ComputerOutcome, editFailureReason, isBlockedOutput, isDeniedOutput, isInterruptedOutput, unavailableToolName, withoutInterrupt,
 } from './tool-trace-errors.ts';
 import { exitCode, missingProgram, neverStarted, searchFoundNothing, unknownToolName, type ExitAnswer } from './tool-trace-outcome.ts';
 import {
@@ -458,16 +458,20 @@ function tidySeparators(object: string): string {
   return [lead, ...kept].join(' · ');
 }
 
-/** How a call was refused before it ran: a harness rule (`Blocked: …`) or the user (`Denied: …`). */
-type Refusal = 'Blocked' | 'Denied' | undefined;
+/** How a call was refused before it ran: a harness rule (`Blocked: …`), the user (`Denied: …`), or a computer call's own
+ *  outcome (`Refused: …`, `Not done: …`, `Denied: …`). */
+type Refusal = 'Blocked' | ComputerOutcome | undefined;
 function refusalOf(tool: Tool): Refusal {
   if (!isBlockedOutput(tool.status, tool.output)) return undefined;
   return isDeniedOutput(tool.status, tool.output) ? 'Denied' : 'Blocked';
 }
 
-/** The finished verb: `Couldn't …` for a failure (unless the verb is already its outcome), `Blocked: …`/`Denied: …` for a refusal. */
+/** A handoff's own outcome (tool-trace-computer.ts HANDOFF_OUTCOMES), which reads the same whatever the call's status. */
+const HANDOFF_OUTCOME = /^(?:You couldn’t finish|Timed out|Stopped)\b/;
+/** The finished verb: `Couldn't …` for a failure (unless the verb is already its outcome), `Blocked: …`/`Denied: …` for a
+ *  refusal. A computer tool's row (computerActRow) may already lead with its own outcome (traceOf passes it `settled`). */
 function rowVerb(verb: string, failed: boolean, settled: boolean | undefined, refusal: Refusal): string {
-  if (refusal) return settled && verb.startsWith(refusal) ? verb : blockedVerb(failedVerb(verb), refusal);
+  if (refusal) return settled && (verb.startsWith(refusal) || refusal === 'Not done' && HANDOFF_OUTCOME.test(verb)) ? verb : blockedVerb(failedVerb(verb), refusal);
   return failed && !settled ? failedVerb(verb) : verb;
 }
 
@@ -534,7 +538,8 @@ function unknownTool(tool: Tool): Parts | undefined {
 /** A shell call whose outcome is its row: refused (`Denied: npm install …`), interrupted, stopped by a signal, or never started. */
 function shellOutcome(tool: Tool, fields: Fields, failed: boolean, refusal: Refusal): Parts | undefined {
   const command = shellCommand(tool.input, fields);
-  if (refusal) return refusedShell(command, tool.output, refusal);
+  // A shell is never a computer tool, so its refusal is a harness's or the user's.
+  if (refusal) return refusedShell(command, tool.output, refusal as 'Blocked' | 'Denied');
   if (isInterruptedOutput(tool.status, tool.output)) return interruptedShell(command);
   if (!failed) return stoppedShell(tool, command) ?? backgroundedShell(command, cleanOutput(tool.output)) ?? missingShell(command, tool.output);
   const unstarted = harnessUnstarted(command, tool.output);
@@ -585,15 +590,116 @@ const SEARCH_OBJECT = /^(for|matching) (["'])([^\n]*?)\2((?: in(?: [^\n]*)?)?(?:
 type CachedTrace = { name: string; status: string; output: string; trace: Trace };
 const TRACE_CACHE = new Map<string, CachedTrace[]>();
 const TRACE_CACHE_SIZE = 64;
+/** The cache also keeps each record's input and output strings alive after their thread's page is gone: it is bounded
+ *  by their size (UTF-16 code units). A record bigger than TRACE_ENTRY_CHARS (a written file, a long log) is not kept
+ *  by its strings: LARGE_TRACES keys its derived row by a digest of them and holds nothing else, so a thread heavy in
+ *  tool output describes each such record once rather than on every draw (row, card and summary), and lets the strings
+ *  go with its page. The latest one is also kept whole (largeTrace), so describing it again in the same draw skips the digest. */
+const TRACE_CACHE_CHARS = 1024 * 1024, TRACE_ENTRY_CHARS = 128 * 1024;
+let traceCacheChars = 0, largeTrace: (CachedTrace & { input: string }) | undefined;
+/** Large records' traces by digest (largeTraceKey): a few hundred bytes each, whatever the size of the record. */
+const LARGE_TRACES = new Map<string, Trace>();
+const LARGE_TRACES_SIZE = 512;
+/** largeTrace only serves the rest of one draw (row, card, summary): after this long it is let go, so the huge strings
+ *  of a record from a thread no longer on screen are not pinned until the next large record replaces it. */
+const LARGE_TRACE_KEEP_MS = 1_000;
+let largeTraceTimer: ReturnType<typeof setTimeout> | undefined;
+function forgetLargeTrace(): void {
+  if (largeTraceTimer !== undefined) clearTimeout(largeTraceTimer);
+  largeTraceTimer = undefined;
+  largeTrace = undefined;
+}
+/** How many large records' digests a shed keeps: the most recently used, enough for the open thread and the one left last. */
+const LARGE_TRACES_SHED_KEEP = 128;
+/** Before a memory release: the cache of small records goes whole. It pins up to TRACE_CACHE_CHARS of tool input and
+ *  output strings (about 1-2 MB) that may belong to threads whose pages are gone; a draw only describes a record when its
+ *  turn's markup is not cached, so the open thread and the one left last (both drawn from cached markup) lose nothing.
+ *  The digest-keyed large traces keep only their most recently used. */
+export function shedTraceCaches(): void {
+  forgetLargeTrace();
+  TRACE_CACHE.clear();
+  traceCacheChars = 0;
+  for (const key of LARGE_TRACES.keys()) {
+    if (LARGE_TRACES.size <= LARGE_TRACES_SHED_KEEP) break;
+    LARGE_TRACES.delete(key);
+  }
+}
+/** The window event sent just before the idle memory release: MEMORY_SHED in streaming-markdown.ts, repeated rather than
+ *  imported so this module stays free of the DOM renderer. Nothing kept whole outlives it. */
+const MEMORY_SHED = 'pandacode:memory-shed';
+if (typeof window !== 'undefined') window.addEventListener(MEMORY_SHED, shedTraceCaches);
+/** Two independent 32-bit lanes over every code unit, plus the length: a record's digest. Two different records share
+ *  one only by a 64-bit collision at the same length, name and status. */
+function digest(text: string): string {
+  let a = 0x811c9dc5 | 0, b = 0x9e3779b9 | 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    a = Math.imul(a ^ code, 0x01000193);
+    b = Math.imul(b ^ code, 0x5bd1e995); b ^= b >>> 15;
+  }
+  return `${text.length.toString(36)}.${(a >>> 0).toString(36)}.${(b >>> 0).toString(36)}`;
+}
+const largeTraceKey = (raw: Tool): string => `${raw.name}\0${raw.status}\0${digest(raw.input)}\0${digest(raw.output)}`;
+/** A trace with its own copies of every string: a short substring of a huge output (a `more` line, a reason) may share
+ *  the output's buffer in JavaScriptCore, and would keep all of it alive in the cache. */
+const detached = (trace: Trace): Trace => Object.freeze(JSON.parse(JSON.stringify(trace)) as Trace);
 const CHECK_VERBS: ReadonlySet<string> = new Set(Object.values(FAILED_CHECKS));
+const entryChars = (input: string, entries: readonly CachedTrace[]): number => entries.reduce((total, entry) => total + entry.output.length, input.length);
+function dropTraces(input: string): void {
+  const entries = TRACE_CACHE.get(input);
+  if (!entries) return;
+  TRACE_CACHE.delete(input);
+  traceCacheChars -= entryChars(input, entries);
+}
+
+let drewComputerEarly = false;
+/** Whether a computer call was described before computer use's rows registered, so the window must draw it again. */
+export const computerDrawnEarly = (): boolean => drewComputerEarly;
+let onComputerDrawn: (() => void) | undefined;
+/** Called once (off the render) the first time a computer row is drawn before its rows registered, in any mode. */
+export const whenComputerDrawn = (load: () => void): void => { onComputerDrawn = load; };
 
 export function describeTool(raw: Tool): Trace {
+  const same = (entry: CachedTrace): boolean => entry.name === raw.name && entry.status === raw.status && entry.output === raw.output;
+  if (largeTrace && largeTrace.input === raw.input && same(largeTrace)) return largeTrace.trace;
+  // A computer call drawn before its rows load (tool-trace-computer.ts) is not kept: the redraw once they register reads it in full.
+  // (`computer.outcome` registers with them; importing the catalog's computerTraceReady here would make an import cycle.)
+  if (computerTool(raw.name) && !computer.outcome) {
+    if (!drewComputerEarly && onComputerDrawn) setTimeout(onComputerDrawn);
+    drewComputerEarly = true; return Object.freeze(traceOf(raw)); }
   const hits = TRACE_CACHE.get(raw.input) ?? [];
-  const hit = hits.find(entry => entry.name === raw.name && entry.status === raw.status && entry.output === raw.output);
+  const hit = hits.find(same);
   if (hit) return hit.trace;
+  if (raw.input.length + raw.output.length > TRACE_ENTRY_CHARS) return describeLarge(raw);
   const trace = Object.freeze(traceOf(raw));
-  if (TRACE_CACHE.size >= TRACE_CACHE_SIZE && !TRACE_CACHE.has(raw.input)) TRACE_CACHE.delete(TRACE_CACHE.keys().next().value as string);
-  TRACE_CACHE.set(raw.input, [...hits.slice(-3), { name: raw.name, status: raw.status, output: raw.output, trace }]);
+  const entries = [...hits.slice(-3), { name: raw.name, status: raw.status, output: raw.output, trace }];
+  dropTraces(raw.input);
+  for (const oldest of TRACE_CACHE.keys()) {
+    if (TRACE_CACHE.size < TRACE_CACHE_SIZE && traceCacheChars + entryChars(raw.input, entries) <= TRACE_CACHE_CHARS) break;
+    dropTraces(oldest);
+  }
+  TRACE_CACHE.set(raw.input, entries);
+  traceCacheChars += entryChars(raw.input, entries);
+  return trace;
+}
+
+/** A large record's trace: by its digest when described before (since its strings were let go), else worked out and kept. */
+function describeLarge(raw: Tool): Trace {
+  const key = largeTraceKey(raw);
+  let trace = LARGE_TRACES.get(key);
+  if (trace) {
+    // Most recently used last, so the rows of the open thread outlive one opened once a while ago.
+    LARGE_TRACES.delete(key);
+  } else {
+    trace = detached(traceOf(raw));
+    if (LARGE_TRACES.size >= LARGE_TRACES_SIZE) LARGE_TRACES.delete(LARGE_TRACES.keys().next().value as string);
+  }
+  LARGE_TRACES.set(key, trace);
+  largeTrace = { input: raw.input, name: raw.name, status: raw.status, output: raw.output, trace };
+  if (largeTraceTimer !== undefined) clearTimeout(largeTraceTimer);
+  largeTraceTimer = setTimeout(forgetLargeTrace, LARGE_TRACE_KEEP_MS);
+  // Node (tests) must not stay alive for it.
+  (largeTraceTimer as { unref?: () => void }).unref?.();
   return trace;
 }
 
@@ -616,13 +722,15 @@ function traceOf(raw: Tool): Trace {
   const nothing = foundNothing(tool, kind);
   const interrupted = isInterruptedOutput(tool.status, tool.output);
   const failed = tool.status === 'failed' && !nothing && !interrupted && !signalStop(tool, kind) && !toolUnavailable(tool);
-  const refusal = refusalOf(tool);
+  const computer = computerOutcome(tool.status, tool.output, tool.name);
+  const refusal = computer ?? refusalOf(tool);
   const fields = fieldsOf(tool.input);
   // A refusal's text says nothing about what the call did, so the row reads as if it had no output; a search that found
   // nothing reads without its exit code.
-  const cleaned = refusal ? '' : cleanOutput(interrupted ? withoutInterrupt(tool.output) : tool.output);
+  // A computer tool's refusal is the exception: its row reads the reason from it.
+  const cleaned = refusal && !computer ? '' : cleanOutput(interrupted ? withoutInterrupt(tool.output) : tool.output);
   const output = nothing ? exitCode(cleaned).body : cleaned;
-  // Rows read as finished sentences even while they run (the shimmer marks the running step); a failed row leads with `Couldn't …`.
+  // Rows read as finished sentences even while they run (the leading glyph pulse marks the running turn); a failed row leads with `Couldn't …`.
   // An interrupted call asks for the present tense too: `Interrupted: write a.ts`.
   const { settled, produced, ...described } = partsOf(kind, tool, fields, failed || interrupted, refusal, output);
   const shot = kind === 'mcp' ? pandacodeImage(tool.name, fields, output) : '';
@@ -640,8 +748,8 @@ function traceOf(raw: Tool): Trace {
   const chips = described.chips ? { chips: described.chips.map(chip => placeChip(chip) ?? chip) } : {};
   return {
     ...described, ...chips, ...(described.chip ? { chip: placeChip(described.chip) } : {}), ...(inVm ? { family: 'vm' } : {}), ...(shot ? { image: shot } : {}), kind,
-    verb: interrupted ? interruptedVerb(verb, settled, tool.input) : rowVerb(verb, failed, settled, refusal), object: proseQuotes(object.replace(/^ · /, described.chip || described.chips?.length ? '· ' : ''), kind, described.mono),
-    ...(tally ? { tally } : {}), ...(refusal ? { icon: 'shield', blocked: true } : interrupted ? { icon: 'stop', quiet: true, interrupted: true } : {}), ...(code !== undefined ? { exit: code } : {}),
+    verb: interrupted ? interruptedVerb(verb, settled, tool.input) : rowVerb(verb, failed, settled || !!computer, refusal), object: proseQuotes(object.replace(/^ · /, described.chip || described.chips?.length ? '· ' : ''), kind, described.mono),
+    ...(tally ? { tally } : {}), ...(refusal ? computer === 'Not done' ? { icon: 'stop', quiet: true } : { icon: 'shield', blocked: true } : interrupted ? { icon: 'stop', quiet: true, interrupted: true } : {}), ...(code !== undefined ? { exit: code } : {}),
     ...(produced && !inVm && tool.status === 'completed' && code === undefined ? { produced } : {}),
   };
 }
@@ -650,7 +758,7 @@ function traceOf(raw: Tool): Trace {
 export function toolUnavailable(tool: Tool): boolean { return unavailableToolName(tool.status, tool.output) !== ''; }
 
 /** A call the harness refused before it ran (`<tool_use_error>Blocked: …`). */
-export function toolBlocked(tool: Tool): boolean { return isBlockedOutput(tool.status, tool.output); }
+export function toolBlocked(tool: Tool): boolean { return isBlockedOutput(tool.status, tool.output, tool.name); }
 
 /** A completed shell (or cloud CLI) call whose exit code is nonzero, a search's `no matches` aside. */
 function exitFailed(tool: Tool, kind: TraceKind, nothing: ExitAnswer | undefined): boolean {
@@ -675,4 +783,4 @@ export function toolFailed(tool: Tool): boolean {
 export function toolInterrupted(tool: Tool): boolean { return isInterruptedOutput(tool.status, tool.output) && !toolBlocked(tool); }
 
 /** A call the user turned down (`Denied: …`), as opposed to one a harness rule blocked. */
-export function toolDenied(tool: Tool): boolean { return isDeniedOutput(tool.status, tool.output); }
+export function toolDenied(tool: Tool): boolean { return isDeniedOutput(tool.status, tool.output, tool.name); }

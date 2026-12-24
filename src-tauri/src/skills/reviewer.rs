@@ -134,6 +134,7 @@ fn checked_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
 }
 
 fn trusted_package(library: &Library, meta: &Meta) -> Result<(super::Files, BTreeMap<String, String>), String> {
+    if meta.is_linked() { return Err("reviewer_skill_unavailable: import a reviewed copy before assigning a linked skill to a reviewer.".into()); }
     let folder = library.dir.join(&meta.id);
     safe_dir(&folder)?;
     let files = library.files(&meta.id)
@@ -555,6 +556,7 @@ mod tests {
             sha256: content_hash(&files), imported_at: 0, acknowledged: None, auto_update: None,
             auto_available: false, required_skills: required.iter().map(|s| s.to_string()).collect(),
             file_hashes: hashes, activations: vec![],
+            created_by: "user".into(), use_count: 0, last_used_at: None, state: "active".into(), pinned: false,
         };
         fs::write(library.dir.join(format!("{id}.json")), serde_json::to_vec(&meta).unwrap()).unwrap();
     }

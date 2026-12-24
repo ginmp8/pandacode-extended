@@ -190,7 +190,7 @@ jobs:
           npm run build:selfhost
       # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
       # One retry: a spec that fails twice fails the job, and one that passes on retry is reported as flaky.
-      - name: PandaOS specs (${{ matrix.browser }})
+      - name: PandaOS and sky-idle specs (${{ matrix.browser }})
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
         run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1 --shard=${{ matrix.shard }}/4
@@ -213,7 +213,7 @@ jobs:
       - name: Preserve non-PandaOS browser coverage
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
-        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/agent-updates.spec.ts tests/message-queue.spec.ts tests/btw.spec.ts tests/unreadable-fields.spec.ts --trace=off --retries=1 --shard=${{ matrix.shard }}/4
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/agent-updates.spec.ts tests/message-queue.spec.ts tests/btw.spec.ts tests/unreadable-fields.spec.ts tests/sky-idle/idle-animations.spec.ts tests/sky-idle/deferred-quiet.spec.ts --trace=off --retries=1 --shard=${{ matrix.shard }}/4
 
   connect-preview-e2e:
     name: Connect preview regressions (${{ matrix.browser }})
@@ -439,6 +439,62 @@ jobs:
       - run: npm test
       - run: npm run test:selfhost
 
+  design-bench:
+    # The design benchmark's real-Chrome renders, full mock run and cargo-compiled Rust parity checks
+    # (Studio TypeScript vs native sanitizer, token compiler and comment admission), plus the
+    # request-intercepting sanitizer differential in Chrome and WebKit. `npm test` skips
+    # them; with DESIGN_BENCH_FULL=1 and CI=true a missing Chrome or uncached crate fails, never skips.
+    name: Design benchmark parity (Chrome + WebKit + Rust)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+          # Only the crate registry: the tests build small scratch crates, never the app.
+          cache-targets: 'false'
+      - run: npm ci
+      # The parity crates build `--offline` from the registry cache (serde, serde_json, base64,
+      # flate2, regex at the app's locked versions); nothing here compiles or links Tauri.
+      - run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      # The runner image's Google Chrome (a .deb with the setuid sandbox helper and Ubuntu's AppArmor
+      # profile for this path), so the benchmark's OS sandbox works without downloading a browser.
+      - name: Locate Google Chrome
+        run: |
+          chrome=/opt/google/chrome/chrome
+          if [ ! -x "$chrome" ]; then echo "::error::Google Chrome not found at $chrome"; exit 1; fi
+          "$chrome" --version
+          echo "PANDACODE_TEST_CHROME=$chrome" >> "$GITHUB_ENV"
+      # The sanitizer differential test also loads every sanitized hostile board in Playwright WebKit
+      # (the real target is WKWebView), so install that browser and its system libraries.
+      - name: Install Playwright WebKit
+        timeout-minutes: 10
+        run: npx playwright install --with-deps webkit
+      # Run the three suites sequentially with live spec output so Cargo builds, Chrome and WebKit
+      # never compete for the runner's 16 GB RAM and every test streams progress immediately.
+      - name: Design sanitizer parity
+        timeout-minutes: 5
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-sanitizer-parity.test.mjs
+      - name: Design benchmark & Rust parity
+        timeout-minutes: 20
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-bench.test.mjs
+      - name: Design sanitizer differential (Chrome + WebKit + Rust)
+        timeout-minutes: 20
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-sanitizer-differential.test.mjs
+
   rust:
     name: Rust check and tests (Linux)
     runs-on: ubuntu-22.04
@@ -450,8 +506,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0 (Node 24 runtime)
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0 (Node 24 runtime)
         with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -479,15 +537,18 @@ jobs:
           git diff -- src-tauri/Cargo.lock
           echo '--- END GENERATED CARGO LOCK DIFF ---'
           exit 1
+      # Unit-test harness binaries in deps/ cannot serve as the app's sibling engines.
+      - run: npm run engines:build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
       - if: ${{ !cancelled() }}
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
       # CI runners have no sound card, so ALSA's default can't capture and the smoke would skip. A
       # null default captures silence, and its hint makes cpal list `default` as the default input.
       # ALSA plugins also list jack/oss without a server; the smoke validates dictation fallback.
       - name: Null ALSA default input
         run: printf '%s\n' 'pcm.!default { type null; hint { show on; description "CI null capture" } }' > ~/.asoundrc
-      # The real audio smoke under the release profile, as in rust-platforms.
+      # The real audio smoke under the unmodified release profile (rust-platforms' darwin-aarch64 and linux-aarch64 rows split the pandacode crate into 16 codegen units).
       - name: Real audio smoke (release profile)
         timeout-minutes: 55
         env:
@@ -496,6 +557,7 @@ jobs:
         # The exact filter can select zero tests. Require one passing release-audio smoke test.
         # Bash propagates cargo failures through tee with -eo pipefail.
         run: |
+          npm run engines:build -- release
           cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
           grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"
@@ -555,8 +617,8 @@ jobs:
           }
 
   router:
-    # x86_64 Linux builds without ONNX Runtime (see `panda_onnx` in src-tauri/build.rs), so Panda Router's
-    # ONNX parity tests run here, on a target that links it.
+    # The arm64 profiler links ONNX Runtime. Exercise it through the same sibling
+    # executable the desktop app launches, with the pinned assets below.
     name: Panda Router ONNX parity (macOS)
     runs-on: macos-latest
     timeout-minutes: 45
@@ -564,7 +626,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0 (Node 24 runtime)
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0 (Node 24 runtime)
         with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: src-tauri
@@ -588,14 +653,40 @@ jobs:
           ca870c678352403d107496dc78899fa666ed0f56fef63e88ae398fafe5d78c45 tokenizer.json
           EOF
           echo "PANDA_ROUTER_ASSETS=$PWD/.panda-router" >> "$GITHUB_ENV"
+      - run: npm run engines:build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- panda_router model_routing
+
+  computer:
+    # Host computer use is macOS-only (its native module is not built elsewhere), so its tests and the
+    # turn-origin guards (which attended turns may hold computer tools) run here, on every change. Every
+    # test with a `cfg!(target_os = "macos")` isolation assertion must match a filter below.
+    name: Computer use tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22', cache: npm }
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+      # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
+      - run: npm ci
+      - run: npm run build
+      - run: npm run engines:build
+      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian:: app_menu::tests::keep_editing_leaves_a_native_only_main_eligible_for_close tray::tests::deep_links_reopen_the_hidden_kept_editor_and_retry_only_once tray::tests::closing_before_first_frame_preserves_pending_native_draft deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload'
 
   rust-platforms:
     # Builds the Rust library (and transcribe-cpp, the native speech engine) on the release targets the
     # Linux job does not cover, so a platform-only break shows up in CI instead of first at release time.
     # Each row copies its release.yml build row: same runner and TRANSCRIBE_CMAKE_ARGS (see the comment
-    # there; an empty value adds no CMake arguments). Clippy covers the same targets as the Linux job;
-    # tests stay on Linux, except the release-profile real-audio smoke on macOS, Windows x64 and Linux arm64.
+    # there; an empty value adds no CMake arguments). All rows lint the workspace and test the engine
+    # crates, including the x86_64 profiler stub. App tests stay on Linux, except a platform-specific
+    # unit subset and the release-profile real-audio smoke (as in the Linux job) on macOS,
+    # Windows x64 and Linux arm64. The Linux arm64 row installs the same native packages as the Linux job.
     name: Rust clippy (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -613,16 +704,19 @@ jobs:
           # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
           - { os: ubuntu-24.04-arm, target: linux-aarch64, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    # Leave time for Clippy before the longer macOS (Apple silicon and Intel) release smoke.
-    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 150 || 120 }}
+    # Leave time for Clippy before the longer macOS release smoke; Intel Mac needs
+    # about 18 minutes of setup, Clippy and engine tests on top of its 300-minute smoke limit.
+    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -763,7 +857,16 @@ jobs:
         if: matrix.target == 'windows-aarch64'
         run: node --test scripts/release/ci-startup-smoke.test.mjs
       - run: npm run build
-      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+      - run: npm run engines:build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
+      # Fast platform-specific unit tests: journal rotation, hardlink/reparse handling (Strata, cold
+      # storage, tool images), Windows file ownership (checkout::), NEON/AVX2 scanners, CRC32C.
+      # Skipped on Intel Mac, whose job budget
+      # is already tight on a cold cache: macOS runs them on computer + darwin-aarch64, x86_64 on rust
+      # (ubuntu-latest) + windows-x86_64.
+      - if: matrix.target != 'darwin-x86_64'
+        run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- checkout:: crash_guard::journal:: crash_guard::files:: loom::stream_pages:: loom::cold_strata:: storage::strata_guardian:: tool_images::loom_tests::'
       # CI runners have no sound card, so ALSA's default can't capture and the smoke would skip. A
       # null default captures silence, and its hint makes cpal list `default` as the default input.
       # ALSA plugins also list jack/oss without a server; the smoke validates dictation fallback.
@@ -774,29 +877,45 @@ jobs:
       # crashed optimised builds, so debug tests passed while the released app segfaulted.
       # macOS and Linux require a recording; the Windows x64 runner may have no usable input, so there
       # the smoke lists devices, opens the default if one exists, and passes without one.
+      # Intel Mac and Windows x64 build the exact shipped profile. Trade-off on darwin-aarch64 and
+      # linux-aarch64 (CGU_OVERRIDE): the pandacode test crate (the lib plus all its tests) is split into 16 codegen
+      # units instead of the shipped 1, still at opt-level 3 with thin LTO. That includes cpal's generic
+      # code monomorphised into pandacode, such as the CoreAudio input callback (`build_input_stream_raw`)
+      # where cpal 0.16's undefined behaviour lived, so that row does NOT test that path as shipped.
+      # Only non-generic dependency code builds exactly as shipped. As one unit, LLVM optimises the crate
+      # on a single core: about 29 minutes on a normal macos-latest arm64 runner, but over 120 on the slow
+      # ones that runner pool often hands out (their dev-profile clippy takes about 7 minutes instead of 2).
+      # The Apple silicon shipped-profile smoke is release-smoke.yml (weekly and on demand, see
+      # docs/releasing.md); scripts/release/release-smoke.test.mjs keeps the two commands in step.
+      # On ubuntu-24.04-arm a single codegen unit exhausted memory (runner shutdown, exit 143), so Linux
+      # arm64 is split too; linux-x86_64 still runs the unmodified profile in the rust job above.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
-        # Cold macOS runners (Apple silicon and Intel) can exceed 75 minutes compiling the release test binary.
-        timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 120 || 75 }}
+        # Cold macOS runners can exceed 75 minutes compiling the release test binary; on Intel Mac
+        # 180 was not enough (still compiling when it timed out).
+        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 300 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}
         # macOS runners have virtual inputs (Null Audio Device, Apple Virtual Sound Device) and Linux
         # has the null default above, so a runner with no input must fail instead of passing.
         env:
           PANDACODE_REQUIRE_REAL_MIC: ${{ runner.os != 'Windows' && '1' || '' }}
+          # Unquoted in the command so it splits into two arguments, or into none on the other rows.
+          CGU_OVERRIDE: ${{ (matrix.target == 'darwin-aarch64' || matrix.target == 'linux-aarch64') && '--config profile.release.package.pandacode.codegen-units=16' || '' }}
         shell: bash
         # The exact filter can select zero tests. Require one passing release-audio smoke test.
         # Bash propagates cargo failures through tee with -eo pipefail.
         run: |
+          npm run engines:build -- release
           # Keep both phases inside the bounded platform step budget. On Apple silicon,
           # Cargo's runner verifies that the launched test is the exact compile-only artifact.
           if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = ARM64 ]; then
             echo "release audio: compile-only phase started at $(date -u)"
-            time cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/real-audio-build.jsonl"
+            cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/real-audio-build.jsonl"
             export PANDACODE_AUDIO_RECEIPT="$RUNNER_TEMP/real-audio-identity.json"
             node scripts/release/audio-smoke-identity.mjs record "$RUNNER_TEMP/real-audio-build.jsonl" "$PANDACODE_AUDIO_RECEIPT"
             export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="bash $GITHUB_WORKSPACE/scripts/release/audio-smoke-runner.sh"
             echo "release audio: compile-only phase finished at $(date -u); starting Cargo test phase"
           fi
-          time cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
           if [ "$RUNNER_OS" = Linux ]; then grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"; fi
           if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = ARM64 ]; then grep -q 'release audio: verified executable; starting test at' "$RUNNER_TEMP/real-audio.log"; fi

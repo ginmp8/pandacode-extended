@@ -112,7 +112,8 @@ pub(super) fn project(row: &Row<'_>) -> Result<ListedProject> {
         id: display_id(row, &mut fields)?,
         name: fields.text(row, 1, "name", "Unavailable")?,
         path: fields.text(row, 2, "path", "Unavailable")?,
-        added_order: row.get(3)?,
+        display_name: fields.optional(row, 3, "display_name")?,
+        added_order: row.get(4)?,
     };
     Ok(ListedProject {
         project,
@@ -273,7 +274,7 @@ impl Store {
     pub(crate) fn listed_projects(&self) -> StoreResult<Vec<ListedProject>> {
         let mut stmt = self
             .db
-            .prepare_cached("SELECT id,name,path,rowid FROM projects ORDER BY name COLLATE NOCASE")
+            .prepare_cached("SELECT id,name,path,display_name,rowid FROM projects ORDER BY name COLLATE NOCASE")
             .map_err(|error| error.to_string())?;
         let rows = stmt.query_map([], project).map_err(|error| error.to_string())?;
         rows.collect::<Result<_>>().map_err(|error| error.to_string())

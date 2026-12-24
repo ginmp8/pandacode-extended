@@ -18,6 +18,21 @@ const SLEEP_GAP_MS: i64 = 3 * CHECK_EVERY.as_secs() as i64 * 1000;
 pub(super) const ORPHAN_AFTER_MS: i64 = 60 * 1000;
 /// The error of a worker settled by `reap_orphans`; also marks the run as not the model's failure.
 pub(super) const ORPHANED: &str = "The run ended without reporting back.";
+/// Woken whenever a team becomes active or wakes, so the watchdog sleeps with 0 wakeups when idle.
+static WATCHDOG_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn notify() {
+    WATCHDOG_WAKE.notify_one();
+}
+
+/// Whether the watchdog has any active work: any running agent or any active team in SQLite.
+pub(super) fn has_active_work(state: &AppState) -> Result<bool> {
+    if !crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?.is_empty() {
+        return Ok(true);
+    }
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    Ok(!reconcile_candidates_in(&store)?.is_empty())
+}
 
 pub(crate) fn architect_note() -> String {
     format!("The architect's turn was stopped after {SILENCE_MINUTES} minutes without any output.")
@@ -26,40 +41,111 @@ pub(crate) fn worker_note() -> String {
     format!("No output for {SILENCE_MINUTES} minutes, so PandaCode stopped this worker. Check its changes in the checkout, or follow up.")
 }
 
-pub(crate) fn watch(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let mut first = true;
-        let mut last_tick = storage::now();
-        loop {
-            tokio::time::sleep(CHECK_EVERY).await;
-            let state = app.state::<AppState>();
+async fn watch_loop(
+    state: &AppState,
+    wake_signal: &tokio::sync::Notify,
+    mut now_fn: impl FnMut() -> i64,
+    mut notify_team: impl FnMut(&TeamSnapshot),
+    mut kick_scheduler: impl FnMut(),
+) {
+    let mut last_tick = now_fn();
+    // One-time startup wait off the launch path, then settle stale inactive-team workers once.
+    if state.shutdown.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    // Rescue queues a restart left behind before the first sleep, so stranded workers are
+    // picked up at startup rather than waiting out the interval.
+    match rescue_stranded_queued(state, &mut notify_team) {
+        Ok(0) => {}
+        Ok(_) => kick_scheduler(),
+        Err(error) => eprintln!("Team watchdog: {error}"),
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(CHECK_EVERY) => {}
+        _ = wake_signal.notified() => {}
+    }
+    if state.shutdown.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    match settle_stale(state, &mut notify_team) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("Team watchdog: settled {n} workers of inactive teams saved as running"),
+        Err(error) => eprintln!("Team watchdog: {error}"),
+    }
+    let mut check_now = true;
+    loop {
+        if state.shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        // Register before checking active work so a concurrent notify can never be lost.
+        let notified = wake_signal.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let active = match has_active_work(state) {
+            Ok(active) => active,
+            Err(error) => {
+                eprintln!("Team watchdog: {error}");
+                true
+            }
+        };
+        if state.shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        if !active {
+            notified.await;
+            last_tick = now_fn();
+            check_now = true;
+            continue;
+        }
+        if !std::mem::take(&mut check_now) {
+            let deadline = tokio::time::Instant::now() + CHECK_EVERY;
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {}
+                _ = notified => {
+                    while state.shutdown.load(Ordering::SeqCst) == 0 {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            _ = wake_signal.notified() => {}
+                        }
+                    }
+                }
+            }
             if state.shutdown.load(Ordering::SeqCst) != 0 {
                 break;
             }
-            if std::mem::take(&mut first) {
-                match settle_stale(&state, &mut |team| emit(&app, team)) {
-                    Ok(0) => {}
-                    Ok(n) => eprintln!("Team watchdog: settled {n} workers of inactive teams saved as running"),
-                    Err(error) => eprintln!("Team watchdog: {error}"),
-                }
-            }
-            let now = storage::now();
-            // After a sleep this tick only restarts the clocks; the next one gives any launch the
-            // sleep interrupted time to register before the orphan and reservation checks look.
-            match forgive_sleep(&state, now, std::mem::replace(&mut last_tick, now)) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => eprintln!("Team watchdog: {error}"),
-            }
-            if let Err(error) = stop_silent(&state, now, &mut |team| emit(&app, team)) {
-                eprintln!("Team watchdog: {error}");
-            }
-            match reconcile(&state, now, &mut |team| emit(&app, team)) {
-                Ok(true) => wake(app.clone()),
-                Ok(false) => {}
-                Err(error) => eprintln!("Team watchdog: {error}"),
-            }
         }
+        let now = now_fn();
+        // After a sleep this tick only restarts the clocks; the next one gives any launch the
+        // sleep interrupted time to register before the orphan and reservation checks look.
+        match forgive_sleep(state, now, std::mem::replace(&mut last_tick, now)) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => eprintln!("Team watchdog: {error}"),
+        }
+        if let Err(error) = stop_silent(state, now, &mut notify_team) {
+            eprintln!("Team watchdog: {error}");
+        }
+        match reconcile(state, now, &mut notify_team) {
+            Ok(true) => kick_scheduler(),
+            Ok(false) => {}
+            Err(error) => eprintln!("Team watchdog: {error}"),
+        }
+    }
+}
+
+pub(crate) fn watch(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        watch_loop(
+            &state,
+            &WATCHDOG_WAKE,
+            storage::now,
+            |team| emit(&app, team),
+            // Kick the scheduler pump without signalling WATCHDOG_WAKE so a quiescent active
+            // team does not bypass CHECK_EVERY and spin.
+            || wake_scheduler(app.clone()),
+        )
+        .await;
     });
 }
 
@@ -192,6 +278,111 @@ pub(crate) fn reconcile_candidates_in(store: &Store) -> Result<Vec<String>> {
     crate::architect::tracker_or_snapshot(store, RECONCILE_CANDIDATES_SQL, RECONCILE_CANDIDATES_FALLBACK_SQL, |sql| session_ids(&store.db, sql))
 }
 
+/// The resting teams `rescue_stranded_queued` looks at, in save order: teams the scheduler never
+/// scans because they are neither running nor waiting, yet may still hold queued workers. Reads
+/// the `architect_team_meta_status` index like the candidate queries above.
+const STRANDED_CANDIDATES_SQL: &str = "SELECT session_id FROM architect_teams WHERE session_id IN (SELECT session_id FROM architect_team_meta WHERE status IN ('ready','interrupted')) ORDER BY rowid";
+
+/// The same rows from the snapshots themselves, for a newer schema without a usable
+/// `architect_team_meta`.
+const STRANDED_CANDIDATES_FALLBACK_SQL: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') IN ('ready','interrupted') END ORDER BY session_id";
+
+/// The resting teams `rescue_stranded_queued` looks at, through the snapshots when `store`'s
+/// team tracker is unusable.
+fn stranded_candidates_in(store: &Store) -> Result<Vec<String>> {
+    crate::architect::tracker_or_snapshot(store, STRANDED_CANDIDATES_SQL, STRANDED_CANDIDATES_FALLBACK_SQL, |sql| session_ids(&store.db, sql))
+}
+
+/// Queued workers a resting team never launches strand forever: a team rests `ready` when the lead
+/// finishes its turn while workers are still queued, and restarts land it `interrupted` with the
+/// queue intact, yet the scheduler only scans running and waiting teams. A `ready` team with queued
+/// work goes back to `running` so the unchanged admission gates launch it on the same pass, and
+/// queued workers of an `interrupted` team settle as stopped with a reason. Paused teams stay
+/// untouched. Returns how many teams changed, so the caller wakes the scheduler; one snapshot is
+/// emitted per changed team.
+pub(crate) fn rescue_stranded_queued(
+    state: &AppState,
+    notify: &mut impl FnMut(&TeamSnapshot),
+) -> Result<usize> {
+    let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let mut rescued = 0;
+    for sid in stranded_candidates_in(&store)? {
+        // One unreadable team must not cost the others theirs.
+        let mut team = match load(&store, &sid) {
+            Ok(Some(team)) => team,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!("Team watchdog: team {sid}: {error}");
+                continue;
+            }
+        };
+        if !matches!(team.status.as_str(), "ready" | "interrupted") {
+            continue;
+        }
+        // A mirror's team runs on its host: this computer only shows it.
+        if super::refuse_mirror(&store, &sid).is_err() {
+            continue;
+        }
+        let queued: Vec<usize> = team
+            .workers
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                w.status == "queued" && !w.abandoned && !agents.contains_key(&w.session_id)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if queued.is_empty() {
+            continue;
+        }
+        if team.status == "interrupted" {
+            for index in queued {
+                let worker = &mut team.workers[index];
+                worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
+                worker.error = Some(super::STRANDED_INTERRUPTED_NOTE.into());
+                worker.updated_at = storage::now();
+                team.dispatch_revision += 1;
+                worker.result_revision = team.dispatch_revision;
+            }
+        } else {
+            // The same gates as Resume: no run may start for a team Resume would refuse.
+            match may_rejoin(&store, &team) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!("Team watchdog: team {sid}: {error}");
+                    continue;
+                }
+            }
+            team.status = "running".into();
+            // The rest note (a pause, a stop or an old refusal) no longer describes a working team.
+            team.error = None;
+        }
+        if let Err(error) = save(&store, &mut team) {
+            eprintln!("Team watchdog: team {sid}: {error}");
+            continue;
+        }
+        rescued += 1;
+        notify(&team);
+    }
+    Ok(rescued)
+}
+
+/// Whether a resting `ready` team may go back to `running` on its own, by Resume's rules: never
+/// for a PandaOS OS-install chat, a settled (archived or completed) parent task, or a team whose
+/// lead is asking the user about a Council round (the user's answer restarts it).
+fn may_rejoin(store: &Store, team: &TeamSnapshot) -> Result<bool> {
+    if super::refuse_install_team(store, &team.session_id).is_err() {
+        return Ok(false);
+    }
+    let parent = store.session(&team.session_id)?;
+    if parent.archived || parent.task_stage == "completed" {
+        return Ok(false);
+    }
+    Ok(super::council::status(team).is_none_or(|status| status.state != "asking"))
+}
+
 /// Teams saved by older versions can be failed, paused or completed with workers still saved as
 /// running: `reconcile` never looks at inactive teams, so this runs once at startup and settles
 /// every active worker without a process in such a team as stopped. Returns how many it settled.
@@ -217,7 +408,7 @@ pub(super) fn settle_stale(state: &AppState, notify: &mut impl FnMut(&TeamSnapsh
         let count = stale.len();
         for index in stale {
             let worker = &mut team.workers[index];
-            worker.status = "stopped".into();
+            worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
             worker.updated_at = storage::now();
         }
         if let Err(error) = save(&store, &mut team) {
@@ -230,14 +421,17 @@ pub(super) fn settle_stale(state: &AppState, notify: &mut impl FnMut(&TeamSnapsh
     Ok(settled)
 }
 
-/// Settles what no event will settle. Returns whether any team is active, so the caller runs the
-/// scheduler too: one missed wake never strands a team. Lock order is registry, then store.
+/// Settles what no event will settle. Returns whether the scheduler should run too: when any
+/// team is active, or the rescue rejoined a resting team to it. One missed wake never strands a
+/// team. Lock order is registry, then mode gate, then store (acquired without ever waiting on
+/// the mode gate while holding `state.agents`).
 pub(super) fn reconcile(
     state: &AppState,
     now: i64,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<bool> {
-    let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let rescued = rescue_stranded_queued(state, notify)?;
+    let (agents, mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Ok(false);
     }
@@ -245,29 +439,49 @@ pub(super) fn reconcile(
         let store = state.store.lock().map_err(|e| e.to_string())?;
         reconcile_candidates_in(&store)?
     };
+    if state.shutdown.load(Ordering::SeqCst) != 0 {
+        return Ok(false);
+    }
+    if teams.is_empty() {
+        return Ok(rescued > 0);
+    }
     for sid in &teams {
-        if let Err(error) = reconcile_team(state, &agents, sid, now, notify) {
+        if let Err(error) = reconcile_team(state, &agents, mode_gate.as_ref(), sid, now, notify) {
             eprintln!("Team watchdog: team {sid}: {error}");
         }
     }
-    Ok(!teams.is_empty())
+    Ok(true)
 }
 
 fn reconcile_team(
     state: &AppState,
     agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    mode_gate: Option<&crate::task_mode_gate::WriteGuard>,
     sid: &str,
     now: i64,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<()> {
     let team = load(&*state.store.lock().map_err(|e| e.to_string())?, sid)?.ok_or("Team unavailable.")?;
+    if !active(&team.status) {
+        return Ok(());
+    }
     let orphans = team.workers.iter().filter(|w| {
         active(&w.status) && !agents.contains_key(&w.session_id) && now - w.updated_at >= ORPHAN_AFTER_MS
     });
     let admission = Admission { parent: team.session_id.clone(), generation: team.generation };
     for worker in orphans {
         // The same path as a failed run, so sub-workers settle and the lead is woken.
-        completed_with_agents(state, agents, &worker.session_id, Some(&admission), false, false, Some(ORPHANED), notify);
+        completed_with_agents(
+            state,
+            agents,
+            mode_gate,
+            &worker.session_id,
+            Some(&admission),
+            false,
+            false,
+            Some(ORPHANED),
+            notify,
+        );
     }
     release_reservation(state, agents, sid, now, notify)
 }
@@ -293,6 +507,152 @@ fn release_reservation(
     save(&store, &mut team)?;
     notify(&team);
     Ok(())
+}
+
+#[cfg(test)]
+mod watch_loop_tests {
+    use super::*;
+
+    fn empty_state() -> AppState {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        AppState {
+            store: Arc::new(std::sync::Mutex::new(store)),
+            agents: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            terminals: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    fn conversation(store: &Store, sid: &str) {
+        store
+            .db
+            .execute(
+                "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'project','Team','codex','default','default','idle',0,0)",
+                [sid],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_watchdog_checks_immediately_on_activation_and_keeps_its_cadence() {
+        let state = empty_state();
+        let base_now = 1_767_225_600_000_i64;
+        let started = tokio::time::Instant::now();
+        let virtual_now = || base_now + started.elapsed().as_millis() as i64;
+
+        let config: TeamConfig = serde_json::from_value(json!({
+            "workers": [],
+            "maxParallel": 1,
+            "maxRounds": 1,
+            "maxAssignments": 1,
+            "workspace": "shared",
+            "summaryLimit": 100
+        })).unwrap();
+        let wake_signal = tokio::sync::Notify::new();
+        let kicks = std::cell::Cell::new(0usize);
+        let loop_fut = watch_loop(
+            &state,
+            &wake_signal,
+            virtual_now,
+            |_| {},
+            // Mirrors production watch(): kicks scheduler pump without signalling wake_signal.
+            || kicks.set(kicks.get() + 1),
+        );
+        tokio::pin!(loop_fut);
+
+        // Initial poll sleeps CHECK_EVERY before first settle + reconcile.
+        assert!(futures_util::poll!(loop_fut.as_mut()).is_pending());
+        assert_eq!(kicks.get(), 0);
+
+        tokio::time::advance(CHECK_EVERY).await;
+        assert!(futures_util::poll!(loop_fut.as_mut()).is_pending());
+        assert_eq!(kicks.get(), 0, "startup settles into an idle wait");
+
+        {
+            let store = state.store.lock().unwrap();
+            conversation(&store, "team-live");
+            let mut team = new_team("team-live".into(), config);
+            team.status = "running".into();
+            save(&store, &mut team).unwrap();
+        }
+        wake_signal.notify_one();
+        let activated_at = tokio::time::Instant::now();
+        assert!(futures_util::poll!(loop_fut.as_mut()).is_pending());
+        assert_eq!(kicks.get(), 1, "activation runs one check before the clock advances");
+        assert_eq!(tokio::time::Instant::now(), activated_at);
+
+        // Must NOT self-rearm or spin before the next full CHECK_EVERY elapses.
+        wake_signal.notify_one();
+        wake_signal.notify_one();
+        wake_signal.notify_one();
+        assert!(futures_util::poll!(loop_fut.as_mut()).is_pending());
+        assert_eq!(kicks.get(), 1, "active saves must not interrupt CHECK_EVERY");
+
+        tokio::time::advance(CHECK_EVERY - std::time::Duration::from_secs(1)).await;
+        wake_signal.notify_one();
+        assert!(futures_util::poll!(loop_fut.as_mut()).is_pending());
+        assert_eq!(kicks.get(), 1, "quiescent active team must stay asleep for the full CHECK_EVERY");
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(loop_fut.as_mut()).is_pending());
+        assert_eq!(kicks.get(), 2, "second tick runs after the second CHECK_EVERY");
+
+        tokio::time::advance(CHECK_EVERY - std::time::Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(loop_fut.as_mut()).is_pending());
+        assert_eq!(kicks.get(), 2, "must still respect CHECK_EVERY on subsequent ticks");
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(loop_fut.as_mut()).is_pending());
+        assert_eq!(kicks.get(), 3, "third tick runs after the third CHECK_EVERY");
+
+        // Shutdown wakes the loop immediately.
+        state.shutdown.store(1, Ordering::SeqCst);
+        wake_signal.notify_one();
+        assert!(futures_util::poll!(loop_fut).is_ready());
+    }
+
+    #[test]
+    fn has_active_work_tracks_active_teams() {
+        let state = empty_state();
+        assert!(!has_active_work(&state).unwrap(), "empty state has no active watchdog work");
+
+        let config: TeamConfig = serde_json::from_value(json!({
+            "workers": [],
+            "maxParallel": 1,
+            "maxRounds": 1,
+            "maxAssignments": 1,
+            "workspace": "shared",
+            "summaryLimit": 100
+        }))
+        .unwrap();
+
+        {
+            let store = state.store.lock().unwrap();
+            conversation(&store, "team-1");
+            let mut team = new_team("team-1".into(), config);
+            save(&store, &mut team).unwrap();
+        }
+        assert!(!has_active_work(&state).unwrap(), "status ready is idle");
+
+        for status in ["paused", "completed", "failed"] {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, "team-1").unwrap().unwrap();
+            team.status = status.into();
+            save(&store, &mut team).unwrap();
+            drop(store);
+            assert!(!has_active_work(&state).unwrap(), "status {status} is idle");
+        }
+
+        for status in ["running", "waiting"] {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, "team-1").unwrap().unwrap();
+            team.status = status.into();
+            save(&store, &mut team).unwrap();
+            drop(store);
+            assert!(has_active_work(&state).unwrap(), "status {status} activates the watchdog");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -410,7 +770,7 @@ mod query_tests {
         let runnable_plan = plan(db, crate::architect::RUNNABLE_TEAMS_SQL);
         assert!(!runnable_plan.contains("SCAN architect_teams"), "{runnable_plan}");
         assert!(runnable_plan.contains("architect_team_meta_status") && runnable_plan.contains("sessions_active_status"), "{runnable_plan}");
-        for sql in [crate::architect::ACTIVE_TEAMS, STALE_CANDIDATES_SQL, RECONCILE_CANDIDATES_SQL] {
+        for sql in [crate::architect::ACTIVE_TEAMS, STALE_CANDIDATES_SQL, RECONCILE_CANDIDATES_SQL, STRANDED_CANDIDATES_SQL] {
             let plan = plan(db, sql);
             assert!(!plan.contains("SCAN architect_teams") && plan.contains("architect_team_meta_status"), "{plan}");
         }

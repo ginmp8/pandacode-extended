@@ -118,18 +118,20 @@ pub struct IssueFilter {
 
 /// `gh` as the user's shell finds it. Apps opened from Finder or the Dock inherit a
 /// minimal PATH without Homebrew, so look where coding CLIs are found too, and pass that
-/// PATH on for the `git` that `gh` runs.
-fn gh_base(root: &Path) -> Command {
+/// PATH on for the `git` that `gh` runs. That `git` runs the checkout's hooks and filters, so
+/// `gh` builds through `isolated_command` like every Git call (a web tab's or Connect's merge
+/// runs isolated while computer use is on).
+fn gh_base(root: &Path) -> Result<Command, String> {
     let program = crate::providers::tool_path("gh").unwrap_or_else(|| "gh".into());
-    let mut command = Command::new(program);
+    let mut command = crate::workspace::isolated_command(program.into(), Vec::new(), "the GitHub CLI")?;
     command.current_dir(root);
     if let Ok(path) = crate::providers::executable_path() {
         command.env("PATH", path);
     }
-    command
+    Ok(command)
 }
-fn gh_command(root: &Path, args: &[&str]) -> Command {
-    let mut command = gh_base(root);
+fn gh_command(root: &Path, args: &[&str]) -> Result<Command, String> {
+    let mut command = gh_base(root)?;
     command
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
@@ -137,15 +139,15 @@ fn gh_command(root: &Path, args: &[&str]) -> Command {
         .env("GH_PAGER", "cat")
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0");
-    command
+    Ok(command)
 }
 pub(crate) fn run_gh(root: &Path, args: &[&str], timeout: Duration) -> Result<Capture, String> {
     run_gh_as(root, args, timeout, Trust::Desktop)
 }
 /// `gh` with the call's `trust`: for an untrusted phone the `git` that `gh` runs in the
 /// checkout gets the closed gate's overrides ([`tool_git_env`]); Desktop adds nothing.
-fn gh_trusted_command(root: &Path, args: &[&str], trust: Trust) -> Command {
-    let mut command = gh_command(root, args);
+fn gh_trusted_command(root: &Path, args: &[&str], trust: Trust) -> Result<Command, String> {
+    let mut command = gh_command(root, args)?;
     // The preflight and the delegated Git must inspect the same checkout and config.
     // Match workspace's Git environment isolation for an untrusted caller.
     if trust.untrusted() {
@@ -156,10 +158,10 @@ fn gh_trusted_command(root: &Path, args: &[&str], trust: Trust) -> Command {
         }
     }
     command.envs(tool_git_env(trust));
-    command
+    Ok(command)
 }
 pub(crate) fn run_gh_as(root: &Path, args: &[&str], timeout: Duration, trust: Trust) -> Result<Capture, String> {
-    checked(run_process(gh_trusted_command(root, args, trust), "GitHub CLI", OUTPUT_LIMIT, timeout)?)
+    checked(run_process(gh_trusted_command(root, args, trust)?, "GitHub CLI", OUTPUT_LIMIT, timeout)?)
 }
 /// SuperAgent-only effect runner. Ordinary Connect and GitHub calls retain
 /// their existing behavior. A revoked runtime cannot keep a CLI process alive.
@@ -170,7 +172,7 @@ pub(crate) fn run_gh_guarded(
     still_current: impl Fn() -> bool,
 ) -> Result<Capture, String> {
     checked(crate::workspace::run_process_guarded(
-        gh_command(root, args), "GitHub CLI", OUTPUT_LIMIT, timeout, still_current,
+        gh_command(root, args)?, "GitHub CLI", OUTPUT_LIMIT, timeout, still_current,
     )?)
 }
 
@@ -180,7 +182,7 @@ fn run_gh_limited(
     limit: usize,
     timeout: Duration,
 ) -> Result<Capture, String> {
-    checked(run_process(gh_command(root, args), "GitHub CLI", limit, timeout)?)
+    checked(run_process(gh_command(root, args)?, "GitHub CLI", limit, timeout)?)
 }
 pub(crate) fn json(capture: &Capture) -> Result<serde_json::Value, String> {
     if capture.truncated {
@@ -544,7 +546,13 @@ pub fn status(root: &Path) -> GithubStatus {
         .next()
         .unwrap_or_default()
         .to_string();
-    let mut command = gh_base(root);
+    let mut command = match gh_base(root) {
+        Ok(command) => command,
+        Err(error) => {
+            status.error = Some(error);
+            return status;
+        }
+    };
     command
         .args(["auth", "status"])
         .env("GH_PROMPT_DISABLED", "1")
@@ -731,12 +739,14 @@ pub fn resolve(root: &Path, numbers: &[i64]) -> Result<Vec<Reference>, String> {
             break;
         }
     }
+    // Each thread keeps the caller's unattended scope, so `gh` (and the Git it runs) stays isolated.
+    let unattended = crate::disclaim::scoped_unattended();
     let results: Vec<Option<Reference>> = std::thread::scope(|scope| {
         let handles: Vec<_> = wanted
             .iter()
             .map(|number| {
                 let number = *number;
-                scope.spawn(move || {
+                scope.spawn(move || crate::disclaim::launching_as(unattended, || {
                     for kind in ["issue", "pull"] {
                         if let Ok(value) = view(root, kind, number, "number,title,state,url,author,body,labels,isDraft") {
                             let (body, truncated) = excerpt(&text(&value, "body"), BODY_LIMIT);
@@ -754,7 +764,7 @@ pub fn resolve(root: &Path, numbers: &[i64]) -> Result<Vec<Reference>, String> {
                         }
                     }
                     None
-                })
+                }))
             })
             .collect();
         handles.into_iter().map(|handle| handle.join().unwrap_or(None)).collect()
@@ -786,7 +796,7 @@ pub fn link_states(root: &Path, repo: &Repository, links: &[(String, i64)]) -> R
     let query_flag = flag("raw-field", &format!("query={query}"));
     // One deleted or transferred number makes gh exit 1 while still returning every
     // other node, so the data is read before the exit status is judged.
-    let output = run_process(gh_command(root, &["api", "graphql", &owner_flag, &name_flag, &query_flag]), "GitHub CLI", OUTPUT_LIMIT, TIMEOUT)?;
+    let output = run_process(gh_command(root, &["api", "graphql", &owner_flag, &name_flag, &query_flag])?, "GitHub CLI", OUTPUT_LIMIT, TIMEOUT)?;
     let value = match json(&output.stdout) {
         Ok(value) if value.pointer("/data/repository").is_some() => value,
         _ => return checked(output).and_then(|capture| json(&capture)).map(|_| vec![]),
@@ -948,7 +958,7 @@ pub(crate) fn verify_draft_pull_request_target_with(
         return Err("Provide one exact GitHub repository in owner/name form.".into());
     }
 
-    let status = crate::workspace::git_status(root)?;
+    let status = crate::workspace::git_status(root, Trust::Desktop)?;
     if !status.is_repo || status.branch != head {
         return Err("The head must be the active Ticket worker's current repository branch.".into());
     }
@@ -991,11 +1001,144 @@ pub(crate) fn verify_draft_pull_request_target_with(
 
 #[cfg(test)]
 mod tests {
+    fn env_of(command: &std::process::Command, key: &str) -> Option<String> {
+        command.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn phone_gh_calls_carry_the_hardened_git_env_and_desktop_calls_do_not() {
+        use crate::workspace::Trust;
+        let root = std::path::Path::new("/tmp");
+        let desktop = super::gh_trusted_command(root, &["issue", "list"], Trust::Desktop).unwrap();
+        assert_eq!(env_of(&desktop, "GIT_CONFIG_COUNT"), None);
+        let trusted_phone = super::gh_trusted_command(root, &["issue", "list"], Trust::phone(true)).unwrap();
+        assert_eq!(env_of(&trusted_phone, "GIT_CONFIG_COUNT"), None, "Full access on keeps Desktop trust");
+        let phone = super::gh_trusted_command(root, &["issue", "list"], Trust::phone(false)).unwrap();
+        let count: usize = env_of(&phone, "GIT_CONFIG_COUNT").expect("hardened env").parse().unwrap();
+        assert!(count > 0);
+        for (key, value) in crate::workspace::tool_git_env(Trust::phone(false)) {
+            assert_eq!(env_of(&phone, &key).as_deref(), Some(value.as_str()), "{key}");
+        }
+        assert_eq!(env_of(&phone, "GH_PROMPT_DISABLED").as_deref(), Some("1"), "keeps the base gh env");
+    }
+
+    #[test]
+    fn a_phone_pull_request_runs_gh_with_the_phone_trust() {
+        let source = include_str!("github.rs");
+        let body = &source[source.find("pub(crate) fn create_pull_request_as(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("run_gh_as(root, &args.iter().map(String::as_str).collect::<Vec<_>>(), Duration::from_secs(60), trust)?"));
+        assert!(!body.contains("run_gh(root"));
+        let lib = include_str!("lib.rs");
+        let push = &lib[lib.find("pub(crate) fn push_and_open_pull(").unwrap()..];
+        let push = &push[..push.find("\n}\n").unwrap()];
+        assert!(push.contains("github::create_pull_request_as(root, title, body, base, &status.branch, draft, trust)?"));
+    }
+
+    #[test]
+    fn pr_review_keeps_user_text_in_flags_and_runs_with_the_phone_trust() {
+        use super::ReviewEvent;
+        let args = super::pr_review_args("o/r", 7, ReviewEvent::RequestChanges, "--approve");
+        assert_eq!(args, ["pr", "review", "7", "--repo=o/r", "--request-changes", "--body=--approve"]);
+        assert_eq!(super::pr_review_args("o/r", 7, ReviewEvent::Approve, ""), ["pr", "review", "7", "--repo=o/r", "--approve"]);
+        assert_eq!(super::pr_review_args("o/r", 7, ReviewEvent::Comment, "hi").get(4).map(String::as_str), Some("--comment"));
+        assert_eq!(ReviewEvent::parse("request_changes"), Some(ReviewEvent::RequestChanges));
+        assert_eq!(ReviewEvent::parse("--approve"), None);
+        assert!(ReviewEvent::Comment.needs_body() && !ReviewEvent::Approve.needs_body());
+        let root = std::path::Path::new("/tmp");
+        assert!(super::review_pull_as(root, "o/r", 7, ReviewEvent::Comment, "  ", crate::workspace::Trust::phone(false)).is_err());
+        assert!(super::review_pull_as(root, "o/r", 0, ReviewEvent::Approve, "", crate::workspace::Trust::phone(false)).is_err());
+        assert_eq!(super::review_pull_as(root, "", 7, ReviewEvent::Approve, "", crate::workspace::Trust::phone(false)).unwrap_err(), "This project has no GitHub remote.");
+        let source = include_str!("github.rs");
+        let body = &source[source.find("pub(crate) fn review_pull_as(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("run_gh_as(root, &args.iter().map(String::as_str).collect::<Vec<_>>(), TIMEOUT, trust)?"));
+        assert!(!body.contains("run_gh(root"));
+    }
+
+    #[test]
+    fn phone_views_pin_the_projects_repository() {
+        let args = super::view_args(Some("o/r"), "pull", 5, "number,title");
+        assert_eq!(args, ["pr", "view", "5", "--json", "number,title", "--repo=o/r"]);
+        assert_eq!(super::view_args(Some("o/r"), "issue", 5, "url")[0], "issue");
+        assert!(!super::view_args(None, "issue", 5, "url").iter().any(|arg| arg.starts_with("--repo")), "desktop views are unchanged");
+    }
+
+    /// Round 21: the phone's `pull.create` opens the pull request in the project's `origin`
+    /// (`--repo=…`), and is refused without a GitHub origin; the desktop's `gh pr create` is unchanged.
+    #[test]
+    fn phone_pull_requests_open_in_the_projects_repository() {
+        let args = super::pr_create_args(Some("me/fork"), "T", "", "main", "feature", false);
+        assert!(args.contains(&"--repo=me/fork".to_owned()), "{args:?}");
+        assert!(!super::pr_create_args(None, "T", "", "main", "feature", false).iter().any(|arg| arg.starts_with("--repo")), "desktop unchanged");
+        let dir = std::env::temp_dir().join(format!("pandacode-pr-create-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
+        assert_eq!(super::pull_create_repo(&dir, Trust::Desktop), Ok(None));
+        assert_eq!(super::pull_create_repo(&dir, Trust::phone(true)).unwrap_err(), crate::github_pull::NO_GITHUB_REMOTE);
+        // Refused before `gh` runs (no network or sign-in needed).
+        assert_eq!(super::create_pull_request_as(&dir, "T", "", "main", "feature", false, Trust::phone(true)).unwrap_err(), crate::github_pull::NO_GITHUB_REMOTE);
+        assert!(std::process::Command::new("git").args(["remote", "add", "origin", "https://github.com/me/fork.git"]).current_dir(&dir).status().unwrap().success());
+        assert_eq!(super::pull_create_repo(&dir, Trust::phone(false)), Ok(Some("me/fork".into())));
+        // Round 22: a fork checkout opens it where the desktop's `gh` would: `upstream`, unless
+        // `gh repo set-default` marked another remote.
+        assert!(std::process::Command::new("git").args(["remote", "add", "upstream", "git@github.com:up/stream.git"]).current_dir(&dir).status().unwrap().success());
+        assert_eq!(super::pull_create_repo(&dir, Trust::phone(false)), Ok(Some("up/stream".into())));
+        assert!(std::process::Command::new("git").args(["config", "remote.origin.gh-resolved", "base"]).current_dir(&dir).status().unwrap().success());
+        assert_eq!(super::pull_create_repo(&dir, Trust::phone(false)), Ok(Some("me/fork".into())));
+        let source = include_str!("github.rs");
+        let body = &source[source.find("pub(crate) fn create_pull_request_as(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("let args = pr_create_args(repo.as_deref(),"));
+        assert!(body.contains("pull_head(repo.as_deref(), crate::github_hub::push_repo(root).as_deref(), head)"));
+        // `pull.create` checks before it pushes anything.
+        let git = include_str!("remote/methods/git.rs");
+        let open = &git[git.find("async fn open_pull(").unwrap()..];
+        let open = &open[..open.find("\n}\n").unwrap()];
+        assert!(open.find("github::pull_create_repo(").unwrap() < open.find("push_and_open_pull(").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 23: a fork checkout pushes to its `origin`, so the phone's pull request names the
+    /// head as `<owner>:<branch>`; a same-repository checkout and the desktop are unchanged.
+    #[test]
+    fn phone_pull_requests_from_a_fork_name_the_fork_head() {
+        assert_eq!(super::pull_head(Some("up/stream"), Some("me/fork"), "feature"), "me:feature");
+        assert_eq!(super::pull_head(Some("me/fork"), Some("me/fork"), "feature"), "feature", "same repository");
+        assert_eq!(super::pull_head(Some("Me/Fork"), Some("me/fork"), "feature"), "feature", "names match case-insensitively");
+        assert_eq!(super::pull_head(None, Some("me/fork"), "feature"), "feature", "desktop unchanged");
+        assert_eq!(super::pull_head(Some("up/stream"), None, "feature"), "feature", "no GitHub push remote");
+        let args = super::pr_create_args(Some("up/stream"), "T", "", "main", &super::pull_head(Some("up/stream"), Some("me/fork"), "feature"), false);
+        assert!(args.contains(&"--head=me:feature".to_owned()) && args.contains(&"--repo=up/stream".to_owned()), "{args:?}");
+        let dir = std::env::temp_dir().join(format!("pandacode-pr-fork-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&dir).status().unwrap().success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://github.com/me/fork.git"]);
+        git(&["remote", "add", "upstream", "git@github.com:up/stream.git"]);
+        let base = super::pull_create_repo(&dir, Trust::phone(false)).unwrap();
+        assert_eq!(base.as_deref(), Some("up/stream"));
+        assert_eq!(super::pull_head(base.as_deref(), crate::github_hub::push_repo(&dir).as_deref(), "feature"), "me:feature");
+        git(&["remote", "remove", "upstream"]);
+        let base = super::pull_create_repo(&dir, Trust::phone(false)).unwrap();
+        assert_eq!(super::pull_head(base.as_deref(), crate::github_hub::push_repo(&dir).as_deref(), "feature"), "feature");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_create_marks_drafts_and_keeps_user_text_in_flags() {
+        let args = super::pr_create_args(None, "-t", "--body", "main", "feature", true);
+        assert_eq!(&args[..2], ["pr", "create"]);
+        assert!(args.iter().skip(2).all(|arg| arg.starts_with("--")), "{args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("--draft"));
+        assert!(!super::pr_create_args(None, "t", "", "main", "feature", false).contains(&"--draft".to_owned()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn gh_runs_with_the_tool_search_path_even_from_a_minimal_gui_path() {
         // Finder and the Dock start apps with PATH=/usr/bin:/bin; gh must still find Homebrew.
-        let command = super::gh_command(std::path::Path::new("/"), &["--version"]);
+        let command = super::gh_command(std::path::Path::new("/"), &["--version"]).unwrap();
         let path = command.get_envs().find(|(key, _)| *key == "PATH").and_then(|(_, value)| value).expect("gh gets a PATH");
         let dirs: Vec<_> = std::env::split_paths(path).collect();
         for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {

@@ -169,6 +169,8 @@ fn validate_selection(selection: &ModelSelection) -> Result<()> {
         "zcode",
         "hermes",
         "cursor",
+        "vibe",
+        "local",
     ]
     .contains(&selection.provider.as_str())
         || selection.model.trim().is_empty()
@@ -961,7 +963,7 @@ pub async fn overlay_launch(
         .clone();
     let context = preferences.effective_context();
     let task = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         let project_id = project_id
             .or(context.project_id.clone())
             .or_else(|| store.sessions().ok()?.first().map(|s| s.project_id.clone()))
@@ -983,6 +985,7 @@ pub async fn overlay_launch(
             prompt,
         )?
     };
+    // Typed into the menu bar overlay by someone at this Mac.
     let result = crate::send_message(
         app.clone(),
         state,
@@ -990,6 +993,7 @@ pub async fn overlay_launch(
         prompt.to_string(),
         None,
         None,
+        crate::turn_origin::Origin::Attended,
     )
     .await;
     let _ = app.emit("sessions-changed", ());
@@ -1911,6 +1915,7 @@ mod tests {
                 summary_limit: 1500,
                 lead_guidance: None,
                 council: None,
+                design_mode: None,
             }),
             Some(ModelSelection {
                 provider: "claude".into(),

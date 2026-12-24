@@ -77,6 +77,10 @@ embedded editor engine.
 
 - **Every harness in one place.** Pick the harness, model and reasoning effort
   per task; switch between them from the composer. See [providers](docs/providers.md).
+- **Local models.** Run coding models with Ollama or Apple Silicon MLX, or
+  connect to a model server on your LAN. Compare models for your hardware and
+  pin their live performance monitor. The header HUD and pinned monitor have
+  independent controls. See [Local Models](docs/local-models.md).
 - **Tasks and a task board.** Parallel tasks across projects, a Pending → In
   progress → Review → Settled [board](docs/task-board.md), message queueing
   and steering while an agent runs.
@@ -142,6 +146,9 @@ embedded editor engine.
 - **Run and preview.** The Run button starts the project's `pandacode-run.sh` and opens
   its preview. See [run project](docs/run-project.md).
 - **Simulators.** iOS Simulator and Android emulator tools for agents.
+- **Computer use on your Mac.** Agents read and operate Mac apps through Accessibility
+  and window screenshots. Off by default, you approve each app, and Stop ends it at any
+  time. See [computer use](docs/computer-use.md).
 - **Attachments and documents.** Images, PDFs, documents, folders and a built-in mockup
   sketcher ([attachments](docs/attachments.md)), per-project
   [moodboards](docs/moodboards.md), and PDF, Word and spreadsheet viewers in file tabs.
@@ -165,7 +172,8 @@ embedded editor engine.
   [remote access](docs/remote-access.md).
 - **Mobile app.** Watch, steer and approve tasks from an iPhone or Android phone; tasks
   never run on the phone. Join the iPhone beta on
-  [TestFlight](https://testflight.apple.com/join/TpY9PjJe), or build it from [`mobile/`](mobile/README.md).
+  [TestFlight](https://testflight.apple.com/join/TpY9PjJe), install the unsigned IPA with
+  [SideStore or AltStore](docs/app-store/sideloading.md), or build it from [`mobile/`](mobile/README.md).
 - **Headless server.** `pandacode serve` runs PandaCode on an always-on machine with no
   window, as one more computer in Connect. See [headless](docs/headless.md).
 - **Machine orchestration.** Let agents launch and wait on threads on computers you
@@ -201,7 +209,7 @@ scene. The focused tile is the full thread and the others update live.
 <table>
   <tr>
     <td width="62%" valign="top"><img src="docs/screenshots/streaming.webp" alt="A live turn card with a reply still streaming and a running timer, over an aurora scene beside the action dock" width="100%"><br><sub><b>Live replies.</b> Responses stream in as Markdown, under the step the agent is on.</sub></td>
-    <td width="38%" valign="top"><img src="docs/screenshots/model-picker.webp" alt="The searchable model picker with harnesses on the left, Claude Code's models with context sizes, and an effort control" width="100%"><br><sub><b>Any harness, any model.</b> Switch per task, with context size and reasoning effort.</sub></td>
+    <td width="38%" valign="top"><img src="docs/screenshots/model-picker.webp" alt="Searchable model picker with a horizontal provider strip above Claude Code models and context sizes. Claude Sonnet 5 is checked and effort is set to Default." width="100%"><br><sub><b>Any harness, any model.</b> Switch per task, with context size and reasoning effort.</sub></td>
   </tr>
 </table>
 
@@ -305,6 +313,12 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
 - **Your code stays on your machine.** Projects, conversations and settings are
   stored locally in SQLite. Prompts go only to the coding CLI or service you
   pick, under that provider's own terms.
+- **Computer use is off by default.** When you turn it on, screenshots and window
+  contents of the apps you approve go to the agent's model provider. Each action is
+  logged locally in `computer-activity.jsonl` (readable only by you). Agents inherit
+  PandaCode's Accessibility and Screen Recording grants unless Settings → Tools →
+  Computer use → **Isolate agents** is on. See [computer use](docs/computer-use.md)
+  and [SECURITY.md](SECURITY.md).
 - **It only talks to services you choose.** Provider keys (GLM, MiMo, Alibaba Token Plan, DeepSeek, Command Code, cloud
   sandboxes, bot channels, connection secrets) are sent only to that provider.
   On macOS they live in `secrets.json` in PandaCode's app data folder, readable
@@ -324,12 +338,15 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
   fetching remote feature flags (it uses its defaults) and can't take sessions
   started remotely on this computer.
 
-These requests include automatic checks and optional user-triggered features:
+PandaCode checks public information and makes requests for features you use.
+The table below lists background and optional network activity: what each request
+sends, where it goes and what starts it.
 
 | What | Where | How often |
 | --- | --- | --- |
-| Latest versions of installed coding CLIs | `formulae.brew.sh`, `downloads.claude.ai`, `api.github.com`, `cdn.kimi.com`, `registry.npmjs.org`, `releases.openai.com`, `storage.googleapis.com`, `pypi.org` | About every 6 hours |
+| Latest versions of installed coding CLIs | `formulae.brew.sh`, `downloads.claude.ai`, `api.github.com`, `cdn.kimi.com`, `registry.npmjs.org`, `releases.openai.com`, `storage.googleapis.com`, `pypi.org`, `pi.dev`, `api.meta.ai` | About every 6 hours |
 | Plan usage checks for your signed-in agents | That agent's provider | When you open the menu bar item or the Usage dialog, and in Settings → Providers when account pools are shown (once, then at most every 5 minutes on window focus, or when you click Refresh) |
+| Background Claude warm-up (on by default; desktop Settings → Agents → Warm up Claude ahead of time): PandaCode starts Claude Code and your configured MCP servers in the background before you send a message, so the reply begins sooner. At most one warm process waits, with a 15-second idle timeout that a matching warm-up request renews. The app uses it only if your message would launch the same command with the same tools | Claude Code may contact your configured model provider at startup, as it does when you send a message; your configured MCP servers may make their own network requests | When an eligible idle local Claude thread (not running, not a bot's or team's thread, not remote or cloud) stays open after a short dwell (including when you open a new draft) or remains visible after its run ends. Clicking to focus the prompt, typing, pasting or moving the pointer onto Send can also start a warm-up. Save-Data and `prefers-reduced-data` skip dwell and run-end requests. In macOS Low Power Mode, those requests can only renew a matching process already waiting. Turning the setting off disables warm-up |
 | Asking your Claude Code for usage when PandaCode can't read it (on by default; Settings → Providers → Claude Code → Let PandaCode ask Claude Code for usage when it can’t read it): PandaCode runs your installed Claude Code once, `claude -p /usage` (a local command: no model call, nothing billed), with only its config folder, network and process settings (its telemetry, error reports, nonessential traffic and self-update turned off for this run), which lets Claude Code refresh and save its own login if it needs to, as when you open it (it may answer from its own snapshot instead). PandaCode never writes Claude Code's credentials | Whatever Claude Code itself contacts to refresh its login and read usage (Anthropic) | Only during a Claude usage check that can't read usage (an expired, rejected or missing login, a Keychain or network problem, a rate limit with no saved reading; never for an API-key or other non-subscription setup, a locked Keychain or a Keychain read you denied unless you press Refresh), at most once per Claude setup every 15 minutes (a Refresh you press may run it once more), less often while runs keep failing (up to every 2 hours), never two at once, and never inside a rate limit's server-set wait (after it, a new rate limit with no or an old saved reading may run it); never while the setting is off |
 | Public model price list (for cost estimates) | `raw.githubusercontent.com` | Daily |
 | PandaCode's own updates (`latest.json` on this repository's latest release) | `github.com` | At launch and about every 6 hours unless Settings → About → Updates is Off |
@@ -345,6 +362,10 @@ These requests include automatic checks and optional user-triggered features:
 | Voice input with a speech service (optional): recorded audio, selected model and optional language, authenticated with your speech key | The transcription endpoint you configure (OpenAI, Groq, Mistral or your local/custom server) | Only with that service chosen, when you stop or transcribe a recording (Stop, Enter, Transcribe recording, Retry) or when switching threads or anything else closes the prompt box mid-recording while PandaCode keeps running; automatic stops (the two-minute or 16 MiB limit, or a failing microphone) keep the audio until you press Transcribe recording; with **This device**, audio never leaves your computer |
 | Local speech models (optional): the model file you pick and, with the first one, the Silero voice-activity model (about 1 MB), from a pinned revision, verified by SHA-256 | `huggingface.co`, `*.huggingface.co` and the download CDN `*.hf.co` | Only when you click Download in Settings → Voice; nothing at launch, while browsing models or while dictating |
 | Google Colab (optional): Google sign-in, then the Colab runtimes your tasks and agents use (Jupyter and SSH over the runtime proxy's WebSockets). **Sign in with Google** installs Google's pinned `google-colab-cli==0.8.0` with `uv tool install` when no local Colab CLI OAuth client is found; agents with Colab access run Google's `colab-mcp` from a pinned commit with `uvx` | `accounts.google.com`, `oauth2.googleapis.com`, `colab.research.google.com`, `*.colab.dev` and `*.googleusercontent.com` (runtime proxy); `github.com`, `pypi.org` and `files.pythonhosted.org` for the `google-colab-cli` and `colab-mcp` installs | Only after you click **Sign in with Google** or **Use gcloud ADC**, or turn on Google Colab in Settings → Connections → Cloud sandboxes; nothing before |
+| Local coding model downloads (optional), for the model you select | Ollama pulls from the Ollama registry through the selected Ollama server. MLX downloads from `huggingface.co`, `*.huggingface.co` and `*.hf.co` | Only when you click Install in Settings → Local Models. Loading an imported MLX cache requires verification against a PandaCode installer manifest or explicit user consent |
+| Local coding model catalog (optional live refresh), public `mlx-community` model metadata including trending scores and download counts | Hugging Face (`huggingface.co/api/models`) | Opt in by clicking Refresh MLX trending in Settings → Local Models |
+| Local Models host connections (optional). The selected server receives the inference prompt, relevant conversation context and tool results, and any API key you configured for that server | Local and LAN model servers and external model servers you explicitly configure, including public endpoints. Ollama models with `remote_host` are labeled External / Ollama Cloud | Startup and thread restore read cached inventory. Opening Settings → Local Models checks enabled loopback hosts. Explicit host or model actions in Settings and sending a prompt can contact configured LAN or external hosts. The monitor’s Refresh action contacts enabled local and LAN hosts. PandaCode blocks Load and Unload for Ollama Cloud models and prompts for explicit confirmation before sending conversation content to a newly detected Ollama Cloud model |
+| Bambooed (optional): sign-in in your browser after you click **Connect** in Settings → Agents → Providers; then your plan and usage, the prompts and design briefs your agents send to `panda-1` and `pandesign-1` through the Bambooed tools, and during a PandaDive run the goal, screenshots of the app window being driven and the step history, with the key you connected | `bambooed.ai` | Only after you connect: usage and PandaDive steps when that Settings page opens, each Bambooed tool call an agent makes, and each PandaDive step (a screenshot plus, in Standard mode, a smaller copy of the previous one); when PandaDive searches the web, Bambooed passes the goal to its search provider |
 | Netlify token check (optional): verifies the token and project you enter | `api.netlify.com` | Only when you save a Netlify token in Settings → Connections → Cloud sandboxes |
 | Adding skills (optional): `npx` fetches the `skills` CLI from the npm registry set in your `~/.npmrc`, which reads the source you choose: a GitHub or GitLab repository, or a local folder (telemetry off) | `registry.npmjs.org` (or your configured registry), `github.com` or `gitlab.com` | Only when you click Find skills, choose a folder or click Install in Settings → Tools → Skills; listing and switching skills are local |
 

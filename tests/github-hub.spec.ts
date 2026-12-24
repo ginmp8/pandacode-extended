@@ -61,6 +61,12 @@ test('lists repositories and shows the chosen one’s threads, pull requests and
 });
 
 test('Solve starts a linked thread that works on the issue', async ({ page }) => {
+  // Record the title rename: the window's call must say it is attended (a tab's is forced unattended).
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    await route.fulfill({ response, body: source.replace(/switch\s*\(command\)\s*\{/, `if (command === 'update_session') (window.__updates ??= []).push(structuredClone(args));
+      switch (command) {`) });
+  });
   await openHub(page);
   await tab(page, /Issues/).click();
   await row(page, 128).hover();
@@ -69,6 +75,8 @@ test('Solve starts a linked thread that works on the issue', async ({ page }) =>
   const sent = page.locator('#transcript .user-message').last();
   await expect(sent).toContainText('Fix issue #128: Search index rebuilds on every keystroke');
   await expect(page.locator('#navigation .task-item.selected')).toContainText('Fix #128: Search index rebuilds on every keystroke');
+  const updates = await page.evaluate(() => (window as any).__updates as { attended?: boolean, title?: string }[]);
+  expect(updates.filter(update => update.title?.startsWith('Fix #128'))).toEqual([expect.objectContaining({ attended: true })]);
   // Closing the side thread leaves GitHub as it was; the issue now links to its thread.
   await side(page).getByRole('button', { name: 'Close task details', exact: true }).click();
   await expect(side(page)).toBeHidden();
@@ -373,6 +381,73 @@ test('a run GitHub couldn’t start reads “Didn’t start”, and Fix looks at
   await expect(page.locator('#transcript .user-message').last()).toContainText('startup failure');
   await expect(page.locator('#navigation .task-item.selected')).toContainText('Fix .github/workflows/nightly.yml workflow file');
 });
+
+for (const [action, command, edit] of [
+  ['Open in thread', 'set_task_link', 'selection'],
+  ['Solve', 'update_session', 'selection'],
+  ['Solve', 'create_session', 'selection'],
+  ['Solve', 'set_task_link', 'deletion'],
+  ['Solve', 'set_task_link', 'composition'],
+  ['Solve', 'set_task_link', 'reopened draft'],
+] as const) {
+  test(`GitHub preserves prompt edits during ${action} while ${command} is pending (${edit})`, async ({ page }) => {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const body = (await response.text())
+        .replace(new RegExp(`case ["']${command}["']\\s*:\\s*\\{`), `$&
+          if (window.__holdHub) await new Promise(resolve => { window.__releaseHub = resolve; });`)
+        .replace(/case ["']send_message["']\s*:\s*\{/, '$& window.__hubSends = (window.__hubSends ?? 0) + 1;');
+      await route.fulfill({ response, body });
+    });
+    await openHub(page);
+    const prompt = page.locator('#prompt');
+    await tab(page, /Issues/).click();
+    if (edit === 'reopened draft') {
+      await row(page, 128).hover();
+      await row(page, 128).getByRole('button', { name: 'Open in thread' }).click();
+      await expect(prompt).toHaveValue("Let's work on issue #128: ");
+      await prompt.fill('kept text');
+      await tab(page, /Threads/).click();
+      await hub(page).locator('.gh-thread').first().click();
+      await expect(prompt).toHaveValue('');
+      await tab(page, /Issues/).click();
+    }
+    await page.evaluate(() => { (window as any).__holdHub = true; });
+    await row(page, 128).hover();
+    await row(page, 128).getByRole('button', { name: action, exact: true }).click();
+    await page.waitForFunction(() => typeof (window as any).__releaseHub === 'function');
+    const busy = page.locator('.new-task-button');
+    await expect(busy).toHaveAttribute('aria-busy', 'true');
+    await expect(prompt).toBeVisible();
+    if (edit === 'composition') {
+      await prompt.focus();
+      await prompt.dispatchEvent('compositionstart');
+    } else if (edit === 'reopened draft') {
+      await expect(prompt).toHaveValue('kept text');
+    } else {
+      await prompt.pressSequentially('abcd');
+      await expect(prompt).toHaveValue('abcd');
+      if (edit === 'deletion') {
+        await prompt.selectText();
+        await prompt.press('Backspace');
+      } else {
+        await prompt.press('ArrowLeft');
+        await prompt.press('Shift+ArrowLeft');
+      }
+    }
+    const read = () => prompt.evaluate((field: HTMLTextAreaElement) => [field.value, field.selectionStart, field.selectionEnd]);
+    const expected = await read();
+    if (edit === 'selection') expect(expected).toEqual(['abcd', 2, 3]);
+    if (edit === 'deletion' || edit === 'composition') expect(expected).toEqual(['', 0, 0]);
+    await page.evaluate(() => (window as any).__releaseHub());
+    // pressCreation stays busy through linking, titling and any automatic send.
+    await expect(busy).not.toHaveAttribute('aria-busy', 'true');
+    expect(await page.evaluate(() => (window as any).__hubSends ?? 0)).toBe(0);
+    expect(await read()).toEqual(expected);
+    await expect(prompt).toBeFocused();
+    if (edit === 'composition') await prompt.dispatchEvent('compositionend');
+  });
+}
 
 test('different Solve actions held during creation never mix links and prompts', async ({ page }) => {
   test.setTimeout(45_000);

@@ -11,9 +11,9 @@ test('gateway keeps a live Worker approval in its native request UI, not bot-wid
   assert.match(gate, /internal_approval_requires_denial/);
   assert.match(gate, /NativeApprovalGate::Deny/);
   const route = source.slice(source.indexOf('pub(crate) async fn approval_requested('), source.indexOf('fn rule_decision('));
-  assert.match(route, /NativeApprovalGate::Pending, _\)\) => return/);
-  assert.ok(route.indexOf('native_approval_gate(') < route.indexOf('guard::decide('));
-  assert.ok(route.indexOf('NativeApprovalGate::Deny') < route.indexOf('pending().lock()'));
+  assert.match(route, /Ok\(NativeApprovalGate::Pending\) => return/);
+  assert.ok(route.indexOf('native_approval_gate(') < route.indexOf('route_approval('));
+  assert.ok(route.indexOf('NativeApprovalGate::Deny') < route.indexOf('route_approval('));
 });
 test('native positive approval must recheck current Worker admission and desktop epoch before provider dispatch', () => {
   const source = read('src-tauri/src/lib.rs');
@@ -37,8 +37,8 @@ test('nonlocal bot, browser and remote peer approval paths never borrow the nati
   assert.match(gateway, /crate::respond_nonlocal_approval\(/);
   assert.match(remote, /crate::respond_nonlocal_approval\(/);
   assert.match(web, /if command ===? "respond_approval" \{[\s\S]*?crate::respond_nonlocal_approval\(/);
-  const nonlocal = lib.slice(lib.indexOf('pub(crate) async fn respond_nonlocal_approval('), lib.indexOf('async fn respond_approval_from('));
-  assert.match(nonlocal, /respond_approval_from\(app, state, session_id, request_id, approved, false\)/);
+  const nonlocal = lib.slice(lib.indexOf('pub(crate) async fn respond_nonlocal_approval('), lib.indexOf('async fn approval_reply('));
+  assert.match(nonlocal, /approval_reply\(app, state, session_id, request_id, approved, true, false\)/);
   assert.match(web, /"superagent_"/);
-  assert.match(lib, /respond_approval_from\(app, state, session_id, request_id, approved, window.label\(\) == "main"\)/);
+  assert.match(lib, /approval_reply\(app, state, session_id, request_id, approved, unattended\(attended\), window.label\(\) == "main" && attended == Some\(true\)\)/);
 });

@@ -1,7 +1,7 @@
 import { escape, icon } from './dom';
 import { providerLogo } from './provider-logos';
 import { QueuedBackstop } from './queued-backstop';
-import { teamActive, type TeamSnapshot, type TeamWorker } from './architect-types';
+import { teamActive, workerActive, type TeamSnapshot, type TeamWorker } from './architect-types';
 import { workerQueueReason } from './worker-scheduling';
 import { formatScore, seatVerdict } from './council';
 
@@ -15,7 +15,6 @@ import { formatScore, seatVerdict } from './council';
 /** What the list asks of the panel that owns it. */
 export interface WorkerListHost {
   /** A rendered queued row went stale with no further snapshot events: refetch the team snapshot once. */
-  refetchTeam?: () => void;
   /** A worker waits on the user: a question or an approval. Current hosts auto-answer worker questions and auto-grant
    *  (or clear) their approvals; an older or unusual host can still forward one. */
   needsInput(sessionId: string): boolean;
@@ -25,6 +24,8 @@ export interface WorkerListHost {
   modelName(worker: TeamWorker): string;
   /** Open a worker's transcript (with any pending request in view and focused). */
   openWorker(workerId: string): void;
+  /** A rendered queued row went stale with no further snapshot events: refetch the team snapshot once. */
+  refetchTeam?: () => void;
 }
 
 // Worker rows: a short status word and a 16px glyph (which carries the tone) per state.
@@ -192,8 +193,7 @@ export function markScrollRegions(root: HTMLElement): void {
 }
 /** The visible hint under a capped box, shown only while it overflows. */
 const scrollHint = '<p class="architect-worker-scroll-hint" hidden>Scroll for more</p>';
-/** One definition of a worker still at work (unknown counts as active): only such a worker can need the user. */
-export const workerActive = (worker?: TeamWorker | null): boolean => !worker || (!worker.abandoned && ['running', 'waiting', 'parked', 'queued'].includes(worker.status));
+export { workerActive } from './architect-types';
 /** The name of an approval request's group: who asks and what, shortened. */
 export const approvalLabel = (worker: string, text: string): string => `${worker} needs you: approval: ${text.length > 120 ? `${text.slice(0, 119)}…` : text}`;
 /** Updates a container's keyed parts in place: unchanged parts (and any control focused in them) are left alone,
@@ -227,6 +227,7 @@ export class WorkerList {
   /** Workers whose assignment and summary the reader unfolded in the list. */
   private expanded = new Set<string>();
   private elapsedTimer = 0;
+  /** One-shot stale-queue detector; its timer only runs while queued rows render. */
   private backstop = new QueuedBackstop();
   private backstopTimer = 0;
   /** Each settled worker's finish time, as first seen. */
@@ -328,6 +329,9 @@ export class WorkerList {
     const running = team.workers.some(worker => ['running', 'waiting', 'parked'].includes(worker.status));
     if (running && !this.elapsedTimer) this.elapsedTimer = window.setInterval(() => this.tickElapsed(), ELAPSED_REFRESH_MS);
     else if (!running && this.elapsedTimer) { clearInterval(this.elapsedTimer); this.elapsedTimer = 0; }
+    // Every paint is a snapshot event: it restarts the stale-queue clock, and only queued rows arm the backstop.
+    this.backstop.noteSnapshot(team.workers);
+    this.armBackstop();
     const scroll = this.panel.querySelector<HTMLElement>('.architect-panel-scroll')!;
     scroll.classList.toggle('is-overflowing', scroll.scrollHeight > scroll.clientHeight + 1);
   }

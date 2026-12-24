@@ -3,6 +3,9 @@ import type { ContextUsage, ProviderId, ProviderModel } from './types';
 /** Unknown IDs stay literal; never infer a version from a moving alias. */
 export function fallbackModel(provider: ProviderId, id = 'default'): ProviderModel {
   id ||= 'default';
+  if (provider === 'local' && id !== 'default') {
+    return { id, name: 'Local model unavailable', description: 'Choose an installed local model.' };
+  }
   if (id === 'default' && provider === 'glm') return { id, name: 'GLM-5.3', description: 'Default Z.AI Coding Plan model via Claude Code.' };
   if (id === 'default' && provider === 'mimo') return { id, name: 'MiMo-V2.6-Pro', description: 'Default MiMo Token Plan model via Claude Code.' };
   if (id === 'default' && provider === 'alibaba') return { id, name: 'Qwen3.8-Max', description: 'Default Alibaba Token Plan model via Claude Code.' };
@@ -13,7 +16,7 @@ export function fallbackModel(provider: ProviderId, id = 'default'): ProviderMod
 
 /** Harnesses that accept only the model IDs they advertise: no custom IDs. */
 export function advertisedModelsOnly(provider: ProviderId): boolean {
-  return provider === 'github-copilot' || provider === 'devin' || provider === 'antigravity';
+  return provider === 'github-copilot' || provider === 'devin' || provider === 'antigravity' || provider === 'local';
 }
 
 export const modelPickerVisibilityKey = (provider: ProviderId) => `pandacode.model-picker.hidden.${provider}`;
@@ -24,6 +27,7 @@ export function showsInModelPicker(provider: ProviderId): boolean {
 }
 
 export function modelChoices(provider: ProviderId, catalog: ProviderModel[], current = ''): ProviderModel[] {
+  if (provider === 'local') return catalog.filter(model => Boolean(model.id));
   const models = new Map<string, ProviderModel>([['default', fallbackModel(provider)]]);
   for (const model of catalog) if (model.id) models.set(model.id, model);
   if (current && !models.has(current)) models.set(current, fallbackModel(provider, current));
@@ -63,6 +67,13 @@ export function tokenCount(value: number): string {
   return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 }
 
+export function modelLimits(model: { contextWindow?: number | null; maxOutputTokens?: number | null }): string {
+  return [
+    model.contextWindow ? `${tokenCount(model.contextWindow)} ctx` : '',
+    model.maxOutputTokens ? `${tokenCount(model.maxOutputTokens)} out` : '',
+  ].filter(Boolean).join(' · ');
+}
+
 export function contextSummary(usage?: ContextUsage | null, capacity?: number | null): { label: string; detail: string } | null {
   const window = usage?.contextWindow ?? capacity;
   if (usage) {
@@ -73,6 +84,16 @@ export function contextSummary(usage?: ContextUsage | null, capacity?: number | 
   }
   return window ? { label: `${tokenCount(window)} context`, detail: `${window.toLocaleString()} token context window reported by the harness.` } : null;
 }
+
+/** Fill of the composer's context ring: the used share of the window, clamped to 0–1, and a state tone once it is nearly
+ *  full. `ratio` is null when the harness reported no window (the ring then shows its track alone). */
+export function contextFill(usage?: ContextUsage | null): { ratio: number | null; tone: 'warn' | 'danger' | null } {
+  const window = usage?.contextWindow;
+  if (!usage || !window) return { ratio: null, tone: null };
+  const ratio = Math.min(1, Math.max(0, usage.usedTokens / window));
+  return { ratio, tone: ratio >= CONTEXT_DANGER ? 'danger' : ratio >= CONTEXT_WARN ? 'warn' : null };
+}
+const CONTEXT_WARN = 0.75, CONTEXT_DANGER = 0.9;
 
 export function parseContextUsage(value: unknown): ContextUsage | null {
   if (!value || typeof value !== 'object') return null;

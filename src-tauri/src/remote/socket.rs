@@ -933,8 +933,10 @@ fn prune_packing(packing: &mut std::collections::HashSet<String>, devices: &[Dev
     packing.retain(|id| devices.iter().any(|d| &d.id == id));
 }
 
-fn parse_devices(list: &[Value]) -> Vec<Device> {
-    list.iter().filter_map(|d| serde_json::from_value(d.clone()).ok()).filter(|d: &Device| host::valid_id(&d.id).is_ok()).take(64).collect()
+pub(crate) const MAX_PRESENCE_DEVICES: usize = 64;
+
+pub(super) fn parse_devices(list: &[Value]) -> Vec<Device> {
+    list.iter().filter_map(|d| serde_json::from_value(d.clone()).ok()).filter(|d: &Device| host::valid_id(&d.id).is_ok()).take(MAX_PRESENCE_DEVICES).collect()
 }
 
 /// Fetches the account's devices; used only before the socket's first presence frame.

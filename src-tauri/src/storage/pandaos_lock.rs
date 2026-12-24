@@ -67,6 +67,7 @@ pub(super) fn ensure_install_lock_columns(db: &mut Connection, path: &Path) -> R
     let upgrade = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    if !super::additive_schema_repair_allowed(&upgrade)? { return Ok(()); }
     // Another app instance may have added them while this one waited.
     for (name, definition) in INSTALL_LOCK_COLUMNS {
         if !has_column(&upgrade, name)? {

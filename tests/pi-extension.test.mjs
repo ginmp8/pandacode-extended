@@ -5,9 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import extension, { isSafePlanReadTool } from '../src-tauri/src/providers/pi-extension.mjs';
 
+const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-bridge-test-'));
+let count = 0;
+function bridge(config) {
+  const file = path.join(folder, `bridge-${count++}.json`);
+  fs.writeFileSync(file, JSON.stringify(config));
+  process.env.PANDACODE_PI_BRIDGE_FILE = file;
+}
+
 async function permission(mode, toolName, approved = false, { cwd, input } = {}) {
-  const bridge = cwd === undefined ? { mode } : { mode, cwd };
-  process.env.PANDACODE_PI_BRIDGE = JSON.stringify(bridge);
+  bridge(cwd === undefined ? { mode } : { mode, cwd });
   let hook;
   let asked = false;
   await extension({ on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
@@ -137,7 +144,7 @@ test('Pi plan blocks missing cwd, outside-cwd, symlink+.., sensitive files, evas
 });
 
 test('Pi blocks tools when permission UI fails', async () => {
-  process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'ask' });
+  bridge({ mode: 'ask' });
   let hook;
   await extension({ on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
   const result = await hook({ toolName: 'bash', input: {} }, { ui: { confirm: () => { throw new Error('Disconnected'); } } });
@@ -160,7 +167,7 @@ test('Pi app tools use authenticated MCP and report tool failures', async () => 
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
-    process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'ask', url: `http://127.0.0.1:${server.address().port}/mcp`, authorization: 'Bearer test' });
+    bridge({ mode: 'ask', url: `http://127.0.0.1:${server.address().port}/mcp`, authorization: 'Bearer test' });
     let tool;
     await extension({ registerTool: spec => { tool = spec; }, on: () => {} });
     assert.equal(tool.name, 'pandacode_test');
@@ -173,40 +180,118 @@ test('Pi app tools use authenticated MCP and report tool failures', async () => 
   }
 });
 
-test('Pi removes the bridge token from the environment before any request', async () => {
-  process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'ask', url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer secret' });
+test('Pi reads the bridge only from the file, never a token in the environment', async () => {
+  delete process.env.PANDACODE_PI_BRIDGE_FILE;
+  process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'full' });
+  try {
+    await assert.rejects(extension({ on: () => {} }));
+  } finally {
+    delete process.env.PANDACODE_PI_BRIDGE;
+  }
+});
+
+test('Pi removes the bridge file path from the environment before any request', async () => {
+  bridge({ mode: 'ask', url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer secret' });
   let seen;
   const fetch = globalThis.fetch;
-  globalThis.fetch = async () => { seen = process.env.PANDACODE_PI_BRIDGE; throw new Error('offline'); };
+  globalThis.fetch = async () => { seen = process.env.PANDACODE_PI_BRIDGE_FILE; throw new Error('offline'); };
   try {
     await assert.rejects(extension({ registerTool: () => {}, on: () => {} }), /offline/);
   } finally {
     globalThis.fetch = fetch;
   }
   assert.equal(seen, undefined);
-  assert.equal(process.env.PANDACODE_PI_BRIDGE, undefined);
+  assert.equal(process.env.PANDACODE_PI_BRIDGE_FILE, undefined);
 });
 
-test('Pi plan mode blocks app tools except read-only ones; other modes keep app tools', async () => {
+test('Pi plan mode delegates team and design tools to mcp_host while blocking other mutating app tools', async () => {
+  const TEAM_TOOLS = [
+    'pandacode_dispatch_workers', 'pandacode_route_models', 'pandacode_list_workers', 'pandacode_read_worker',
+    'pandacode_followup_worker', 'pandacode_cancel_worker', 'pandacode_finish_team',
+    'pandacode_team_directory', 'pandacode_send_team_message', 'pandacode_read_team_mailbox',
+    'pandacode_checkpoint_worker', 'pandacode_team_notes', 'pandacode_sub_workers',
+  ];
+  const DESIGN_TOOLS = [
+    'pandacode_design_list', 'pandacode_design_system', 'pandacode_design_write', 'pandacode_design_generate', 'pandacode_design_patch',
+    'pandacode_design_inspect', 'pandacode_design_screenshot', 'pandacode_design_comments', 'pandacode_design_resolve',
+  ];
+  const BLOCKED_IN_PLAN = [
+    'pandacode_schedule_wakeup', 'pandacode_schedule_message', 'pandacode_create_task',
+    'pandacode_vm_exec', 'pandacode_bot_remember', 'pandacode_run_project',
+  ];
+  const ALL_TOOLS = [...TEAM_TOOLS, ...DESIGN_TOOLS, ...BLOCKED_IN_PLAN, 'pandacode_list_tasks'];
   const fetch = globalThis.fetch;
-  globalThis.fetch = async () => ({ ok: true, json: async () => ({ result: { tools: ['pandacode_dispatch_workers', 'pandacode_vm_exec', 'pandacode_list_tasks'].map(name => ({ name, inputSchema: {} })) } }) });
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ result: { tools: ALL_TOOLS.map(name => ({ name, inputSchema: {} })) } }) });
   try {
     for (const mode of ['plan', 'ask', 'auto', 'full']) {
-      process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode, url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer test' });
+      bridge({ mode, url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer test' });
       let hook;
       await extension({ registerTool: () => {}, on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
       const ui = { confirm: async () => { throw new Error('app tools must not prompt here'); } };
-      for (const toolName of ['pandacode_dispatch_workers', 'pandacode_vm_exec']) {
+      for (const toolName of [...TEAM_TOOLS, ...DESIGN_TOOLS, 'pandacode_list_tasks']) {
+        assert.equal(await hook({ toolName, input: {} }, { ui }), undefined, `${mode} ${toolName} should pass to mcp_host`);
+      }
+      for (const toolName of BLOCKED_IN_PLAN) {
         const result = await hook({ toolName, input: {} }, { ui });
         assert.equal(result?.block === true, mode === 'plan', `${mode} ${toolName}`);
       }
-      assert.equal(await hook({ toolName: 'pandacode_list_tasks', input: {} }, { ui }), undefined);
     }
-    // An allowlisted name that PandaCode did not register (a user MCP tool) is not trusted.
-    process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'plan' });
+    // Allowlisted names that PandaCode did not register (e.g. a user MCP tool) are never trusted.
+    bridge({ mode: 'plan' });
     let hook;
     await extension({ on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
-    assert.equal((await hook({ toolName: 'pandacode_list_tasks', input: {} }, {})).block, true);
+    for (const unregistered of ['pandacode_list_tasks', 'pandacode_dispatch_workers', 'pandacode_design_write']) {
+      assert.equal((await hook({ toolName: unregistered, input: {} }, {})).block, true, `unregistered ${unregistered}`);
+    }
+  } finally {
+    globalThis.fetch = fetch;
+  }
+});
+
+test('Pi plan mode allows expanded read-only PLAN_APP_TOOLS aligned with mcp_host::is_plan_safe_host_tool', async () => {
+  const EXPANDED_READ_ONLY = [
+    'pandacode_list_schedules',
+    'pandacode_jev_wait',
+    'pandacode_machine_list',
+    'pandacode_machine_capabilities',
+    'pandacode_machine_wait',
+    'pandacode_machine_read',
+    'pandacode_bot_recall',
+    'pandacode_bot_list_schedules',
+  ];
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ result: { tools: EXPANDED_READ_ONLY.map(name => ({ name, inputSchema: {} })) } }),
+  });
+  try {
+    bridge({ mode: 'plan', url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer test' });
+    let hook;
+    await extension({ registerTool: () => {}, on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
+    const ui = { confirm: async () => { throw new Error('app tools must not prompt here'); } };
+    for (const toolName of EXPANDED_READ_ONLY) {
+      assert.equal(await hook({ toolName, input: {} }, { ui }), undefined, `plan ${toolName} should pass to mcp_host`);
+    }
+  } finally {
+    globalThis.fetch = fetch;
+  }
+});
+
+test('Pi plan mode allows exactly the computer tools tools.rs marks read-only', async () => {
+  const rust = fs.readFileSync(new URL('../src-tauri/src/computer/tools.rs', import.meta.url), 'utf8');
+  const readOnly = [...rust.match(/pub const READ_ONLY: \[&str; \d+\] = \[([^\]]*)\]/)[1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
+  assert.ok(readOnly.includes('pandacode_computer_snapshot'), readOnly.join());
+  const names = [...readOnly, 'pandacode_computer_act', 'pandacode_computer_launch'];
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ result: { tools: names.map(name => ({ name, inputSchema: {} })) } }) });
+  try {
+    bridge({ mode: 'plan', url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer test' });
+    let hook;
+    await extension({ registerTool: () => {}, on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
+    for (const toolName of names) {
+      const result = await hook({ toolName, input: {} }, { ui: {} });
+      assert.equal(result?.block === true, !readOnly.includes(toolName), toolName);
+    }
   } finally {
     globalThis.fetch = fetch;
   }

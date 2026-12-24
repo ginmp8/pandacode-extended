@@ -1,3 +1,5 @@
+import type { LocalModelDownloadProgress, LocalMonitorPreferences, LocalMonitorSnapshot } from './local-models-types';
+import { isMac } from './platform';
 import type { AgentEvent, BrowserElement, BrowserStatus, TerminalEvent } from './types';
 
 /** Running inside the Tauri desktop window. */
@@ -6,6 +8,7 @@ export const nativeDesktop = '__TAURI_INTERNALS__' in window;
 export const webMode = !nativeDesktop && typeof document !== 'undefined' && Boolean(document.querySelector('meta[name="pandacode-web"]'));
 /** The Vite browser preview with sample data (neither desktop nor web server). */
 export const preview = !nativeDesktop && !webMode;
+
 /** One import, shared by every caller until it settles: boot fires dozens of IPC calls at once, and a dynamic
  * `import()` per call makes WebKit fetch the module again for each one that starts before the first resolves. A failed
  * import is forgotten, so the next call tries again instead of failing for the rest of the launch. */
@@ -27,12 +30,86 @@ export async function call<T>(command: string, args: Record<string, unknown> = {
   }
   return (await coreImport()).invoke<T>(command, args);
 }
+
+export interface LoomInterference {
+  path: string;
+  sessionId: string;
+  intent: 'pendingWrite' | 'landedEdit';
+}
+export interface LoomTelemetry {
+  observedSessions: number;
+  foldedText: number;
+  foldedTools: number;
+  writePaths: number;
+  compiledSegments: number;
+}
+export function loomSetObservedSessions(visible: readonly string[], inspector: string | null = null): Promise<void> {
+  return call('loom_set_observed_sessions', { visible, inspector });
+}
+export function getToolOutput(sessionId: string, messageId: number): Promise<string | null> {
+  return call('get_tool_output', { sessionId, messageId });
+}
+/** Native raw IPC uses ArrayBuffer, JSON transports use byte arrays, and the
+ * preview encoder already returns the exact view consumed by decodeRenderSegment. */
+export async function loomCompileSegment(markdown: string): Promise<Uint8Array> {
+  const data = await call<Uint8Array | ArrayBuffer | number[]>('loom_compile_segment', { markdown });
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer || Array.isArray(data)) return new Uint8Array(data);
+  throw new TypeError('Invalid Loom segment response');
+}
+export function loomInterferenceReport(): Promise<LoomInterference[]> {
+  return call('loom_interference_report');
+}
+export function loomSealSessionCold(sessionId: string): Promise<void> {
+  return call('loom_seal_session_cold', { sessionId });
+}
+export function loomSearchCold(query: string, limit?: number): Promise<string[]> {
+  return call('loom_search_cold', { query, limit });
+}
+export function loomTelemetry(): Promise<LoomTelemetry> {
+  return call('loom_telemetry');
+}
+export interface LoomMemoryGovernorStats {
+  used: number;
+  cap: number;
+  peak: number;
+  denied: number;
+  classes: [name: string, used: number, cap: number][];
+}
+/** Desktop reservation counters, in bytes. Web viewers cannot inspect host memory. */
+export function loomMemoryGovernorStats(): Promise<LoomMemoryGovernorStats> {
+  return call('loom_memory_governor_stats');
+}
+/** Optional accelerator. Leave CRC and run validation to decodeLgpFrame. */
+export async function loomCompileHighlights(language: string, source: string): Promise<Uint8Array | null> {
+  if (language.length > 32 || source.length > 1_048_576) return null;
+  try {
+    const raw = await call<unknown>('loom_compile_highlights', { language, source });
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw;
+    if (!(bytes instanceof Uint8Array) || bytes.length < 20) return null;
+    const header = new DataView(bytes.buffer, bytes.byteOffset, 16);
+    if (header.getUint32(0, true) !== 0x3150474c || header.getUint32(4, true) !== 1) return null;
+    const size = header.getUint32(8, true), count = header.getUint32(12, true);
+    return size <= 1_048_576 && count <= 65_536 && bytes.length === 20 + size + count * 9 ? bytes : null;
+  } catch {
+    // Older hosts, unsupported languages and rejected inputs use the local renderer.
+    return null;
+  }
+}
+
+export async function subscribe(name: 'local-models-download', callback: (event: LocalModelDownloadProgress) => void): Promise<() => void>;
+export async function subscribe(name: 'local-models-changed', callback: (event: { reason: string }) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-changed', callback: (event: LocalMonitorSnapshot) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-preferences-changed', callback: (event: LocalMonitorPreferences) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-open-settings', callback: (event: Record<string, never>) => void): Promise<() => void>;
 export async function subscribe(name: 'skills-operation-progress', callback: (event: {operationId: string; path: string; name: string; phase: string; completed: number; total: number; detail: string | null}) => void): Promise<() => void>;
 export async function subscribe(name: 'voice-event', callback: (event: import('./voice-types').VoiceEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://local-model', callback: (event: import('./voice-types').VoiceLocalModelEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://mic-test-level', callback: (event: import('./voice-types').VoiceMicLevelEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://test-ended', callback: (event: import('./voice-types').VoiceTestEnded) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://transcript', callback: (event: import('./voice-types').VoiceClosedTranscript) => void): Promise<() => void>;
+export async function subscribe(name: 'bambooed-sign-in', callback: (event: import('./bambooed-settings').BambooedSignIn) => void): Promise<() => void>;
+export async function subscribe(name: 'pandadive-quota', callback: (event: import('./bambooed-settings').PandaDiveQuota) => void): Promise<() => void>;
 export async function subscribe(name: 'feature-controls-changed', callback: (event: { agentUpdateChecks: boolean; cloudCredentialTransfer: boolean; agentCloudManagement: boolean; externalMcpServers: boolean; botsPaused: boolean }) => void): Promise<() => void>;
 export async function subscribe(name: 'agent-update-progress', callback: (event: import('./agent-updates').AgentUpdateProgress) => void): Promise<() => void>;
 export async function subscribe(name: 'jev-run', callback: (event: import('./jev').JevReport) => void): Promise<() => void>;
@@ -83,12 +160,14 @@ export async function chooseFolder(title = 'Open a project in PandaCode'): Promi
   const result = await (await import('@tauri-apps/plugin-dialog')).open({ directory: true, multiple: false, title });
   return typeof result === 'string' ? result : null;
 }
+/** Image formats AppKit decodes on import; elsewhere they would only fail later. */
+const MAC_IMAGE_EXTENSIONS = ['heic', 'heif', 'tif', 'tiff', 'gif', 'bmp', 'avif'];
 /** Files to attach to a message. The preview returns a fixed sample selection. */
 export async function chooseAttachments(): Promise<string[]> {
   if (preview) return (await previewImport()).samplePick('files');
   if (webMode) return (await webImport()).webChoosePaths('Attach files to your message', true);
   const result = await (await import('@tauri-apps/plugin-dialog')).open({ multiple: true, title: 'Attach to your message', filters: [
-    { name: 'Images and documents', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf', 'txt', 'md', 'markdown', 'csv', 'json', 'yaml', 'yml', 'xml', 'html', 'rtf', 'doc', 'docx', 'odt', 'pages', 'key', 'numbers', 'pptx', 'xlsx', 'epub', 'log'] },
+    { name: 'Images and documents', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf', 'txt', 'md', 'markdown', 'csv', 'json', 'yaml', 'yml', 'xml', 'html', 'rtf', 'doc', 'docx', 'odt', 'pages', 'key', 'numbers', 'pptx', 'xlsx', 'epub', 'log', ...(isMac ? MAC_IMAGE_EXTENSIONS : [])] },
     { name: 'All files', extensions: ['*'] },
   ] });
   return Array.isArray(result) ? result : typeof result === 'string' ? [result] : [];

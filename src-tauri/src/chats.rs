@@ -14,7 +14,17 @@ type Result<T> = std::result::Result<T, String>;
 /// Files PandaCode itself may leave in a chat folder; anything else is the user's.
 const OWN_FILES: [&str; 2] = [".pandacode", ".DS_Store"];
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only chats root so unit tests never touch the user's real `~/PandaCode Chats`.
+    pub(crate) static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = TEST_ROOT.with(|root| root.borrow().clone()) {
+        return root;
+    }
     crate::agent_usage_providers::home().unwrap_or_else(std::env::temp_dir).join("PandaCode Chats")
 }
 
@@ -28,14 +38,27 @@ pub(crate) fn is_chat_folder(folder: &Path) -> bool {
     in_root(folder, &root())
 }
 
-/// Makes the chat's folder, registers it as a project and starts its task. `team`: whether the
-/// saved default team applies (off for a phone without "Full access for remote tasks": a team's
-/// workers always run in full access).
-pub(crate) fn create_with_team(store: &Store, root: &Path, provider: &str, model: &str, mode: Option<&str>, team: bool) -> Result<Session> {
+pub(crate) fn create_folder(root: &Path) -> Result<PathBuf> {
     let id = crate::storage::id();
     let folder = root.join(format!("chat-{}", &id[..8]));
-    std::fs::create_dir_all(&folder).map_err(|e| format!("Could not create the chat's folder: {e}"))?;
-    let project = store.add_project(&folder)?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("Could not create the chat's folder: {error}"))?;
+    folder
+        .canonicalize()
+        .map_err(|error| format!("Cannot open folder: {error}"))
+}
+
+/// Registers a new chat folder and starts its task. The saved default team applies only
+/// on desktop or when the phone has Full access, since the team's workers run in Full mode.
+pub(crate) fn create_task(
+    store: &Store,
+    folder: &Path,
+    provider: &str,
+    model: &str,
+    mode: Option<&str>,
+    team: bool,
+) -> Result<Session> {
+    let project = store.add_canonical_project(folder)?;
     store.db.execute("UPDATE projects SET name='Chat' WHERE id=?1", params![project.id]).map_err(|e| e.to_string())?;
     if team {
         crate::architect::profiles::create_user_task(store, &project.id, provider, model, mode, None)
@@ -71,7 +94,11 @@ pub(crate) fn cleanup(store: &Store, root: &Path, project_id: &str) -> Result<bo
 
 #[tauri::command]
 pub async fn chat_create(app: tauri::AppHandle, state: State<'_, AppState>, provider: String, model: String, mode: Option<String>) -> Result<Session> {
-    let task = create(&*state.store.lock().map_err(|e| e.to_string())?, &root(), &provider, &model, mode.as_deref())?;
+    let folder = create_folder(&root())?;
+    let task = {
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
+        create_task(&store, &folder, &provider, &model, mode.as_deref(), true)?
+    };
     let _ = app.emit("sessions-changed", ());
     Ok(task)
 }
@@ -85,6 +112,11 @@ pub async fn chat_cleanup(state: State<'_, AppState>, project_id: String) -> Res
         crate::providers::end_lingering_in(&folder).await;
     }
     cleanup(&*state.store.lock().map_err(|e| e.to_string())?, &root(), &project_id)
+}
+
+/// Compatibility entry point: restricted callers explicitly choose whether the saved team applies.
+pub(crate) fn create_with_team(store: &Store, root: &Path, provider: &str, model: &str, mode: Option<&str>, team: bool) -> Result<Session> {
+    create_task(store, &create_folder(root)?, provider, model, mode, team)
 }
 
 /// Desktop/default-team compatibility entry point; restricted callers can use create_with_team.

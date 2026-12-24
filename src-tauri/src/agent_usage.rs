@@ -378,6 +378,12 @@ fn cache() -> &'static HashMap<&'static str, CacheSlot> {
             "zcode",
             "hermes",
             "cursor",
+            "goose",
+            "qwen",
+            "letta",
+            "fx",
+            "vibe",
+            "local",
         ]
         .into_iter()
         .map(|id| (id, CacheSlot::default()))
@@ -805,6 +811,11 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
         "kimi" | "glm" | "opencode" | "antigravity" | "deepseek" => {
             crate::agent_usage_providers::fetch(provider, env).await
         }
+        "vibe" => Usage::empty(provider, "unsupported", "Mistral Vibe does not expose account usage through ACP. Check your usage in Mistral AI Studio."),
+        "goose" => Usage::empty(provider, "unsupported", "Goose does not expose credits or limits through this agent. Check your Goose provider account or dashboard."),
+        "qwen" => Usage::empty(provider, "unsupported", "Qwen Code does not expose credits or limits through this agent. Check your Qwen account or the model provider's dashboard."),
+        "letta" => Usage::empty(provider, "unsupported", "Letta Code does not expose credits or limits through this agent. Run `letta usage` or check your Letta account."),
+        "fx" => Usage::empty(provider, "unsupported", "fx does not expose credits or limits through this agent. Check your Vercel AI Gateway account or the model provider's dashboard."),
         "grok" => Usage::empty(provider, "unsupported", "Grok does not expose subscription usage through this agent. Check your account dashboard."),
         "mimo" => Usage::empty(provider, "unsupported", "MiMo does not expose account limits through this agent. View your Token Plan dashboard."),
         "alibaba" => Usage::empty(provider, "unsupported", "Alibaba Token Plan does not expose plan usage through this agent. Check your Model Studio subscription page."),
@@ -815,9 +826,10 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
         "github-copilot" => Usage::empty(provider, "unsupported", "GitHub Copilot CLI does not expose usage limits through this agent. Check your GitHub Copilot settings."),
         "muse" => Usage::empty(provider, "unsupported", "Muse Code reports its usage windows only inside a running session. Check them with /usage in Muse Code."),
         "devin" => Usage::empty(provider, "unsupported", "Devin does not expose plan limits through its ACP server. Check usage in your Devin account settings."),
-        "zcode" => Usage::empty(provider, "unsupported", "ZCode does not expose plan usage. Check usage in ZCode itself."),
+        "zcode" => Usage::empty(provider, "unsupported", "ZCode session token usage is shown in the transcript after a turn. Coding Plan quota (Lite, Pro, Max credits) is not on the session protocol; check it in ZCode."),
         "hermes" => Usage::empty(provider, "unsupported", "Hermes Agent does not expose usage limits through its ACP server. Check your LLM provider's dashboard."),
         "cursor" => Usage::empty(provider, "unsupported", "Cursor does not expose plan usage through its ACP server. Check usage in your Cursor dashboard."),
+        "local" => Usage::empty(provider, "unsupported", "Local model hosts do not report subscription limits to PandaCode."),
         _ => Usage::empty(provider, "unsupported", "Usage limits are not available for this agent."),
     };
     if provider == "claude" && result.status != "signedOut" {
@@ -827,6 +839,7 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
     }
     if result.dashboard_url.is_none() {
         result.dashboard_url = match provider {
+            "vibe" => Some("https://console.mistral.ai/"),
             "codex" => Some("https://chatgpt.com/codex/settings/usage"),
             "claude" => Some("https://claude.ai/settings/usage"),
             "grok" => Some("https://grok.com"),

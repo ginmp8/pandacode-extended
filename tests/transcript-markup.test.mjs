@@ -10,13 +10,13 @@ import { retryErrorId } from '../src/thread-errors.ts';
  * without any test noticing, so the code of turnHtml and the functions it draws a turn with (in main.ts and the modules it calls) is pinned here. When this
  * fails: check every value the changed code reads; anything that is not the turn's own messages must be in savedTurnHtml's
  * `parts` or in `markupEnv`. Then record the new hash below. */
-// Pin the merged renderer and Retry eligibility. The separate upstream persistent
-// error-dismissal UI and IPC are not yet integrated.
+// Pin the merged renderer, persistent dismissal and Retry eligibility.
 const PINNED = {
-  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml', 'retryTargetId', 'session', 'isRunning',
-    'messageHtml', 'activityHtml', 'accountSwitchHtml', 'userContent', 'foldedLabelHtml', 'changesRow', 'changesFoot', 'steerStateHtml', 'formatTime', 'loadSentImage', 'activityExpanded', 'provider', 'savedToolKey'],
+  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml', 'retryTargetId', 'session', 'isRunning', 'messageHtml', 'activityHtml', 'accountSwitchHtml', 'userContent', 'foldedLabelHtml', 'changesRow', 'changesFoot', 'steerStateHtml', 'formatTime', 'sentImageCache', 'activityExpanded', 'provider', 'savedToolKey', 'errorsOpenKey', 'computerRedrawn', 'savedErrorsHtml', 'errorRowHtml', 'dismissAllHtml', 'dismissedNoteHtml', 'liveErrorOpen'],
   'src/thread-errors.ts': ['retryErrorId', 'errorText', 'stripErrorPrefix', 'parseTurnFailure', 'allowedLoginCommand'],
   'src/task-board.ts': ['taskStage'],
+  'src/sent-image-cache.ts': ['createSentImageCache'],
+  'src/computer-calls.ts': ['holdsComputerCall'],
   'src/message-actions.ts': ['messageActionsHtml'],
   'src/schedules-thread.ts': ['scheduledMark', 'workflowStep'],
   'src/turn-changes.ts': ['renderTurnChanges', 'turnChangesFoot', 'fileTree'],
@@ -30,7 +30,7 @@ const PINNED = {
   'src/message-attachments.ts': ['attachmentChips'],
   'src/transcript-host.ts': ['lastHandoff', 'turnMessages', 'markupShared'],
 };
-const RECORDED = 'b3dd4b73662cd3d7';
+const RECORDED = 'd2ddae0c7158c276';
 
 /** A top-level function's text in `file`, from its declaration to the next top-level statement. */
 function functionText(file, name) {
@@ -44,6 +44,27 @@ function functionText(file, name) {
 test('turnHtml and its inputs are as the markup cache was last checked against', () => {
   const hash = createHash('sha256').update(Object.entries(PINNED).flatMap(([file, names]) => names.map(name => functionText(file, name))).join('\n')).digest('hex').slice(0, 16);
   assert.equal(hash, RECORDED, 'turnHtml or a function it draws with changed: put any new input in savedTurnHtml `parts` or `markupEnv`, then record this hash in tests/transcript-markup.test.mjs');
+});
+
+test('whether the computer rows have loaded is a cache key of each turn holding a computer call', () => {
+  // Computer calls drawn before tool-trace-computer loads are generic rows; once it loads, those turns (and only those)
+  // must miss the cache, or the generic markup is served forever.
+  assert.match(functionText('src/main.ts', 'savedTurnHtml'), /const parts = \[.*\bcomputerRedrawn\(messages\)\];/);
+  const key = functionText('src/main.ts', 'computerRedrawn');
+  for (const read of ['computerDrawnEarly()', 'computerTraceReady()', 'holdsComputerCall']) assert.ok(key.includes(read), `computerRedrawn reads ${read}`);
+});
+
+test('a message is scanned for a computer call once, however often its turn is drawn', async () => {
+  const { holdsComputerCall } = await import('../src/computer-calls.ts');
+  let reads = 0;
+  const message = (content, role = 'tool') => ({ role, get content() { reads++; return content; } });
+  const computer = message('{"name":"mcp__pandacode__pandacode_computer_click"}'), plain = message('{"name":"Bash"}');
+  for (let draw = 0; draw < 3; draw++) {
+    assert.equal(holdsComputerCall(computer), true);
+    assert.equal(holdsComputerCall(plain), false);
+  }
+  assert.equal(reads, 2, 'each message read once');
+  assert.equal(holdsComputerCall(message('pandacode_computer_click', 'assistant')), false, 'only tool messages count');
 });
 
 test('the markup cache holds while parts and env are the same, and only then', () => {
@@ -90,7 +111,7 @@ test('the merged saved-row renderers use the cache and invalidate it for externa
   assert.ok(saved.includes('replyOpen(turn.key)'));
   assert.ok(saved.includes('message.id <= 0'));
   assert.ok(saved.includes('message.content'));
-  assert.ok(functionText('src/main.ts', 'loadSentImage').includes('turnInputs.bump()'));
+  assert.ok(functionText('src/main.ts', 'sentImageCache').includes('turnInputs.bump()'));
   assert.ok(source.includes('savedTurnHtml(turn, s.id, Boolean(bot), env)'));
   assert.ok(source.includes('savedTurnHtml(turn, id, false, env, thread)'));
 });

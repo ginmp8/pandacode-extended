@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
@@ -8,4 +9,4 @@ const tsconfigRaw = JSON.stringify({ compilerOptions: { target } });
 // Serve installed SVGs on demand while leaving the production asset glob analyzable.
 export default defineConfig(({ command }) => ({
   resolve: { alias: command === 'serve' ? [{ find: /^\.\/file-icon-asset\.ts$/, replacement: fileURLToPath(new URL('./src/file-icon-asset.dev.ts', import.meta.url)) }] : [] },
-  clearScreen: false, esbuild: { tsconfigRaw }, server: { port: 1420, strictPort: true, watch: { ignored: ['**/src-tauri/**', '**/playwright-report/**', '**/test-results/**'] } }, build: { target: 'es2022', assetsInlineLimit: 0, rollupOptions: { input: { main: 'index.html', 'agents-dock': 'agents-dock.html' } } }, worker: { format: 'es' } }));
+  clearScreen: false, esbuild: { tsconfigRaw }, server: { port: 1420, strictPort: true, watch: { ignored: ['**/src-tauri/**', '**/playwright-report/**', '**/test-results/**'] } }, build: { target: 'es2022', assetsInlineLimit: 0, rollupOptions: { input: { main: 'index.html', 'agents-dock': 'agents-dock.html', 'local-monitor': resolve(__dirname, 'local-monitor.html') } } }, worker: { format: 'es' } }));

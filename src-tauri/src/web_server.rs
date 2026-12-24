@@ -17,7 +17,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
@@ -29,6 +29,9 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
+
+mod gate;
+use gate::{forced_unattended, refused_while_computer_use, COMPUTER_USE_WEB_ERROR};
 
 /// Port used until the user picks another (next to the bots' web chat on 47321).
 pub(crate) const DEFAULT_PORT: u16 = 47_322;
@@ -360,6 +363,8 @@ trait Backend: Send + Sync + 'static {
     fn enforces_allowlist(&self) -> bool {
         true
     }
+    /// The pending request `request_id` of a running session, for [`refuse_into_computer_run`].
+    fn pending_request(&self, session_id: &str, request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String>;
 }
 
 type ListenerId = tauri::EventId;
@@ -458,11 +463,11 @@ impl Drop for Subscriptions {
     }
 }
 
-/// Events aimed at the desktop window itself (its embedded browser, overlay, menu bar, the
+/// Events aimed at the desktop window itself (its embedded browser, overlays, menu bar, the
 /// quit and second-launch notices): app-wide listeners would see them too, so no tab may
 /// subscribe.
 fn web_blocked_event(name: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 9] = [
+    const DESKTOP_ONLY: [&str; 12] = [
         "agent-ui-action",
         "overlay-open-task",
         "tray-open-session",
@@ -472,8 +477,13 @@ fn web_blocked_event(name: &str) -> bool {
         "app-quitting",
         "web-server-cli-started",
         "web-server-cli-failed",
+        "native-composer-change",
+        "native-composer-action",
+        "native-composer-blur",
     ];
-    DESKTOP_ONLY.contains(&name)
+    // Every `computer-*` event (approval, handoff, activity, busy, changed, stopped): computer
+    // use is approved and handed off by the person at this Mac only.
+    DESKTOP_ONLY.contains(&name) || name.starts_with("computer-")
 }
 
 /// Tauri's own rule (EventName::new panics on anything else), plus a length bound.
@@ -524,6 +534,7 @@ struct Running {
     /// request still in flight on it can't read the next server's link.
     retired: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
+    web_viewers: Arc<Mutex<WebViewers>>,
     /// Fires once the accept loop has dropped its listener (the port is free); in-flight
     /// connections then drain in the background.
     listener_dropped: oneshot::Receiver<()>,
@@ -544,6 +555,20 @@ impl State {
         self.next_token_generation += 1;
         self.next_token_generation
     }
+}
+
+/// The web-access server's ports, bind addresses and trusted names (`WebServer::walls`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebAccessWalls {
+    /// The saved "on" setting; with `bound_port` 0 and this false, nothing serves.
+    pub enabled: bool,
+    pub configured_port: u16,
+    /// 0 while stopped.
+    pub bound_port: u16,
+    pub configured_host: IpAddr,
+    /// The bound address, or the address it would bind while stopped.
+    pub bound_host: IpAddr,
+    pub allowed_hosts: Vec<String>,
 }
 
 pub struct WebServer {
@@ -707,6 +732,40 @@ impl WebServer {
 
     pub fn status(&self) -> WebServerStatus {
         status_of(&lock(&self.state), None)
+    }
+
+    /// What computer use walls (`computer::policy::web_access`), read per web-area check, so
+    /// it formats no URL and never touches the token.
+    pub fn walls(&self) -> WebAccessWalls {
+        let state = lock(&self.state);
+        let running = state.running.as_ref();
+        WebAccessWalls {
+            enabled: state.config.enabled,
+            configured_port: state.config.port,
+            bound_port: running.map_or(0, |running| running.bound_addr.port()),
+            configured_host: state.config.bind_host(),
+            bound_host: running.map_or(state.host, |running| running.bound_addr.ip()),
+            allowed_hosts: match running {
+                Some(running) => running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+                None => state.config.allowed_hosts.clone(),
+            },
+        }
+    }
+
+    pub(crate) fn is_viewing(&self, session_id: &str) -> bool {
+        lock(&self.state).running.as_ref().is_some_and(|running| {
+            lock(&running.web_viewers).sessions.values().any(|viewer| viewer.includes(session_id))
+        })
+    }
+
+    /// Relays stream output suppressed by the desktop's visibility filter.
+    pub(crate) fn publish_live_agent_event(&self, session_id: &str, payload: impl Serialize) {
+        const NAME: &str = "agent-event";
+        if self.is_viewing(session_id) && lock(&self.hub.names).contains_key(NAME) {
+            if let Ok(payload) = serde_json::to_string(&payload) {
+                let _ = self.hub.tx.send(Arc::new((NAME.to_owned(), payload)));
+            }
+        }
     }
 
     /// The status without the token, for anything broadcast (app events reach every
@@ -974,6 +1033,11 @@ impl WebServer {
             // The old token stops working now, for every new request and every event.
             let fresh = new_token();
             *token = fresh.clone();
+            {
+                let mut viewers = lock(&running.web_viewers);
+                viewers.active_sockets.clear();
+                viewers.sessions.clear();
+            }
             drop(token);
             running.token_generation = generation;
             // Open sockets close a moment later, so the tab that asked gets its reply (with
@@ -1053,6 +1117,7 @@ fn launch(
     let (rotate_tx, rotate_rx) = watch::channel(0u64);
     let token = Arc::new(RwLock::new(new_token()));
     let clients = Arc::new(AtomicUsize::new(0));
+    let web_viewers = Arc::new(Mutex::new(WebViewers::default()));
     let retired = Arc::new(AtomicBool::new(false));
     let allowed = Arc::new(RwLock::new(allowed));
     let shared = Arc::new(Shared {
@@ -1062,6 +1127,7 @@ fn launch(
         allowed: allowed.clone(),
         retired: retired.clone(),
         clients: clients.clone(),
+        web_viewers: web_viewers.clone(),
         bound: bound_addr,
         limiter: Limiter::default(),
         shutdown: shutdown_rx,
@@ -1069,7 +1135,7 @@ fn launch(
     });
     let (dropped_tx, listener_dropped) = oneshot::channel();
     tokio::spawn(accept_loop(listener, shared, dropped_tx));
-    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, allowed, retired, clients, listener_dropped }
+    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, allowed, retired, clients, web_viewers, listener_dropped }
 }
 
 // ---- Tauri side ----
@@ -1100,6 +1166,10 @@ fn reply_from(command: &str, response: tauri::ipc::InvokeResponse) -> Reply {
 }
 
 impl Backend for TauriBackend {
+    fn pending_request(&self, session_id: &str, request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+        let Some(state) = self.app.try_state::<crate::AppState>() else { return Err("PandaCode session is not ready.".into()) };
+        crate::turn_origin::pending_request(&state, session_id, request_id)
+    }
     fn configure_if_token(&self, expected: String, args: Value) -> BoxFuture<Reply> {
         let app = self.app.clone();
         Box::pin(async move {
@@ -1165,8 +1235,11 @@ impl Backend for TauriBackend {
             let responder: Box<tauri::ipc::OwnedInvokeResponder<tauri::Wry>> = Box::new(move |_, _, response, _, _| {
                 let _ = tx.send(response);
             });
-            // Sync commands run where the window's own calls do: on the main thread.
-            if app.run_on_main_thread(move || webview.on_message(request, responder)).is_err() {
+            // Sync commands run where the window's own calls do: on the main thread, unattended.
+            // An async command runs on a task of its own, which no scope here reaches: while
+            // computer use is on only a forced one (its handler takes `attended: false`, see
+            // `web_args`) or a reviewed no-spawn one gets here (`refused_while_computer_use`).
+            if app.run_on_main_thread(move || crate::disclaim::launching_as(true, || webview.on_message(request, responder))).is_err() {
                 return Reply::NotReady;
             }
             // A dropped responder (never resolved) means nothing handled the command.
@@ -1360,6 +1433,7 @@ struct Shared {
     allowed: Arc<RwLock<Vec<String>>>,
     retired: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
+    web_viewers: Arc<Mutex<WebViewers>>,
     bound: SocketAddr,
     limiter: Limiter,
     shutdown: watch::Receiver<bool>,
@@ -1375,9 +1449,59 @@ impl Shared {
         given.is_some_and(|given| same(given, &token))
     }
 
+    fn report_visibility(&self, given: Option<&str>, report: VisibilityReport) -> bool {
+        // Hold the token read lock through the write so a report cannot cross a rotation.
+        let token = self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.retired.load(Ordering::Acquire) || !given.is_some_and(|given| same(given, &token)) {
+            return false;
+        }
+        lock(&self.web_viewers).report(report);
+        true
+    }
+
     fn host_ok(&self, host: Option<&str>) -> bool {
         let allowed = self.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         host_allowed(host, self.bound, &allowed)
+    }
+}
+
+const MAX_WEB_VIEWERS: usize = 16;
+static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct WebViewers {
+    active_sockets: HashSet<String>,
+    // Reports from older frontends share one slot when no viewer ID is supplied.
+    sessions: HashMap<Option<String>, crate::VisibleSession>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VisibilityReport {
+    session_id: Option<String>,
+    generation: Option<u64>,
+    secondary_session_id: Option<String>,
+    viewer_id: Option<String>,
+    #[serde(default)]
+    extra_session_ids: Option<Vec<String>>,
+}
+
+impl WebViewers {
+    fn report(&mut self, report: VisibilityReport) {
+        let viewer_id = report.viewer_id;
+        if self.active_sockets.is_empty()
+            || viewer_id.as_ref().is_some_and(|id| !self.active_sockets.contains(id))
+        {
+            return;
+        }
+        if self.sessions.len() < MAX_WEB_VIEWERS || self.sessions.contains_key(&viewer_id) {
+            self.sessions.entry(viewer_id).or_default().update(
+                report.session_id,
+                report.secondary_session_id,
+                report.extra_session_ids,
+                report.generation,
+            );
+        }
     }
 }
 
@@ -1882,7 +2006,7 @@ async fn connection(mut stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>
                 if !body {
                     return;
                 }
-                let mut response = invoke(&request, &shared).await;
+                let mut response = invoke(&request, ip, &shared).await;
                 response.no_store = true;
                 response
             }
@@ -1993,11 +2117,62 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 39] = [
-        // Historical Git comparison is currently desktop-only.
-        "git_compare",
-        "git_compare_diff",
+    const DESKTOP_ONLY: &[&str] = &[
+        // Extended-only operations need a separate web authority review; never expose native
+        // SuperAgent, Council approvals, host configuration, or external skills by accident.
         "retry_last_turn",
+        "architect_council_inspect",
+        "architect_council_reviewer_options",
+        "architect_council_waive_finding",
+        "bot_capability_preferences_set",
+        "bot_capability_profile",
+        "bot_capability_question",
+        "bot_manifest_export",
+        "bot_manifest_export_file",
+        "bot_manifest_export_folder",
+        "bot_manifest_import",
+        "bot_manifest_sources_check",
+        "bot_manifest_sources_list",
+        "bot_manifest_sources_save",
+        "bot_manifest_sources_sync",
+        "bot_set_channel_history",
+        "bot_set_fresh_context",
+        "bot_set_mode",
+        "bot_set_shared_channel_history_override",
+        "bot_shared_channel_council_accept",
+        "feature_controls_get",
+        "feature_controls_set",
+        "remote_direct_routes_status",
+        "remote_set_connection_enabled",
+        "remote_set_direct_routes",
+        "skills_catalog_add",
+        "skills_catalog_import",
+        "skills_catalog_refresh",
+        "skills_catalog_state",
+        "skills_catalogs",
+        "skills_discover",
+        "skills_github_preview_file",
+        "skills_icons",
+        "skills_import_zip",
+        "skills_import_zip_tracked",
+        "skills_preview_file",
+        "skills_source_import",
+        "skills_source_import_tracked",
+        "skills_source_list",
+        "skills_source_preview",
+        "skills_source_remove",
+        "skills_source_set_selection",
+        "skills_sync_all",
+        "skills_sync_item",
+        "skills_sync_override",
+        "skills_sync_policy",
+        "skills_sync_report",
+        "skills_sync_saved_source",
+        "skills_sync_set_global",
+        "skills_sync_set_ref",
+        "skills_sync_source",
+        "skills_sync_tracked",
+        "skills_sync_trust",
         "notifications_show",
         "browser_open",
         "browser_inspect",
@@ -2007,19 +2182,36 @@ fn web_blocked_command(command: &str) -> bool {
         "browser_capture",
         "browser_close",
         "read_clipboard_image",
+        "read_clipboard_text",
         "dragged_file_paths",
         "configure_window_appearance",
         "agents_dock_pin",
+        // Tabs must not change desktop observation or seal local session snapshots.
+        "loom_set_observed_sessions",
+        "loom_seal_session_cold",
+        // These reads span host sessions without a caller-specific scope.
+        "loom_interference_report",
+        "loom_search_cold",
+        "loom_telemetry",
+        "loom_memory_governor_stats",
+        // The pinned Local Models monitor is a native window on the host's desktop.
+        "local_monitor_pin",
         "local_sign_app",
         "open_third_party_notices",
         "tray_snapshot",
         "tray_open",
+        "tray_listener_ready",
         "tray_refresh_usage",
         "tray_show_app",
         "tray_hide",
         "tray_quit",
         // Restarting the host requires the desktop quit confirmation.
         "restart_app",
+        // The desktop updater's report of what it knows, which a paired phone reads: only this
+        // Mac's window may write it (a tab could otherwise fake a pending update or its phase).
+        "app_update_publish",
+        "app_update_download",
+        "app_update_install",
         "tray_resize",
         "voice_start",
         "voice_stop",
@@ -2034,9 +2226,50 @@ fn web_blocked_command(command: &str) -> bool {
         "crash_report_reveal",
         "open_support",
         "open_external_url",
+        // Sign-in opens a browser and listens for its callback on the host machine.
+        "bambooed_sign_in_start",
+        "bambooed_sign_in_cancel",
+        "bambooed_sign_out",
+        "boot_painted",
+        "native_boot_read",
+        "native_boot_commit",
+        "native_boot_saved",
+        "native_composer_sync",
+        "native_composer_hide",
         "save_debug_bundle",
+        "take_pending_deep_link",
+        // Host CLI installation belongs to the desktop. The gh installer probe also
+        // returns the host executable path; tabs can use github_status for the integration.
+        "gh_status",
+        "gh_install",
+        "simulator_axe_install",
+        "cloud_colab_install_cli",
+        "cloud_colab_uv_install",
+        // Host computer use drives this Mac: its settings, approvals, handoffs and take-over belong to the
+        // person at the desktop (docs/computer-use.md), never a browser tab.
+        "computer_status",
+        "computer_set_settings",
+        // A harness's executable and environment are what a later launch runs (and with
+        // PandaCode's grants when it starts attended): only the person at this Mac sets them.
+        "provider_set_executable",
+        "provider_set_environment_variable",
+        "provider_remove_environment_variable",
+        "provider_set_global_environment_variable",
+        "provider_remove_global_environment_variable",
+        "provider_set_use_global_environment",
+        // A connection's executable, arguments and environment, and Jev's Python and Chrome paths.
+        "connection_save",
+        "jev_save_configuration",
+        "computer_request_permission",
+        "computer_approval_answer",
+        "computer_handoff_answer",
+        "computer_activity",
+        "computer_apps",
+        "computer_stop",
+        "computer_take_over",
+        "computer_hand_back",
     ];
-    DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:", "superagent_"].iter().any(|prefix| command.starts_with(prefix))
+    DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:", "superagent_", "pandaos_", "remote_relay_"].iter().any(|prefix| command.starts_with(prefix))
 }
 
 /// Every command the main window registers (in `main_invoke_handler`) that was reviewed
@@ -2047,15 +2280,20 @@ fn web_blocked_command(command: &str) -> bool {
 /// unreviewed. `every_main_window_command_is_reviewed_for_web` resolves the renames and keeps
 /// the two lists covering every command.
 const WEB_ALLOWED_COMMANDS: &[&str] = &[
+    // Only caller-supplied Markdown/source. The bridge delivers raw replies as ArrayBuffer.
+    "loom_compile_segment", "loom_compile_highlights",
+    // PandaOS relay/install commands are intentionally unavailable in this desktop milestone.
     "bot_set_capabilities", "bot_assign_task", "bot_task_links",
-    // Extended settings and bot preferences use the same authenticated main-window command path.
-    "feature_controls_get", "feature_controls_set", "remote_set_connection_enabled",
-    "remote_direct_routes_status", "remote_set_direct_routes", "bot_set_fresh_context",
-    "bot_set_channel_history", "bot_set_mode",
     "voice_configuration", "voice_save_profile", "voice_select_profile", "voice_delete_profile",
     "voice_local_catalog", "voice_local_download", "voice_local_cancel_download", "voice_local_delete",
     "voice_local_select", "voice_local_test_model", "voice_preferences", "voice_update_preferences",
     "agents_dock_snapshot", "agents_dock_preferences", "agents_dock_save_preferences", "support_details",
+    // Settings → Local Models, as voice_local_* above: host-side model management for a signed-in tab.
+    // Host API keys stay in the secret store and never reach the page.
+    "local_models_overview", "local_models_refresh_catalog", "local_models_install", "local_models_cancel_install",
+    "local_models_remove", "local_models_load", "local_models_unload", "local_models_set_default",
+    "local_models_save_host", "local_models_delete_host", "local_models_test_host",
+    "local_monitor_snapshot", "local_monitor_preferences", "local_monitor_refresh", "local_monitor_save_preferences",
     "model_routing_status", "model_routing_exclusions", "model_routing_set_exclusions",
     "model_routing_configure", "model_routing_prepare", "model_routing_route", "model_routing_tiers",
     "model_routing_set_tiers", "model_routing_tier_models", "model_health_list", "model_health_clear",
@@ -2069,12 +2307,12 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "orchestration_set_enabled", "orchestration_set_link", "orchestration_pending",
     "orchestration_link_respond", "orchestration_children", "orchestration_threads", "remote_team",
     "remote_worker_messages", "remote_cancel_start", "remote_reconnect", "remote_device_grants",
-    "remote_set_device_grant", "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem",
+    "remote_set_device_grant", "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem", "remote_agent_sign_in",
     "remote_diagnostics", "remote_diagnostics_export", "remote_resubscribe", "remote_workspace_image",
     "cloud_agent_targets", "cloud_agent_start", "cloud_agent_action", "cloud_agent_set_claude_token",
-    "remote_repo_check", "provider_configuration", "connections_list", "connection_save", "connection_delete",
+    "remote_repo_check", "provider_configuration", "connections_list", "connection_delete",
     "connection_assign", "connection_pool_set", "connection_new_account", "connection_pool_member_set",
-    "account_pool_status", "account_pool_clear", "account_sign_in_start", "account_sign_in_code",
+    "account_pool_status", "account_pool_clear", "account_sign_in_start", "account_sign_in_code", "bambooed_status",
     "account_sign_in_cancel", "agent_usage", "agent_usage_asking_claude", "tray_seen", "usage_ledger",
     "capabilities_inventory", "cache_alignment", "prompt_activity", "set_resume_at_reset", "clear_usage_limit",
     "discard_draft", "queue_list", "queue_holds", "queue_add", "queue_update", "queue_remove", "queue_take_steered",
@@ -2088,34 +2326,36 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "bot_schedule_set_enabled", "bot_schedule_delete", "bot_run_schedule_now", "schedules_list",
     "schedule_create", "schedule_update", "schedule_set_enabled", "schedule_delete", "schedule_run_now",
     "schedule_snooze", "schedule_runs", "scheduler_settings", "scheduler_set_settings", "bot_channel_add",
-    "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove",
+    "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove", "bot_tunnel_candidates",
     "bot_pairing_decide", "bot_web_link", "bot_web_new_link", "bot_rule_add", "bot_rule_delete",
     "list_importable_conversations", "import_conversations", "provider_set_claude_connection_mode",
-    "provider_set_claude_cli_refresh", "harness_privacy", "harness_privacy_set", "provider_claude_status",
-    "list_opencode_models", "save_opencode_models", "provider_set_executable",
-    "provider_set_environment_variable", "provider_remove_environment_variable",
-    "provider_set_global_environment_variable", "provider_remove_global_environment_variable",
-    "provider_set_use_global_environment", "provider_save_glm_key", "provider_remove_glm_key",
+    "provider_set_claude_cli_refresh", "provider_set_claude_code_mode", "harness_privacy", "harness_privacy_set", "provider_claude_status",
+    "list_opencode_models", "save_opencode_models", "provider_save_glm_key", "provider_remove_glm_key",
     "provider_save_mimo_key", "provider_remove_mimo_key", "provider_save_alibaba_key",
     "provider_remove_alibaba_key", "provider_save_deepseek_key", "provider_remove_deepseek_key",
     "provider_save_commandcode_key", "provider_remove_commandcode_key", "provider_set_mimo_endpoint",
     "architect_profiles", "architect_set_lead_guidance", "architect_save_profile", "architect_delete_profile",
     "architect_get", "architect_configure", "architect_set_council", "architect_council_accept",
+    "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept",
     "architect_start", "architect_control", "architect_worker_messages", "architect_team_messages", "task_goal",
     "codex_command", "codex_jobs", "set_task_preference", "fork_codex_task", "fork_session_at_message",
     "get_message_content", "archive_codex_task", "export_task", "save_task_export", "export_debug_bundle", "start_harness_terminal",
-    "list_projects", "add_project", "remove_project", "relink_project", "list_sessions", "pin_session",
+    "list_projects", "add_project", "remove_project", "rename_project", "relink_project", "list_sessions", "pin_session",
     "dismiss_error_messages", "reorder_sessions", "get_task", "create_session", "create_board_task",
     "update_task_details", "set_task_stage", "start_task", "configure_session", "set_reasoning_effort",
-    "update_session", "delete_session", "chat_create", "chat_cleanup", "get_messages",
+    "update_session", "delete_session", "chat_create", "chat_cleanup", "get_messages", "get_tool_output",
+    "open_thread", "bootstrap_state",
     "turn_change_diff", "turn_change_summary", "list_subagents", "get_subagent", "send_message",
+    "prewarm_claude", "cancel_prewarm", "set_visible_session",
     "list_slash_commands", "recipes_list", "recipes_save", "recipes_delete", "recipes_dry_run",
     "provider_check_connection", "resolve_slash_command", "stop_session", "respond_approval",
     "respond_user_input", "list_agent_integrations", "list_app_tools", "agent_ui_request_active",
-    "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_diff", "jj_status",
+    "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_diff", "git_compare", "git_compare_diff", "jj_status",
     "jj_diff", "jj_describe", "jj_new", "jj_commit", "jj_log", "git_stage", "git_commit", "git_branches",
+    // Writes no file: one read-only CLI run returns text for the Changes commit box.
+    "commit_message_generate",
     "git_switch_branch", "git_push", "create_worktree", "attach_worktree", "worktree_status", "remove_worktree",
-    "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "github_repo_pulls",
+    "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "project_icon_choice", "set_project_icon", "github_repo_pulls",
     "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
     "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_create_pull_request",
     "github_pull_request", "github_pull_request_diff", "github_merge_pull_request",
@@ -2123,26 +2363,32 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "simulator_create_duo", "simulator_pose", "simulator_power", "simulator_frame", "simulator_input",
     "simulator_appearance", "simulator_capture", "android_setup", "vm_status", "vm_show", "vm_create",
     "vm_power", "vm_frame", "vm_input", "vm_desktop", "vm_setup", "cloud_connections", "cloud_connect",
-    "cloud_colab_config", "cloud_colab_install_cli", "cloud_colab_runtime_action", "cloud_colab_set_config",
+    "cloud_colab_config", "cloud_colab_runtime_action", "cloud_colab_set_config",
     "cloud_colab_sign_in_cancel", "cloud_colab_sign_in_start", "cloud_colab_sign_in_status",
     "cloud_colab_thread_runtimes", "cloud_colab_usage", "cloud_digitalocean_catalog",
     "cloud_digitalocean_set_options",
     "cloud_disconnect", "cloud_set_inherit_environment", "cloud_setup_sandboxes", "cloud_instabox_images",
     "cloud_instabox_set_image", "cloud_machines", "cloud_create", "cloud_power", "cloud_frame", "cloud_input",
     "themes_list", "theme_import", "theme_install", "theme_remove", "token_saver_tools", "token_saver_install",
+    // Reads one fixed file in the app data directory, sanitized in Rust and again before injection:
+    // CSS only, no script, no network. A tab should show the same stylesheet the desktop does.
+    "user_stylesheet_read",
     "task_token_usage", "skill_manager_list", "skill_manager_set", "skill_manager_reset",
     "skill_manager_restore", "skill_manager_uninstall", "skill_manager_undo_uninstall", "skill_manager_preview",
-    "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_import_folder",
+    "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_found", "skills_import_folder",
     "skills_import_github", "skills_activate", "skills_deactivate", "skills_deactivate_all", "skills_matrix",
-    "skills_scan", "skills_remove", "set_task_link", "import_prompt_image", "prompt_image", "read_document",
+    "skills_scan", "skills_remove", "skills_curate", "skills_set_pinned", "set_task_link", "import_prompt_image", "prompt_image", "read_document",
     "describe_folder", "list_files", "manage_workspace_entry", "write_workspace_file", "workspace_file_stamp",
-    "search_files", "search_text", "read_file", "read_document_file", "design_list", "design_read",
-    "design_comments", "design_save_comments", "progress_list", "progress_media", "progress_thumb",
-    "progress_clear", "workspace_image", "tool_image", "resolve_workspace_files", "prepare_file_preview",
+    "search_files", "search_text", "read_file", "read_document_file", "design_list", "design_doc_read",
+    "design_doc_save", "design_read", "design_comments", "design_save_comments", "design_write",
+    "design_delete", "design_rename", "design_system_read", "design_system_save", "design_system_extract",
+    "design_canvas_read", "design_canvas_save", "design_canvas_repack", "design_audit", "progress_list",
+    "progress_media", "progress_thumb", "progress_clear", "workspace_image", "workspace_checkout_id",
+    "tool_image", "resolve_workspace_files", "prepare_file_preview",
     "get_run_script", "get_run_script_preview", "run_turn_checks", "start_run_script_terminal",
     "start_terminal", "write_terminal", "resize_terminal", "close_terminal", "get_terminal_activity",
     "read_terminal_output", "get_terminal_preferences", "get_metrics", "list_local_servers",
-    "jev_configuration", "jev_save_configuration", "jev_decision_models", "jev_doctor", "jev_install_runtime",
+    "jev_configuration", "jev_decision_models", "jev_doctor", "jev_install_runtime",
     "jev_start", "jev_watch_run", "jev_cancel", "jev_list_runs", "jev_read_run", "jev_assist_prepare",
     "jev_assist_run", "jev_assist_list", "jev_assist_save_rules", "web_server_status", "web_server_configure",
     "web_server_rotate_token", "app_version",
@@ -2150,6 +2396,83 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
 
 fn web_allowed_command(command: &str) -> bool {
     WEB_ALLOWED_COMMANDS.contains(&command)
+}
+
+/// PandaOS setup commands whose `password` / `sudoPassword` is an SSH login or sudo password for the server.
+const PASSWORD_COMMANDS: &[&str] = &["remote_relay_setup_install", "remote_relay_setup_relay", "remote_relay_setup_grant"];
+
+/// The refusal for a password over a tab that is neither on this computer nor on HTTPS.
+const INSECURE_PASSWORD_ERROR: &str = "PandaCode sends server passwords only from a tab on this computer or over HTTPS. \
+     Open PandaCode over HTTPS (for example with Tailscale Serve) or on the host itself, or set the server up with an SSH key.";
+
+/// Whether the tab reached this server over a transport fit for a password: its page is `https://` (a TLS terminator such
+/// as Tailscale Serve in front of the listener), or the request came from this computer to a loopback name (a local tab,
+/// or an `ssh -L` tunnel, which SSH already encrypts). Plain HTTP across the network is neither.
+fn secure_tab(request: &Request, peer: IpAddr) -> bool {
+    if request.header("origin").is_some_and(|origin| origin.trim().to_ascii_lowercase().starts_with("https://")) {
+        return true;
+    }
+    let loopback_name = request.header("host").and_then(split_host).is_some_and(|(name, _)| name == "localhost" || host_literal(&name).is_some_and(|ip| ip.is_loopback()));
+    peer.to_canonical().is_loopback() && loopback_name
+}
+
+/// A PandaOS setup call that carries a password over a tab [`secure_tab`] does not trust: it is refused before it runs.
+fn insecure_password_call(command: &str, args: &Value, request: &Request, peer: IpAddr) -> bool {
+    let carries = ["password", "sudoPassword"].iter().any(|key| args.get(*key).is_some_and(|value| !value.is_null() && value.as_str().is_none_or(|text| !text.is_empty())));
+    PASSWORD_COMMANDS.contains(&command) && carries && !secure_tab(request, peer)
+}
+
+/// A [`gate::WEB_TURN_COMMANDS`] call whose args are not a JSON object is refused: [`web_args`] can only
+/// force `attended: false` into an object, so null or array args would pass through unforced.
+fn refuse_non_object_turn_args(command: &str, args: &Value) -> std::result::Result<(), &'static str> {
+    if forced_unattended(command) && !args.is_object() { Err("Invalid arguments.") } else { Ok(()) }
+}
+
+/// `remote_relay_connect_start` opens the approval page in the system browser, which from a tab would be the host's
+/// desktop, not the person at the tab. Over the web it never opens one (`openBrowser: false`, whatever the tab sent):
+/// the reply's `url` is opened by the tab instead. Every [`gate::WEB_TURN_COMMANDS`] call is forced unattended.
+pub(crate) fn web_args(command: &str, args: Value) -> Value {
+    match (command, args) {
+        ("remote_relay_connect_start", Value::Object(mut map)) => {
+            map.insert("openBrowser".to_owned(), Value::Bool(false));
+            Value::Object(map)
+        }
+        (command, Value::Object(mut map)) if forced_unattended(command) => {
+            map.insert("attended".to_owned(), Value::Bool(false));
+            Value::Object(map)
+        }
+        (_, args) => args,
+    }
+}
+
+const HOST_FILE_ICON_ERROR: &str = "Upload the image from this browser. Only PandaCode on the host can read a file by its path.";
+
+/// A tab's `set_project_icon` with an image `path`: the handler would read that file from the host's
+/// disk, which only this Mac's own file dialog may name. A tab uploads the bytes (`data`) instead;
+/// emoji, color and reset still go through.
+fn picks_host_file(command: &str, args: &Value) -> bool {
+    command == "set_project_icon" && args.get("icon").and_then(|icon| icon.get("path")).is_some_and(|path| !path.is_null())
+}
+
+/// A tab is unattended like a paired device, so its approvals and answers get Connect's
+/// refusals (`remote/host.rs`): no approving in or of a computer run, no answer text into one.
+/// Declining or cancelling still goes through. A fast path only: the handlers check again under
+/// the agents lock (`attended: false`, see [`gate::WEB_TURN_COMMANDS`]), so a mark set after this check still refuses.
+fn refuse_into_computer_run(
+    command: &str,
+    args: &Value,
+    pending: impl FnOnce(&str, &str) -> Result<Option<crate::providers::AgentEvent>, String>,
+) -> Result<(), String> {
+    let session_id = args["sessionId"].as_str().unwrap_or_default();
+    match command {
+        // Anything but a plain `false` may approve.
+        "respond_approval" if args["approved"] != Value::Bool(false) => {
+            let request = pending(session_id, args["requestId"].as_str().unwrap_or_default())?;
+            crate::turn_origin::refuse_computer_approval(request.as_ref(), session_id)
+        }
+        "respond_user_input" => crate::turn_origin::allow_unattended_answer(session_id, &args["response"]),
+        _ => Ok(()),
+    }
 }
 
 /// The token checked on the head may have been rotated while the body trickled in or the
@@ -2172,7 +2495,7 @@ fn guard_reply(token_current: bool, response: Response) -> Response {
     }
 }
 
-async fn invoke(request: &Request, shared: &Shared) -> Response {
+async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     if !shared.token_ok(request.bearer()) {
         return rotated_away();
     }
@@ -2190,6 +2513,35 @@ async fn invoke(request: &Request, shared: &Shared) -> Response {
     if web_blocked_command(&call.command) || (shared.backend.enforces_allowlist() && !web_allowed_command(&call.command)) {
         return Response::error(403, "This command is only available in the desktop app.");
     }
+    // Keep browser reports out of the desktop command handler and its warm-pool sequence.
+    match call.command.as_str() {
+        "set_visible_session" => {
+            let Ok(report) = serde_json::from_value(args) else {
+                return Response::error(400, "Invalid visibility report.");
+            };
+            return guard_reply(shared.report_visibility(request.bearer(), report), Response::json(200, &Value::Null));
+        }
+        "cancel_prewarm" => {
+            return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::Null));
+        }
+        "prewarm_claude" => {
+            return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::from(0u64)));
+        }
+        _ => {}
+    }
+    if refused_while_computer_use(&call.command) {
+        return Response::error(403, COMPUTER_USE_WEB_ERROR);
+    }
+    if insecure_password_call(&call.command, &args, request, peer) {
+        return Response::error(403, INSECURE_PASSWORD_ERROR);
+    }
+    if let Err(error) = refuse_non_object_turn_args(&call.command, &args) {
+        return Response::error(400, error);
+    }
+    let args = web_args(&call.command, args);
+    if let Err(error) = refuse_into_computer_run(&call.command, &args, |session, request| shared.backend.pending_request(session, request)) {
+        return Response::json(400, &serde_json::json!({ "error": error }));
+    }
     // A tab may switch the port, never the listen address or trusted names (both could
     // expose the session to a new host).
     let host_given = args.get("host").is_some_and(|host| !host.is_null() && host.as_str().is_none_or(|host| !host.trim().is_empty()));
@@ -2198,6 +2550,9 @@ async fn invoke(request: &Request, shared: &Shared) -> Response {
     }
     if call.command == "web_server_configure" && args.get("allowedHosts").is_some_and(|hosts| !hosts.is_null()) {
         return Response::error(403, "The trusted host names can only be changed on the host machine.");
+    }
+    if picks_host_file(&call.command, &args) {
+        return Response::error(403, HOST_FILE_ICON_ERROR);
     }
     // These replies carry a new token: the token check and the change must be one step,
     // and the reply goes straight to the caller that made it.
@@ -2379,24 +2734,46 @@ async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, i
     session(ws, ip, shared).await;
 }
 
-/// Counts a client while it lives; the count always goes back down, however it ends.
-struct ClientGuard(Arc<Shared>);
+/// Tracks the client and its visibility until the socket closes.
+struct ClientGuard {
+    shared: Arc<Shared>,
+    viewer_id: String,
+}
 
 impl ClientGuard {
-    fn new(shared: Arc<Shared>) -> Self {
-        shared.clients.fetch_add(1, Ordering::SeqCst);
+    fn new(shared: Arc<Shared>, given: &str) -> Option<Self> {
+        let viewer_id = {
+            let token = shared.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if shared.retired.load(Ordering::Acquire) || !same(given, &token) {
+                return None;
+            }
+            let mut viewers = lock(&shared.web_viewers);
+            let viewer_id = format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
+            viewers.active_sockets.insert(viewer_id.clone());
+            shared.clients.fetch_add(1, Ordering::SeqCst);
+            viewer_id
+        };
         shared.backend.changed();
-        Self(shared)
+        Some(Self { shared, viewer_id })
     }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        self.0.clients.fetch_sub(1, Ordering::SeqCst);
+        {
+            let mut viewers = lock(&self.shared.web_viewers);
+            if viewers.active_sockets.remove(&self.viewer_id) {
+                viewers.sessions.remove(&Some(std::mem::take(&mut self.viewer_id)));
+                if viewers.active_sockets.is_empty() {
+                    viewers.sessions.remove(&None);
+                }
+            }
+            self.shared.clients.fetch_sub(1, Ordering::SeqCst);
+        }
         // A retired server's clients leave as it stops or is replaced: announcing that would
         // flash "off" in Settings mid port switch (the stop or start announces itself).
-        if !self.0.retired.load(Ordering::Acquire) {
-            self.0.backend.changed();
+        if !self.shared.retired.load(Ordering::Acquire) {
+            self.shared.backend.changed();
         }
     }
 }
@@ -2484,10 +2861,14 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
         close(ws, CLOSE_UNAUTHORIZED, "Unauthorized").await;
         return;
     };
-    if !send(&mut ws, Message::text(r#"{"type":"ready"}"#)).await {
+    let Some(client) = ClientGuard::new(shared.clone(), &authed_token) else {
+        close(ws, CLOSE_UNAUTHORIZED, "Token rotated").await;
+        return;
+    };
+    let ready = serde_json::json!({ "type": "ready", "viewerId": client.viewer_id });
+    if !send(&mut ws, Message::text(ready.to_string())).await {
         return;
     }
-    let _client = ClientGuard::new(shared.clone());
     let mut events = shared.hub.tx.subscribe();
     let mut subscriptions = Subscriptions::new(shared.clone());
     let mut shutdown = shared.shutdown.clone();
@@ -2528,6 +2909,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
         }
     };
     drop(subscriptions);
+    drop(client);
     if let Some((code, reason)) = ending {
         close(ws, code, reason).await;
     }
@@ -2537,6 +2919,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::gate::*;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -2566,6 +2949,9 @@ mod tests {
     }
 
     impl Backend for Fake {
+        fn pending_request(&self, _session_id: &str, _request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+            Ok(None)
+        }
         /// Answers synthetic commands (`echo`, `hang`, ...) that no real backend registers.
         fn enforces_allowlist(&self) -> bool {
             false
@@ -2579,8 +2965,48 @@ mod tests {
         }
         fn invoke(&self, command: String, args: Value) -> BoxFuture<Reply> {
             lock(&self.invoked).push(command.clone());
+            if command == "set_visible_session" {
+                return Box::pin(async move {
+                    let session = args["sessionId"].as_str().map(str::to_owned);
+                    let generation = args["generation"].as_u64();
+                    let extras = args["extraSessionIds"]
+                        .as_array()
+                        .map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+                    crate::set_visible_session(session, generation, None, None, extras).await.unwrap();
+                    Reply::Json("null".into())
+                });
+            }
+            if command == "prewarm_claude" {
+                return Box::pin(async move {
+                    if let (Some(session), Some(seq)) = (args["sessionId"].as_str(), args["seq"].as_u64()) {
+                        let _ = test_app_state().claim_sequenced_prewarm(session, seq);
+                    }
+                    Reply::Json("0".into())
+                });
+            }
+            // A checkout read as its handler runs it: the body under `tab_scoped`, its Git on
+            // `crate::blocking`, which may spawn a thread. Replies what each of them observed.
+            if WEB_READ_COMMANDS.contains(&command.as_str()) {
+                return Box::pin(async move {
+                    let seen = crate::tab_scoped(args["attended"].as_bool(), crate::blocking(|| {
+                        let nested = std::thread::spawn(crate::disclaim::carry(crate::disclaim::scoped_unattended)).join().unwrap();
+                        Ok(serde_json::json!([crate::disclaim::scoped_unattended(), nested]))
+                    }))
+                    .await
+                    .unwrap();
+                    Reply::Json(seen.to_string())
+                });
+            }
+            if command == "cancel_prewarm" {
+                return Box::pin(async move {
+                    if let Some(seq) = args["seq"].as_u64() {
+                        test_app_state().cancel_sequenced_prewarm(args["sessionId"].as_str(), seq);
+                    }
+                    Reply::Json("null".into())
+                });
+            }
             let reply = match command.as_str() {
-                "echo" | "web_server_configure" | "tray_seen" => Reply::Json(args.to_string()),
+                "echo" | "web_server_configure" | "tray_seen" | "remote_relay_connect_start" | "remote_relay_setup_install" => Reply::Json(args.to_string()),
                 "bytes" => Reply::Bytes(vec![1, 2, 3]),
                 "fail" => Reply::Error(Value::String("nope".into())),
                 "gone" => Reply::NotReady,
@@ -2635,6 +3061,24 @@ mod tests {
         let status = server.start(fake.clone(), LOCAL, 0, false).await.unwrap();
         let addr = SocketAddr::new(LOCAL, status.port);
         Harness { token: token_of(&status), server, fake, addr }
+    }
+
+    /// Like `harness`, on a port below every OS's ephemeral range (macOS and Windows 49152+,
+    /// Linux 32768+), so no parallel test binding port 0 can take it while this one is stopped.
+    async fn harness_off_ephemeral_ports() -> Harness {
+        const FIRST: u16 = 20_000;
+        const SPAN: u16 = 8_000;
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(temp_dir());
+        let seed = (std::process::id() % u32::from(SPAN)) as u16;
+        for offset in 0..SPAN {
+            let port = FIRST + (seed + offset) % SPAN;
+            if let Ok(status) = server.start(fake.clone(), LOCAL, port, false).await {
+                let addr = SocketAddr::new(LOCAL, status.port);
+                return Harness { token: token_of(&status), server, fake, addr };
+            }
+        }
+        panic!("no free port in {FIRST}..{}", FIRST + SPAN);
     }
 
     struct HttpReply {
@@ -3015,6 +3459,508 @@ mod tests {
         h.server.stop().await;
     }
 
+    fn tab_request(host: &str, origin: Option<&str>) -> Request {
+        let mut headers = HashMap::from([("host".to_owned(), host.to_owned())]);
+        if let Some(origin) = origin {
+            headers.insert("origin".to_owned(), origin.to_owned());
+        }
+        Request { method: "POST".into(), target: "/api/invoke".into(), version: "HTTP/1.1".into(), headers, content_length: 0, body: Vec::new() }
+    }
+
+    #[test]
+    fn server_passwords_need_a_local_or_https_tab() {
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let with_password = serde_json::json!({ "endpoint": {}, "password": "hunter2" });
+        let with_sudo = serde_json::json!({ "endpoint": {}, "sudoPassword": "hunter2" });
+        let plain_lan = tab_request("192.168.1.10:8787", Some("http://192.168.1.10:8787"));
+        // Plain HTTP across the network: every password-carrying setup call is refused.
+        assert!(insecure_password_call("remote_relay_setup_install", &with_password, &plain_lan, lan));
+        assert!(insecure_password_call("remote_relay_setup_relay", &with_sudo, &plain_lan, lan));
+        assert!(insecure_password_call("remote_relay_setup_grant", &with_sudo, &plain_lan, lan));
+        // No Origin is no better than a plain-HTTP one.
+        assert!(insecure_password_call("remote_relay_setup_install", &with_password, &tab_request("192.168.1.10:8787", None), lan));
+        // A loopback Host from a LAN peer is still the network.
+        assert!(insecure_password_call("remote_relay_setup_install", &with_password, &tab_request("127.0.0.1:8787", None), lan));
+        // Without a password (key sign-in, cached sudo) the call is not refused; nor are other commands.
+        for none in [serde_json::json!({ "endpoint": {} }), serde_json::json!({ "password": null, "sudoPassword": "" })] {
+            assert!(!insecure_password_call("remote_relay_setup_install", &none, &plain_lan, lan), "{none}");
+        }
+        assert!(!insecure_password_call("echo", &with_password, &plain_lan, lan));
+        // HTTPS (a TLS terminator in front) and a local tab or ssh -L tunnel are fine.
+        assert!(!insecure_password_call("remote_relay_setup_install", &with_password, &tab_request("box.tail1.ts.net", Some("https://box.tail1.ts.net")), lan));
+        assert!(!insecure_password_call("remote_relay_setup_install", &with_password, &tab_request("127.0.0.1:8787", Some("http://127.0.0.1:8787")), local));
+        assert!(!insecure_password_call("remote_relay_setup_grant", &with_sudo, &tab_request("localhost:9000", None), local));
+        assert!(!insecure_password_call("remote_relay_setup_grant", &with_sudo, &tab_request("[::1]:9000", None), "::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn connect_start_never_opens_the_host_browser_for_a_tab() {
+        let forced = web_args("remote_relay_connect_start", serde_json::json!({ "endpoint": {}, "openBrowser": true }));
+        assert_eq!(forced["openBrowser"], false);
+        assert_eq!(web_args("remote_relay_connect_start", serde_json::json!({}))["openBrowser"], false);
+        let other = serde_json::json!({ "openBrowser": true });
+        assert_eq!(web_args("echo", other.clone()), other);
+    }
+
+    /// A tab's resume-at-reset on a solo task: the desktop timer's later `followUp: true` send
+    /// takes the task's last run origin, so the tab's set must leave it unattended.
+    #[test]
+    fn a_web_tab_resume_at_reset_on_a_solo_task_wakes_unattended() {
+        use crate::turn_origin::{record_run, resume_team, send_origin, Origin};
+        let task = format!("web-solo-resume-{}", uuid::Uuid::new_v4());
+        record_run(&task, Origin::Attended);
+        resume_team(&task, None);
+        assert_eq!(send_origin(&task, None, Some(true), None), Origin::Attended, "the window's set keeps the run's origin");
+        let forced = web_args("set_resume_at_reset", serde_json::json!({ "sessionId": task, "enabled": true, "attended": true }));
+        resume_team(&task, forced["attended"].as_bool());
+        assert_eq!(send_origin(&task, None, Some(true), None), Origin::Unattended);
+        crate::turn_origin::forget_session(&task);
+    }
+
+    #[test]
+    fn a_web_tab_usage_limit_wake_is_unattended() {
+        use crate::turn_origin::{resume_team, set_team, team_unattended, Origin};
+        let lead = format!("web-limit-{}", uuid::Uuid::new_v4());
+        for command in ["clear_usage_limit", "set_resume_at_reset"] {
+            set_team(&lead, Origin::Attended);
+            resume_team(&lead, None);
+            assert!(!team_unattended(&lead), "the window's {command} keeps the team's origin");
+            let forced = web_args(command, serde_json::json!({ "sessionId": lead, "attended": true }));
+            resume_team(&lead, forced["attended"].as_bool());
+            assert!(team_unattended(&lead), "a tab's {command} wakes the team unattended");
+        }
+        let lib = include_str!("lib.rs");
+        for command in ["async fn clear_usage_limit(", "async fn set_resume_at_reset("] {
+            let body = &lib[lib.find(command).unwrap()..];
+            assert!(body[..body.find("\n}\n").unwrap()].contains("turn_origin::resume_team(&session_id, attended);"), "{command}");
+        }
+    }
+
+    /// The commands whose wake can lift a held lead (`architect::wake`, Council's `accept`), as the window and a tab
+    /// call them. Scanned from the handlers so a new one cannot be missed; [`waking_commands_are_turn_commands`] runs them.
+    fn waking_commands() -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for source in [include_str!("architect.rs"), include_str!("lib.rs")] {
+            for chunk in source.split("#[tauri::command]").skip(1) {
+                let Some(start) = chunk.find("fn ") else { continue };
+                let name: String = chunk[start + 3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                let body = &chunk[..chunk.find("\n}\n").unwrap_or(chunk.len())];
+                // `architect_get` is a read: its wake only resumes work an active team already has due, and a
+                // tab's makes the team unattended first (`architect_get_wakes_a_team_unattended_for_a_tab`).
+                if ["wake(", "::accept(", "lift_turn("].iter().any(|call| body.contains(call)) && web_allowed_command(&name) && name != "architect_get" {
+                    found.push((name, body.to_owned()));
+                }
+            }
+        }
+        found
+    }
+
+    /// A tab's Council Accept, Council setting, Design Mode Skip or Accept (and every other web command whose wake can
+    /// start a lead turn) wakes the team unattended; the window's keeps the team's origin.
+    #[test]
+    fn waking_commands_are_turn_commands() {
+        use crate::turn_origin::{resume_team, set_team, team_launch_origin, Origin};
+        let commands = waking_commands();
+        for name in ["architect_set_council", "architect_council_accept", "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept", "clear_usage_limit"] {
+            assert!(commands.iter().any(|(found, _)| found == name), "{name} is found as a waking command");
+        }
+        for (name, body) in &commands {
+            assert!(WEB_TURN_COMMANDS.contains(&name.as_str()), "{name} wakes a lead, so a tab's call must be forced unattended");
+            assert!(body.contains("turn_origin::resume_team(&session_id, attended);"), "{name} reads `attended`");
+            let lead = format!("web-wake-{name}-{}", uuid::Uuid::new_v4());
+            set_team(&lead, Origin::Attended);
+            resume_team(&lead, None);
+            assert_eq!(team_launch_origin(&lead, &lead), Origin::Attended, "the window's {name}");
+            let forced = web_args(name, serde_json::json!({ "sessionId": lead, "attended": true }));
+            resume_team(&lead, forced["attended"].as_bool());
+            assert_eq!(team_launch_origin(&lead, &lead), Origin::Unattended, "a tab's {name}");
+            crate::turn_origin::forget_session(&lead);
+        }
+    }
+
+    #[test]
+    fn web_terminals_are_forced_unattended() {
+        for command in WEB_TERMINAL_COMMANDS {
+            assert!(web_allowed_command(command), "{command}");
+            let forced = web_args(command, serde_json::json!({ "terminalId": "t", "data": "x", "attended": true }));
+            assert_eq!(forced["attended"], false, "{command}");
+            assert!(refuse_non_object_turn_args(command, &Value::Null).is_err(), "{command}");
+        }
+        assert!(web_args("resize_terminal", serde_json::json!({})).get("attended").is_none(), "other commands keep their args");
+    }
+
+    /// Through `/api/invoke`, a tab's checkout read reaches its handler unattended whatever it
+    /// sent, and the handler's Git (on `crate::blocking`, and a thread spawned there) runs in
+    /// the unattended scope. Only the window's call (`attended: true`) stays attended; a caller
+    /// that sent nothing fails closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_web_tab_checkout_read_runs_unattended_down_to_its_threads() {
+        let h = harness().await;
+        for command in WEB_READ_COMMANDS {
+            for args in [serde_json::json!({ "sessionId": "s", "attended": true }), serde_json::json!({ "sessionId": "s" })] {
+                let body = serde_json::json!({ "command": command, "args": args }).to_string();
+                let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &body).await;
+                assert_eq!((reply.status, reply.text().as_str()), (200, "[true,true]"), "{command} {args}");
+            }
+        }
+        let window = crate::tab_scoped(Some(true), crate::blocking(|| Ok(crate::disclaim::scoped_unattended()))).await.unwrap();
+        assert!(!window, "the window's own read is attended");
+        let unknown = crate::tab_scoped(None, crate::blocking(|| Ok(crate::disclaim::scoped_unattended()))).await.unwrap();
+        assert!(unknown, "a caller that sent no flag is unattended");
+    }
+
+    /// Every checkout read is forced unattended and runs its body under `tab_scoped`, and the
+    /// main-thread hop (sync commands) is unattended. Which async commands a tab reaches at all
+    /// while computer use is on is `web_gate_sets_cover_every_async_web_command`'s.
+    #[test]
+    fn web_checkout_reads_run_their_body_in_the_unattended_scope() {
+        let sources = [include_str!("lib.rs"), include_str!("jev.rs"), include_str!("task_controls.rs"), include_str!("providers/acp.rs"), include_str!("architect.rs")];
+        // A renamed handler (`#[tauri::command(rename = "...")]`) is the `fn` after its attribute.
+        let body_of = |source: &'static str, command: &str| -> Option<&'static str> {
+            let start = match source.find(&format!("#[tauri::command(rename = \"{command}\")]")) {
+                Some(attribute) => attribute + source[attribute..].find("async fn ")?,
+                None => source.find(&format!("async fn {command}("))?,
+            };
+            Some(&source[start..start + source[start..].find("\n}\n").unwrap()])
+        };
+        for command in WEB_READ_COMMANDS {
+            assert!(web_allowed_command(command), "{command}");
+            let forced = web_args(command, serde_json::json!({ "attended": true }));
+            assert_eq!(forced["attended"], false, "{command}");
+            let body = sources.iter().find_map(|source| body_of(source, command)).unwrap_or_else(|| panic!("{command}"));
+            assert!(body.contains("attended: Option<bool>") && body.contains("tab_scoped(attended, "), "{command}");
+        }
+        let source = include_str!("web_server.rs");
+        assert!(source.contains("app.run_on_main_thread(move || crate::disclaim::launching_as(true, || webview.on_message(request, responder)))"));
+        assert!(source.contains("let args = web_args(&call.command, args);"));
+    }
+
+    /// `architect_get`'s refresh wake runs on the scheduler's task, out of `tab_scoped`'s reach: a tab's
+    /// (forced `false`) or a flagless call makes the team and its lead's follow-up unattended before
+    /// it wakes, so the team can't launch with an attended origin; the window's keeps the team's.
+    #[test]
+    fn architect_get_wakes_a_team_unattended_for_a_tab() {
+        use crate::turn_origin::{record_run, set_team, team_launch_origin, follow_up_unattended, Origin};
+        for (attended, unattended) in [(Some(false), true), (None, true), (Some(true), false)] {
+            let lead = format!("web-get-{}", uuid::Uuid::new_v4());
+            set_team(&lead, Origin::Attended);
+            record_run(&lead, Origin::Attended);
+            crate::architect::wake_from_refresh(&lead, attended);
+            assert_eq!(team_launch_origin(&lead, &lead).is_unattended(), unattended, "{attended:?}");
+            assert_eq!(follow_up_unattended(&lead), unattended, "{attended:?}");
+            set_team(&lead, Origin::Unattended);
+            crate::turn_origin::forget_session(&lead);
+        }
+        assert_eq!(web_args("architect_get", serde_json::json!({ "sessionId": "s", "attended": true }))["attended"], false);
+        let source = include_str!("architect.rs");
+        let get = &source[source.find("pub async fn architect_get(").unwrap()..];
+        let get = &get[..get.find("\n}\n").unwrap()];
+        let (refresh, wake) = (get.find("wake_from_refresh(&session_id, attended);").unwrap(), get.find("wake(app);").unwrap());
+        assert!(refresh < wake && get.contains("crate::tab_scoped(attended, async {"));
+    }
+
+    /// A tab's Stop or delete of a cloud task never starts the sandbox CLI while computer use is on:
+    /// it starts without the disclaim trampoline. Stop still ends the local run first.
+    #[tokio::test]
+    async fn a_tab_never_starts_a_cloud_sandbox_cli_while_computer_use_is_on() {
+        crate::disclaim::set_computer_use(Some(true));
+        let tab = crate::disclaim::unattended(async { crate::cloud_agents::tasks::sandbox_cli_refused() }).await;
+        let window = crate::cloud_agents::tasks::sandbox_cli_refused();
+        crate::disclaim::set_computer_use(Some(false));
+        let off = crate::disclaim::unattended(async { crate::cloud_agents::tasks::sandbox_cli_refused() }).await;
+        crate::disclaim::set_computer_use(None);
+        assert_eq!((tab, window, off), (cfg!(target_os = "macos"), false, false));
+        let lib = include_str!("lib.rs");
+        let stop = &lib[lib.find("pub(crate) async fn stop_session(").unwrap()..];
+        let stop = &stop[..stop.find("\n}\n").unwrap()];
+        let (cloud, local) = (stop.find("cloud_agents::tasks::stop_run(&app, &session_id)").unwrap(), stop.find("tx.send(RunInput::Stop)").unwrap());
+        assert!(cloud < local && stop.trim_end().ends_with("cloud"), "the local run stops before a refused cloud kill is reported");
+        let delete = &lib[lib.find("pub(crate) async fn delete_session_with_attachment_cleanup(").unwrap()..];
+        assert!(delete.find("sandbox_cli_refused()").unwrap() < delete.find("task_deletion::delete_session(").unwrap(), "refused before anything is deleted");
+        let tasks = include_str!("cloud_agents/tasks.rs");
+        for head in ["pub(crate) fn stop_run(", "pub(crate) fn forget_machine("] {
+            let body = &tasks[tasks.find(head).unwrap()..];
+            assert!(body.find("if sandbox_cli_refused()").unwrap() < body.find("std::thread::spawn").unwrap(), "{head}");
+        }
+    }
+
+    /// A tab's `WEB_ISOLATED_BY_ORIGIN` command can't choose its run's origin (no handler takes
+    /// `attended`, and nothing is forced into its args), and every launch it reaches names
+    /// `Origin::Unattended`: so the run is recorded unattended and its harness starts isolated
+    /// while computer use is on, like a tab's `send_message`.
+    #[test]
+    fn web_gate_admits_agent_runs_only_with_an_unattended_origin() {
+        let scanned = scanned_commands();
+        for command in WEB_ISOLATED_BY_ORIGIN {
+            let found: Vec<&ScannedCommand> = scanned.iter().filter(|scanned| scanned.wire.as_deref().unwrap_or(&scanned.name) == *command).collect();
+            assert!(!found.is_empty(), "{command}");
+            for handler in found {
+                assert!(handler.signature.contains("fn ") && !handler.signature.contains("attended"), "{command} lets its caller choose the origin: {}", handler.signature);
+            }
+            let args = serde_json::json!({ "sessionId": "s", "attended": true });
+            assert_eq!(web_args(command, args.clone()), args, "{command}: no flag to force, the handler ignores it");
+        }
+        let body_of = |source: &'static str, head: &str| -> &'static str {
+            let start = source.find(head).unwrap_or_else(|| panic!("{head}"));
+            &source[start..start + source[start..].find("\n}\n").unwrap()]
+        };
+        let (lib, launch, architect) = (include_str!("lib.rs"), include_str!("turn_launch.rs"), include_str!("architect.rs"));
+        for (source, head) in [
+            (lib, "async fn launch_task_in_project("),
+            (lib, "pub(crate) async fn launch_app_turn("),
+            (launch, "pub(crate) async fn launch_unattended("),
+            (architect, "pub(crate) async fn architect_start_in_project("),
+        ] {
+            let body = body_of(source, head);
+            assert!(body.contains("Origin::Unattended") && !body.contains("Origin::Attended") && !body.contains("from_unattended"), "{head}");
+        }
+        let start = body_of(lib, "async fn start_task(");
+        assert!(start.contains("architect::architect_start(app, state, session_id, prompt, None, None, None, Some(true), None)"), "the board's team Start is `from_task`");
+        assert!(start.contains("launch_task_in_project(app, state, session_id, None, None, None)"));
+        assert!(body_of(architect, "pub async fn architect_start(").contains("if from_task == Some(true) { Origin::Unattended } else { origin }"));
+        let firing = include_str!("schedules/firing.rs");
+        assert!(firing.contains("crate::send_prompt(app.clone(), state.clone(), schedule.session_id.clone(), text, None, crate::turn_origin::Origin::Unattended)"));
+        assert!(include_str!("message_queue.rs").contains("insert(store, session_id, text, attachments, Origin::Unattended)"), "a queued schedule or bot message is unattended");
+        // No attended origin anywhere on the bot, schedule and orchestration paths.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![root.join("bots.rs"), root.join("schedules.rs"), root.join("remote/orchestrate.rs"), root.join("turn_launch.rs")];
+        for dir in ["bots", "bots/channels", "schedules", "remote/orchestrate"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
+                files.push(entry.path());
+            }
+        }
+        for path in files.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "rs") && !path.to_string_lossy().contains("test")) {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let production = source.split("\n#[cfg(test)]").next().unwrap();
+            assert!(!production.contains("Origin::Attended") && !production.contains("from_unattended("), "{}", path.display());
+        }
+        // The recorded origin is what isolates the run's harness.
+        let task = format!("web-origin-{}", uuid::Uuid::new_v4());
+        crate::turn_origin::record_run(&task, crate::turn_origin::Origin::Unattended);
+        crate::disclaim::set_computer_use(Some(true));
+        let isolated = crate::disclaim::launching(&task, crate::disclaim::active);
+        crate::disclaim::set_computer_use(None);
+        crate::turn_origin::forget_session(&task);
+        assert_eq!(isolated, cfg!(target_os = "macos"));
+    }
+
+    /// The dispatch gate's sets, derived from every `#[tauri::command]` in `src-tauri/src`:
+    /// `WEB_SYNC_COMMANDS` is exactly the web-allowed sync commands; every web-allowed async
+    /// command is in at most one of the forced lists (its handler isolates) and
+    /// `WEB_ASYNC_NO_SPAWN` (reviewed: starts no process); one in neither is refused while
+    /// computer use is on. A new async command is therefore refused until someone reviews it.
+    #[test]
+    fn web_gate_sets_cover_every_async_web_command() {
+        use std::collections::BTreeSet;
+        let scanned = scanned_commands();
+        let wire = |command: &ScannedCommand| command.wire.clone().unwrap_or_else(|| command.name.clone());
+        // A name defined twice counts as async if either is: the gate must not treat it as sync.
+        let is_async: BTreeSet<String> = scanned.iter().filter(|command| command.is_async).map(wire).collect();
+        let known: BTreeSet<String> = scanned.iter().map(wire).collect();
+        assert!(is_async.len() > 300, "parsed only {} async commands", is_async.len());
+        for command in WEB_ALLOWED_COMMANDS {
+            assert!(known.contains(*command), "{command} is not a command");
+        }
+        let sync: BTreeSet<&str> = WEB_ALLOWED_COMMANDS.iter().copied().filter(|command| !is_async.contains(*command)).collect();
+        assert_eq!(sync, WEB_SYNC_COMMANDS.iter().copied().collect(), "WEB_SYNC_COMMANDS must be exactly the web-allowed sync commands");
+        for command in WEB_ASYNC_NO_SPAWN {
+            assert!(web_allowed_command(command), "{command} is not web-allowed");
+            assert!(is_async.contains(*command), "{command} is sync: it needs no review");
+            assert!(!forced_unattended(command), "{command} is both forced and no-spawn");
+        }
+        for command in WEB_ISOLATED_BY_ORIGIN {
+            assert!(web_allowed_command(command) && is_async.contains(*command), "{command}");
+            assert!(!forced_unattended(command) && !WEB_ASYNC_NO_SPAWN.contains(command), "{command} is in two sets");
+        }
+        for list in [WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS, WEB_READ_COMMANDS] {
+            for command in list {
+                assert!(web_allowed_command(command), "{command} is not web-allowed");
+            }
+        }
+        let unique = |list: &[&str]| list.iter().collect::<BTreeSet<_>>().len() == list.len();
+        assert!(unique(WEB_ASYNC_NO_SPAWN) && unique(WEB_SYNC_COMMANDS) && unique(WEB_ALLOWED_COMMANDS) && unique(WEB_ISOLATED_BY_ORIGIN));
+        // Every web-allowed async command is in exactly one list, so a new one (or one a merge
+        // dropped from a list) fails here instead of silently getting a 403 from a tab.
+        let gate_lists = [
+            WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS, WEB_READ_COMMANDS,
+            WEB_ISOLATED_BY_ORIGIN, WEB_ASYNC_NO_SPAWN, WEB_REFUSED_WHILE_COMPUTER_USE,
+        ];
+        for command in WEB_REFUSED_WHILE_COMPUTER_USE {
+            assert!(web_allowed_command(command) && is_async.contains(*command), "{command}");
+        }
+        for command in WEB_ALLOWED_COMMANDS.iter().filter(|command| is_async.contains(**command)) {
+            let lists = gate_lists.iter().filter(|list| list.contains(command)).count();
+            assert_eq!(lists, 1, "{command} is in {lists} gate lists: review it into exactly one");
+        }
+        // The async commands left to the gate: they reach a program a tab or the checkout names
+        // (finding r20), or were not proven to start none.
+        crate::disclaim::set_computer_use(Some(true));
+        let refused: Vec<&str> = WEB_ALLOWED_COMMANDS.iter().copied().filter(|command| refused_while_computer_use(command)).collect();
+        // Their programs are not all built inside a scope (the agent updaters' package managers,
+        // usage checks on raw `spawn_blocking` threads).
+        for command in [
+            "check_agent_updates", "agent_usage", "update_agent", "list_providers", "read_document", "get_metrics", "remote_start_task",
+        ] {
+            assert!(!WEB_ASYNC_NO_SPAWN.contains(&command) && !forced_unattended(command) && !WEB_ISOLATED_BY_ORIGIN.contains(&command), "{command} starts a program");
+            assert_eq!(refused.contains(&command), cfg!(target_os = "macos"), "{command}");
+        }
+        for command in [
+            "send_message", "git_status", "start_terminal", "app_version", "list_sessions", "get_messages", "codex_command",
+            "list_slash_commands", "list_provider_models", "provider_check_connection", "start_task", "bot_message", "schedule_run_now",
+            "stop_session", "delete_session", "update_session", "architect_get",
+        ] {
+            assert!(!refused.contains(&command), "{command}");
+        }
+        crate::disclaim::set_computer_use(Some(false));
+        assert!(WEB_ALLOWED_COMMANDS.iter().all(|command| !refused_while_computer_use(command)), "computer use off: nothing refused");
+        crate::disclaim::set_computer_use(None);
+        // The dispatch runs the gate before anything else reaches the backend.
+        let source = include_str!("web_server.rs");
+        let gate = source.find("    if refused_while_computer_use(&call.command) {").unwrap();
+        assert!(gate < source.find("    let args = web_args(&call.command, args);").unwrap());
+        assert!(gate > source.find("    if web_blocked_command(&call.command) || (shared.backend.enforces_allowlist()").unwrap());
+    }
+
+    /// Through `/api/invoke`: an async command in no gate set is refused while computer use is
+    /// on (macOS, where computer use exists) and reaches the backend when it is off; a reviewed
+    /// one passes either way. Single-threaded, so the server reads this thread's switch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn web_gate_refuses_unscoped_async_commands_while_computer_use_is_on() {
+        let h = harness().await;
+        let invoke = |command: &str| serde_json::json!({ "command": command, "args": {} }).to_string();
+        let headers = [host(h.addr), bearer(&h.token)];
+        crate::disclaim::set_computer_use(Some(true));
+        let refused = request(h.addr, "POST", "/api/invoke", &headers, &invoke("update_agent")).await;
+        let reviewed = request(h.addr, "POST", "/api/invoke", &headers, &invoke("list_sessions")).await;
+        crate::disclaim::set_computer_use(Some(false));
+        let off = request(h.addr, "POST", "/api/invoke", &headers, &invoke("update_agent")).await;
+        crate::disclaim::set_computer_use(None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(refused.status, 403);
+            assert!(refused.text().contains("Computer use is on"), "{}", refused.text());
+        } else {
+            assert_eq!(refused.status, 404, "no computer use here: the fake answers Unknown");
+        }
+        assert_eq!((reviewed.status, off.status), (404, 404), "both reach the fake, which answers Unknown");
+        let invoked = lock(&h.fake.invoked).clone();
+        let expected = if cfg!(target_os = "macos") { vec!["list_sessions", "update_agent"] } else { vec!["update_agent", "list_sessions", "update_agent"] };
+        assert_eq!(invoked, expected);
+        h.server.stop().await;
+    }
+
+    #[test]
+    fn launch_configuration_is_desktop_only() {
+        for command in [
+            "provider_set_executable", "provider_set_environment_variable", "provider_remove_environment_variable",
+            "provider_set_global_environment_variable", "provider_remove_global_environment_variable", "provider_set_use_global_environment",
+            "connection_save", "jev_save_configuration",
+        ] {
+            assert!(!web_allowed_command(command) && web_blocked_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn web_checkout_commands_are_forced_unattended() {
+        let lib = include_str!("lib.rs");
+        let mirror = include_str!("remote/mirror.rs");
+        for command in WEB_CHECKOUT_COMMANDS {
+            assert!(web_allowed_command(command), "{command}");
+            let forced = web_args(command, serde_json::json!({ "sessionId": "s", "attended": true }));
+            assert_eq!(forced["attended"], false, "{command}");
+            assert!(refuse_non_object_turn_args(command, &Value::Null).is_err(), "{command}");
+            // The handler reads the flag and builds its command inside an unattended scope.
+            let lib = if *command == "remote_repo_check" { mirror } else { lib };
+            let start = lib.find(&format!("async fn {command}(")).unwrap_or_else(|| panic!("{command}"));
+            let body = &lib[start..start + lib[start..].find("\n}\n").unwrap()];
+            assert!(body.contains("attended: Option<bool>"), "{command}");
+            assert!(
+                body.contains("blocking_as(") || body.contains("stage_files(") || body.contains("switch_branch(") || body.contains("remove_task_worktree("),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_turn_commands_refuse_args_that_are_not_an_object() {
+        for command in WEB_TURN_COMMANDS {
+            for args in [Value::Null, serde_json::json!([]), serde_json::json!([{ "attended": true }]), serde_json::json!("x")] {
+                assert!(refuse_non_object_turn_args(command, &args).is_err(), "{command} {args}");
+            }
+            assert!(refuse_non_object_turn_args(command, &serde_json::json!({})).is_ok());
+        }
+        assert!(refuse_non_object_turn_args("echo", &Value::Null).is_ok(), "other commands keep their args");
+        let source = include_str!("web_server.rs");
+        assert!(source.contains("if let Err(error) = refuse_non_object_turn_args(&call.command, &args) {\n        return Response::error(400, error);\n    }\n    let args = web_args(&call.command, args);"));
+    }
+
+    #[test]
+    fn web_invoke_never_marks_a_turn_attended() {
+        use crate::turn_origin::{send_origin, Origin};
+        let task = format!("web-turn-{}", std::process::id());
+        for command in WEB_TURN_COMMANDS {
+            for args in [serde_json::json!({ "sessionId": task, "attended": true }), serde_json::json!({ "followUp": true, "queueEntryId": "e1" }), serde_json::json!({})] {
+                let forced = web_args(command, args);
+                assert_eq!(forced["attended"], false, "{command}");
+                let (entry, follow_up) = (forced["queueEntryId"].as_str(), forced["followUp"].as_bool());
+                assert_eq!(send_origin(&task, entry, follow_up, forced["attended"].as_bool()), Origin::Unattended, "{command}");
+            }
+        }
+        // An entry the window took attended still delivers unattended from a tab.
+        crate::turn_origin::mark_taken("web-attended-entry", &task, crate::turn_origin::entry_digest("", &Value::Null), Origin::Attended);
+        assert_eq!(send_origin(&task, Some("web-attended-entry"), None, Some(false)), Origin::Unattended);
+        assert_eq!(send_origin(&task, Some("web-attended-entry"), None, None), Origin::Attended, "the window's own delivery");
+        crate::turn_origin::delivered(Some("web-attended-entry"));
+        assert!(["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "architect_control"].iter().all(|c| WEB_TURN_COMMANDS.contains(c) && web_allowed_command(c)));
+        // Desktop-only retry retains the native run origin. Browser dispatch denies it.
+        crate::turn_origin::record_run(&task, Origin::Attended);
+        assert!(web_blocked_command("retry_last_turn") && !web_allowed_command("retry_last_turn"));
+        assert_eq!(crate::turn_origin::retry_origin(&task, None), Origin::Attended, "the window's retry");
+        // A tab's team Resume makes an attended team unattended; the window's keeps it attended.
+        crate::turn_origin::set_team(&task, Origin::Attended);
+        crate::turn_origin::resume_team(&task, None);
+        assert!(!crate::turn_origin::team_unattended(&task), "the window's resume");
+        let resume = web_args("architect_control", serde_json::json!({ "sessionId": task, "action": "resume", "attended": true }));
+        assert_eq!(resume["action"], "resume");
+        crate::turn_origin::resume_team(&task, resume["attended"].as_bool());
+        assert!(crate::turn_origin::team_unattended(&task), "a tab's resume");
+        // The command handlers read `attended`.
+        let squash = |source: &str| source.split_whitespace().collect::<String>();
+        let lib = squash(include_str!("lib.rs"));
+        let retry_fn = &lib[lib.find("asyncfnretry_last_turn(").unwrap()..];
+        assert!(retry_fn[..retry_fn.find(".await?;").unwrap()].contains("attended:Option<bool>") && retry_fn.contains("origin:turn_origin::retry_origin(&session_id,attended),"));
+        assert!(lib.contains("architect::commands::architect_control,"), "the registered command is the one that reads `attended`");
+        let architect = squash(include_str!("architect.rs"));
+        assert!(architect.contains("ifaction==\"resume\"{crate::turn_origin::resume_team(&session_id,attended);}"));
+        assert!(architect.contains("letcontrol=super::architect_control(app,state,session_id,action);ifattended==Some(false){crate::disclaim::unattended(control).await}else{control.await}"), "a tab's control runs unattended");
+        // A goal a tab sets, pauses, resumes or clears launches unattended; the window's own stays attended.
+        for action in ["set", "pause", "resume", "clear", "get"] {
+            let forced = web_args("task_goal", serde_json::json!({ "sessionId": task, "request": { "action": action }, "attended": true }));
+            assert_eq!(forced["request"]["action"], action);
+            assert_eq!(crate::turn_origin::goal_origin(forced["attended"].as_bool()), Origin::Unattended, "{action}");
+        }
+        assert_eq!(crate::turn_origin::goal_origin(Some(true)), Origin::Attended, "the window's goal dialog");
+        assert_eq!(crate::turn_origin::goal_origin(None), Origin::Unattended, "a missing flag");
+    }
+
+    #[tokio::test]
+    async fn native_superagent_and_disabled_relay_commands_never_reach_the_backend() {
+        let h = harness().await;
+        let origin = ("Origin", format!("http://127.0.0.1:{}", h.addr.port()));
+        for command in ["remote_relay_setup_install", "remote_relay_connect_start",
+                        "pandaos_create_install_chat", "superagent_start_demand",
+                        "superagent_dispatch_worker_with_write_grant", "superagent_council_task_request",
+                        "architect_council_waive_finding"] {
+            let body = serde_json::json!({"command": command, "args": {"attended": true}}).to_string();
+            let denied = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token), origin.clone()], &body).await;
+            assert_eq!(denied.status, 403, "{command}: {}", denied.text());
+        }
+        assert!(lock(&h.fake.invoked).is_empty(), "a denied native command reached the backend");
+        let ordinary = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token), origin], r#"{"command":"tray_seen","args":{"id":"s1"}}"#).await;
+        assert_eq!(ordinary.status, 200, "ordinary web task navigation remains available");
+        h.server.stop().await;
+    }
+
     #[tokio::test]
     async fn host_and_origin_are_enforced_over_the_wire() {
         let h = harness().await;
@@ -3030,6 +3976,214 @@ mod tests {
         let localhost = ("Host", format!("localhost:{}", h.addr.port()));
         assert_eq!(request(h.addr, "POST", "/api/auth", &[localhost, bearer(&h.token)], "").await.status, 200);
         h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn browser_only_viewer_receives_ordered_live_agent_events() {
+        let h = harness().await;
+        let (mut ws, viewer_id) = authed_viewer(h.addr, &h.token).await;
+        ws.send(Message::text(r#"{"type":"subscribe","event":"agent-event"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut ws).await["type"], "subscribed");
+        let report = serde_json::json!({
+            "command": "set_visible_session",
+            "args": { "viewerId": viewer_id, "sessionId": "browser", "generation": 1 }
+        });
+        assert_eq!(request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &report.to_string()).await.status, 200);
+
+        let mut visible = crate::VisibleSession::default();
+        visible.update(Some("desktop".into()), None, None, Some(1));
+        let mut desktop_events = Vec::new();
+        let mut emit = |session_id, events: &[(&str, &str, Option<crate::LiveDelta>)]| {
+            let mut buffer = crate::DesktopCoalescer::default();
+            for &(kind, text, live) in events {
+                for event in buffer.push(
+                    crate::event(session_id, kind, text),
+                    live,
+                    std::time::Instant::now(),
+                    |id| visible.coalesce_window(id, || h.server.is_viewing(id)),
+                    |id| visible.desktop_shows(id),
+                ) {
+                    crate::emit_coalesced_to_viewers(&event, Some(&h.server), |payload| {
+                        desktop_events.push(payload.event.kind.clone());
+                        h.fake.emit("agent-event", &serde_json::to_string(&payload).unwrap());
+                    });
+                }
+            }
+        };
+        emit("hidden", &[("text", "unwatched", None)]);
+        emit("browser", &[
+            ("message_start", "", None),
+            ("thinking", "checking", None),
+            ("tool", "read file", None),
+            ("text", "first", Some(crate::LiveDelta { offset: 0, msg_seq: 42 })),
+            ("text", " second", Some(crate::LiveDelta { offset: 5, msg_seq: 42 })),
+            ("message_start", "", None),
+            ("turn_complete", "", None),
+        ]);
+        emit("desktop", &[("text", "desktop-visible", None)]);
+        assert_eq!(desktop_events, ["turn_complete", "text"]);
+
+        for (session, kind, text, offset) in [
+            ("browser", "message_start", "", None),
+            ("browser", "thinking", "checking", None),
+            ("browser", "tool", "read file", None),
+            ("browser", "text", "first", Some(0)),
+            ("browser", "text", " second", Some(5)),
+            ("browser", "message_start", "", None),
+            ("browser", "turn_complete", "", None),
+            ("desktop", "text", "desktop-visible", None),
+        ] {
+            let frame = next_text(&mut ws).await;
+            assert_eq!(frame["name"], "agent-event");
+            let payload = &frame["payload"];
+            assert_eq!(payload["sessionId"], session);
+            assert_eq!(payload["kind"], kind);
+            assert_eq!(payload["text"], text);
+            assert_eq!(payload["liveOffset"].as_u64(), offset);
+            assert_eq!(payload["liveMsgSeq"].as_u64(), offset.map(|_| 42));
+        }
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn web_viewer_visibility_requires_a_live_socket_and_keeps_desktop_priority() {
+        let h = harness().await;
+        let desktop = "desktop-visible";
+        let browser = "browser-visible";
+        let window = |id| crate::coalesce_window(id, Some(&h.server));
+        let foreground = crate::providers::COALESCE_WINDOW;
+        let background = crate::providers::BACKGROUND_COALESCE_WINDOW;
+        crate::set_visible_session(Some(desktop.into()), Some(1), Some("desktop-btw".into()), None, None).await.unwrap();
+        let report = r#"{"command":"set_visible_session","args":{"sessionId":"browser-visible","secondarySessionId":"browser-btw","generation":3}}"#;
+        let send_report = |token: &str| {
+            let headers = [host(h.addr), bearer(token)];
+            async move { request(h.addr, "POST", "/api/invoke", &headers, report).await }
+        };
+
+        assert_eq!(send_report(&h.token).await.status, 200);
+        assert_eq!(window(browser), background);
+        let first = authed(h.addr, &h.token).await;
+        let last = authed(h.addr, &h.token).await;
+        wait_clients(&h.server, 2).await;
+        let reply = send_report(&h.token).await;
+        assert_eq!((reply.status, reply.text().as_str()), (200, "null"));
+        assert_eq!(window(browser), foreground);
+        assert_eq!(window("browser-btw"), foreground);
+        assert_eq!(window(desktop), foreground);
+        assert_eq!(window("desktop-btw"), foreground);
+        assert_eq!(window("other"), background);
+
+        // The web generation did not advance the desktop sequence.
+        crate::set_visible_session(Some(desktop.into()), Some(2), None, None, None).await.unwrap();
+        assert_eq!(window("desktop-btw"), background);
+        drop(first);
+        wait_clients(&h.server, 1).await;
+        assert_eq!(window(browser), foreground);
+        drop(last);
+        wait_clients(&h.server, 0).await;
+        assert_eq!(window(browser), background);
+
+        let mut old = authed(h.addr, &h.token).await;
+        assert_eq!(send_report(&h.token).await.status, 200);
+        assert_eq!(window(browser), foreground);
+        let fresh = token_of(&h.server.rotate().unwrap());
+        assert_eq!(window(browser), background);
+        assert_eq!(send_report(&h.token).await.status, 401);
+        assert_eq!(send_report(&fresh).await.status, 200);
+        assert_eq!(window(browser), background, "old-token sockets cannot enable a new report");
+        let current = authed(h.addr, &fresh).await;
+        assert_eq!(send_report(&fresh).await.status, 200);
+        assert_eq!(window(browser), foreground);
+        assert_eq!(close_code(&mut old).await, (4001, "Token rotated".into()));
+        wait_clients(&h.server, 1).await;
+        assert_eq!(window(browser), foreground, "retired clients cannot clear a new report");
+        drop(current);
+        wait_clients(&h.server, 0).await;
+        assert_eq!(window(browser), background);
+        assert_eq!(window(desktop), foreground);
+        assert!(lock(&h.fake.invoked).is_empty());
+        crate::set_visible_session(None, None, None, None, None).await.unwrap();
+        h.server.stop().await;
+        assert!(lock(&h.fake.invoked).is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_web_tabs_release_their_visibility_slots() {
+        let h = harness().await;
+        let (persistent, persistent_id) = authed_viewer(h.addr, &h.token).await;
+        let foreground = crate::providers::COALESCE_WINDOW;
+        let background = crate::providers::BACKGROUND_COALESCE_WINDOW;
+        let desktop = crate::VisibleSession {
+            session_id: Some("desktop".into()),
+            ..Default::default()
+        };
+        let window = |id: &str| desktop.coalesce_window(id, || h.server.is_viewing(id));
+        let report = |viewer_id: &str, session_id: &str| {
+            let headers = [host(h.addr), bearer(&h.token)];
+            let body = serde_json::json!({
+                "command": "set_visible_session",
+                "args": { "viewerId": viewer_id, "sessionId": session_id, "generation": 1 }
+            }).to_string();
+            async move { request(h.addr, "POST", "/api/invoke", &headers, &body).await }
+        };
+
+        assert_eq!(report(&persistent_id, "persistent-thread").await.status, 200);
+        assert_eq!(window("persistent-thread"), foreground);
+        for i in 1..=20 {
+            let (tab, viewer_id) = authed_viewer(h.addr, &h.token).await;
+            assert_ne!(viewer_id, persistent_id);
+            let session_id = format!("successive-thread-{i}");
+            assert_eq!(report(&viewer_id, &session_id).await.status, 200);
+            assert_eq!(window(&session_id), foreground, "live tab {i}");
+            drop(tab);
+            wait_clients(&h.server, 1).await;
+            assert_eq!(window(&session_id), background, "closed tab {i}");
+            assert_eq!(report(&viewer_id, &session_id).await.status, 200);
+            assert_eq!(window(&session_id), background, "late report from tab {i}");
+            assert_eq!(window("persistent-thread"), foreground);
+        }
+        drop(persistent);
+        wait_clients(&h.server, 0).await;
+        assert_eq!(window("persistent-thread"), background);
+        h.server.stop().await;
+    }
+
+    fn test_app_state() -> crate::AppState {
+        crate::AppState {
+            store: Arc::new(Mutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap())),
+            agents: Arc::new(Mutex::new(HashMap::new())),
+            terminals: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_web_tab_cannot_advance_the_desktop_prewarm_sequence() {
+        #[cfg(unix)]
+        let _serial = crate::providers::concurrent_process_tests::process_test_lock().lock().await;
+        let h = harness().await;
+        let state = test_app_state();
+        let future_seq = u64::MAX / 2;
+        let prewarm_body = format!(r#"{{"command":"prewarm_claude","args":{{"sessionId":"browser-task","seq":{future_seq}}}}}"#);
+        let cancel_body = format!(r#"{{"command":"cancel_prewarm","args":{{"sessionId":"browser-task","seq":{}}}}}"#, future_seq + 1);
+        let prewarm_reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &prewarm_body).await;
+        let cancel_reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &cancel_body).await;
+        // Desktop `WARM_POOL.last_caller_seq` stays unpoisoned: try `1` first so a subsequent
+        // `reordered_warm_ipc_preserves_the_newer_spare` (which starts at `2`) still passes,
+        // falling back to `5` when that test has already left `last_caller_seq` at `4`.
+        let desktop_claim = state
+            .claim_sequenced_prewarm("desktop-prewarm", 1)
+            .or_else(|| state.claim_sequenced_prewarm("desktop-prewarm", 5));
+        let desktop_accepted = desktop_claim.is_some();
+        drop(desktop_claim);
+        h.server.stop().await;
+
+        assert_eq!((prewarm_reply.status, prewarm_reply.text().as_str()), (200, "0"));
+        assert_eq!(prewarm_reply.header("content-type").as_deref(), Some("application/json"));
+        assert_eq!((cancel_reply.status, cancel_reply.text().as_str()), (200, "null"));
+        assert_eq!(cancel_reply.header("content-type").as_deref(), Some("application/json"));
+        assert!(lock(&h.fake.invoked).is_empty());
+        assert!(desktop_accepted, "web tab prewarm/cancel must not advance desktop WARM_POOL.last_caller_seq");
     }
 
     #[tokio::test]
@@ -3118,6 +4272,78 @@ mod tests {
         reopened.stop().await;
     }
 
+    /// A web tab gets Connect's refusals while the task holds a computer run: no answer text,
+    /// no approving; declining and cancelling still reach the app. The run is held directly.
+    #[tokio::test]
+    async fn web_tab_answers_and_approvals_are_refused_in_a_computer_run() {
+        let task = "web-tab-computer-run-task";
+        let h = harness().await;
+        let (addr, token) = (h.addr, h.token.clone());
+        let call = |body: String| {
+            let headers = [host(addr), bearer(&token)];
+            async move { request(addr, "POST", "/api/invoke", &headers, &body).await }
+        };
+        let answer = |response: Value| serde_json::json!({"command": "respond_user_input", "args": {"sessionId": task, "requestId": "q1", "response": response}}).to_string();
+        let approve = |approved: bool| serde_json::json!({"command": "respond_approval", "args": {"sessionId": task, "requestId": "r1", "approved": approved}}).to_string();
+        let text = || answer(serde_json::json!({"answers": {"q": "yes"}}));
+        let refused = |reply: &HttpReply| (reply.status, serde_json::from_slice::<Value>(&reply.body).unwrap()["error"].as_str().unwrap_or_default().to_owned());
+
+        let run = crate::turn_origin::computer_run(task, true);
+        let reply = call(text()).await;
+        assert_eq!(reply.status, 400);
+        assert!(refused(&reply).1.starts_with("Not delivered"), "{}", reply.text());
+        assert_eq!(refused(&call(approve(true)).await), (400, crate::turn_origin::APPROVE_ON_THE_MAC.to_owned()));
+        assert!(lock(&h.fake.invoked).iter().all(|command| !command.starts_with("respond_")), "nothing refused reached the app");
+
+        call(approve(false)).await;
+        call(answer(serde_json::json!({"action": "decline"}))).await;
+        call(answer(serde_json::json!({"answers": {}}))).await;
+        assert_eq!(*lock(&h.fake.invoked), ["respond_approval", "respond_user_input", "respond_user_input"], "declines go through");
+
+        drop(run);
+        lock(&h.fake.invoked).clear();
+        call(text()).await;
+        call(approve(true)).await;
+        assert_eq!(*lock(&h.fake.invoked), ["respond_user_input", "respond_approval"], "no computer run, no refusal");
+        h.server.stop().await;
+    }
+
+    /// A computer-run mark set after the pre-dispatch check passed, before the reply reaches its
+    /// handler, is still refused: the handler repeats the check under the agents lock.
+    #[test]
+    fn a_computer_run_marked_after_the_web_precheck_still_refuses_the_reply() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agents = Mutex::new(HashMap::from([(task.clone(), crate::RunningAgent::new(tx, Arc::new(AtomicBool::new(false))))]));
+        let answer = serde_json::json!({"answers": {"q": "yes"}});
+        let decline = serde_json::json!({"action": "decline"});
+        let answer_args = web_args("respond_user_input", serde_json::json!({"sessionId": task, "requestId": "q1", "response": answer}));
+        let approve_args = web_args("respond_approval", serde_json::json!({"sessionId": task, "requestId": "r1", "approved": true, "attended": true}));
+        assert_eq!((answer_args["attended"].clone(), approve_args["attended"].clone()), (Value::Bool(false), Value::Bool(false)), "a tab's replies reach the handler unattended");
+        assert!(refuse_into_computer_run("respond_user_input", &answer_args, |_, _| Ok(None)).is_ok(), "no mark yet");
+        assert!(refuse_into_computer_run("respond_approval", &approve_args, |_, _| Ok(None)).is_ok(), "no mark yet");
+
+        let run = crate::turn_origin::computer_run(&task, true);
+        let held = crate::run_requests::lock_agents(&agents).unwrap();
+        let agent = held.get(&task).unwrap();
+        let refused = crate::refuse_unattended_reply(agent, &task, crate::UnattendedReply::Answer(&answer)).unwrap_err();
+        assert!(refused.starts_with("Not delivered"), "{refused}");
+        assert_eq!(crate::refuse_unattended_reply(agent, &task, crate::UnattendedReply::Approve("r1")).unwrap_err(), crate::turn_origin::APPROVE_ON_THE_MAC);
+        assert!(crate::refuse_unattended_reply(agent, &task, crate::UnattendedReply::Answer(&decline)).is_ok(), "a decline still goes through");
+        drop(held);
+        drop(run);
+    }
+
+    #[test]
+    fn web_tab_never_approves_a_request_naming_a_computer_tool() {
+        let event = crate::providers::AgentEvent { session_id: "web-no-run".into(), kind: "approval".into(), text: "pandacode_computer_click".into(), request_id: Some("r1".into()), data: None, tool: None };
+        let args = serde_json::json!({"sessionId": "web-no-run", "requestId": "r1", "approved": true});
+        let named = |_: &str, _: &str| Ok(Some(event.clone()));
+        assert_eq!(refuse_into_computer_run("respond_approval", &args, named).unwrap_err(), crate::turn_origin::APPROVE_ON_THE_MAC);
+        assert!(refuse_into_computer_run("respond_approval", &serde_json::json!({"sessionId": "web-no-run", "approved": false}), named).is_ok());
+        assert!(refuse_into_computer_run("respond_approval", &args, |_, _| Ok(None)).is_ok());
+    }
+
     #[tokio::test]
     async fn invoke_maps_replies() {
         let h = harness().await;
@@ -3146,6 +4372,37 @@ mod tests {
         assert_eq!(get.status, 405);
         assert_eq!(request(h.addr, "GET", "/api/nothing", &[host(h.addr)], "").await.status, 404);
         h.server.stop().await;
+    }
+
+    #[test]
+    fn web_viewer_reports_are_bounded_and_validate_viewer_ids() {
+        let mut viewers = WebViewers {
+            active_sockets: (1..=MAX_WEB_VIEWERS).map(|i| format!("ws-{i}")).collect(),
+            ..WebViewers::default()
+        };
+        let report = |viewer_id: Option<String>, session_id: &str| VisibilityReport {
+            viewer_id,
+            session_id: Some(session_id.into()),
+            secondary_session_id: None,
+            extra_session_ids: None,
+            generation: None,
+        };
+        for bad in ["ws-0".into(), " ws-1 ".into(), "x".repeat(65)] {
+            viewers.report(report(Some(bad), "ignored"));
+        }
+        assert!(viewers.sessions.is_empty());
+        viewers.report(report(None, "legacy"));
+        for i in 1..MAX_WEB_VIEWERS {
+            viewers.report(report(Some(format!("ws-{i}")), &format!("thread-{i}")));
+        }
+        let overflow = Some(format!("ws-{MAX_WEB_VIEWERS}"));
+        viewers.report(report(overflow.clone(), "ignored"));
+        viewers.report(report(Some("ws-1".into()), "newer"));
+        assert_eq!(viewers.sessions.len(), MAX_WEB_VIEWERS);
+        assert!(viewers.sessions[&None].includes("legacy"));
+        assert!(viewers.sessions[&Some("ws-1".into())].includes("newer"));
+        assert!(viewers.sessions[&Some("ws-2".into())].includes("thread-2"));
+        assert!(!viewers.sessions.contains_key(&overflow));
     }
 
     #[test]
@@ -3279,10 +4536,17 @@ mod tests {
     }
 
     async fn authed(addr: SocketAddr, token: &str) -> Client {
+        authed_viewer(addr, token).await.0
+    }
+
+    async fn authed_viewer(addr: SocketAddr, token: &str) -> (Client, String) {
         let mut ws = ws_connect(addr, Some(&format!("http://127.0.0.1:{}", addr.port()))).await.unwrap();
         ws.send(Message::text(serde_json::json!({ "type": "auth", "token": token }).to_string())).await.unwrap();
-        assert_eq!(next_text(&mut ws).await, serde_json::json!({ "type": "ready" }));
-        ws
+        let ready = next_text(&mut ws).await;
+        assert_eq!(ready["type"], "ready");
+        let id = ready["viewerId"].as_str().expect("ready carries a viewer ID");
+        assert!(id.strip_prefix("ws-").is_some_and(|id| id.parse::<u64>().is_ok()));
+        (ws, id.to_owned())
     }
 
     async fn wait_clients(server: &WebServer, want: usize) {
@@ -3297,7 +4561,8 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_auth_events_rotation_and_stop() {
-        let h = harness().await;
+        // The end stops and rebinds the same port, so it must be one no other test can grab.
+        let h = harness_off_ephemeral_ports().await;
         // A cross-site page can't even open the socket.
         assert!(ws_connect(h.addr, Some("http://evil.com")).await.unwrap_err().contains("403"));
 
@@ -3488,6 +4753,9 @@ mod tests {
     }
 
     impl Backend for SelfConfig {
+        fn pending_request(&self, _session_id: &str, _request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+            Ok(None)
+        }
         /// Answers synthetic commands (`echo`, `hang`, ...) that no real backend registers.
         fn enforces_allowlist(&self) -> bool {
             false
@@ -3653,6 +4921,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), bearer(&token_of(&rotated))], "").await.status, 200);
         h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn walls_follow_start_configure_stop() {
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(temp_dir());
+        let started = server.start(fake.clone(), LOCAL, 0, true).await.unwrap();
+        let walls = server.walls();
+        assert!(walls.enabled);
+        assert_eq!((walls.bound_port, walls.bound_host), (started.port, LOCAL));
+        // Trusted names apply in place on the same port.
+        let names = vec!["mac.tail1234.ts.net".to_owned()];
+        let change = Configure { enabled: true, port: Some(started.port), allowed_hosts: Some(names.clone()), persist: Some(true), ..Default::default() };
+        server.configure(fake.clone(), change, None).await.unwrap();
+        let walls = server.walls();
+        assert_eq!((walls.bound_port, walls.allowed_hosts), (started.port, names));
+        server.stop_and_save(None, true).await.unwrap();
+        let walls = server.walls();
+        assert_eq!((walls.enabled, walls.bound_port), (false, 0), "stopped and off: nothing bound");
     }
 
     #[tokio::test]
@@ -3845,7 +5132,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_only_commands_are_refused_even_with_the_token() {
         let h = harness().await;
-        for command in ["browser_open", "browser_capture", "read_clipboard_image", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
+        for command in ["browser_open", "browser_capture", "read_clipboard_image", "read_clipboard_text", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "app_update_download", "app_update_install", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
             let body = serde_json::json!({ "command": command }).to_string();
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &body).await;
             assert_eq!(reply.status, 403, "{command}");
@@ -3927,6 +5214,44 @@ mod tests {
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &call(args.clone())).await;
             assert_eq!(reply.status, 200, "{args}");
         }
+        h.server.stop().await;
+    }
+
+    /// A tab never names a host file for a project icon (#705): it uploads the image instead, and
+    /// emoji, color and reset go through. Nor may it publish the desktop updater's state (#469).
+    #[tokio::test]
+    async fn a_tab_cannot_read_a_host_file_as_a_project_icon_or_publish_update_state() {
+        let h = harness().await;
+        let call = |command: &str, args: Value| serde_json::json!({ "command": command, "args": args }).to_string();
+        let (addr, token) = (h.addr, h.token.clone());
+        let send = |body: String| {
+            let token = token.clone();
+            async move { request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], &body).await }
+        };
+        for icon in [
+            serde_json::json!({ "kind": "image", "path": "/Users/someone/.ssh/id_ed25519" }),
+            serde_json::json!({ "kind": "image", "path": "", "data": "data:image/png;base64,AAAA" }),
+        ] {
+            let reply = send(call("set_project_icon", serde_json::json!({ "projectId": "p", "icon": icon }))).await;
+            assert_eq!(reply.status, 403, "{icon}");
+            assert_eq!(reply.text(), serde_json::json!({ "error": HOST_FILE_ICON_ERROR }).to_string());
+        }
+        for icon in [
+            serde_json::json!({ "kind": "image", "data": "data:image/png;base64,AAAA" }),
+            serde_json::json!({ "kind": "image", "path": null, "data": "data:image/png;base64,AAAA" }),
+            serde_json::json!({ "kind": "emoji", "value": "🐼" }),
+            serde_json::json!({ "kind": "color", "value": "#30a46c" }),
+            Value::Null,
+        ] {
+            let reply = send(call("set_project_icon", serde_json::json!({ "projectId": "p", "icon": icon }))).await;
+            assert_ne!(reply.status, 403, "{icon}");
+        }
+        // Only the five allowed calls reached the handler.
+        assert_eq!(lock(&h.fake.invoked).iter().filter(|command| *command == "set_project_icon").count(), 5);
+        let reply = send(call("app_update_publish", serde_json::json!({ "current": "0.3.161", "pending": "9.9.9", "installable": true }))).await;
+        assert_eq!(reply.status, 403);
+        assert!(web_blocked_command("app_update_publish") && !web_allowed_command("app_update_publish"));
+        assert!(!lock(&h.fake.invoked).iter().any(|command| command == "app_update_publish"));
         h.server.stop().await;
     }
 
@@ -4092,7 +5417,21 @@ mod tests {
     /// carry that, not the Rust name. This is a pure source scan: Tauri expands the macro at
     /// compile time and `main_invoke_handler` only names the Rust functions.
     fn command_renames() -> std::collections::BTreeMap<String, String> {
-        use std::collections::BTreeMap;
+        scanned_commands().into_iter().filter_map(|command| Some((command.name, command.wire?))).collect()
+    }
+
+    /// One `#[tauri::command]` function in `src-tauri/src`: its Rust name, the wire name a
+    /// `rename = "..."` gives it, and whether it is an `async fn` (Tauri runs those on a task of
+    /// their own, which the web dispatch's main-thread scope does not reach).
+    struct ScannedCommand {
+        name: String,
+        wire: Option<String>,
+        is_async: bool,
+        /// The `fn` line through its parameters (up to the body's `{`).
+        signature: String,
+    }
+
+    fn scanned_commands() -> Vec<ScannedCommand> {
         use std::path::{Path, PathBuf};
 
         fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -4173,10 +5512,12 @@ mod tests {
             }
         }
 
-        /// Name of the `fn` this attribute decorates (`pub async fn` and friends included).
-        fn decorated_fn(source: &str, attribute_end: usize) -> Option<String> {
+        /// Name of the `fn` this attribute decorates (`pub async fn` and friends included), and
+        /// whether an `async` qualifier comes before it.
+        fn decorated_fn(source: &str, attribute_end: usize) -> Option<(String, bool)> {
             let limit = (attribute_end + 64 * 1024).min(source.len());
             let mut at = attribute_end;
+            let mut is_async = false;
             loop {
                 at = skip_trivia(source, at);
                 if at >= limit {
@@ -4196,6 +5537,7 @@ mod tests {
                         break;
                     }
                 }
+                is_async |= &source[start..at] == "async";
                 if &source[start..at] == "fn" {
                     let name = skip_trivia(source, at);
                     let mut end = name;
@@ -4207,7 +5549,7 @@ mod tests {
                             break;
                         }
                     }
-                    return (end > name).then(|| source[name..end].to_owned());
+                    return (end > name).then(|| (source[name..end].to_owned(), is_async));
                 }
             }
         }
@@ -4250,7 +5592,7 @@ mod tests {
 
         let mut files = Vec::new();
         rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-        let mut renames = BTreeMap::new();
+        let mut commands = Vec::new();
         for path in files {
             let Ok(source) = std::fs::read_to_string(&path) else { continue };
             let mut at = 0;
@@ -4258,12 +5600,12 @@ mod tests {
                 let start = at + offset;
                 let Some(end) = attribute_end(&source, start) else { break };
                 at = end;
-                let Some(wire) = renamed_to(&source[start..end]) else { continue };
-                let Some(name) = decorated_fn(&source, end) else { continue };
-                renames.insert(name, wire);
+                let Some((name, is_async)) = decorated_fn(&source, end) else { continue };
+                let signature = source[end..].find('{').map_or("", |brace| &source[end..end + brace]).to_owned();
+                commands.push(ScannedCommand { name, wire: renamed_to(&source[start..end]), is_async, signature });
             }
         }
-        renames
+        commands
     }
 
     #[test]
@@ -4287,7 +5629,7 @@ mod tests {
         // The shipped renames must resolve, and the allowlist must carry the wire name, so
         // reverting any one of these three to its Rust name fails here.
         for (rust, wire) in [
-            ("delete_session_with_attachment_cleanup", "delete_session"),
+            ("delete_session_command", "delete_session"),
             ("model_routing_status_command", "model_routing_status"),
             ("model_routing_configure_command", "model_routing_configure"),
         ] {
@@ -4296,29 +5638,29 @@ mod tests {
             assert!(WEB_ALLOWED_COMMANDS.contains(&wire), "{wire} must be allowed for web tabs");
             assert!(!WEB_ALLOWED_COMMANDS.contains(&rust), "{rust} is a Rust name, not a wire name");
         }
-        // Native orchestration and Retry remain explicitly desktop-only.
-        for name in ["superagent_source_fetch_thread", "superagent_source_poll_authenticated", "retry_last_turn"] {
-            assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
-            assert!(!web_allowed_command(name));
-        }
         // Spot checks on the review itself.
-        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "save_debug_bundle", "git_compare", "git_compare_diff"] {
+        for name in ["loom_set_observed_sessions", "loom_seal_session_cold", "loom_interference_report", "loom_search_cold", "loom_telemetry", "loom_memory_governor_stats"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
-        assert!(commands.iter().any(|command| command == "export_debug_bundle") && web_allowed_command("export_debug_bundle") && !web_blocked_command("export_debug_bundle"));
-        assert!(WEB_ALLOWED_COMMANDS.contains(&"tray_seen") && WEB_ALLOWED_COMMANDS.contains(&"send_message"));
-        // The authenticated browser settings UI must retain the Extended controls.
-        for name in ["feature_controls_get", "feature_controls_set", "remote_set_connection_enabled",
-            "remote_direct_routes_status", "remote_set_direct_routes", "bot_set_fresh_context",
-            "bot_set_channel_history", "bot_set_mode"] {
-            assert!(commands.iter().any(|command| command == name) && web_allowed_command(name) && !web_blocked_command(name), "{name}");
+        assert!(web_allowed_command("loom_compile_segment"));
+        assert!(web_allowed_command("loom_compile_highlights"));
+        assert!(WEB_ASYNC_NO_SPAWN.contains(&"loom_compile_highlights"));
+        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "native_composer_sync", "native_composer_hide", "tray_listener_ready"] {
+            assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
+        for name in ["gh_status", "gh_install", "simulator_axe_install", "cloud_colab_install_cli", "cloud_colab_uv_install", "take_pending_deep_link"] {
+            assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
+        }
+        assert!(WEB_ALLOWED_COMMANDS.contains(&"tray_seen") && WEB_ALLOWED_COMMANDS.contains(&"send_message"));
     }
 
     /// The fake's answers behind the trait's default allowlist, as every real backend runs.
     struct Strict(Fake);
 
     impl Backend for Strict {
+        fn pending_request(&self, _session_id: &str, _request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+            Ok(None)
+        }
         fn rotate_if_token(&self, expected: String) -> BoxFuture<Reply> {
             self.0.rotate_if_token(expected)
         }
@@ -4354,7 +5696,7 @@ mod tests {
         let server = WebServer::new(temp_dir());
         let status = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
         let (addr, token) = (SocketAddr::new(LOCAL, status.port), token_of(&status));
-        for body in [r#"{"command":"echo"}"#, r#"{"command":"unreviewed_command"}"#, r#"{"command":"restart_app"}"#, r#"{"command":"git_compare"}"#, r#"{"command":"git_compare_diff"}"#] {
+        for body in [r#"{"command":"echo"}"#, r#"{"command":"unreviewed_command"}"#, r#"{"command":"restart_app"}"#] {
             assert!(!web_allowed_command(serde_json::from_str::<Value>(body).unwrap()["command"].as_str().unwrap()));
             let reply = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], body).await;
             assert_eq!(reply.status, 403, "{body}");
@@ -4442,6 +5784,14 @@ mod tests {
     }
 
     #[test]
+    fn computer_events_stay_on_the_desktop() {
+        for name in ["computer-approval", "computer-approval-done", "computer-handoff", "computer-handoff-done", "computer-activity", "computer-busy", "computer-changed", "computer-stopped"] {
+            assert!(web_blocked_event(name), "{name}");
+        }
+        assert!(!web_blocked_event("computers-changed") && !web_blocked_event("agent-event"));
+    }
+
+    #[test]
     fn desktop_window_events_never_reach_tabs() {
         for name in [
             "agent-ui-action",
@@ -4453,6 +5803,9 @@ mod tests {
             "app-quitting",
             "web-server-cli-started",
             "web-server-cli-failed",
+            "native-composer-change",
+            "native-composer-action",
+            "native-composer-blur",
         ] {
             assert!(web_blocked_event(name), "{name}");
         }
@@ -4534,6 +5887,9 @@ mod tests {
     }
 
     impl Backend for GatedRotate {
+        fn pending_request(&self, _session_id: &str, _request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+            Ok(None)
+        }
         fn configure_if_token(&self, _expected: String, _args: Value) -> BoxFuture<Reply> {
             Box::pin(async { Reply::Unknown })
         }
@@ -4636,24 +5992,25 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let server = WebServer::new(dir);
         let other: IpAddr = "::1".parse().unwrap();
-        // An IPv6 ephemeral port is not reserved on IPv4. A concurrent test can
-        // legitimately own the IPv4 port before this same-port switch. Check the
-        // reset on that failure too, then try a fresh fixture; the persistence
-        // failure must still be exercised within the bounded attempts.
-        for _ in 0..16 {
+        // The ephemeral port bound on ::1 can be held on the loopback address by another
+        // parallel test, so retry the whole switch rather than fail on a transient collision.
+        let mut collisions = 0;
+        let error = loop {
             let first = server.start(fake.clone(), other, 0, false).await.unwrap();
             assert_eq!(lock(&server.state).host, other);
-            let error = server.start(fake.clone(), LOCAL, first.port, true).await.unwrap_err();
-            assert!(!server.status().running);
-            assert_eq!(lock(&server.state).host, DEFAULT_HOST);
-            assert_eq!(server.configure_ip(None).unwrap(), DEFAULT_HOST);
-            if error == format!("Port {} is already in use. The previous listener was stopped.", first.port) {
-                continue;
+            match server.start(fake.clone(), LOCAL, first.port, true).await {
+                Err(error) if error.starts_with("Could not save") => break error,
+                Err(error) => {
+                    collisions += 1;
+                    assert!(collisions < 50, "the loopback port kept colliding: {error}");
+                }
+                Ok(_) => panic!("the settings save should fail"),
             }
-            assert!(error.starts_with("Could not save") && error.ends_with(" The previous listener was stopped."), "{error}");
-            return;
-        }
-        panic!("Could not exercise the settings-save failure: all 16 IPv4 ports were busy");
+        };
+        assert!(error.starts_with("Could not save") && error.ends_with(" The previous listener was stopped."), "{error}");
+        assert!(!server.status().running);
+        assert_eq!(lock(&server.state).host, DEFAULT_HOST);
+        assert_eq!(server.configure_ip(None).unwrap(), DEFAULT_HOST);
     }
 
     #[test]

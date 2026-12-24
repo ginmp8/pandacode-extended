@@ -442,6 +442,142 @@ pub(crate) fn merge_as(root: &Path, repo: Option<&str>, number: i64, method: &st
 mod tests {
     use super::*;
 
+    /// A call's arguments: `rest` (after the opening parenthesis) up to its matching `)`.
+    fn call_args(rest: &str) -> &str {
+        let mut depth = 0usize;
+        for (at, c) in rest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => return &rest[..at],
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        rest
+    }
+
+    /// Round 9: every PandaConnect path reaches a pull request with the phone's trust. The
+    /// plain names keep `Trust::Desktop`, so `remote/` must call only the `_as` variants, and
+    /// each of those calls must pass a trust.
+    #[test]
+    fn remote_code_reaches_pull_requests_only_with_a_trust() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("remote/host.rs"), src.join("remote/start.rs")];
+        // Every Rust file under `remote/methods`, nested method folders included.
+        let mut dirs = vec![src.join("remote/methods")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut checked = 0;
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let code = text.find("\n#[cfg(test)]\nmod tests {").map_or(text.as_str(), |end| &text[..end]);
+            let name = file.display().to_string();
+            for plain in ["detail", "diff", "detect", "lookup", "merge"] {
+                assert!(!code.contains(&format!("github_pull::{plain}(")), "{name} calls github_pull::{plain} with the desktop's trust");
+            }
+            for variant in ["detail_as(", "diff_as(", "detect_as(", "lookup_as(", "merge_as(", "detect_in_as("] {
+                let needle = format!("github_pull::{variant}");
+                for (at, _) in code.match_indices(&needle) {
+                    let args = call_args(&code[at + needle.len()..]);
+                    assert!(args.to_ascii_lowercase().contains("trust"), "{name}: github_pull::{variant}{args}) passes no Trust");
+                    assert!(!args.contains("Trust::Desktop"), "{name}: github_pull::{variant}{args}) passes the desktop's trust");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 4, "the scan found the phone's pull request calls ({checked})");
+    }
+
+    #[test]
+    fn a_merge_with_the_switch_off_refuses_a_checkout_that_names_a_program() {
+        let dir = std::env::temp_dir().join(format!("pandacode-pull-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
+        std::fs::write(dir.join(".gitmodules"), "[submodule \"x\"]\n\tpath = x\n\turl = https://example.com/x\n").unwrap();
+        // Refused before `gh` runs at all, so this needs no network or sign-in.
+        let refused = merge_as(&dir, Some("o/r"), 1, "squash", Trust::phone(false)).unwrap_err();
+        assert!(refused.contains("submodules"), "{refused}");
+        assert!(merge_as(&dir, Some("o/r"), 1, "bogus", Trust::phone(false)).unwrap_err().contains("squash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 21: the phone's `task.pull`, `task.pullDiff`, `task.pullMerge` and
+    /// `task.pullDetect` pin the repository: from the task's link, else the project's origin;
+    /// without either they are refused before `gh` runs. The desktop's plain names are unchanged.
+    #[test]
+    fn phone_pull_requests_pin_the_repository() {
+        assert_eq!(pr_args("diff", 4, &["--color=never"], Some("o/r")), ["pr", "diff", "4", "--color=never", "--repo=o/r"]);
+        assert_eq!(pr_args("view", 4, &["--json", "url"], Some("o/r")), ["pr", "view", "4", "--json", "url", "--repo=o/r"]);
+        assert_eq!(pr_args("merge", 4, &["--squash"], Some("o/r")), ["pr", "merge", "4", "--squash", "--repo=o/r"]);
+        assert!(!pr_args("merge", 4, &["--squash"], None).iter().any(|arg| arg.starts_with("--repo")), "desktop calls are unchanged");
+        assert_eq!(pin(None, Trust::Desktop), Ok(None));
+        for trust in [Trust::phone(false), Trust::phone(true)] {
+            assert_eq!(pin(None, trust).unwrap_err(), NO_GITHUB_REMOTE);
+            assert_eq!(pin(Some("  "), trust).unwrap_err(), NO_GITHUB_REMOTE);
+            assert_eq!(pin(Some("o/r"), trust), Ok(Some("o/r")));
+        }
+        // Refused before any `gh` (no network or sign-in needed).
+        let dir = std::env::temp_dir().join(format!("pandacode-pull-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(diff_as(&dir, None, 1, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
+        assert_eq!(detail_as(&dir, None, 1, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
+        assert_eq!(lookup_as(&dir, None, 1, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
+        assert_eq!(merge_as(&dir, None, 1, "squash", Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
+        let repo = Repository { name_with_owner: "o/r".into(), default_branch: String::new(), url: String::new() };
+        assert_eq!(detect_as(&dir, &repo, None, &[], "", 0, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
+        // The link's repository wins; then the project's origin; else refused.
+        assert_eq!(pinned_repo(&dir, Some("https://github.com/up/stream/pull/12")), Ok("up/stream".into()));
+        assert_eq!(pinned_repo(&dir, Some("https://example.com/x")).unwrap_err(), NO_GITHUB_REMOTE);
+        assert_eq!(pinned_repo(&dir, None).unwrap_err(), NO_GITHUB_REMOTE);
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
+        assert!(std::process::Command::new("git").args(["remote", "add", "origin", "git@github.com:me/fork.git"]).current_dir(&dir).status().unwrap().success());
+        assert_eq!(pinned_repo(&dir, None), Ok("me/fork".into()));
+        assert_eq!(pinned_repo(&dir, Some("https://github.com/me/fork/pull/x")), Ok("me/fork".into()), "a malformed link falls back to origin");
+        assert_eq!(pinned_repo(&dir, Some("https://github.com/up/stream/pull/3#top")), Ok("up/stream".into()));
+        // Round 22: a fork checkout pins what the desktop's `gh` resolves: `upstream`, unless a
+        // `gh-resolved` remote says otherwise; the link's repository still wins.
+        assert!(std::process::Command::new("git").args(["remote", "add", "upstream", "https://github.com/up/stream.git"]).current_dir(&dir).status().unwrap().success());
+        assert_eq!(pinned_repo(&dir, None), Ok("up/stream".into()));
+        assert_eq!(pinned_repo(&dir, Some("https://github.com/me/fork/pull/9")), Ok("me/fork".into()));
+        assert!(std::process::Command::new("git").args(["config", "remote.origin.gh-resolved", "base"]).current_dir(&dir).status().unwrap().success());
+        assert_eq!(pinned_repo(&dir, None), Ok("me/fork".into()));
+        assert_eq!(detect_in_as(&dir, &[], &[], "", 0, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
+        let repos = ["up/stream".to_owned(), "me/fork".to_owned()];
+        let text = "Opened https://github.com/me/fork/pull/7, then https://github.com/Up/Stream/pull/12 and notgithub.com/up/stream/pull/5 or https://github.com/other/x/pull/3";
+        assert_eq!(pull_refs(text, &repos), [("me/fork", 7), ("up/stream", 12)], "any remote's links, in order");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 21 source scan: every phone pull request call in `remote/` passes a pinned repo.
+    #[test]
+    fn remote_pull_request_calls_pass_a_pinned_repo() {
+        let host = include_str!("remote/host.rs");
+        let code = host.find("\n#[cfg(test)]\nmod tests {").map_or(host, |end| &host[..end]);
+        let mut checked = 0;
+        for variant in ["detail_as(", "diff_as(", "detect_as(", "lookup_as(", "merge_as("] {
+            let needle = format!("github_pull::{variant}");
+            for (at, _) in code.match_indices(&needle) {
+                let args = call_args(&code[at + needle.len()..]);
+                assert!(args.contains("Some(&repo)") || args.contains("Some(&pinned)"), "github_pull::{variant}{args}) pins no repository");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 3, "{checked}");
+        // Round 22: `task.pullDetect` looks in every GitHub remote, each lookup pinned to its URL's repo.
+        let detect = &code[code.find("github_pull::detect_in_as(").expect("task.pullDetect")..];
+        assert!(call_args(&detect["github_pull::detect_in_as(".len()..]).contains("&repos"));
+        assert!(code.contains("github_hub::github_remotes(&root)"));
+        assert!(code.matches("github_pull::pinned_repo(").count() >= 3, "the repo comes from the link or origin");
+    }
+
     #[test]
     fn merge_accepts_only_known_methods() {
         assert_eq!(merge_flag("squash"), Ok("--squash"));

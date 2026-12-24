@@ -41,6 +41,77 @@ fn wake() -> &'static tokio::sync::Notify {
     WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
+/// The ports the bot server serves this chat on: the one it bound (once started) and the
+/// preferred one, which another PandaCode on this Mac may hold. Computer use walls them.
+pub fn served_ports() -> Vec<u16> {
+    let bound = super::http::port();
+    let mut ports = vec![super::http::PREFERRED_PORT];
+    if bound != 0 && bound != super::http::PREFERRED_PORT {
+        ports.push(bound);
+    }
+    ports
+}
+
+/// Moves on with every write to the channels table (`channels_changed`): the kept list of
+/// tunnel URLs is current while it holds still.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Called after each write to `bot_channels` (channels/mod.rs): the next `public_urls`
+/// reads the store again.
+pub(crate) fn channels_changed() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The tunnel URLs (`publicUrls`, or a legacy `publicUrl`) set on web chat and WhatsApp channels: both reach the same
+/// bot server, so the chat page is served there too. Computer use walls them.
+/// The list read last is reused while no channel was written since (`GENERATION`), so a
+/// computer call takes no store lock normally. Err when it must be read and cannot be: the
+/// caller treats the walls as unknown.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn public_urls(app: &tauri::AppHandle) -> crate::Result<Vec<String>> {
+    static KEPT: Mutex<Option<(u64, Vec<String>)>> = Mutex::new(None);
+    kept_or_read(&KEPT, &GENERATION, || {
+        let state = app.try_state::<AppState>().ok_or("no app state")?;
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        read_public_urls(&store.db)
+    })
+}
+
+/// `kept`'s list when it was read at the current `generation`, else `read` (kept on success
+/// under the generation seen before it ran, so a write during the read is read next time).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn kept_or_read(kept: &Mutex<Option<(u64, Vec<String>)>>, generation: &std::sync::atomic::AtomicU64, read: impl FnOnce() -> crate::Result<Vec<String>>) -> crate::Result<Vec<String>> {
+    let now = generation.load(std::sync::atomic::Ordering::SeqCst);
+    if let Some((_, urls)) = kept.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(at, _)| *at == now) {
+        return Ok(urls.clone());
+    }
+    let urls = read()?;
+    *kept.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, urls.clone()));
+    Ok(urls)
+}
+
+/// Every address a channel saved (each `publicUrls` entry, and a legacy `publicUrl` kept as it
+/// was written); a row that cannot be read or parsed fails the whole read (the walls would be
+/// unknown).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn read_public_urls(db: &rusqlite::Connection) -> crate::Result<Vec<String>> {
+    let mut query = db.prepare("SELECT config FROM bot_channels WHERE kind IN ('web','whatsapp')").map_err(|e| e.to_string())?;
+    let configs = query.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    let mut urls = Vec::new();
+    for config in configs {
+        let config: Value = serde_json::from_str(&config.map_err(|e| e.to_string())?).map_err(|e| format!("a channel's settings could not be read: {e}"))?;
+        urls.extend(super::public_urls(&config).into_iter().map(|entry| entry.url));
+        // A legacy value is walled as written even when it no longer validates: walling more
+        // is safe, walling less is not.
+        if let Some(url) = config["publicUrl"].as_str().map(str::trim).filter(|url| !url.is_empty()) {
+            if !urls.iter().any(|known| known == url.trim_end_matches('/')) {
+                urls.push(url.to_owned());
+            }
+        }
+    }
+    Ok(urls)
+}
+
 pub(crate) fn new_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
@@ -152,11 +223,31 @@ async fn events(app: &tauri::AppHandle, channel: &Channel, after: u64) -> Value 
     }
 }
 
+fn host_name(host: &str) -> String {
+    let name = if host == "::1" { host } else if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').filter(|(_, suffix)| suffix.is_empty() || suffix.starts_with(':')).map_or(host, |(name, _)| name)
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn host_allowed(config: &Value, host: &str) -> bool {
+    let host = host_name(host);
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") || super::public_urls(config).iter().any(|entry| {
+        tauri::Url::parse(&entry.url).ok().and_then(|url| url.host_str().map(host_name)).as_deref() == Some(host.as_str())
+    })
+}
+
 pub(crate) async fn api(app: &tauri::AppHandle, channel_id: &str, action: &str, request: &Request) -> Response {
     let Some(channel) = authorized(app, channel_id, request) else { return Response::json(401, &json!({"error": "This link is no longer valid. Copy a fresh one from PandaCode."})) };
     // Other host names mean a tunnel or a rebound domain; allow them only when the owner turned on remote access.
+    let host = request.header("host").unwrap_or_default();
     if !request.loopback_host() && channel.config["remote"].as_bool() != Some(true) {
         return Response::json(403, &json!({"error": "Use from other devices is off for this bot. Turn it on in PandaCode (Bots → Channels → Web chat)."}));
+    }
+    if !host_allowed(&channel.config, host) {
+        return Response::json(403, &json!({"error": "This address is not saved for this channel. Add it in PandaCode (Bots → Channels → Web chat)."}));
     }
     match (request.method.as_str(), action) {
         ("GET", "history") => Response::json(200, &history(app, &channel)),
@@ -402,3 +493,67 @@ textarea{flex:1;resize:none;border:0;background:transparent;color:var(--ink);pad
   start();
 })();
 </script></body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn the_kept_list_is_reused_until_a_channel_is_written() {
+        let (kept, generation) = (Mutex::new(None), AtomicU64::new(0));
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Ok(vec!["https://a.example".to_string()])
+        };
+        assert_eq!(kept_or_read(&kept, &generation, read).unwrap(), vec!["https://a.example"]);
+        assert_eq!(kept_or_read(&kept, &generation, read).unwrap(), vec!["https://a.example"]);
+        assert_eq!(reads.get(), 1, "no second read while nothing changed");
+        generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(kept_or_read(&kept, &generation, || Err("store busy".into())).is_err(), "after a write, an unreadable store is an error, not the old list");
+        assert_eq!(kept_or_read(&kept, &generation, read).unwrap().len(), 1);
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn an_unparsable_channel_row_fails_the_read() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE bot_channels(kind TEXT, config TEXT); INSERT INTO bot_channels VALUES('web','{\"publicUrl\":\"https://t.example\"}'),('whatsapp','{}'),('telegram','nope');").unwrap();
+        assert_eq!(read_public_urls(&db).unwrap(), vec!["https://t.example"]);
+        db.execute("INSERT INTO bot_channels VALUES('web','{not json')", []).unwrap();
+        assert!(read_public_urls(&db).is_err());
+    }
+
+    /// The list Settings saves (`publicUrls`) is walled, every entry of it, not only the legacy
+    /// single address (#514).
+    #[test]
+    fn every_saved_public_url_is_read_for_the_wall() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"CREATE TABLE bot_channels(kind TEXT, config TEXT);
+            INSERT INTO bot_channels VALUES('web','{"publicUrls":[{"id":"tail","kind":"tailscale","url":"https://bot.example.ts.net/","default":true},{"id":"cloud","kind":"cloudflared","url":"https://quiet-river.trycloudflare.com"}]}'),
+            ('whatsapp','{"publicUrl":"https://legacy.example"}'),('telegram','{"publicUrls":[{"url":"https://not-walled.example"}]}');"#).unwrap();
+        assert_eq!(read_public_urls(&db).unwrap(), vec!["https://bot.example.ts.net", "https://quiet-river.trycloudflare.com", "https://legacy.example"]);
+    }
+
+    /// Deleting a bot through the real delete path moves the generation on, so its channel's
+    /// public URL stops being walled for computer use.
+    #[test]
+    fn deleting_a_bot_drops_its_public_url() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-urls-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = crate::bots::BotInput { name: "Scout".into(), role: "r".into(), instructions: "i".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = crate::bots::create(&store, &input, &root).unwrap();
+        let channel = super::super::add(&store, &bot.id, &super::super::ChannelInput { kind: "web".into(), ..Default::default() }).unwrap();
+        super::super::configure(&store, &channel.id, &serde_json::json!({"publicUrl": "https://bot.example"})).unwrap();
+        // A list of this test's own: parallel tests with other stores never share it.
+        let kept = Mutex::new(None);
+        let read = || kept_or_read(&kept, &GENERATION, || read_public_urls(&store.db));
+        assert_eq!(read().unwrap(), vec!["https://bot.example"]);
+        crate::bots::delete(&store, &bot.id).unwrap();
+        let after = read().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(after.is_empty(), "the deleted bot's URL is still walled: {after:?}");
+    }
+}

@@ -2,8 +2,12 @@
 //! the app data folder: `skills/<id>/SKILL.md` (or `RULE.md`) plus `skills/<id>.json` with their
 //! source, content hash and activations. Activation writes them where each harness reads them
 //! (`skills/adapter.rs`), never over a file PandaCode did not write, and reports drift.
+//! A skill imported with `source.kind == "link"` keeps no copy: the library reads the linked
+//! folder live, and activation links a harness's skills folder to it.
 mod adapter;
 mod catalog;
+pub(crate) mod curator;
+mod found;
 mod github;
 mod safety;
 pub(crate) mod scoped;
@@ -16,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -24,6 +29,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::AppState;
 use adapter::Surface;
 pub(crate) use safety::scan as scan_safety;
+pub use found::FoundSkill;
 pub use safety::Finding;
 
 /// Relative path and bytes of each file in a skill or rule.
@@ -31,6 +37,8 @@ pub type Files = Vec<(String, Vec<u8>)>;
 // Bounded to include the public RhapsodIA Archify package (206 files / ~18 MiB).
 pub const MAX_FILES: usize = 256;
 pub const MAX_BYTES: usize = 24 << 20;
+/// Folders the found-skills scan reads before it stops.
+pub(crate) const MAX_FOUND: usize = 500;
 // ponytail: one lock for the whole library; per-item locks if imports ever get slow.
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -56,7 +64,7 @@ pub struct Written {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Source {
-    /// `folder` or `github`.
+    /// `folder`, `github` or `link` (no copy; the library reads `location` live).
     pub kind: String,
     /// The folder path, or `owner/name/path`.
     pub location: String,
@@ -108,7 +116,72 @@ pub struct Meta {
     #[serde(default)]
     pub file_hashes: std::collections::BTreeMap<String, String>,
     pub activations: Vec<Activation>,
+    /// Who this entry came from: `user`, `agent` or `bundled`. Only `agent` entries are
+    /// eligible for the curator's automatic transitions.
+    #[serde(default = "default_created_by")]
+    pub created_by: String,
+    /// How many times an agent has used this entry.
+    #[serde(default)]
+    pub use_count: u64,
+    /// Unix milliseconds of the most recent use, or `None` if never used.
+    #[serde(default)]
+    pub last_used_at: Option<u64>,
+    /// The curator's lifecycle state: `active`, `stale` or `archived`. Never means deleted.
+    #[serde(default = "default_state")]
+    pub state: String,
+    /// Keeps this entry out of every automatic curator transition.
+    #[serde(default)]
+    pub pinned: bool,
 }
+
+impl Meta {
+    /// `source.kind` values whose files live outside the app data folder.
+    pub(crate) fn is_linked(&self) -> bool {
+        self.source.kind == "link"
+    }
+}
+
+fn default_created_by() -> String {
+    "user".into()
+}
+
+fn default_state() -> String {
+    "active".into()
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    /// An entry written by an older build has none of the new fields; it must still load, with
+    /// the defaults a human-imported entry gets.
+    #[test]
+    fn an_entry_from_an_older_build_loads_with_defaults() {
+        let old = r#"{"id":"abc","name":"Old","kind":"skill","description":"","source":{"kind":"folder","location":"/tmp/a","gitRef":null,"commit":null},"sha256":"00","importedAt":1,"acknowledged":null,"activations":[]}"#;
+        let meta: Meta = serde_json::from_str(old).unwrap();
+        assert_eq!((meta.created_by.as_str(), meta.use_count, meta.last_used_at), ("user", 0, None));
+        assert_eq!((meta.state.as_str(), meta.pinned), ("active", false));
+    }
+
+    #[test]
+    fn provenance_fields_round_trip() {
+        let mut meta: Meta = serde_json::from_str(
+            r#"{"id":"abc","name":"Old","kind":"skill","description":"","source":{"kind":"folder","location":"/tmp/a","gitRef":null,"commit":null},"sha256":"00","importedAt":1,"acknowledged":null,"activations":[]}"#,
+        )
+        .unwrap();
+        meta.created_by = "agent".into();
+        meta.use_count = 7;
+        meta.last_used_at = Some(1_234);
+        meta.state = "stale".into();
+        meta.pinned = true;
+        let json = serde_json::to_string(&meta).unwrap();
+        let back: Meta = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.created_by.as_str(), back.use_count), ("agent", 7));
+        assert_eq!((back.last_used_at, back.state.as_str(), back.pinned), (Some(1_234), "stale", true));
+    }
+}
+
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
@@ -287,19 +360,33 @@ fn normalize(kind: Kind, files: Files) -> Result<Files, String> {
     }
 }
 
-/// Managed packages retain hidden supporting files; legacy local-folder imports
-/// exclude hidden files so unrelated dotfiles are not enrolled unexpectedly.
+fn read_local_file(path: &Path, budget: usize, over_limit: impl FnOnce() -> String) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > budget as u64 {
+        return Err(over_limit());
+    }
+    // A linked file can grow after the size check. Bound the read itself too.
+    let mut bytes = Vec::new();
+    file.take(budget as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > budget {
+        return Err(over_limit());
+    }
+    Ok(bytes)
+}
+
+/// Regular, non-hidden files under `path` (or `path` itself), bounded.
 pub(crate) fn read_local(path: &Path, include_hidden: bool) -> Result<Files, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     if meta.is_file() {
-        if meta.len() as usize > MAX_BYTES {
-            return Err(format!("That file is larger than {} MiB.", MAX_BYTES >> 20));
-        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "SKILL.md".into());
-        return Ok(vec![(name, fs::read(path).map_err(|e| e.to_string())?)]);
+        let bytes = read_local_file(path, MAX_BYTES, || format!("That file is larger than {} MiB.", MAX_BYTES >> 20))?;
+        return Ok(vec![(name, bytes)]);
     }
     let mut files = Vec::new();
     let mut total = 0;
@@ -317,11 +404,12 @@ pub(crate) fn read_local(path: &Path, include_hidden: bool) -> Result<Files, Str
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
-                let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
-                total += bytes.len();
-                if files.len() >= MAX_FILES || total > MAX_BYTES {
-                    return Err(format!("That folder holds more than {MAX_FILES} files or {} MiB.", MAX_BYTES >> 20));
+                let over_limit = || format!("That folder holds more than {MAX_FILES} files or {} MiB.", MAX_BYTES >> 20);
+                if files.len() >= MAX_FILES {
+                    return Err(over_limit());
                 }
+                let bytes = read_local_file(&entry.path(), MAX_BYTES - total, over_limit)?;
+                total += bytes.len();
                 let relative = entry
                     .path()
                     .strip_prefix(path)
@@ -370,18 +458,34 @@ impl Library {
         let temp = self.dir.join(format!(".{}.json.tmp", meta.id));
         fs::write(&temp, json).and_then(|_| fs::rename(&temp, self.meta_path(&meta.id))).map_err(|e| format!("Could not save the library: {e}"))
     }
-    fn files(&self, id: &str) -> Result<Files, String> {
-        let mut files = read_local(&self.dir.join(id), true)?;
+    /// Where an item's files live: the library folder, or the linked source folder.
+    fn skill_dir(&self, meta: &Meta) -> PathBuf {
+        if meta.is_linked() {
+            PathBuf::from(&meta.source.location)
+        } else {
+            self.dir.join(&meta.id)
+        }
+    }
+    /// A linked source that is gone or cannot be read (over the file or size limits, no
+    /// permission) reads as empty, so one bad link never fails the whole library list;
+    /// statuses report it missing and activation names it.
+    fn files_for_meta(&self, meta: &Meta) -> Result<Files, String> {
+        let dir = self.skill_dir(meta);
+        let read = if meta.is_linked() { read_local(&dir, false).unwrap_or_default() } else { read_local(&dir, true)? };
+        let mut files = read;
         files.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(files)
     }
+    fn files(&self, id: &str) -> Result<Files, String> {
+        self.files_for_meta(&self.load(id)?)
+    }
     fn item(&self, meta: Meta) -> Result<Item, String> {
-        let files = self.files(&meta.id)?;
+        let files = self.files_for_meta(&meta)?;
         let findings = files
             .iter()
             .flat_map(|(path, bytes)| safety::scan(path, &String::from_utf8_lossy(bytes)))
             .collect();
-        let folder = Some(self.dir.join(&meta.id))
+        let folder = Some(self.skill_dir(&meta))
             .filter(|dir| meta.kind == Kind::Skill && dir.is_absolute() && dir.is_dir())
             .map(|dir| dir.to_string_lossy().into_owned());
         Ok(Item {
@@ -401,7 +505,10 @@ impl Library {
             let Some(id) = file_name.strip_prefix('.').and_then(|s| s.strip_suffix(".rollback")) else { continue };
             if !valid_id(id) || !entry.path().is_dir() { continue }
             let target = self.dir.join(id);
-            let committed = self.load(id).ok().and_then(|meta| read_local(&target, true).ok().map(|files| meta.sha256 == content_hash(&files))).unwrap_or(false);
+            let committed = self.load(id).ok().is_some_and(|meta| {
+                if meta.is_linked() { !target.exists() || fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_none()) }
+                else { read_local(&target, true).is_ok_and(|files| meta.sha256 == content_hash(&files)) }
+            });
             if !committed {
                 if target.exists() { fs::remove_dir_all(&target).map_err(|e| e.to_string())?; }
                 fs::rename(entry.path(), &target).map_err(|e| format!("Could not recover {id}: {e}"))?;
@@ -452,7 +559,7 @@ impl Library {
             if item.meta.kind != Kind::Skill || !item.files.iter().any(|file| file == "assets/icon.svg") {
                 continue;
             }
-            let skill_dir = self.dir.join(&item.meta.id);
+            let skill_dir = self.skill_dir(&item.meta);
             let assets_dir = skill_dir.join("assets");
             let icon_path = assets_dir.join("icon.svg");
             let safe_directory = [skill_dir.as_path(), assets_dir.as_path()].iter().all(|dir| {
@@ -494,7 +601,7 @@ impl Library {
             // Reject out-of-band package edits until the user reviews and reimports them.
             let Ok(files) = self.files(&meta.id) else { continue };
             if content_hash(&files) != meta.sha256 { continue; }
-            let path = self.dir.join(&meta.id).join("SKILL.md");
+            let path = self.skill_dir(meta).join("SKILL.md");
             if !fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_file() && !entry.file_type().is_symlink()) {
                 continue;
             }
@@ -526,6 +633,9 @@ impl Library {
         &self, kind: Kind, files: Files, fallback_name: &str, source: Source,
         same_source_only: bool, require_absent: bool,
     ) -> Result<Item, String> {
+        if source.kind == "link" && (kind == Kind::Rule || !Path::new(&source.location).is_dir() || !files.iter().any(|(p, _)| p == "SKILL.md")) {
+            return Err("Only skills with a SKILL.md folder can be linked.".into());
+        }
         let files = normalize(kind, files)?;
         let main = files
             .iter()
@@ -558,7 +668,7 @@ impl Library {
             return Err(format!("A {} named {id} is already in the library.", if kind == Kind::Skill { "rule" } else { "skill" }));
         }
         if let Some(taken) = previous.as_ref().filter(|p| same_source_only
-            && (p.source.kind != source.kind || !p.source.location.eq_ignore_ascii_case(&source.location)
+            && ((p.source.kind != source.kind && !(matches!(p.source.kind.as_str(), "folder" | "link") && matches!(source.kind.as_str(), "folder" | "link"))) || !p.source.location.eq_ignore_ascii_case(&source.location)
                 || p.source.git_ref != source.git_ref)) {
             return Err(format!("{id} is already in the library from {}.", taken.source.location));
         }
@@ -573,6 +683,7 @@ impl Library {
         let rollback = self.dir.join(format!(".{id}.rollback"));
         fs::create_dir(&staged).map_err(|e| format!("Could not stage {id}: {e}"))?;
         let stage_result = (|| -> Result<(), String> {
+            if source.kind == "link" { return Ok(()); }
             for (relative, bytes) in &files {
                 let path = staged.join(relative);
                 if let Some(parent) = path.parent() {
@@ -601,6 +712,11 @@ impl Library {
             auto_available,
             required_skills,
             file_hashes,
+            created_by: previous.as_ref().map(|p| p.created_by.clone()).unwrap_or_else(default_created_by),
+            use_count: previous.as_ref().map(|p| p.use_count).unwrap_or_default(),
+            last_used_at: previous.as_ref().and_then(|p| p.last_used_at),
+            state: previous.as_ref().map(|p| p.state.clone()).unwrap_or_else(default_state),
+            pinned: previous.as_ref().is_some_and(|p| p.pinned),
             activations: previous.map(|p| p.activations).unwrap_or_default(),
             id: id.clone(), name, kind, description, source, sha256, imported_at: now_ms(),
         };
@@ -621,11 +737,56 @@ impl Library {
             return Err(error);
         }
         if rollback.exists() { let _ = fs::remove_dir_all(&rollback); }
+        if meta.is_linked() { let _ = fs::remove_dir(&folder); }
         self.item(meta)
     }
 
     pub fn scan(&self, id: &str) -> Result<Vec<Finding>, String> {
         Ok(self.item(self.load(id)?)?.findings)
+    }
+
+    /// Applies the curator at `now` and saves only the entries whose state changes, so a pass
+    /// with nothing to do writes nothing. Returns the entries it changed.
+    pub fn curate(&self, now: u64) -> Result<Vec<Item>, String> {
+        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+        let metas = self.list_locked()?.into_iter().map(|item| item.meta).collect();
+        let mut changed = Vec::new();
+        for (id, state) in curator::transition(metas, now) {
+            let mut meta = self.load(&id)?;
+            meta.state = state;
+            self.save(&meta)?;
+            changed.push(self.item(meta)?);
+        }
+        Ok(changed)
+    }
+
+    /// Pins or unpins one entry; a pinned entry is exempt from every automatic transition.
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<Item, String> {
+        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+        let mut meta = self.load(id)?;
+        meta.pinned = pinned;
+        self.save(&meta)?;
+        self.item(meta)
+    }
+
+    /// Records library skills actually made available to an agent for one runtime turn.
+    pub(crate) fn record_use(&self, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+        let used_at = now_ms();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+            let mut meta = self.load(id)?;
+            if meta.kind != Kind::Skill {
+                continue;
+            }
+            meta.use_count = meta.use_count.saturating_add(1);
+            meta.last_used_at = Some(used_at);
+            self.save(&meta)?;
+        }
+        Ok(())
     }
 
     fn missing_required(&self, meta: &Meta) -> Vec<String> {
@@ -649,7 +810,18 @@ impl Library {
             .files
             .iter()
             .cloned()
-            .partition(|w| plain && adapter::recorded_in_surface(&activation.harness, kind, activation.scope, base, id, Path::new(&w.path)));
+            .partition(|w| {
+                if !plain {
+                    return false;
+                }
+                let path = Path::new(&w.path);
+                if activation.surface == "link" {
+                    kind == Kind::Skill && fs::read_link(path).ok().as_deref() == self.load(id).ok().map(|meta| PathBuf::from(meta.source.location)).as_deref() && adapter::targets(&activation.harness, kind, activation.scope, base, id)
+                        .iter().any(|(target, folder)| *folder && path == target)
+                } else {
+                    adapter::recorded_in_surface(&activation.harness, kind, activation.scope, base, id, path)
+                }
+            });
         for w in &refused {
             eprintln!("[skills] {} is not where {id} is written for {} in {}; PandaCode left it alone", w.path, activation.harness, base.display());
         }
@@ -674,6 +846,17 @@ impl Library {
         if !missing.is_empty() {
             return Err(format!("Install required peer skills before activating {}: {}.", meta.name, missing.join(", ")));
         }
+        let files = self.files_for_meta(&meta)?;
+        if meta.is_linked() {
+            if files.is_empty() {
+                return Err(format!("The linked folder {} is missing or cannot be read.", meta.source.location));
+            }
+            // The imported hash is the reviewed content; a changed source waits for a
+            // re-import, which re-runs the safety scan, before any harness reads it.
+            if content_hash(&files) != meta.sha256 {
+                return Err(format!("The linked folder {} changed since it was imported; re-import it to review the new content.", meta.source.location));
+            }
+        }
         let acknowledged = if item.findings.is_empty() || meta.acknowledged.as_deref() == Some(meta.sha256.as_str()) {
             meta.acknowledged.clone()
         } else if acknowledge {
@@ -695,7 +878,6 @@ impl Library {
         // Old lines a surface move releases, only once the new record is saved.
         let mut release = Vec::new();
         let mut items = Vec::new();
-        let files = self.files(id)?;
         let checkout = (scope == Scope::Project).then_some(base);
         // A project's exclude line is added after the write's read-only checks pass (so a
         // refused write, such as the user's own folder already there, never hides anything)
@@ -725,42 +907,103 @@ impl Library {
             Surface::Folder(dir) => {
                 // After a surface move the new folder must be free, as for a first activation;
                 // the old copy goes only once the new one is written, and an edited file stays.
-                let previous_files = if moved { &[][..] } else { &old_files[..] };
-                let replacing = replace_existing && previous_files.is_empty() && fs::symlink_metadata(dir.join(id)).is_ok();
+                // A copy↔link switch frees the old surface first too, so the new write never
+                // lands over what the other kind left there.
+                let previous_surface = previous.as_ref().map(|a| a.surface.as_str());
+                let to_link = meta.is_linked();
+                let switching = !moved && previous_surface.is_some() && previous_surface != Some(if to_link { "link" } else { "folder" });
+                if switching && previous_surface == Some("folder") {
+                    let edited = old_files.iter().any(|w| {
+                        let path = Path::new(&w.path);
+                        path.exists() && adapter::file_hash(path).as_deref() != Some(w.sha256.as_str())
+                    });
+                    if edited {
+                        return Err(format!("{} was edited on disk; PandaCode will not replace it with a link.", meta.name));
+                    }
+                    // Anything extra under the old copy folder (a file PandaCode did not
+                    // write) would survive the cleanup and block the link: check first, while
+                    // every tracked file is still in place.
+                    let target = dir.join(id);
+                    if target.is_dir() && !folder_only_holds(&target, &old_files) {
+                        return Err(format!("{} still has files PandaCode did not write; remove them before switching it to a link.", target.display()));
+                    }
+                }
+                let previous_files: &[Written] = if moved || switching { &[] } else { &old_files };
+                let replacing = !to_link && !switching && replace_existing && previous_files.is_empty() && fs::symlink_metadata(dir.join(id)).is_ok();
                 if replacing {
                     adapter::check_replacement(&dir, id, &files, checkout)?;
-                } else {
+                } else if !to_link && !switching {
                     adapter::check_folder(&dir, id, &files, previous_files, checkout)?;
                 }
                 // Loaded before anything is written, so a damaged entry refuses the move cleanly.
-                if moved {
-                    items = self.list_locked()?;
-                } else if previous.is_some() && !replacing {
-                    restore = Restore::Folder(dir.clone(), snapshot(&dir.join(id), &old_files));
+                if moved || switching { items = self.list_locked()?; }
+                if !moved && previous.is_some() && !replacing {
+                    if previous_surface == Some("link") {
+                        let old = old_files.first().ok_or("Missing managed link receipt.")?;
+                        let target = Path::new(&meta.source.location);
+                        if Path::new(&old.path) != dir.join(id) || fs::read_link(&old.path).ok().as_deref() != Some(target) {
+                            return Err("The previously managed link changed; PandaCode will not replace it.".into());
+                        }
+                        restore = Restore::Link(dir.clone(), target.to_path_buf(), old.sha256.clone());
+                    } else {
+                        restore = Restore::Folder(dir.clone(), snapshot(&dir.join(id), &old_files));
+                    }
                 }
                 let added = add_exclude(&dir.join(id), true)?;
-                let written = if replacing {
+                let written = if to_link {
+                    if switching && previous_surface == Some("folder") {
+                        // A link cannot be written over the folder it replaces; the copy's
+                        // files were snapshotted above, so a failed link puts them back.
+                        kept.extend(adapter::remove_folder(&old_files, std::slice::from_ref(&dir), checkout));
+                    }
+                    match adapter::write_link_checked(&dir, id, Path::new(&meta.source.location), &meta.sha256, previous_files, checkout) {
+                        Ok(written) => written,
+                        Err(e) => {
+                            if matches!(&restore, Restore::Folder(..)) {
+                                let left = restore.apply(id, "folder", &[], checkout, &[]);
+                                return Err(format!("{e}{}{}", undo_exclude(&added), left_in_place(&left)));
+                            }
+                            let left = restore.apply(id, "link", &[], checkout, &[]);
+                            return Err(format!("{e}{}{}", undo_exclude(&added), left_in_place(&left)));
+                        }
+                    }
+                } else if replacing {
                     let (written, backup) = adapter::replace_unmanaged_folder_checked(&dir, id, &files, checkout)
                         .map_err(|e| format!("{e}{}", undo_exclude(&added)))?;
                     replacement = Some((dir.join(id), backup));
                     written
-                } else { match adapter::write_folder(&dir, id, &files, previous_files, checkout) {
-                    Ok(written) => written,
-                    Err((e, mut left, failed)) => {
-                        // A re-activation puts the previous version back, as for a failed save;
-                        // nothing stays hidden: files that had to stay are named and show in Git.
-                        if let Restore::Folder(_, old) = &restore {
-                            let present = on_disk(&dir.join(id), old, &files, failed.as_deref());
-                            left.extend(restore.apply(id, "folder", &present, checkout, &[]));
+                } else {
+                    if switching && previous_surface == Some("link") {
+                        let left = adapter::remove_link(&old_files, checkout);
+                        if !left.is_empty() { return Err(format!("Could not release managed link.{}{}", undo_exclude(&added), left_in_place(&left))); }
+                        if let Err(e) = adapter::check_folder(&dir, id, &files, previous_files, checkout) {
+                            let left = restore.apply(id, "folder", &[], checkout, &[]);
+                            return Err(format!("{e}{}{}", undo_exclude(&added), left_in_place(&left)));
                         }
-                        return Err(format!("{e}{}{}", undo_exclude(&added), left_in_place(&left)));
                     }
-                } };
+                    match adapter::write_folder(&dir, id, &files, previous_files, checkout) {
+                        Ok(written) => written,
+                        Err((e, mut left, failed)) => {
+                            // A re-activation puts the previous version back, as for a failed save;
+                            // nothing stays hidden: files that had to stay are named and show in Git.
+                            if let Restore::Folder(_, old) = &restore {
+                                let present = on_disk(&dir.join(id), old, &files, failed.as_deref());
+                                left.extend(restore.apply(id, "folder", &present, checkout, &[]));
+                            } else if matches!(&restore, Restore::Link(..)) {
+                                left.extend(restore.apply(id, "folder", &[], checkout, &[]));
+                            }
+                            return Err(format!("{e}{}{}", undo_exclude(&added), left_in_place(&left)));
+                        }
+                    }
+                };
                 if moved {
                     // The old copy goes once the new record is saved (below); its lines too.
                     release = excluded.drain(..).filter(|entry| Some(entry) != added.as_ref()).collect();
+                } else if switching {
+                    // A switch replaces the whole surface, so its old lines go with it too.
+                    release = excluded.drain(..).filter(|entry| Some(entry) != added.as_ref()).collect();
                 }
-                ("folder", written, added)
+                (if to_link { "link" } else { "folder" }, written, added)
             }
             Surface::Block(file) => {
                 adapter::check_block(&file, id, old_files.first(), checkout)?;
@@ -828,7 +1071,7 @@ impl Library {
         if moved {
             // An edited file stays, unmanaged, and its line goes too, as on deactivate.
             let folders = previous.as_ref().map(|a| folders_of(id, kind, a, base)).unwrap_or_default();
-            kept.extend(adapter::remove_folder(&old_files, &folders, checkout));
+            kept.extend(remove_written(id, previous.as_ref().map_or("folder", |a| a.surface.as_str()), &old_files, checkout, &folders));
         }
         // Lines another activation still has files under stay and are handed to it.
         if let (false, Some(previous)) = (release.is_empty(), &previous) {
@@ -985,6 +1228,20 @@ impl Library {
         let Some(activation) = activation else { return "off" };
         if outside_surface(meta.kind, activation) {
             return "outdated";
+        }
+        if activation.surface == "link" {
+            let Some(file) = activation.files.first() else { return "missing" };
+            if !fs::symlink_metadata(Path::new(&file.path)).is_ok_and(|m| m.is_symlink()) {
+                return "missing";
+            }
+            // A link needs no version refresh: it is active while the source still matches the
+            // imported (reviewed) content, and drifts when the source changes under it.
+            let live = read_local(Path::new(&meta.source.location), false).ok().map(|files| content_hash(&files));
+            return match live.as_deref() {
+                None => "missing",
+                Some(hash) if hash != meta.sha256 => "drifted",
+                Some(_) => "active",
+            };
         }
         let present = |w: &Written| match activation.surface.as_str() {
             "block" => adapter::read_text(Path::new(&w.path)).ok().map(|text| adapter::block(&text, &meta.id).map(|(body, _)| sha256_hex(body.as_bytes()) == w.sha256)),
@@ -1258,6 +1515,7 @@ fn inherit(activations: &mut [Activation], heir: &Heir) -> bool {
 enum Restore {
     Remove,
     Folder(PathBuf, Files),
+    Link(PathBuf, PathBuf, String),
     Block(PathBuf, String),
 }
 
@@ -1267,7 +1525,11 @@ impl Restore {
     fn apply(self, id: &str, surface: &str, written: &[Written], checkout: Option<&Path>, folders: &[PathBuf]) -> Vec<String> {
         match self {
             Restore::Remove => remove_written(id, surface, written, checkout, folders),
-            Restore::Folder(dir, files) => adapter::write_folder(&dir, id, &files, written, checkout).map_or_else(|(e, mut left, _)| {
+            Restore::Folder(dir, files) => {
+                let removed = if surface == "link" { adapter::remove_link(written, checkout) } else { Vec::new() };
+                if !removed.is_empty() { return removed; }
+                let written = if surface == "link" { &[][..] } else { written };
+                adapter::write_folder(&dir, id, &files, written, checkout).map_or_else(|(e, mut left, _)| {
                 eprintln!("[skills] could not put back the previous {id}: {e}");
                 // Every file not back to its previous version stays as it is now and is named,
                 // and so is every previous file the update had deleted and that is still gone.
@@ -1278,7 +1540,16 @@ impl Restore {
                 left.sort();
                 left.dedup();
                 left
-            }, |_| Vec::new()),
+            }, |_| Vec::new())
+            },
+            Restore::Link(dir, target, hash) => {
+                if surface == "link" && fs::read_link(dir.join(id)).ok().as_deref() == Some(target.as_path()) { return Vec::new(); }
+                let mut left = remove_written(id, surface, written, checkout, &[dir.join(id)]);
+                if left.is_empty() && adapter::write_link_checked(&dir, id, &target, &hash, &[], checkout).is_err() {
+                    left.push(dir.join(id).to_string_lossy().into_owned());
+                }
+                left
+            }
             Restore::Block(file, body) => match adapter::write_block(&file, id, &body, written.first(), checkout) {
                 Ok(_) => Vec::new(),
                 Err(e) => {
@@ -1332,6 +1603,7 @@ fn on_disk(target: &Path, snapshot: &Files, new: &Files, failed: Option<&Path>) 
 fn remove_written(id: &str, surface: &str, files: &[Written], checkout: Option<&Path>, folders: &[PathBuf]) -> Vec<String> {
     match surface {
         "folder" => adapter::remove_folder(files, folders, checkout),
+        "link" => adapter::remove_link(files, checkout),
         "block" => files.iter().filter(|w| !matches!(adapter::remove_block(w, id, checkout), Ok(true))).map(|w| w.path.clone()).collect(),
         _ => Vec::new(),
     }
@@ -1377,6 +1649,26 @@ fn outside_surface(kind: Kind, activation: &Activation) -> bool {
         .any(|file| !Path::new(&file.path).starts_with(&dir))
 }
 
+/// Whether every file under `dir` is one PandaCode wrote (`written`), so replacing the folder
+/// with a link loses nothing the user made.
+fn folder_only_holds(dir: &Path, written: &[Written]) -> bool {
+    let tracked: Vec<&Path> = written.iter().map(|w| Path::new(&w.path)).collect();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else { return false };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { return false };
+            if kind.is_dir() {
+                stack.push(path);
+            } else if !tracked.contains(&path.as_path()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn library(app: &AppHandle) -> Result<Library, String> {
     let dir = app
         .path()
@@ -1417,18 +1709,35 @@ pub(crate) fn active_slash_skills(app: &AppHandle, harness: &str, cwd: &Path) ->
     library(app)?.slash_skills(harness, cwd)
 }
 #[tauri::command]
-pub async fn skills_import_folder(app: AppHandle, path: String, kind: Kind) -> crate::Result<Item> {
+pub async fn skills_import_folder(app: AppHandle, path: String, kind: Kind, link: Option<bool>) -> crate::Result<Item> {
     crate::blocking(move || {
         let path = PathBuf::from(path.trim());
         if !path.is_absolute() {
             return Err("Choose a folder or Markdown file.".into());
         }
         let files = read_local(&path, false)?;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let source = Source { kind: "folder".into(), location: path.to_string_lossy().into_owned(), git_ref: None, commit: None };
-        library(&app)?.import(kind, files, &name, source)
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let kind_of_source = if link.unwrap_or(false) { "link" } else { "folder" };
+        let source = Source {
+            kind: kind_of_source.into(),
+            location: path.to_string_lossy().into_owned(),
+            git_ref: None,
+            commit: None,
+        };
+        if link.unwrap_or(false) {
+            library(&app)?.import_as(kind, files, &name, source, true)
+        } else {
+            library(&app)?.import(kind, files, &name, source)
+        }
     })
     .await
+}
+#[tauri::command]
+pub async fn skills_found(app: AppHandle) -> crate::Result<Vec<FoundSkill>> {
+    crate::blocking(move || Ok(library(&app)?.found())).await
 }
 #[tauri::command]
 pub async fn skills_import_github(
@@ -1485,6 +1794,15 @@ pub async fn skills_matrix(
 #[tauri::command]
 pub async fn skills_scan(app: AppHandle, id: String) -> crate::Result<Vec<Finding>> {
     crate::blocking(move || library(&app)?.scan(&id)).await
+}
+#[tauri::command]
+pub async fn skills_curate(app: AppHandle) -> crate::Result<Vec<Item>> {
+    let now = now_ms();
+    crate::blocking(move || library(&app)?.curate(now)).await
+}
+#[tauri::command]
+pub async fn skills_set_pinned(app: AppHandle, id: String, pinned: bool) -> crate::Result<Item> {
+    crate::blocking(move || library(&app)?.set_pinned(&id, pinned)).await
 }
 #[tauri::command]
 pub async fn skills_remove(app: AppHandle, id: String) -> crate::Result<Vec<Item>> {

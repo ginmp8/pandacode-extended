@@ -629,6 +629,12 @@ fn a_wake_that_never_reached_its_agent_is_given_back_once() {
     assert!(!restore_wake(&store, &parent, plain).unwrap());
 }
 
+/// `recover_wakes` for this test's store only: unread link answers are process-wide, so a
+/// parallel test's answer would show up here too.
+fn recovered(store: &Store, running: &std::collections::HashSet<String>) -> Vec<String> {
+    recover_wakes(store, running).unwrap().into_iter().filter(|session| store.session(session).is_ok()).collect()
+}
+
 #[test]
 fn startup_gives_back_wakes_cut_off_by_a_quit() {
     let _link_requests = LINK_REQUEST_TESTS.blocking_lock();
@@ -642,18 +648,18 @@ fn startup_gives_back_wakes_cut_off_by_a_quit() {
     store.begin_task_turn_with_kind(&other, &link, Some(CoordinationKind::MachineLink)).unwrap();
     // Still running in this process: left alone.
     let running: std::collections::HashSet<String> = [parent.clone(), other.clone()].into();
-    assert_eq!(recover_wakes(&store, &running).unwrap(), Vec::<String>::new());
+    assert_eq!(recovered(&store, &running), Vec::<String>::new());
     assert_eq!(threads::unreported_parents(&store).unwrap(), Vec::<String>::new());
     // After a quit the rows still read running, but no agent runs them.
-    assert_eq!(recover_wakes(&store, &Default::default()).unwrap(), vec![other.clone()]);
+    assert_eq!(recovered(&store, &Default::default()), vec![other.clone()]);
     assert_eq!(threads::unreported_parents(&store).unwrap(), vec![parent.clone()]);
     let (message, answer) = claim_link(&other).unwrap();
     assert_eq!(message, link, "the same wake text is delivered again");
     link_claimed(&other, &answer);
-    assert_eq!(recover_wakes(&store, &Default::default()).unwrap(), vec![other.clone()], "until a turn reaches the agent");
+    assert_eq!(recovered(&store, &Default::default()), vec![other.clone()], "until a turn reaches the agent");
     link_claimed(&other, "restored");
     store.message(&other, "assistant", "Launching on ProMini.").unwrap();
-    assert_eq!(recover_wakes(&store, &Default::default()).unwrap(), Vec::<String>::new());
+    assert_eq!(recovered(&store, &Default::default()), Vec::<String>::new());
 }
 
 #[test]
@@ -912,7 +918,7 @@ fn an_offline_wake_waits_for_every_running_thread_and_is_given_back_if_undeliver
     store.finish_task_turn(&parent, false, false).unwrap();
     assert_eq!(dead(&store), None);
     // That turn never reached its agent, and startup finds it from `reported_by` alone.
-    assert_eq!(recover_wakes(&store, &Default::default()).unwrap(), Vec::<String>::new());
+    assert_eq!(recovered(&store, &Default::default()), Vec::<String>::new());
     assert!(!restore_wake(&store, &parent, turn).unwrap(), "startup already gave it back");
     assert_eq!(dead(&store).unwrap().1, vec![thread, live]);
 }
@@ -1215,4 +1221,16 @@ fn a_phone_without_full_access_cannot_accept_a_team_leads_link_request() {
     assert!(links::allow_remote_accept(&store, "gone", false).is_ok());
     links::take_for_test(&lead_request);
     links::take_for_test(&plain_request);
+}
+
+/// Machine-orchestration wakes carry other machines' output and nobody at this Mac asked for
+/// them: `launch_app_turn` starts them unattended, without host computer tools.
+#[test]
+fn machine_wakes_launch_unattended() {
+    let lib = include_str!("../../lib.rs");
+    let launch = &lib[lib.find("pub(crate) async fn launch_app_turn(").unwrap()..];
+    let launch = &launch[..launch.find("\n}\n").unwrap()];
+    assert!(launch.contains("origin: Origin::Unattended,") && !launch.contains("Origin::Attended"), "{launch}");
+    let orchestrate = include_str!("../orchestrate.rs");
+    assert_eq!(orchestrate.matches("crate::launch_app_turn(").count(), 2, "every wake goes through launch_app_turn");
 }

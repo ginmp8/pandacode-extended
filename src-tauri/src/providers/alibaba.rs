@@ -122,6 +122,8 @@ pub(super) fn models() -> Vec<ModelInfo> {
             _ => (Vec::new(), None),
         };
         ModelInfo {
+            local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: id.into(),
             name: name.into(),
@@ -129,6 +131,7 @@ pub(super) fn models() -> Vec<ModelInfo> {
             reasoning_efforts,
             default_reasoning_effort,
             context_window: None,
+            ..ModelInfo::default()
         }
     })
     .collect()

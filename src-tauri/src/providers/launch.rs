@@ -595,10 +595,21 @@ fn harness_name(path: &Path) -> String {
     path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// `disclaim::wrap` with its refusal surfaced as a launch failure. Inside a run's
+/// `disclaim::launching` scope an unattended run is isolated while computer use is on.
+fn isolated(program: OsString, args: Vec<OsString>) -> Result<(OsString, Vec<OsString>), String> {
+    crate::disclaim::wrap(program, args).map_err(refused)
+}
+
+fn refused(cause: String) -> String {
+    format!("PandaCode couldn't start the agent isolated, so it did not start it: {cause}. Agents start isolated while Isolate agents is on, and so do unattended ones (schedules, bots, Connect, web tabs) while computer use is on.")
+}
+
 pub(crate) fn command(path: &Path) -> Result<tokio::process::Command, String> {
     let launch = resolve(path, cfg!(windows))?;
-    let mut command = tokio::process::Command::new(launch.program);
-    command.args(launch.args);
+    let (program, args) = isolated(launch.program.into_os_string(), launch.args)?;
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
     for (key, value) in launch.env {
         command.env(key, value);
     }
@@ -614,8 +625,9 @@ pub(crate) fn command(path: &Path) -> Result<tokio::process::Command, String> {
 
 pub(crate) fn std_command(path: &Path) -> Result<std::process::Command, String> {
     let launch = resolve(path, cfg!(windows))?;
-    let mut command = std::process::Command::new(launch.program);
-    command.args(launch.args);
+    let (program, args) = isolated(launch.program.into_os_string(), launch.args)?;
+    let mut command = std::process::Command::new(program);
+    command.args(args);
     for (key, value) in launch.env {
         command.env(key, value);
     }
@@ -632,10 +644,12 @@ pub(crate) fn std_command(path: &Path) -> Result<std::process::Command, String> 
     Ok(command)
 }
 
+#[cfg(any(not(unix), test))]
 pub(crate) fn pty_command(path: &Path) -> Result<portable_pty::CommandBuilder, String> {
     let launch = resolve(path, cfg!(windows))?;
-    let mut command = portable_pty::CommandBuilder::new(launch.program);
-    command.args(launch.args);
+    let (program, args) = isolated(launch.program.into_os_string(), launch.args)?;
+    let mut command = portable_pty::CommandBuilder::new(program);
+    command.args(args);
     for (key, value) in launch.env {
         command.env(key, value);
     }
@@ -930,6 +944,40 @@ pub(super) fn find(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unattended_run_starts_isolated_while_computer_use_is_on() {
+        use crate::disclaim::{launching_as, set_computer_use, FLAG};
+        let sh = Path::new("/bin/sh");
+        let isolated = |unattended: bool| {
+            let command = launching_as(unattended, || std_command(sh)).unwrap();
+            command.get_args().next().is_some_and(|arg| arg == FLAG)
+        };
+        set_computer_use(Some(true));
+        let (unattended, attended) = (isolated(true), isolated(false));
+        set_computer_use(Some(false));
+        let off = isolated(true);
+        set_computer_use(None);
+        assert!(unattended, "forced, whatever Isolate agents says");
+        assert!(!attended, "attended follows Isolate agents (off)");
+        assert!(!off, "computer use off: as before");
+        assert!(!isolated(true), "outside a test override computer use reads off");
+        assert!(refused("gone".into()).contains("did not start it: gone"));
+    }
+    /// A run's agent command and the warm spare it may adopt are both built inside the run's
+    /// `disclaim::launching` scope, so an unattended run is isolated either way.
+    #[test]
+    fn a_run_keys_its_spare_and_builds_its_command_inside_its_launch_scope() {
+        let providers = include_str!("../providers.rs");
+        let start = providers.find("fn run_inner_with").expect("run_inner_with");
+        let body = &providers[start..start + providers[start..].find("\n}\n").unwrap()];
+        for build in ["warm::take_for_run(", "provider_command("] {
+            let at = body.find(build).unwrap_or_else(|| panic!("{build}"));
+            let line = &body[body[..at].rfind('\n').unwrap()..at];
+            assert!(line.contains("crate::disclaim::launching(&config.session_id, ||"), "{build} is built outside the launch scope: {line}");
+        }
+    }
     #[test]
     fn windows_external_paths_remove_only_safe_namespace_prefixes() {
         for (extended, ordinary) in [

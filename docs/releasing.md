@@ -45,15 +45,26 @@ so a root installed there is trusted.
 
 Settings → About → Updates is Automatic (install when idle and no agent works), Notify
 me (check, then ask with Install and restart / Later in the header) or Off; the old
-`on`/`off` preference maps to Automatic/Off. On Linux a run without `APPIMAGE` (an
-unpacked AppImage or a package) is never installed over: `app_update_install_supported`
-returns false and the app only reports new versions.
+`on`/`off` preference maps to Automatic/Off. On Linux only a run from its own
+AppImage (mounted, or `--appimage-extract-and-run`) is installed over, not an unpacked
+AppImage, a package or an `APPIMAGE` inherited from another app; on macOS only a run
+from an app bundle. Otherwise `app_update_install_supported` returns false and the app
+only reports new versions. An install is also refused while a speech or profiler helper
+cannot be stopped.
 
 The app reads `releases/latest/download/latest.json`, so publishing a release is what
 ships the update. Signing needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY`
 and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Forks without these secrets can still
 publish installers without automatic updates. The matching public key is in
 `tauri.conf.json`.
+
+The update state is shared between the desktop window's updater (`src/app-updates.ts`) and
+PandaConnect (`src-tauri/src/app_updates.rs`, docs/remote-access.md "Updates"). The window still owns
+the automatic check: it publishes what it found through the `app_update_publish` command, so a paired
+phone's `host.updateStatus` shows it without a second request to GitHub. A phone's `host.checkUpdate`
+and `host.updateAndRestart` write the same state, so whichever side checked last wins — deliberately.
+Both phone calls need Full access for remote tasks, and the restart they ask for drops every phone's
+connection (clients re-subscribe when presence returns).
 
 **Keep the private key safe.** Installed apps accept only updates signed by it. If it
 is lost, existing installs can no longer update and people must reinstall a build with
@@ -154,21 +165,89 @@ npm run build          # typecheck + frontend bundle (tests read dist/)
 npm test
 npm run test:release
 npm ci --prefix website && npm run site:build   # the website build CI runs
-cargo test --manifest-path src-tauri/Cargo.toml --locked --lib   # the Rust tests CI runs
-cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+npm run engines:build  # put native debug helpers beside the app before testing
+cargo test --manifest-path src-tauri/Cargo.toml --locked -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings
 npx playwright test    # or a focused subset; see AGENTS.md
 ```
 
 Local checks are not enough. Push the release commit to `main` first and wait
 for CI to pass on it before tagging (step 3): every row, including the per-platform
-clippy rows. CI installs the floating stable Rust toolchain, so a new clippy lint can
-appear on any push, even one that changes no Rust, and fail a row your local toolchain
-passes. The Release workflow installs floating stable Rust too, so a release built
-later can use a newer `rustc` than the CI run that passed: if a new stable Rust
-lands between CI passing and tagging, re-run CI on the commit first. The Release
+clippy rows. CI, Release, Release smoke and the Prices workflow all pin Rust `1.100.1` through
+the same `dtolnay/rust-toolchain` commit, so a new stable Rust cannot change a run
+between CI passing and the tag building. To move to a newer Rust, change the
+`toolchain:` of every pinned step in `.github/workflows/` together (and the action
+commit, if it moves) in one commit, then let CI pass on it;
+`scripts/release/toolchain-pin.test.mjs` (in `npm run test:release`) fails if any
+step floats on `stable` or differs from the others. The Release
 workflow refuses a tag whose commit has not passed CI.
 
-## 3. Commit, wait for CI, preflight, then tag
+`ci.yml`'s real-audio smoke builds the pandacode test crate with 16 codegen units on
+both `darwin-aarch64` and `linux-aarch64`. With one unit, slow Apple silicon runners
+took over 120 minutes and Linux arm64 runners ran out of memory. The override affects
+cpal's generic callback code in the app. Intel Mac, Windows x64 and Linux x64 use
+the shipped profile. On Intel Mac the smoke has taken 97 to over 180 minutes, so its
+step limit is 300. Each smoke builds the native helpers in release mode first.
+`release-smoke.yml` runs the same smoke on the unmodified
+release profile on macOS arm64 every week, with dependencies restored from the
+darwin-aarch64 row's cache. The hosted run can take over three hours and has a
+350-minute job limit. If `ci.yml` is the only Apple silicon smoke evidence for the
+release commit, run it on that exact commit before tagging. `main` can move while you
+wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
+
+```sh
+(
+  SHA='<full 40-character commit to tag>'
+  BRANCH="release-smoke-${SHA}"
+  git push origin "${SHA}:refs/heads/${BRANCH}" || exit 1
+  gh workflow run release-smoke.yml --ref "${BRANCH}" || exit 1
+  for attempt in {1..24}; do
+    RUN=$(gh run list --workflow release-smoke.yml --branch "${BRANCH}" --event workflow_dispatch \
+      --json databaseId,headSha --jq "map(select(.headSha == \"${SHA}\"))[0].databaseId // empty") || exit 1
+    [ -n "${RUN}" ] && break
+    sleep 5
+  done
+  if [ -z "${RUN}" ]; then
+    echo "no release-smoke run for ${SHA} yet; check the Actions tab" >&2
+    exit 1
+  fi
+  result=0
+  gh run watch "${RUN}" --exit-status || result=$?
+  git push origin --delete "${BRANCH}" || exit 1
+  exit "${result}"
+)
+```
+
+Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
+counts: the loop selects by `headSha`, and `--exit-status` fails on any other conclusion.
+`scripts/release/release-smoke.test.mjs` (in `npm run test:release`) fails if
+its command drifts from `ci.yml`'s smoke or the override reaches another row.
+
+### The database-evidence pin gate
+
+A release whose notes cite the InstaBox storage measurements in
+[db-benchmarks.md](db-benchmarks.md) is held to its evidence. `tests/release-notes-pins.test.mjs`
+names one release (`PINNED_VERSION`) and checks that `db-benchmarks.md` and
+`releases/X.Y.Z.md` quote the measured src-tauri subtree, commit and host.
+
+On every push to `main`, CI runs that test with `PANDACODE_CHECK_PINS=1`. That mode
+also replays the documented comparison with `--check-src-tauri`, which requires the
+pushed tree's `src-tauri` subtree to be the one InstaBox measured, including the
+files Rust embeds. The step runs only while `package.json`'s version equals
+`PINNED_VERSION` and tag `vX.Y.Z` does not exist yet; otherwise it is skipped, so a
+later release never fails on the previous release's pin.
+
+A release with storage evidence must therefore set `PINNED_VERSION` to its own version
+when it re-measures, and re-measure (re-pin) after **any** `src-tauri` change,
+including a version bump in `Cargo.toml`, `Cargo.lock` or `tauri.conf.json`, before it
+is pushed to `main` and tagged. Run the strict check locally first:
+
+```sh
+PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
+```
+
+## 3. Commit, wait for CI, then tag
 
 ```sh
 git add -A package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml \
@@ -186,36 +265,8 @@ done
 [ -n "$run_id" ] && gh run watch --exit-status "$run_id"
 ```
 
-For an **official release**, freeze this final commit on `main`. Before creating
-or pushing any tag, inspect the newest exact-SHA `ci.yml` main-push run and require
-success across all jobs. Then run the existing artifact-only workflow:
-
-```sh
-# Stop if remote main differs from the frozen release commit.
-test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
-  gh workflow run release.yml --ref main -f publish=false
-gh run list --workflow release.yml --event workflow_dispatch --commit "$release_commit" --limit 5
-# Set preflight_run to this dispatch's run ID; do not reuse an older run.
-gh run watch --exit-status "$preflight_run"
-gh run view "$preflight_run" --json headSha,status,conclusion,jobs
-```
-
-Require the run's `headSha` to equal `$release_commit` and `main` to remain at
-that SHA. The `verify_preflight` job downloads all six platform artifacts and
-the SBOM artifact and checks all six installer SHA-256 checksums. Official
-preflights and forks with an updater signing key also require all six updater
-minisign signatures to verify against the app's configured public key and
-validate the generated `latest.json`. Both official macOS build jobs must pass
-Developer ID signing, notarization, stapling and Gatekeeper assessment.
-
-For official `aicodeking/pandacode` publishes, `prepare` requires a successful
-manual Release run on `main` for the exact commit, with `publish` skipped and
-`verify_preflight` successful. It logs the accepted run ID and URL. The
-`publish` job verifies the rebuilt assets before creating the GitHub Release.
-
-If `main` drifts or the release commit changes, repeat CI and this preflight for
-the new final commit. Once all gates pass, recheck remote `main` immediately
-before tagging the frozen commit (the tag workflow rebuilds and publishes):
+Tag only the commit CI passed on. Recheck remote `main` immediately before
+tagging it (the tag workflow builds and publishes):
 
 ```sh
 test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
@@ -252,9 +303,14 @@ version.
 
 To try the build without publishing, run the workflow manually (Actions →
 Release → Run workflow) and leave **publish** unchecked: the installers are kept
-as workflow artifacts for 14 days, and the CI check is skipped. Checking
-**publish** on a manual run requires green CI and, for the official repository,
-green preflight for that commit. The workflow then creates the release and the
+as workflow artifacts for 14 days, and the CI check is skipped. Its
+`verify_preflight` job downloads all six platform artifacts and the SBOM artifact
+and checks the installer checksums and, when an updater signing key is set, the
+updater signatures and `latest.json`. This dry run is optional: a release does
+not need one, because the tag run builds, signs, notarizes and verifies the same
+way before `publish` creates the GitHub Release. Checking
+**publish** on a manual run requires green CI for that commit. The workflow then
+creates the release and the
 `vX.Y.Z` tag at the selected commit.
 
 ## 4. Watch and verify
@@ -270,15 +326,24 @@ After publishing, validate the release's versioned download URLs and the
 files and signatures, plus `latest.json`. Require the expected version, complete
 six-platform manifest, matching checksums and valid updater signatures again.
 
-The Windows and Linux jobs install or launch the packaged app on the runner and
-check that it stays alive (`scripts/release/ci-startup-smoke.mjs`). That proves
-only that it did not exit; it does not prove the window rendered. Before calling
+All six jobs start each packaged helper and check its protocol greeting without
+loading a model (`scripts/release/ci-startup-smoke.mjs`). Windows checks the NSIS
+install directory and Linux extracts the executables from the final AppImage.
+Both jobs also check that the desktop process stays alive. This leaves window
+rendering and model inference untested by the startup check. Before calling
 a release stable, try each installer on a real machine and note which platforms
 were not tested (see [platform support](platform-support.md)).
 
 If a build fails after the tag was pushed, fix it on `main`, bump to the next
 patch version, and tag again. If only the publish job failed, re-run it from the
 Actions page; the build artifacts are reused.
+
+If a build job failed for an external infrastructure reason (for example Apple's
+codesign timestamp service, or a runner that never started) before anything was
+published (no GitHub Release, no npm package, no `latest.json`), and the commit
+already passed CI, re-run only the failed jobs with
+`gh run rerun RUN_ID --failed` instead of bumping the version. A real code or
+config failure still needs a fix and a higher version.
 
 ## Local builds
 
@@ -289,11 +354,25 @@ npm run release:build            # builds the host's target
 # or: node scripts/release/build.mjs darwin-aarch64|darwin-x86_64|windows-x86_64|windows-aarch64|linux-x86_64|linux-aarch64
 ```
 
-The script checks that all version files agree, runs `tauri build` for the
-target, verifies the macOS signature and disk image, and copies the installer to
+The script checks that all version files agree and builds `pandacode-speech` for
+every target plus `pandacode-profiler` on arm64. It stages the helpers under
+`src-tauri/target/sidecars/release/` with the Rust target triple and a final
+`.exe` on Windows. It passes the unsuffixed paths relative to `src-tauri/` as
+[`bundle.externalBin`](https://v2.tauri.app/develop/sidecar/) in `tauri build --config`.
+This keeps clean Cargo builds independent of staged files. The helpers ship
+beside the app executable inside the installers and updates.
+
+On macOS Tauri signs the helpers before signing the app. The script checks each
+helper's architecture, signature and bytes against the signed app in both the
+disk image and any updater archive. The helpers are built for
+`bundle.macOS.minimumSystemVersion`; the script fails if one needs a newer macOS
+or binds a known newer symbol strongly. It copies the installer to
 `release/X.Y.Z/<asset>` with its `.sha256`. It uploads nothing. On macOS, set
 `CI=true` to skip the DMG Finder styling step, which needs Automation access.
-For a quick unpackaged build, `npm run tauri build` is enough.
+For local development, `npm run desktop` and `npm run tauri dev` build the debug
+helpers first. `npm run tauri build`, `npm run package` and `npm run package:fast`
+also stage the matching helpers. Invoking the upstream `tauri` binary directly
+skips this step. Use `npm run release:build` for the release checks and output names.
 
 On Linux it also needs `mksquashfs` (`squashfs-tools`). The script rebuilds the
 finished AppImage without the Wayland libraries linuxdeploy copied from the
@@ -302,7 +381,8 @@ loading and leave WebKit's web process with a blank window (Tauri issue #15665).
 It also rewrites `export GDK_BACKEND=x11` in `apprun-hooks/linuxdeploy-plugin-gtk.sh`
 to `export GDK_BACKEND="${GDK_BACKEND:-x11}"`, so users can choose Wayland, and fails
 the build if that hook or line is missing.
-The image keeps its runtime and is signed again after the rebuild when update
+The script checks the helpers in `usr/bin/` and restores executable permissions
+when needed. The image keeps its runtime and is signed again after the rebuild when update
 signing is configured, so publish the asset `build.mjs` produces rather than the
 raw `tauri build` output.
 

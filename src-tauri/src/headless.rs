@@ -1,3 +1,4 @@
+use std::future::Future;
 //! Headless host mode: `pandacode serve` (docs/headless.md) runs the desktop runtime with
 //! no window and no webview on an always-on server, hosting PandaCode Connect clients —
 //! the mobile app and other computers' PandaCode see it as a computer and can start,
@@ -174,7 +175,11 @@ pub fn handle_version() -> bool {
 /// Builds the app with no window and runs it until an explicit exit. Never returns.
 fn serve(command: Command, import: Option<PathBuf>) -> ! {
     let host = matches!(command, Command::Serve | Command::SignIn { .. });
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Recovery of the web host's hidden main may need the native restart dialog.
+    #[cfg(any(windows, target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
+    let app = builder
         .setup(move |app| {
             // One-shot inspection and Ticket decisions precede setup_common:
             // Store::open performs restart recovery and could interrupt a
@@ -1032,17 +1037,24 @@ fn start_services(app: tauri::AppHandle) {
                     }
                 }
                 println!("serve: resuming {session_id} at its usage-limit reset");
-                if let Err(error) = crate::send_message(
+                // A follow-up: it takes the task's last run origin.
+                let origin = crate::turn_origin::Origin::from_unattended(crate::turn_origin::follow_up_unattended(&session_id));
+                let send = crate::send_message(
                     limits.clone(),
                     limits.state::<AppState>(),
-                    session_id,
+                    session_id.clone(),
                     "Continue where you left off.".into(),
                     None,
                     None,
-                )
-                .await
-                {
-                    eprintln!("serve: the limit resume could not be sent: {error}");
+                    origin,
+                );
+                match finish_limit_resume(&session_id, send, |id, reason, seq| emit_queue_hold(&limits, id, reason, seq)).await {
+                    Ok(Some(seq)) => {
+                        let _ = limits.emit("queue-changed", serde_json::json!({ "sessionId": session_id, "held": false, "holdSeq": seq }));
+                        drain_queue(limits.clone(), session_id);
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("serve: the limit resume could not be sent: {error}"),
                 }
             }
         }
@@ -1125,6 +1137,7 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
                     format!("{}{context}", entry.text),
                     images,
                     None,
+                    crate::turn_origin::Origin::from_unattended(entry.unattended),
                 )
                 .await
                 {
@@ -1178,9 +1191,49 @@ fn claim_next_queued(state: &AppState, session_id: &str) -> Option<message_queue
         return None;
     }
     let entry = message_queue::list(&store, Some(session_id)).ok()?.into_iter().next()?;
-    message_queue::take(&store, &entry.id).map_err(|error| {
+    if message_queue::is_queue_held(session_id) {
+        return None;
+    }
+    let entry = message_queue::take(&store, &entry.id).map_err(|error| {
         eprintln!("serve: could not take the next queued message: {error}");
-    }).ok()
+    }).ok()?;
+    // Launched here, never by the webview: no origin record to keep.
+    crate::turn_origin::delivered(Some(&entry.id));
+    Some(entry)
+}
+
+async fn finish_limit_resume(
+    session_id: &str,
+    send: impl Future<Output = crate::Result<()>>,
+    notify: impl FnOnce(&str, &str, u64),
+) -> crate::Result<Option<u64>> {
+    // Keep the hold until the continuation takes its place ahead of any queued follow-up.
+    match send.await {
+        Ok(()) => Ok(message_queue::clear_queue_hold_if(session_id, &["limited", "reset", "restart"])),
+        Err(error) => {
+            if let Some(seq) = message_queue::hold_queue_if_unheld(session_id, "failed") {
+                notify(session_id, "failed", seq);
+            }
+            Err(error)
+        }
+    }
+}
+
+pub(crate) fn release_limited_hold_to_reset(session_id: &str, notify: impl FnOnce(&str, &str, u64)) -> bool {
+    let Some(seq) = message_queue::transition_queue_hold_reason(session_id, "limited", "reset") else {
+        return false;
+    };
+    notify(session_id, "reset", seq);
+    true
+}
+
+pub(crate) fn emit_queue_hold(app: &tauri::AppHandle, session_id: &str, reason: &str, hold_seq: u64) {
+    let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id, "held": true, "reason": reason, "holdSeq": hold_seq }));
+}
+
+pub(crate) fn hold_queue(app: &tauri::AppHandle, session_id: &str, reason: &str) {
+    let seq = message_queue::set_queue_hold_state(session_id, true, Some(reason));
+    emit_queue_hold(app, session_id, reason, seq);
 }
 
 /// A task may take its next queued message when it is live and not inside a usage limit —

@@ -4,7 +4,8 @@
  * merge, solve. The Actions tab (github-actions.ts) lists recent workflow runs by event and pull
  * request, and a failed or unstarted one can be handed to an agent to fix. A repository without a local checkout can be browsed and cloned. */
 import './github-hub.css';
-import { escape, icon, markdownHtml, morph } from './dom';
+import { escape, icon, markdownHtml, morph, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
+import { projectTitle } from './project-title';
 import { runsBody, statusBadge, type DetailsLoad, type HubRun, type RunDetails, type RunFilter } from './github-actions';
 import { cascade, trackSegment } from './motion';
 import { providerLogo } from './provider-logos';
@@ -88,7 +89,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   async function loadRepos(force = false): Promise<void> {
     if (repos && !force) return;
     reposError = '';
-    const [list, local] = await Promise.allSettled([host.call<HubRepo[]>('github_repos'), host.call<ProjectRepo[]>('github_project_repos')]);
+    const [list, local] = await Promise.allSettled([host.call<HubRepo[]>('github_repos', { attended: true }), host.call<ProjectRepo[]>('github_project_repos', { attended: true })]);
     if (disposed) return;
     if (local.status === 'fulfilled') mapping = new Map(local.value.map(item => [item.repo, item.projectId]));
     if (list.status === 'fulfilled') {
@@ -104,7 +105,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       const current = cache.get(name);
       if (current?.loading || (!force && current && Date.now() - current.at < STALE)) return;
       cache.set(name, { ...current, loading: true, at: current?.at ?? 0 });
-      try { cache.set(name, { items: await host.call<T[]>(command, { repo: name }), loading: false, at: Date.now() }); }
+      try { cache.set(name, { items: await host.call<T[]>(command, { repo: name, attended: true }), loading: false, at: Date.now() }); }
       catch (cause) { cache.set(name, { error: errorText(cause), loading: false, at: Date.now() }); }
       if (!disposed && name === selected) render();
     };
@@ -153,7 +154,9 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   /** The body is morphed, not rewritten: the main window re-renders the view on every workspace
    * update, and replacing the compose field mid-typing erased what was typed (#47). */
   function renderBody(): void {
-    morph($('.gh-body'), bodyHtml(), 6);
+    const body = $('.gh-body'), html = bodyHtml();
+    morph(body, html, 6);
+    if (html.includes('<pre')) syncCodeScrollIn(body);
     // A control the user changed ignores later attribute changes, so the run filters are set directly.
     const field = <T extends HTMLElement>(key: string) => root.querySelector<T>(`[data-gh-run-filter="${key}"]`);
     const event = field<HTMLSelectElement>('event'), pull = field<HTMLSelectElement>('pull'), latest = field<HTMLInputElement>('latest');
@@ -235,7 +238,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
     const parent = await host.chooseFolder(`Choose where to clone ${item.nameWithOwner}`); if (!parent || disposed) return undefined;
     cloning = item.nameWithOwner; render();
     try {
-      const added = await host.call<Project>('github_clone_repo', { repo: item.nameWithOwner, parent });
+      const added = await host.call<Project>('github_clone_repo', { repo: item.nameWithOwner, parent, attended: true });
       mapping.set(item.nameWithOwner, added.id);
       await host.projectsChanged();
       host.notify(`Cloned ${item.nameWithOwner}`);
@@ -271,7 +274,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
     renderBody();
     if (!expanded.has(run.id) || details.has(key)) return;
     try {
-      const loaded = await host.call<RunDetails>('github_run_details', { repo: name, id: run.id });
+      const loaded = await host.call<RunDetails>('github_run_details', { repo: name, id: run.id, attended: true });
       // Summaries are rendered once here, sanitized by markdownHtml, so the synchronous body can hold them.
       const jobs = [...loaded.jobs, ...(loaded.attempts ?? []).flatMap(attempt => attempt.jobs)].filter(job => job.summary);
       const summaries = Object.fromEntries(await Promise.all(jobs.map(async job => [job.id, await markdownHtml(job.summary)] as const)));
@@ -369,7 +372,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   return {
     render,
     refresh: () => { void loadRepos(true); },
-    dispose: () => { disposed = true; root.removeEventListener('click', click); root.removeEventListener('input', input); root.removeEventListener('change', change); root.removeEventListener('submit', submit); root.removeEventListener('keydown', keydown); root.replaceChildren(); root.classList.remove('gh-hub'); },
+    dispose: () => { disposed = true; unobserveCodeScrollIn(root); root.removeEventListener('click', click); root.removeEventListener('input', input); root.removeEventListener('change', change); root.removeEventListener('submit', submit); root.removeEventListener('keydown', keydown); root.replaceChildren(); root.classList.remove('gh-hub'); },
   };
 }
 

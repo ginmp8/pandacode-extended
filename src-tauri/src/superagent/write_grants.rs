@@ -940,6 +940,8 @@ mod tests {
         assert_eq!(fs::read_to_string(fixture.root_a.join("src/allowed.txt")).unwrap(),"root-a before");
     }
 
+    // The exact-file grant fixture exercises the Windows scoped writer.
+    #[cfg(windows)]
     #[tokio::test]
     async fn scoped_writer_cannot_borrow_a_later_desktop_after_host_construction() {
         let fixture = Fixture::new();

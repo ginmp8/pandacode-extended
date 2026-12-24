@@ -6907,7 +6907,7 @@ fn native_retry_instructions(mode:&str)->&'static str {
 
 #[cfg(test)]
 mod retry_mode_tests {
-    use super::native_retry_instructions;
+    use super::{native_retry_instructions, native_worker_scope_compatible, require_legacy_file_scope, Store};
     #[test]
     fn legacy_file_grants_cannot_be_reinterpreted_as_native_worker_authority() {
         let db=rusqlite::Connection::open_in_memory().unwrap();

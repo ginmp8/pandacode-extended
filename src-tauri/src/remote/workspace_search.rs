@@ -53,6 +53,7 @@ impl Grep {
         })
     }
 
+    #[allow(dead_code, reason = "Legacy regression fixture; production dispatch uses remote::methods::files")]
     pub(super) async fn run(self, app: &tauri::AppHandle, from: &str) -> Result<Value> {
         let grant = super::grants::scope_revision(app, from);
         let full = match grant.0 {

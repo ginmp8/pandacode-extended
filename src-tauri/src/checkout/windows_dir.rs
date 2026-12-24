@@ -396,8 +396,8 @@ fn open_relative_io(
         fn NtCreateFile(
             handle: *mut *mut std::ffi::c_void,
             access: u32,
-            attributes: *mut ObjectAttributes,
-            status: *mut IoStatus,
+            attributes: *mut std::ffi::c_void,
+            status: *mut std::ffi::c_void,
             allocation: *mut i64,
             file_attributes: u32,
             share: u32,
@@ -440,8 +440,8 @@ fn open_relative_io(
         NtCreateFile(
             &mut handle,
             0x80100000 | if delete { 0x10000 } else { 0 },
-            &mut attributes,
-            &mut status,
+            (&mut attributes as *mut ObjectAttributes).cast(),
+            (&mut status as *mut IoStatus).cast(),
             std::ptr::null_mut(),
             0,
             7,

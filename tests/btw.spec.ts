@@ -866,6 +866,7 @@ base('mounted side transcript recovers from a rejected reconnect history read', 
       call: () => new Promise((resolve, reject) => reads.push({ resolve, reject })),
       running: () => streaming, streaming: () => streaming,
       waiting: () => false, mainRunning: () => false, draft: () => '',
+      fullPrompt: () => null, resizeFullPrompt: () => undefined, setDraft: () => undefined,
       visible: (_id: string, rows: unknown[]) => rows,
       renderRows: (_log: HTMLElement, region: HTMLElement, _side: unknown, rows: Array<{ content: string }>) => {
         region.parentElement!.querySelectorAll('.rook-fixture-row').forEach(row => row.remove());

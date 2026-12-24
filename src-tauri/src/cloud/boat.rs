@@ -381,8 +381,10 @@ fn connection_lock() -> Result<(MutexGuard<'static, ()>, crate::pandaos::WriteLo
     Ok((local, file_lock(dir)?))
 }
 
+#[allow(dead_code, reason = "PandaOS connection settings are deferred (#164)")]
 type BoatConnectionStatus = (bool, Option<String>, Option<String>);
 
+#[allow(dead_code, reason = "PandaOS connection settings are deferred (#164)")]
 pub(super) fn connection_status() -> BoatConnectionStatus {
     let _lock = match connection_lock() {
         Ok(lock) => lock,
@@ -395,6 +397,7 @@ pub(super) fn connection_status() -> BoatConnectionStatus {
     status_from_record(secret, super::load_settings().as_ref().and_then(|s| s.providers.get(SERVICE)))
 }
 
+#[allow(dead_code, reason = "PandaOS connection settings are deferred (#164)")]
 fn status_from_record(secret: Option<String>, options: Option<&BTreeMap<String, String>>) -> BoatConnectionStatus {
     match secret.map(|secret| Boat::from_options(secret, options)) {
         Some(Ok(boat)) => (true, Some(boat.api), boat.detail),
@@ -503,6 +506,7 @@ fn disconnect_from(store: &impl ConnectionStore) -> Result<()> {
     store.remove_secret().map_err(|e| format!("Could not remove the boat key, so boat is still connected: {e}"))
 }
 
+#[allow(dead_code, reason = "PandaOS connection settings are deferred (#164)")]
 pub(super) fn list_connected() -> Result<Vec<Machine>> {
     match Boat::saved()? {
         Some(boat) => http::block(boat.list()),

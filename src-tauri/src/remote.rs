@@ -21,7 +21,9 @@ pub(crate) mod routes;
 mod secrets;
 mod socket;
 mod start;
+#[cfg(test)]
 mod workspace_image;
+#[cfg(test)]
 mod workspace_search;
 
 pub(crate) use mirror::route;

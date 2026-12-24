@@ -97,6 +97,13 @@ impl Fields {
 }
 
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ProjectList {
+    Details(Vec<ListedProject>),
+    Ids(Vec<String>),
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListedProject {

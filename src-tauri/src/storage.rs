@@ -271,7 +271,7 @@ mod sql;
 // Opt-in sidecar API. v37 continues to own all historical payloads.
 pub(crate) mod strata_guardian;
 mod subagents;
-pub(crate) use display::ListedProject;
+pub(crate) use display::{ListedProject, ProjectList};
 pub(crate) use messages::ListedMessagePage;
 pub(crate) use subagents::ListedChildRow;
 use helpers::{recover_after_restart, set_steady_storage_pragmas, tracked_recovery};

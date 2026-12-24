@@ -102,6 +102,8 @@ mod notifications;
 mod overlay;
 mod power;
 mod panda_router;
+// PandaOS target/installation UI is deferred to #164; shared validation and consent tests remain compiled.
+#[allow(dead_code, reason = "PandaOS installation is intentionally unavailable in this milestone (#164)")]
 mod pandaos;
 mod provider_settings;
 mod remote;
@@ -140,6 +142,7 @@ mod tray;
 mod headless;
 mod web_server;
 mod quit_guard;
+#[allow(dead_code, reason = "Headless grant administration is not exposed in this desktop milestone")]
 mod headless_grants;
 mod headless_bots;
 mod extended_bot_manifest;
@@ -348,7 +351,7 @@ impl RunningAgent {
         remove_pending_request(&mut approvals, Some(&mut pending_requests), &request_id);
         self.live_cursor.approvals_changed();
         bots::approvals_withdrawn(session_id, std::slice::from_ref(&request_id));
-        if !update_status { return Ok(()); }
+        if !update_status { return if refused { Err(INSTALL_TARGET_CHANGED.into()) } else { Ok(()) }; }
         store.status(
             session_id,
             if approvals.is_empty() {
@@ -356,7 +359,9 @@ impl RunningAgent {
             } else {
                 "waiting"
             },
-        )
+        )?;
+        if refused { return Err(INSTALL_TARGET_CHANGED.into()); }
+        Ok(())
     }
 
     fn send(
@@ -4705,8 +4710,16 @@ pub(crate) async fn delete_session_with_attachment_cleanup(
 }
 
 #[tauri::command]
-async fn list_projects(state: State<'_, AppState>) -> Result<Vec<storage::ListedProject>> {
-    state.store.lock().map_err(|e| e.to_string())?.listed_projects()
+async fn list_projects(state: State<'_, AppState>, ids_only: Option<bool>) -> Result<storage::ProjectList> {
+    let store = state.store.clone();
+    blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        if ids_only == Some(true) {
+            store.project_ids().map(storage::ProjectList::Ids)
+        } else {
+            store.listed_projects().map(storage::ProjectList::Details)
+        }
+    }).await
 }
 #[tauri::command]
 async fn add_project(state: State<'_, AppState>, path: String) -> Result<Project> {
@@ -7624,28 +7637,28 @@ fn prepare_task_run_locked(
     // so a running ordinary task cannot slip between SuperAgent's early busy
     // snapshot and this final project/lease check.
     let running_sessions = agents.keys().cloned().collect::<Vec<_>>();
-    superagent::guard_run_admission(&store, &session_id, &running_sessions)?;
-    let native_assignment = superagent::has_task_assignment_history(&store, &session_id)?;
+    superagent::guard_run_admission(store, &session_id, &running_sessions)?;
+    let native_assignment = superagent::has_task_assignment_history(store, &session_id)?;
     if native_assignment != admission.native_claim.is_some()
-        || !admission.native_claim.map(|claim| claim.still_owns(&store, &session_id)).transpose()?.unwrap_or(true)
+        || !admission.native_claim.map(|claim| claim.still_owns(store, &session_id)).transpose()?.unwrap_or(true)
     {
         return Err("Native assignment registration requires its current launch claim.".into());
     }
     let (native_council_policy, native_council_checkout) = if let Some(team) = admission.team.as_ref() {
-        if let Some(root) = architect::native_review_root_for_team(&store, &team.parent)? {
-            superagent::council_adapter::guard_native_review_launch(&store, &root)?;
+        if let Some(root) = architect::native_review_root_for_team(store, &team.parent)? {
+            superagent::council_adapter::guard_native_review_launch(store, &root)?;
             if native_assignment || headless::active() {
                 return Err("A bound native Council seat cannot also be a native assignment or a headless run.".into());
             }
-            let policy = architect::reviewer_policy(&store, &session_id, Some(team))?;
+            let policy = architect::reviewer_policy(store, &session_id, Some(team))?;
             if !matches!(&policy, Some(architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly)) {
                 return Err("A bound native Council requires an exact native read-only reviewer policy.".into());
             }
-            let checkout = superagent::council_adapter::native_review_checkout(&store, &root, &session_id)?;
+            let checkout = superagent::council_adapter::native_review_checkout(store, &root, &session_id)?;
             (policy, Some(checkout))
         } else { (None, None) }
     } else {
-        if team_maintenance && architect::native_review_root_for_team(&store, &session_id)?.is_some() {
+        if team_maintenance && architect::native_review_root_for_team(store, &session_id)?.is_some() {
             return Err("A bound native Council does not admit generic maintenance turns.".into());
         }
         (None, None)
@@ -7678,7 +7691,7 @@ fn prepare_task_run_locked(
     }
     if let Some(retry) = admission.retry.as_ref() {
         if headless::active() || session.archived || session.task_stage == "completed"
-            || send_target(&store, &session_id)? != SendTarget::Local || session.cloud.is_some()
+            || send_target(store, &session_id)? != SendTarget::Local || session.cloud.is_some()
             || native_assignment || native_council || session.provider != retry.provider
             || session.resume_id != retry.resume_id || session.status != "error" {
             return Err("The task changed before retry. Read the current task again.".into());
@@ -7723,7 +7736,7 @@ fn prepare_task_run_locked(
         && admission.kind.is_none() && admission.command.is_none()
         && slash_commands::split_command(&text).is_none()
     {
-        if let Some(fresh) = bots::extended::prepare_turn(&store, &session_id, &text)? {
+        if let Some(fresh) = bots::extended::prepare_turn(store, &session_id, &text)? {
             session.resume_id = None;
             session.context_usage = None;
             fresh
@@ -7858,12 +7871,12 @@ fn prepare_task_run_locked(
         // The exact native policy was checked before the turn was persisted.
         native_council_policy
     } else {
-        match superagent::read_only_policy(&store, &session_id).map_err(restore)? {
+        match superagent::read_only_policy(store, &session_id).map_err(restore)? {
             Some(_) if headless::active() => {
                 return Err(restore("SuperAgent is desktop-only. Open PandaCode to run Demands.".into()));
             }
             Some(policy) => Some(policy),
-            None => architect::reviewer_policy(&store, &session_id, admission.team.as_ref()).map_err(restore)?,
+            None => architect::reviewer_policy(store, &session_id, admission.team.as_ref()).map_err(restore)?,
         }
     };
     let reviewer_boundary = reviewer_policy.is_some();
@@ -7935,7 +7948,7 @@ fn prepare_task_run_locked(
         // We already hold Agents. Commit only the in-memory registration
         // under the original OpenEpoch; do not hold the gate across SQLite.
         let claim_current = admission.native_claim.is_none_or(|claim| {
-            claim.still_owns(&store,&session_id).unwrap_or(false)
+            claim.still_owns(store,&session_id).unwrap_or(false)
         });
         let registered = crate::tray::with_open_epoch(|open| {
             if !claim_current || open != Some(run.epoch) { return false; }
@@ -9555,16 +9568,13 @@ pub(crate) async fn stop_session(
     }
     providers::discard_warm_agent(&session_id);
     remote::orchestrate::task_stopped(&app, &session_id);
-    let is_team = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        // Saved before the run hears of it: a quit right after Stop must not leave the
-        // task looking interrupted by the restart (which a machine-thread wake resumes).
-        store.request_stop(&session_id)?;
-        architect::load(&store, &session_id)?.is_some()
-    };
-    if is_team && !runs_team_maintenance(&state, &session_id)? {
-        architect::architect_control(app, state, session_id, "stop".into()).await?;
-        return Ok(());
+    if stop_requested(&state, &session_id)? && !runs_team_maintenance(&state, &session_id)? {
+        match architect::architect_control(app.clone(), state.clone(), session_id.clone(), "stop".into()).await {
+            Ok(_) => return Ok(()),
+            // The saved team no longer decodes, so it cannot be stopped as one: its run ends
+            // alone below, as a task without a team does, instead of refusing Stop.
+            Err(error) => team_stop_failed(&state, &session_id, error)?,
+        }
     }
     // The local run stops either way; a refused cloud kill is reported after it.
     let cloud = if cloud_agents::transport::is_cloud(&session_id) { cloud_agents::tasks::stop_run(&app, &session_id) } else { Ok(()) };
@@ -9634,12 +9644,6 @@ mod reply_commands {
     pub(crate) async fn respond_user_input(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, response: serde_json::Value, attended: Option<bool>) -> Result<()> {
         answer_reply(app, state, session_id, request_id, response, unattended(attended)).await
     }
-}
-
-/// An approval or decline from Connect or a bot (each checks its own caller first): approving
-/// re-checks the computer-run refusal under the agents lock, as a web access tab's does.
-pub(crate) async fn unattended_approval(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, approved: bool) -> Result<()> {
-    approval_reply(app, state, session_id, request_id, approved, true, false).await
 }
 
 /// Remote peers and bot-wide replies cannot approve native desktop assignments.
@@ -14550,6 +14554,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     app.manage(file_preview::FilePreviews::default());
     app.manage(agent_tools::UiRequests::default());
     app.manage(architect::Runtime::default());
+    app.manage(web_server::WebServer::new(dir.clone()));
     let design_app = app.handle().clone();
     app.listen("design-changed", move |_| architect::wake(design_app.clone()));
     let local_models = Arc::new(local_models::LocalModelsState::new(dir.clone())?);
@@ -15734,7 +15739,32 @@ pub fn run() {
     let app = builder
         .manage(StartupMain::launching())
         // First, as its docs require: a second launch focuses this window instead of opening another.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            // `pandacode --port N` while PandaCode runs: serve the running session there.
+            match web_server::parse_cli(&args, None, None, None) {
+                Ok(Some(web)) => {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let result = web_server::start_cli(&app, web.port, web.host, &web.allowed_hosts).await;
+                        let failure = result.as_ref().err().cloned();
+                        if let Some(status) = report_web_start(result, web.host) {
+                            // Never the token: app events reach every subscribed WebSocket.
+                            let status = web_server::WebServerStatus { token_url: None, ..status };
+                            if let Err(error) = app.emit(WEB_SERVER_CLI_STARTED_EVENT, status) {
+                                eprintln!("Could not tell the window about the web UI: {error}");
+                            }
+                        }
+                        if let Some(error) = failure {
+                            report_web_cli_failure(&app, &error);
+                        }
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("PandaCode web UI: {error}");
+                    report_web_cli_failure(app, &error);
+                }
+            }
             tray::show(app)
         }))
         .plugin(tauri_plugin_dialog::init())

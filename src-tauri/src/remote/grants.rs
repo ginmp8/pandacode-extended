@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::Emitter;
 
+#[allow(dead_code, reason = "CLI grant administration retained for the deferred headless mode")]
 pub(crate) mod admin;
 mod revoked;
 mod watch;

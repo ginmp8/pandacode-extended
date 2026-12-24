@@ -34,7 +34,8 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A request that waited longer than this in its peer's queue is dropped unanswered by its
 /// work: its caller gave up ([`super::client::TIMEOUT`]) and may have sent it again.
-const EXPIRED: Duration = Duration::from_secs(super::client::TIMEOUT.as_secs() - 2);
+const EXPIRED: Duration = Duration::from_secs(super::client::TIMEOUT.as_secs() - EXPIRY_MARGIN.as_secs());
+const EXPIRY_MARGIN: Duration = Duration::from_secs(2);
 /// A socket must stay up this long before the backoff resets.
 const STABLE: Duration = Duration::from_secs(30);
 pub(super) const MAX_FRAME: usize = 256 * 1024;
@@ -368,11 +369,18 @@ enum Lane {
 fn lane(method: &str) -> Lane {
     match method {
         "task.start" => Lane::Start,
-        "task.pullMerge" => Lane::Background,
-        "usage.get" | "slash.list" | "files.grep" => Lane::SlowRead,
         "batch" | "task.cancelStart" => Lane::Read,
+        // Round 23: a merge waits on GitHub up to the phone's 60 s (`MERGE_TIMEOUT_MS`), so it
+        // runs beside the ordered lane instead of expiring there after 18 s; host.rs lets one
+        // merge per task run at a time (`claim_merge`).
+        "task.pullMerge" => Lane::Background,
+        method if super::methods::slow_read_timeout(method).is_some() && host::is_read_only_method(method) => Lane::SlowRead,
         method if host::is_read_only_method(method) => Lane::Read,
-        _ => Lane::Ordered,
+        method => match super::methods::lane_for(method) {
+            Some(super::methods::Lane::Start) => Lane::Start,
+            Some(super::methods::Lane::Background) => Lane::Background,
+            None => Lane::Ordered,
+        },
     }
 }
 
@@ -749,13 +757,13 @@ fn refuse(app: &tauri::AppHandle, from: &str, request: Request, error: &str) {
 
 /// Whether a request waited so long that its caller gave up; running it now could run a
 /// retried prompt twice. A start is kept: `startId` makes a repeated one harmless.
-fn expired(method: &str, waited: Duration) -> bool {
-    match method {
-        "task.start" => false,
-        // The phone's MERGE_TIMEOUT_MS is 60 s; reserve two seconds for relay transit.
-        "task.pullMerge" | "usage.get" => waited >= Duration::from_secs(58),
-        "slash.list" => waited >= Duration::from_secs(28),
-        _ => waited >= EXPIRED,
+fn expired(message: &Value, waited: Duration) -> bool {
+    let method = message["method"].as_str().unwrap_or_default();
+    match lane(method) {
+        Lane::Start => false,
+        Lane::Background => waited >= super::methods::background_timeout(method, &message["params"]).saturating_sub(EXPIRY_MARGIN),
+        Lane::SlowRead => waited >= super::methods::slow_read_timeout(method).unwrap_or(super::client::TIMEOUT).saturating_sub(EXPIRY_MARGIN),
+        Lane::Read | Lane::Ordered => waited >= EXPIRED,
     }
 }
 
@@ -841,17 +849,18 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
 async fn answer(app: &tauri::AppHandle, from: &str, mut request: Request) {
     let method = request.message["method"].as_str().unwrap_or("unknown").to_owned();
     let queue_wait = request.queued_at.elapsed();
-    if expired(&method, queue_wait) {
-        return refuse(app, from, request, "This request waited too long on the other computer and was dropped. Try again.");
+    if expired(&request.message, queue_wait) && !host::already_sent(from, &request.message) {
+        return refuse(app, from, request, "This request waited too long on the other computer and did not run. Try again.");
     }
     let method = method.as_str();
+    let starts = lane(method) == Lane::Start;
     let start_waiting = Instant::now();
-    let _start_permit = if method == "task.start" {
+    let _start_permit = if starts {
         Some(STARTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_STARTS))).clone().acquire_owned().await.ok())
     } else {
         None
     };
-    let start_slot_wait = if method == "task.start" { start_waiting.elapsed() } else { Duration::ZERO };
+    let start_slot_wait = if starts { start_waiting.elapsed() } else { Duration::ZERO };
     let handling = Instant::now();
     if request.access != Some(replay_access(app, from)) {
         return refuse(app, from, request, "Device authorization changed. Send a new request.");
@@ -1232,16 +1241,16 @@ mod tests {
     #[test]
     fn a_request_its_caller_gave_up_on_is_dropped() {
         assert!(EXPIRED < super::super::client::TIMEOUT);
-        assert!(!expired("task.send", Duration::from_secs(5)));
-        assert!(expired("task.send", EXPIRED));
-        assert!(expired("approval.respond", Duration::from_secs(60)));
-        assert!(!expired("task.start", Duration::from_secs(600)), "startId makes a repeated start harmless");
-        assert!(!expired("task.pullMerge", Duration::from_secs(50)));
-        assert!(expired("task.pullMerge", Duration::from_secs(58)));
-        assert!(!expired("usage.get", Duration::from_secs(55)));
-        assert!(expired("usage.get", Duration::from_secs(58)));
-        assert!(!expired("slash.list", Duration::from_secs(25)));
-        assert!(expired("slash.list", Duration::from_secs(28)));
+        assert!(!expired(&json!({"method": "task.send"}), Duration::from_secs(5)));
+        assert!(expired(&json!({"method": "task.send"}), EXPIRED));
+        assert!(expired(&json!({"method": "approval.respond"}), Duration::from_secs(60)));
+        assert!(!expired(&json!({"method": "task.start"}), Duration::from_secs(600)), "startId makes a repeated start harmless");
+        assert!(!expired(&json!({"method": "task.pullMerge"}), Duration::from_secs(50)));
+        assert!(expired(&json!({"method": "task.pullMerge"}), Duration::from_secs(58)));
+        assert!(!expired(&json!({"method": "usage.get"}), Duration::from_secs(55)));
+        assert!(expired(&json!({"method": "usage.get"}), Duration::from_secs(58)));
+        assert!(!expired(&json!({"method": "slash.list"}), Duration::from_secs(25)));
+        assert!(expired(&json!({"method": "slash.list"}), Duration::from_secs(28)));
     }
 
     #[test]

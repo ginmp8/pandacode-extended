@@ -115,13 +115,9 @@ pub async fn chat_cleanup(state: State<'_, AppState>, project_id: String) -> Res
 }
 
 /// Compatibility entry point: restricted callers explicitly choose whether the saved team applies.
+#[cfg(test)]
 pub(crate) fn create_with_team(store: &Store, root: &Path, provider: &str, model: &str, mode: Option<&str>, team: bool) -> Result<Session> {
     create_task(store, &create_folder(root)?, provider, model, mode, team)
-}
-
-/// Desktop/default-team compatibility entry point; restricted callers can use create_with_team.
-pub(crate) fn create(store: &Store, root: &Path, provider: &str, model: &str, mode: Option<&str>) -> Result<Session> {
-    create_with_team(store, root, provider, model, mode, true)
 }
 
 #[cfg(test)]

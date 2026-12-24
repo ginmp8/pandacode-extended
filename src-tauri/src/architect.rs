@@ -3,7 +3,7 @@ mod bot_reviewers;
 mod briefing;
 mod model_efforts;
 mod worker_launch;
-pub(crate) use worker_launch::{counts_against_model, forget_launch};
+pub(crate) use worker_launch::{counts_against_model, forget_launch, fork_mode, side_thread_mode};
 use worker_launch::{fit_before_launch, record_launch, relaunch_without_effort, relaunches_for_effort, ForgetLaunch};
 #[cfg(test)]
 use worker_launch::launch_prompt;
@@ -3263,26 +3263,6 @@ fn emit(app: &tauri::AppHandle, team: &TeamSnapshot) {
         let _ = app.emit("architect-event", event_payload(team));
     }
     let _ = app.emit("sessions-changed", ());
-}
-
-/// A transcript fork of a worker takes its lead's mode, falling back to ask on unknown ownership.
-pub(crate) fn fork_mode(store: &Store, source: &storage::Session) -> String {
-    match parent_of(store, &source.id) {
-        Ok(Some(lead)) => store.session(&lead).map_or_else(|_| "ask".to_string(), |lead| lead.mode),
-        Ok(None) => source.mode.clone(),
-        // Unknown: the cautious mode.
-        Err(_) => "ask".to_string(),
-    }
-}
-
-/// The permission mode a /btw side thread starts in. Given the main thread it asked from, the
-/// side thread takes the mode a fork of it would (`fork_mode`): a worker's full access never
-/// carries into the user's side chat. Without one, the requested mode.
-pub(crate) fn side_thread_mode(store: &Store, main: Option<&str>, requested: Option<String>) -> Result<Option<String>> {
-    match main {
-        Some(main) => Ok(Some(fork_mode(store, &store.session(main)?))),
-        None => Ok(requested),
-    }
 }
 
 /// Antigravity's portable schema carries each assignment as a JSON string. Decode those
@@ -11309,12 +11289,14 @@ fn reserve_runnable_wave(
     reserve_runnable_wave_with_checkout(state, limit, read_roots, notify, None)
 }
 
+type CheckoutOverride<'a> = dyn Fn(&Store, &str) -> Result<std::path::PathBuf> + 'a;
+
 fn reserve_runnable_wave_with_checkout(
     state: &AppState,
     limit: usize,
     mut read_roots: impl FnMut(&AppState) -> ResolvedRoots,
     notify: &mut impl FnMut(&TeamSnapshot),
-    checkout_override: Option<&dyn Fn(&Store, &str) -> Result<std::path::PathBuf>>,
+    checkout_override: Option<&CheckoutOverride<'_>>,
 ) -> Result<Vec<ScheduledLaunch>> {
     // Resting teams are never scanned, so a lead turn that ends — or a restart — with workers
     // still queued would strand them: rejoin ready teams to the scan below and settle
@@ -11550,7 +11532,7 @@ fn team_action<'a>(
     needs_reprobe: &mut bool,
     design_summary: Option<&crate::design::DesignWorkspaceSummary>,
     notify: &mut impl FnMut(&TeamSnapshot),
-    checkout_override: Option<&dyn Fn(&Store, &str) -> Result<std::path::PathBuf>>,
+    checkout_override: Option<&CheckoutOverride<'_>>,
 ) -> Result<Vec<ScheduledLaunch>> {
     let mut team = original.clone();
     refuse_install_team(store, &team.session_id)?;
@@ -12625,9 +12607,6 @@ fn lead_review(store: &Store, team: &TeamSnapshot, all: bool, design_summary: Op
     review_summaries_in(Some(store), team, all, design_summary, &|id| gate.withholds(id))
 }
 #[cfg(test)]
-fn review_summaries_with_store(store: &Store, team: &TeamSnapshot, all: bool) -> Value {
-    lead_review(store, team, all, None)
-}
 /// The worker list of a lead turn. `all` lists every direct worker (a review needs the whole
 /// set to finish); otherwise only changed or unsettled ones, which is all an update or failure
 /// turn acts on, and the rest are counted. A worker `hidden` names keeps its id, name and status.

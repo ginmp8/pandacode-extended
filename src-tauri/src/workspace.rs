@@ -496,7 +496,7 @@ fn windows_file_dacl(file: &File) -> Result<WindowsFileDacl, String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
 
-    const SE_FILE_OBJECT: u32 = 1;
+    const SE_FILE_OBJECT: i32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const SE_DACL_PROTECTED: u16 = 0x1000;
 
@@ -504,10 +504,10 @@ fn windows_file_dacl(file: &File) -> Result<WindowsFileDacl, String> {
     unsafe extern "system" {
         fn GetSecurityInfo(
             handle: HANDLE,
-            object_type: u32,
+            object_type: i32,
             security_info: u32,
-            owner: *mut *mut std::ffi::c_void,
-            group: *mut *mut std::ffi::c_void,
+            owner: *mut windows::Win32::Security::PSID,
+            group: *mut windows::Win32::Security::PSID,
             dacl: *mut *mut std::ffi::c_void,
             sacl: *mut *mut std::ffi::c_void,
             security_descriptor: *mut *mut std::ffi::c_void,
@@ -631,24 +631,24 @@ fn nt_open_relative(
     }
     #[repr(C)]
     struct IoStatusBlock {
-        status: i32,
+        status: usize,
         information: usize,
     }
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtCreateFile(
-            file_handle: *mut HANDLE,
+            file_handle: *mut *mut c_void,
             desired_access: u32,
-            object_attributes: *mut ObjectAttributes,
-            io_status_block: *mut IoStatusBlock,
-            allocation_size: *const i64,
+            object_attributes: *mut c_void,
+            io_status_block: *mut c_void,
+            allocation_size: *mut i64,
             file_attributes: u32,
             share_access: u32,
             create_disposition: u32,
             create_options: u32,
             ea_buffer: *mut c_void,
             ea_length: u32,
-        ) -> windows::Win32::Foundation::NTSTATUS;
+        ) -> i32;
     }
 
     let mut wide = name.encode_wide().collect::<Vec<_>>();
@@ -674,11 +674,11 @@ fn nt_open_relative(
     let mut handle = HANDLE::default();
     let status = unsafe {
         NtCreateFile(
-            &mut handle,
+            &mut handle.0,
             desired_access,
-            &mut object_attributes,
-            &mut io_status,
-            std::ptr::null(),
+            (&mut object_attributes as *mut ObjectAttributes).cast(),
+            (&mut io_status as *mut IoStatusBlock).cast(),
+            std::ptr::null_mut(),
             attributes,
             share_access,
             disposition,
@@ -687,8 +687,8 @@ fn nt_open_relative(
             0,
         )
     };
-    if status.0 < 0 {
-        return Err(status.0);
+    if status < 0 {
+        return Err(status);
     }
     if handle.0.is_null() || handle.0 as isize == -1 {
         return Err(0xC0000001u32 as i32);
@@ -1640,16 +1640,6 @@ fn run_git_inspecting(root: &Path, args: &[&str], limit: usize, untrusted: bool)
 /// [`UNTRUSTED_ENV`]/[`UNTRUSTED_ARGS`].
 pub(crate) fn git_inspect(root: &Path, args: &[&str], limit: usize, timeout: Duration, trust: Trust) -> Result<GitOutput, String> {
     Gate::read(root, trust)?.run(root, args, limit, timeout)
-}
-
-pub(crate) fn git_inspect_for_phone(root: &Path, args: &[&str], limit: usize, timeout: Duration, full_access: bool) -> Result<GitOutput, String> {
-    git_inspect(root, args, limit, timeout, Trust::phone(full_access))
-}
-pub(crate) fn git_status_for_phone(root: &Path, full_access: bool) -> Result<GitStatus, String> {
-    git_status(root, Trust::phone(full_access))
-}
-pub(crate) fn git_diff_for_phone(root: &Path, path: Option<String>, staged: bool, full_access: bool) -> Result<(String, usize), String> {
-    git_diff_counted(root, path, staged, Trust::phone(full_access))
 }
 
 /// A Git call of a PandaConnect start (`task.start`, `github.startTask`) that may change the

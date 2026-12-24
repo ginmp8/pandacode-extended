@@ -87,6 +87,7 @@ pub(super) fn ensure_install_lock_columns(db: &mut Connection, path: &Path) -> R
 }
 
 impl Store {
+    #[allow(dead_code, reason = "New PandaOS installation tasks are deferred (#164)")]
     pub(crate) fn mark_pandaos_install_locked(&self, session_id: &str, host: &str, op: &str) -> Result<()> {
         crate::pandaos::validate_install_operation(op)?;
         let changed = self

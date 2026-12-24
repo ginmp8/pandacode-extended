@@ -49,7 +49,7 @@ function watchedVisible(): boolean {
 }
 
 /** One refresh: true when it changed what is shown, false when it read the same, undefined when it did not run. */
-type PollRefresh = () => Promise<boolean | undefined>;
+type PollRefresh = (returning: boolean) => Promise<boolean | undefined>;
 type Poll = { watch(mounted: boolean): void; changed(): void; activity(): void };
 let poll: Poll | undefined;
 /** Whether a Files tree or an open file tab exists; the interval runs only while one does. Safe before the explorer exists. */
@@ -85,10 +85,10 @@ function startPolling(refresh: PollRefresh, busy: () => boolean): Poll {
     if (period) timer = window.setInterval(filePollTick, period);
   };
   const wake = (): void => { unchanged = 0; active = Date.now(); sync(); };
-  const run = (): void => {
+  const run = (returning = false): void => {
     window.clearTimeout(soon); soon = 0;
     if (document.hidden || !mounted || !watchedVisible()) return;
-    void refresh().then(changed => {
+    void refresh(returning).then(changed => {
       if (changed === undefined) return;
       if (changed) wake(); else { unchanged++; sync(); }
     });
@@ -106,7 +106,7 @@ function startPolling(refresh: PollRefresh, busy: () => boolean): Poll {
     if (unchanged || period === SETTLED_POLL_MS && focused) wake();
   };
   for (const type of INPUT_EVENTS) window.addEventListener(type, input, { capture: true, passive: true });
-  const focusedAgain = (): void => { focused = true; wake(); run(); };
+  const focusedAgain = (): void => { focused = true; wake(); run(true); };
   window.addEventListener('focus', focusedAgain);
   // A blur also fires when focus moves into one of the app's own frames or its in-app browser; the window still has
   // focus then, so read it once the move has landed rather than trusting the event. Leaving the app is reported too.
@@ -114,7 +114,7 @@ function startPolling(refresh: PollRefresh, busy: () => boolean): Poll {
   onWindowFocus(now => { if (now === focused) return; if (now) focusedAgain(); else { focused = false; sync(); } });
   document.addEventListener('visibilitychange', () => {
     focused = windowFocused();
-    if (document.hidden) sync(); else { wake(); run(); }
+    if (document.hidden) sync(); else { wake(); run(true); }
   });
   sync();
   return {
@@ -131,8 +131,18 @@ function startPolling(refresh: PollRefresh, busy: () => boolean): Poll {
 export function createFileExplorer(deps: Deps) {
   let refreshing: Promise<void> | undefined;
   let queuedMutation: { context: Context; done: Promise<void> } | undefined;
-  async function refresh(): Promise<boolean | undefined> {
-    if (refreshing) return undefined;
+  let queuedReturn = false;
+  async function refresh(returning = false): Promise<boolean | undefined> {
+    if (refreshing) {
+      // Periodic reads may be coalesced away, but returning to the window
+      // promises a fresh read even if an older IPC request is still pending.
+      if (!returning || queuedReturn) return undefined;
+      queuedReturn = true;
+      await refreshing;
+      queuedReturn = false;
+      if (document.hidden || !pollMounted || !watchedVisible()) return undefined;
+      return refresh(true);
+    }
     let finish!: () => void;
     refreshing = new Promise<void>(resolve => { finish = resolve; });
     try { return await deps.refresh(); } finally { refreshing = undefined; finish(); }
@@ -207,6 +217,6 @@ export function createFileExplorer(deps: Deps) {
       } else edit(context, action, path, directory);
     } });
   }
-  poll = startPolling(() => refresh().catch(error => { deps.report(error); return undefined; }), deps.busy);
+  poll = startPolling(returning => refresh(returning).catch(error => { deps.report(error); return undefined; }), deps.busy);
   return { menu, edit };
 }

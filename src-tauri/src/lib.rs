@@ -3346,7 +3346,27 @@ async fn launch_operation_admitted(
             && team.as_ref().is_some_and(|admission| admission.parent != session_id);
         let native_council_epoch = native_desktop.filter(|run| !run.assignment).map(|run| run.epoch);
         let (host, team_tools_missing, reviewer_host_error, native_host_kind) =
-            if native_council_epoch.is_none() && (native_child_coordinator || native_leaf_reviewer) {
+            if native_desktop.is_some_and(|run| run.assignment) && native_read_only {
+                // The native gateway admitted this exact SuperAgent assignment.
+                // Never mix these scoped tools with Council, Architect, generic
+                // host tools, or a normal Full Access Worker.
+                let run = native_desktop.expect("native assignment has a desktop epoch");
+                if team.is_some() {
+                    (None, false, Some("Native SuperAgent assignment cannot share a Council/Architect host.".into()), None)
+                } else {
+                    match superagent::write_grants::host(
+                        app.clone(), session_id.clone(), stopped.clone(), run.epoch,
+                    ).and_then(|existing| superagent::subagents::extend_host(
+                        existing, app.clone(), session_id.clone(), stopped.clone(), run.epoch,
+                    )) {
+                        Ok(host) => {
+                            let kind = host.as_ref().map(|_| providers::NativeReviewerHostKind::SuperAgentScoped);
+                            (host, false, None, kind)
+                        }
+                        Err(error) => (None, false, Some(error), None),
+                    }
+                }
+            } else if native_council_epoch.is_none() && (native_child_coordinator || native_leaf_reviewer) {
                 // Build only the Architect's app-owned task host. In particular,
                 // do NOT append the general bot, shell, deployment or MCP catalogs.
                 let host = team.as_ref().and_then(|admission| {
@@ -5730,6 +5750,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bots::discovery::bot_capability_question,
         bots::discovery::bot_capability_preferences_set,
         superagent::subagents::superagent_subagents,
+        superagent::subagents::superagent_enable_subagents,
         superagent::superagent_assignments,
         superagent::superagent_activity,
         superagent::superagent_snapshot,

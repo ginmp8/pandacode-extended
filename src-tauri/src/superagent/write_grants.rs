@@ -350,16 +350,19 @@ pub(crate) fn host(
     app: tauri::AppHandle,
     session_id: String,
     stopped: Arc<AtomicBool>,
+    epoch: crate::tray::OpenEpoch,
 ) -> Result<Option<ToolHost>> {
     let store = app.state::<AppState>().store.clone();
-    host_with_store(store,session_id,stopped)
+    host_with_store(store,session_id,stopped,Arc::new(move || crate::tray::open_epoch() == Some(epoch)))
 }
 
 fn host_with_store(
     store: Arc<Mutex<Store>>,
     session_id: String,
     stopped: Arc<AtomicBool>,
+    still_current: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<Option<ToolHost>> {
+    if !still_current() { return Err("Native desktop closed before scoped host construction.".into()); }
     let grant = {
         let store = store.lock().map_err(|e| e.to_string())?;
         current_grant(&store,&session_id,None)?
@@ -384,9 +387,9 @@ fn host_with_store(
         }
     });
     let handler = Arc::new(move |name: String, args: Value| -> crate::providers::ToolFuture {
-        let (store,session_id,stopped) = (store.clone(),session_id.clone(),stopped.clone());
+        let (store,session_id,stopped,still_current) = (store.clone(),session_id.clone(),stopped.clone(),still_current.clone());
         Box::pin(async move {
-            if stopped.load(Ordering::SeqCst) {
+            if stopped.load(Ordering::SeqCst) || !still_current() {
                 return Err("Task has stopped; worker file writes are revoked.".into());
             }
             if name != TOOL_NAME {
@@ -405,10 +408,10 @@ fn host_with_store(
             }
             crate::blocking(move || {
                 let store = store.lock().map_err(|e| e.to_string())?;
-                if stopped.load(Ordering::SeqCst) {
+                if stopped.load(Ordering::SeqCst) || !still_current() {
                     return Err("Task has stopped; worker file writes are revoked.".into());
                 }
-                apply_write(&store,&session_id,&grant_id,&path,&content,&stopped)
+                apply_write(&store,&session_id,&grant_id,&path,&content,&stopped,still_current.as_ref())
             }).await
         })
     });
@@ -426,7 +429,9 @@ fn apply_write(
     path: &str,
     content: &str,
     stopped: &AtomicBool,
+    still_current: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Value> {
+    if stopped.load(Ordering::SeqCst) || !still_current() { return Err("Task stopped or the original desktop closed.".into()); }
     let grant = current_grant(store,session_id,Some(grant_id))?
         .ok_or("write_grant_not_current: worker has no current write grant.")?;
     if !grant.summary.allowed_paths.iter().any(|allowed| allowed == path) {
@@ -461,7 +466,7 @@ fn apply_write(
     if rechecked.summary.assignment_id != grant.summary.assignment_id
         || rechecked.summary.ticket_revision != grant.summary.ticket_revision
         || !rechecked.summary.allowed_paths.iter().any(|allowed| allowed == path)
-        || stopped.load(Ordering::SeqCst)
+        || stopped.load(Ordering::SeqCst) || !still_current()
     {
         tx.execute(
             "UPDATE sa_worker_write_receipts SET state='failed',detail='Grant changed before file effect',updated_at=?2 WHERE id=?1",
@@ -624,7 +629,7 @@ mod tests {
             };
             let host = host_with_store(
                 self.store.as_ref().expect("fixture store").clone(),
-                session_id.clone(),Arc::new(AtomicBool::new(false)),
+                session_id.clone(),Arc::new(AtomicBool::new(false)),Arc::new(|| true),
             ).unwrap().expect("current user grant creates one ToolHost");
             WriteContext { ticket,session_id,grant,host }
         }
@@ -919,7 +924,7 @@ mod tests {
         let context = fixture.issue(&fixture.config_a,"write-cancel-flag",&allowed_paths());
         let stopped = Arc::new(AtomicBool::new(false));
         let host = host_with_store(
-            fixture.store.as_ref().unwrap().clone(),context.session_id.clone(),stopped.clone(),
+            fixture.store.as_ref().unwrap().clone(),context.session_id.clone(),stopped.clone(),Arc::new(|| true),
         ).unwrap().unwrap();
         stopped.store(true,Ordering::SeqCst);
 
@@ -932,6 +937,27 @@ mod tests {
             ).unwrap();
             assert_eq!(receipts,0);
         }
+        assert_eq!(fs::read_to_string(fixture.root_a.join("src/allowed.txt")).unwrap(),"root-a before");
+    }
+
+    #[tokio::test]
+    async fn scoped_writer_cannot_borrow_a_later_desktop_after_host_construction() {
+        let fixture = Fixture::new();
+        let context = fixture.issue(&fixture.config_a,"write-desktop-epoch",&allowed_paths());
+        let current = Arc::new(AtomicBool::new(true));
+        let check = current.clone();
+        let host = host_with_store(
+            fixture.store.as_ref().unwrap().clone(), context.session_id.clone(),
+            Arc::new(AtomicBool::new(false)), Arc::new(move || check.load(Ordering::SeqCst)),
+        ).unwrap().unwrap();
+        current.store(false,Ordering::SeqCst);
+        assert!(call(&host,TOOL_NAME,&context.grant.id,"src/allowed.txt","denied").await.is_err());
+        let store = fixture.store();
+        let receipts: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_worker_write_receipts WHERE ticket_id=?1",
+            [&context.ticket.id],|r|r.get(0),
+        ).unwrap();
+        assert_eq!(receipts,0);
         assert_eq!(fs::read_to_string(fixture.root_a.join("src/allowed.txt")).unwrap(),"root-a before");
     }
 
@@ -950,9 +976,9 @@ mod tests {
         };
         let store = fixture.store.as_ref().unwrap().clone();
 
-        assert!(host_with_store(store.clone(),coordinator_session,Arc::new(AtomicBool::new(false)))
+        assert!(host_with_store(store.clone(),coordinator_session,Arc::new(AtomicBool::new(false)),Arc::new(|| true))
             .unwrap().is_none());
-        assert!(host_with_store(store,reviewer_session,Arc::new(AtomicBool::new(false)))
+        assert!(host_with_store(store,reviewer_session,Arc::new(AtomicBool::new(false)),Arc::new(|| true))
             .unwrap().is_none());
     }
 

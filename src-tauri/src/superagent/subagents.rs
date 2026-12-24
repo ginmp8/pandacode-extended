@@ -176,8 +176,9 @@ fn node_input_digest(key:&str,worker:&str,objective:&str)->String {
 
 fn stage_spawn(
     store:&Store,session_id:&str,requested_lineage:(&str,&str),
-    key:&str,worker_id:&str,objective:&str,
+    key:&str,worker_id:&str,objective:&str,epoch:crate::tray::OpenEpoch,
 )->Result<SubagentNode> {
+    if crate::tray::open_epoch()!=Some(epoch) {return Err("Original desktop closed before subagent admission.".into());}
     let objective=objective.trim();
     if !valid_key(key) || objective.is_empty() ||
         objective.len()>MAX_OBJECTIVE_BYTES || objective.contains('\0') {
@@ -273,7 +274,9 @@ fn stage_spawn(
         params![parent_ticket_id,format!("Native pending child {id} at depth {}",
             previous_depth+1),now],
     ).map_err(|e|e.to_string())?;
-    tx.commit().map_err(|e|e.to_string())?;
+    if !crate::tray::commit_desktop_if_current(||crate::tray::open_epoch()==Some(epoch),tx)? {
+        return Err("Original desktop closed before child admission committed.".into());
+    }
     store.db.query_row(
         "SELECT id,root_ticket_id,parent_ticket_id,parent_assignment_id,
                 child_ticket_id,item_key,worker_bot_id,depth,objective,state,reason
@@ -283,8 +286,9 @@ fn stage_spawn(
 }
 
 pub(crate) fn host(
-    app:tauri::AppHandle,session_id:String,stopped:Arc<AtomicBool>,
+    app:tauri::AppHandle,session_id:String,stopped:Arc<AtomicBool>,epoch:crate::tray::OpenEpoch,
 )->Result<Option<ToolHost>> {
+    if crate::tray::open_epoch()!=Some(epoch) { return Err("Original desktop closed before subagent host construction.".into()); }
     let selection={
         let state=app.state::<AppState>();
         let store=state.store.lock().map_err(|e|e.to_string())?;
@@ -325,7 +329,7 @@ pub(crate) fn host(
     let handler=Arc::new(move |tool:String,args:Value|->ToolFuture {
         let (app,session_id,stopped)=(app.clone(),session_id.clone(),stopped.clone());
         Box::pin(async move {
-            if stopped.load(Ordering::SeqCst) {
+            if stopped.load(Ordering::SeqCst) || crate::tray::open_epoch()!=Some(epoch) {
                 return Err("Parent Worker has stopped; subagent admission denied.".into());
             }
             if tool!=TOOL_NAME || args.as_object().is_none_or(|o|o.len()!=5) {
@@ -345,10 +349,10 @@ pub(crate) fn host(
                 // Match Stop and Council: wait on the fence without shared Store.
                 let _fence=super::effects::lock_shared_dispatch(&state.store)?;
                 let store=state.store.lock().map_err(|e|e.to_string())?;
-                if stopped.load(Ordering::SeqCst) {
+                if stopped.load(Ordering::SeqCst) || crate::tray::open_epoch()!=Some(epoch) {
                     return Err("Parent Worker has stopped; subagent admission denied.".into());
                 }
-                stage_spawn(&store,&session_id,(&parent,&root),&key,&worker,&objective)?
+                stage_spawn(&store,&session_id,(&parent,&root),&key,&worker,&objective,epoch)?
             };
             serde_json::to_value(node).map_err(|e|e.to_string())
         })
@@ -361,9 +365,9 @@ pub(crate) fn host(
 /// policy revalidates this exact small catalog before provider launch.
 pub(crate) fn extend_host(
     base:Option<ToolHost>,app:tauri::AppHandle,
-    session_id:String,stopped:Arc<AtomicBool>,
+    session_id:String,stopped:Arc<AtomicBool>,epoch:crate::tray::OpenEpoch,
 )->Result<Option<ToolHost>> {
-    let nested=host(app,session_id,stopped)?;
+    let nested=host(app,session_id,stopped,epoch)?;
     match (base,nested) {
         (None,None)=>Ok(None),
         (Some(one),None)|(None,Some(one))=>Ok(Some(one)),
@@ -409,6 +413,48 @@ pub async fn superagent_subagents(
     Ok(json!({"rootTicketId":ticket_id,"policy":settings,"nodes":items}))
 }
 
+fn subagent_policy_preflight(store:&Store,ticket_id:&str,expected_revision:i64)->Result<super::TeamSnapshot> {
+    let root=get_ticket(store,ticket_id)?;
+    let planned:bool=store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_demand_plans WHERE ticket_id=?1 AND state='active')
+         OR EXISTS(SELECT 1 FROM sa_audit WHERE ticket_id=?1 AND kind='demand_auto_plan_requested')",
+        [ticket_id],|r|r.get(0),
+    ).map_err(|e|e.to_string())?;
+    let current=ticket_team_snapshot(store,ticket_id)?;
+    let team=configuration(store,&root.orchestration_id)?;
+    let mandate_current:bool=store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_mandates m JOIN sa_tickets t ON t.id=m.ticket_id
+          WHERE m.ticket_id=?1 AND m.revoked=0 AND m.expires_at>?2 AND m.policy_revision=?3
+          AND m.project_id=?4 AND t.project_id=m.project_id AND m.actor=?5 AND t.actor=m.actor
+          AND m.authorization_id<>'')",
+        params![ticket_id,storage::now(),current.policy.policy_revision,current.project_id,root.actor],
+        |r|r.get(0),
+    ).map_err(|e|e.to_string())?;
+    if !matches!(root.state.as_str(),"running"|"queued") || root.revision!=expected_revision
+        || !planned || current.provenance!=TeamSnapshotProvenance::Native
+        || current.worker_bot_ids.len()<2 || !team.enabled || !mandate_current
+        || team.team_version!=current.team_version || team.policy_revision!=current.policy.policy_revision
+        || crate::feature_controls::get().bots_paused || !super::auto::ticket_authorized(store,ticket_id)? {
+        return Err("Subagents require a currently authorized active Demand with at least two pinned Workers.".into());
+    }
+    if super::is_full_access_autonomy(&current.policy.autonomy) || current.policy.autonomy=="approval" {
+        return Err("This bounded read-only child tool is separate from native Worker modes. Full Access and native approvals remain unchanged.".into());
+    }
+    let mut codex_available=false;
+    for (ordinal,id) in current.worker_bot_ids.iter().enumerate() {
+        let bot=bots::get(store,id)?;
+        if bot.paused || bot.project_id!=current.project_id
+            || !snapshot_role_profile_matches(&store.db,&current,"worker",ordinal,id)? {
+            return Err("A pinned Worker changed before bounded child authorization.".into());
+        }
+        codex_available |= bot.provider=="codex";
+    }
+    if !codex_available || policy(store,ticket_id)?.is_some() {
+        return Err("Bounded child authorization requires an eligible Codex Worker and no existing policy.".into());
+    }
+    Ok(current)
+}
+
 #[tauri::command]
 pub async fn superagent_enable_subagents(
     window:tauri::WebviewWindow,state:State<'_,AppState>,
@@ -422,31 +468,10 @@ pub async fn superagent_enable_subagents(
        max_children>max_total {
         return Err("Subagent limits must be finite: depth 1..3, per parent 1..4, total 1..24.".into());
     }
+    let epoch=crate::tray::open_epoch().ok_or("Bounded child consent requires the open local desktop.")?;
     let snapshot={
         let store=state.store.lock().map_err(|e|e.to_string())?;
-        let root=get_ticket(&store,&ticket_id)?;
-        let planned:bool=store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sa_demand_plans
-             WHERE ticket_id=?1 AND state='active')",
-            [&ticket_id],|r|r.get(0),
-        ).map_err(|e|e.to_string())?;
-        let planning:bool=store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sa_audit
-             WHERE ticket_id=?1 AND kind='demand_auto_plan_requested')",
-            [&ticket_id],|r|r.get(0),
-        ).map_err(|e|e.to_string())?;
-        let current=ticket_team_snapshot(&store,&ticket_id)?;
-        if !matches!(root.state.as_str(),"running"|"queued") ||
-            root.revision!=expected_revision || !(planned||planning) ||
-            current.provenance!=TeamSnapshotProvenance::Native ||
-            current.worker_bot_ids.len()<2 ||
-            !super::auto::ticket_authorized(&store,&ticket_id)? {
-            return Err("Subagents require a currently authorized active Demand with at least two pinned Workers.".into());
-        }
-        if policy(&store,&ticket_id)?.is_some() {
-            return Err("This Demand already has a frozen subagent policy.".into());
-        }
-        current
+        subagent_policy_preflight(&store,&ticket_id,expected_revision)?
     };
     use tauri_plugin_dialog::{DialogExt,MessageDialogButtons};
     let dialog=window.dialog()
@@ -468,30 +493,30 @@ pub async fn superagent_enable_subagents(
     if !recv.await.unwrap_or(false) {
         return Err("Subagent delegation was not authorized.".into());
     }
+    let _fence=super::effects::lock_shared_dispatch(&state.store)?;
     let store=state.store.lock().map_err(|e|e.to_string())?;
-    let root=get_ticket(&store,&ticket_id)?;
-    let current=ticket_team_snapshot(&store,&ticket_id)?;
-    if !matches!(root.state.as_str(),"running"|"queued") ||
-       root.revision!=expected_revision ||
-       current.team_version!=snapshot.team_version ||
-       current.policy.policy_revision!=snapshot.policy.policy_revision ||
-       policy(&store,&ticket_id)?.is_some() {
-        return Err("Demand or Team changed before subagent authorization.".into());
+    let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let current=subagent_policy_preflight(&store,&ticket_id,expected_revision)?;
+    if current!=snapshot || crate::tray::open_epoch()!=Some(epoch) {
+        return Err("Demand, Team or desktop changed before subagent authorization.".into());
     }
     let now=storage::now();
-    store.db.execute(
+    tx.execute(
         "INSERT INTO sa_subagent_policies(root_ticket_id,team_version,
            policy_revision,root_ticket_revision,max_depth,max_children,max_total,created_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![ticket_id,current.team_version,current.policy.policy_revision,
             expected_revision,max_depth,max_children,max_total,now],
     ).map_err(|e|e.to_string())?;
-    store.db.execute(
+    tx.execute(
         "INSERT INTO sa_audit(ticket_id,kind,detail,at)
          VALUES(?1,'subagent_policy_issued',?2,?3)",
         params![ticket_id,
             format!("read-only depth={max_depth},children={max_children},total={max_total}"),now],
     ).map_err(|e|e.to_string())?;
+    if !crate::tray::commit_desktop_if_current(||crate::tray::open_epoch()==Some(epoch),tx)? {
+        return Err("Original desktop closed before bounded child consent committed.".into());
+    }
     policy(&store,&ticket_id)?.ok_or("Subagent authorization disappeared after insertion.".into())
 }
 

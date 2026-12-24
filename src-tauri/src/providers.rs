@@ -160,6 +160,7 @@ pub fn takes_system_instructions(provider: &str) -> bool {
 pub enum NativeReviewerHostKind {
     Evidence,
     ChildCoordinator,
+    SuperAgentScoped,
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +245,29 @@ fn enforce_reviewer_policy(config: &RunConfig, has_host: bool) -> Result<(), Str
         }
         _ => Ok(()),
     }
+}
+
+/// A scoped SuperAgent host is not Council evidence or an unrestricted native
+/// Worker. Only the actual local Codex launch and exact two-tool catalog qualify.
+fn enforce_superagent_host(config: &RunConfig, host: Option<&ToolHost>) -> Result<(), String> {
+    if config.native_reviewer_host != Some(NativeReviewerHostKind::SuperAgentScoped) {
+        if host.is_some_and(|host| host.tools.iter().any(|spec|
+            spec["name"] == crate::superagent::write_grants::TOOL_NAME
+                || spec["name"] == crate::superagent::subagents::TOOL_NAME
+        )) {
+            return Err("policy_unsupported: SuperAgent scoped tools cannot share an ordinary or Council host.".into());
+        }
+        return Ok(());
+    }
+    if config.provider != "codex" || !config.reviewer_boundary || config.mode != "plan"
+        || !matches!(config.reviewer_policy.as_ref(),
+            Some(crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly))
+        || !desktop_provider_run().is_some_and(|run| run.current())
+        || !host.is_some_and(host_tools::is_superagent_write_only)
+    {
+        return Err("policy_unsupported: SuperAgent scoped tools require a current local read-only Codex assignment and exact native host.".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4920,7 +4944,8 @@ pub async fn run_with_tools_reporting(
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     // Reviewer cycles must not rotate or persist Connection/account assignments.
     let pooled = !config.reviewer_boundary && config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
-    let result = if let Err(error) = enforce_reviewer_policy(&config, host.is_some()) {
+    let result = if let Err(error) = enforce_reviewer_policy(&config, host.is_some())
+        .and_then(|_| enforce_superagent_host(&config, host.as_ref())) {
         Err(error)
     } else if pooled {
         STOP_TAKEN.scope(taken, HARNESS.scope(harness, pool::run(config, sink.clone(), input, host))).await
@@ -5333,6 +5358,7 @@ async fn run_inner(
     }
     review_supported(&config.provider, &config.mode)?;
     enforce_reviewer_policy(&config, host.is_some())?;
+    enforce_superagent_host(&config, host.as_ref())?;
     if config.reviewer_boundary && crate::cloud_agents::transport::is_cloud(&config.session_id) {
         return Err("read_only_unsupported: cloud reviewer isolation is not verified.".into());
     }
@@ -5593,6 +5619,7 @@ async fn run_process_with_tools(
     let desktop = desktop_provider_run();
     if desktop.as_ref().is_some_and(|run| !run.current()) { return Ok(()); }
     enforce_reviewer_policy(&config, host.is_some())?;
+    enforce_superagent_host(&config, host.as_ref())?;
     let mcp_tool_names: HashSet<String> = {
         host.as_ref()
             .into_iter()
@@ -6607,6 +6634,40 @@ mod tests {
         assert!(enforce_reviewer_policy(&cfg, true).unwrap_err().contains("policy_unsupported"));
         cfg.reviewer_boundary = false;
         assert!(enforce_reviewer_policy(&cfg, false).is_err());
+    }
+
+    #[test]
+    fn bounded_superagent_tool_schema_and_council_authority_stay_disjoint() {
+        use crate::architect::reviewer_security::ReviewerToolPolicy;
+        let mut cfg = config("codex");
+        cfg.mode = "plan".into();
+        cfg.reviewer_boundary = true;
+        cfg.reviewer_policy = Some(ReviewerToolPolicy::NativeReadOnly);
+        let spec = serde_json::json!({
+            "type":"function","name":crate::superagent::subagents::TOOL_NAME,"description":"Fixture only",
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "properties":{"rootTicketId":{"type":"string","enum":["root"]},
+                    "parentTicketId":{"type":"string","enum":["parent"]},
+                    "workerBotId":{"type":"string","enum":["worker"]},
+                    "key":{"type":"string","maxLength":64},"objective":{"type":"string","maxLength":4096}},
+                "required":["rootTicketId","parentTicketId","workerBotId","key","objective"]}});
+        let mut host = ToolHost {
+            tools: vec![spec.clone()], approval_tools: HashSet::new(),
+            handler: Arc::new(|_,_| Box::pin(async { Err("No provider or effect in fixture.".into()) })),
+        };
+        assert!(host_tools::is_superagent_write_only(&host));
+        cfg.native_reviewer_host = Some(NativeReviewerHostKind::Evidence);
+        assert!(enforce_superagent_host(&cfg,Some(&host)).is_err());
+        cfg.native_reviewer_host = Some(NativeReviewerHostKind::ChildCoordinator);
+        assert!(enforce_superagent_host(&cfg,Some(&host)).is_err());
+        cfg.native_reviewer_host = Some(NativeReviewerHostKind::SuperAgentScoped);
+        assert!(enforce_reviewer_policy(&cfg,true).is_ok());
+        assert!(enforce_superagent_host(&cfg,Some(&host)).is_err(),"no desktop epoch");
+        host.tools[0]["inputSchema"]["additionalProperties"] = serde_json::json!(true);
+        assert!(!host_tools::is_superagent_write_only(&host));
+        host.tools[0] = spec.clone();
+        host.tools.push(spec);
+        assert!(!host_tools::is_superagent_write_only(&host),"duplicate scope is not accepted");
     }
 
     #[test]

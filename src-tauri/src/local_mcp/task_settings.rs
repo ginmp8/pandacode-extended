@@ -404,10 +404,14 @@ pub(super) fn validate_catalog_selection(
     selection: &CoreSelection,
     catalog: Result<Vec<crate::providers::ModelInfo>>,
 ) -> Result<Value> {
-    let provider = selection.provider.as_str();
-    let model = selection.model.as_str();
-    let strict = matches!(provider, "github-copilot" | "devin");
-    let effort = selection.reasoning_effort.as_deref();
+    catalog_selection_evidence(&selection.provider, &selection.model, selection.reasoning_effort.as_deref(), catalog)
+}
+
+fn catalog_selection_evidence(
+    provider: &str, model: &str, effort: Option<&str>,
+    catalog: Result<Vec<crate::providers::ModelInfo>>,
+) -> Result<Value> {
+    let strict = requires_advertised_model(provider, model);
     let state = if model=="default" {
         "harness_default_unverified"
     } else {
@@ -429,6 +433,20 @@ pub(super) fn validate_catalog_selection(
     };
     Ok(json!({"state":state,"provider":provider,"model":model,"reasoningEffort":effort,
         "evidence":"saved_configuration_only","launchEvidence":"get_task_executions"}))
+}
+
+pub(super) fn requires_advertised_model(provider: &str, model: &str) -> bool {
+    model != "default" && matches!(provider, "github-copilot" | "devin")
+}
+
+/// Creation only needs catalog I/O for providers that disallow custom IDs.
+pub(super) fn validate_created_model(
+    provider: &str, model: &str, catalog: Result<Vec<crate::providers::ModelInfo>>,
+) -> Result<()> {
+    if requires_advertised_model(provider, model) {
+        catalog_selection_evidence(provider, model, None, catalog)?;
+    }
+    Ok(())
 }
 
 pub(super) fn apply_core_selection(
@@ -750,6 +768,16 @@ mod tests {
             reasoning_efforts:vec![crate::providers::ReasoningEffortInfo{id:"max".into(),name:"Max".into(),description:"".into()}],
             default_reasoning_effort:Some("max".into()),context_window:None,
         };
+        for provider in ["github-copilot","devin"] {
+            assert!(requires_advertised_model(provider,"catalog-model"));
+            assert!(validate_created_model(provider,"catalog-model",Ok(vec![advertised.clone()])).is_ok());
+            assert!(validate_created_model(provider,"unknown",Ok(vec![advertised.clone()])).is_err());
+            assert!(validate_created_model(provider,"catalog-model",Err("unavailable".into())).is_err());
+            assert!(!requires_advertised_model(provider,"default"));
+            assert!(validate_created_model(provider,"default",Err("unavailable".into())).is_ok());
+        }
+        assert!(!requires_advertised_model("codex","custom-model"));
+        assert!(validate_created_model("codex","custom-model",Err("unavailable".into())).is_ok());
         let args=json!({"task_id":session.id,"model":"catalog-model","reasoning_effort":"max"});
         let selected=prepare_core_selection(db,&client,&args).unwrap();
         let evidence=validate_catalog_selection(&selected,Ok(vec![advertised.clone()])).unwrap();

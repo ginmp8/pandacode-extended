@@ -31,3 +31,21 @@ test('a core reasoning change cannot silently diverge from a saved Team coordina
   assert.match(preflight,/reasoning_effort != current\.reasoning_effort/);
   assert.match(preflight,/has_team_snapshot\(db, task_id\)/);
 });
+
+test('task creation checks authorized receipts before strict discovery, then rechecks before atomic creation', () => {
+  const path = service.slice(service.indexOf('async fn create_task('), service.indexOf('async fn submit_turn('));
+  assert.match(service,/"create_task" => self\.create_task\(client, args\)\.await/);
+  assert.match(path,/requires_advertised_model\(provider, model\)/);
+  const discovery = path.indexOf('list_models(provider).await');
+  assert.ok(discovery > 0);
+  assert.ok(path.indexOf('receipts::authorize(') < path.indexOf('inspect_create_task('));
+  assert.ok(path.indexOf('inspect_create_task(') < discovery);
+  assert.ok(path.lastIndexOf('receipts::authorize(') > discovery);
+  assert.ok(path.lastIndexOf('inspect_create_task(') > discovery);
+  assert.ok(path.lastIndexOf('inspect_create_task(') < path.indexOf('catalog_check?'));
+  assert.ok(path.indexOf('catalog_check?') < path.indexOf('let result = create_local_mcp_task('));
+  const receipt = read('src-tauri/src/local_mcp/receipt_store.rs');
+  const inspect = receipt.slice(receipt.indexOf('fn inspect_in('),receipt.indexOf('pub fn claim_in('));
+  assert.match(inspect,/decide_receipt\(/);
+  assert.doesNotMatch(inspect,/INSERT INTO|UPDATE |DELETE FROM/);
+});

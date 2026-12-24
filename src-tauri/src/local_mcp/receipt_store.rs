@@ -1,7 +1,7 @@
 //! Shared transactional receipts. The caller commits the receipt and native state together.
 use super::receipt_decision::{decide_receipt, ReceiptDecision};
 use crate::storage;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 type Result<T> = std::result::Result<T, String>;
 
@@ -13,6 +13,30 @@ pub enum ReceiptClaim {
     Conflict,
 }
 
+/// Observe an existing receipt without reserving a key or changing any state.
+fn inspect_in(
+    db: &Connection,
+    client_id: &str,
+    operation: &str,
+    key: &str,
+    payload_hash: &str,
+) -> Result<ReceiptClaim> {
+    let row: Option<(String, String, Option<String>)> = db.query_row(
+        "SELECT payload_hash,state,result FROM local_mcp_receipts WHERE client_id=?1 AND operation=?2 AND receipt_key=?3",
+        params![client_id, operation, key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional().map_err(|error| error.to_string())?;
+    Ok(match decide_receipt(
+        payload_hash,
+        row.as_ref()
+            .map(|(hash, state, result)| (hash.as_str(), state.as_str(), result.as_deref())),
+    )? {
+        ReceiptDecision::Replay(result) => ReceiptClaim::Replay(result),
+        ReceiptDecision::Pending => ReceiptClaim::Pending,
+        ReceiptDecision::Conflict => ReceiptClaim::Conflict,
+        ReceiptDecision::Claim => ReceiptClaim::New,
+    })
+}
+
 pub fn claim_in(
     transaction: &Transaction<'_>,
     client_id: &str,
@@ -20,23 +44,26 @@ pub fn claim_in(
     key: &str,
     payload_hash: &str,
 ) -> Result<ReceiptClaim> {
-    let row: Option<(String, String, Option<String>)> = transaction.query_row(
-        "SELECT payload_hash,state,result FROM local_mcp_receipts WHERE client_id=?1 AND operation=?2 AND receipt_key=?3",
-        params![client_id, operation, key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional().map_err(|error| error.to_string())?;
-    match decide_receipt(
-        payload_hash,
-        row.as_ref()
-            .map(|(hash, state, result)| (hash.as_str(), state.as_str(), result.as_deref())),
-    )? {
-        ReceiptDecision::Replay(result) => return Ok(ReceiptClaim::Replay(result)),
-        ReceiptDecision::Pending => return Ok(ReceiptClaim::Pending),
-        ReceiptDecision::Conflict => return Ok(ReceiptClaim::Conflict),
-        ReceiptDecision::Claim => {}
+    let observed = inspect_in(transaction, client_id, operation, key, payload_hash)?;
+    if observed != ReceiptClaim::New {
+        return Ok(observed);
     }
     let now = storage::now();
     transaction.execute("INSERT INTO local_mcp_receipts(client_id,operation,receipt_key,payload_hash,state,result,created_at,updated_at) VALUES(?1,?2,?3,?4,'pending',NULL,?5,?5)", params![client_id, operation, key, payload_hash, now]).map_err(|error| error.to_string())?;
     Ok(ReceiptClaim::New)
+}
+
+/// The caller must first reauthorize the original project and permission mode.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn inspect_create_task(
+    db: &Connection, client_id: &str, key: &str, hash: &str,
+) -> Result<Option<Value>> {
+    match inspect_in(db, client_id, "create_task", key, hash)? {
+        ReceiptClaim::New => Ok(None),
+        ReceiptClaim::Replay(result) => Ok(Some(result)),
+        ReceiptClaim::Conflict => Err("idempotency_conflict: this receipt key was already used with a different create_task payload.".into()),
+        ReceiptClaim::Pending => Err("receipt_pending: this create_task request already has an unfinished receipt; it will not create a second task.".into()),
+    }
 }
 
 pub fn complete_in(
@@ -147,6 +174,27 @@ pub(crate) fn upgrade_v76(tx: &Transaction<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn create_task_receipt_inspection_is_read_only_and_client_bound() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE local_mcp_receipts(client_id TEXT,operation TEXT,receipt_key TEXT,payload_hash TEXT,state TEXT,result TEXT,created_at INTEGER,updated_at INTEGER,PRIMARY KEY(client_id,operation,receipt_key));").unwrap();
+        assert_eq!(inspect_create_task(&db,"client","key","hash").unwrap(),None);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM local_mcp_receipts",[],|r| r.get::<_,i64>(0)).unwrap(),0);
+        let tx=db.transaction().unwrap();
+        assert_eq!(claim_in(&tx,"client","create_task","key","hash").unwrap(),ReceiptClaim::New);
+        assert!(inspect_create_task(&tx,"client","key","hash").unwrap_err().starts_with("receipt_pending:"));
+        assert!(inspect_create_task(&tx,"client","key","different").unwrap_err().starts_with("idempotency_conflict:"));
+        let result=serde_json::json!({"taskId":"existing"});
+        complete_in(&tx,"client","create_task","key",&result).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(inspect_create_task(&db,"client","key","hash").unwrap(),Some(result.clone()));
+        assert_eq!(inspect_create_task(&db,"another-client","key","hash").unwrap(),None);
+        let tx=db.transaction().unwrap();
+        assert_eq!(claim_in(&tx,"client","create_task","key","hash").unwrap(),ReceiptClaim::Replay(result));
+        tx.commit().unwrap();
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM local_mcp_receipts",[],|r| r.get::<_,i64>(0)).unwrap(),1);
+    }
+
     #[test]
     fn v72_keeps_old_receipts_and_admits_only_typed_new_operations() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();

@@ -687,7 +687,7 @@ impl DesktopExecutor {
                 super::task_observation::project_worktrees(&store.db,client.id(),args)
             }
             "list_tasks" => self.list_tasks(client, args),
-            "create_task" => self.create_task(client, args),
+            "create_task" => self.create_task(client, args).await,
             "submit_turn" => self.submit_turn(client, args).await,
             "steer_task" => self.steer_task(client,args).await,
             "configure_task" | "get_task_settings" => self.task_settings(client, name, args).await,
@@ -842,7 +842,7 @@ impl DesktopExecutor {
         super::task_observation::tasks_page(&store.db, client.id(), args)
     }
 
-    fn create_task(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
+    async fn create_task(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
         let project_id = args["project_id"]
             .as_str()
             .ok_or("invalid_arguments: project_id is required.")?;
@@ -861,8 +861,36 @@ impl DesktopExecutor {
             .as_str()
             .ok_or("invalid_arguments: idempotency_key is required.")?;
         let hash = receipts::payload_hash(args)?;
+        let selected_mode = mode.unwrap_or("ask");
+        crate::local_mcp::authorization::validate_full_access_provider(provider, selected_mode)?;
+        let catalog_check = if super::task_settings::requires_advertised_model(provider, model) {
+            // Existing receipts must not depend on today's provider availability.
+            // Do not reserve a receipt or hold Store across native discovery.
+            {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|error| error.to_string())?;
+                receipts::authorize(&store, client.id(), "createTask", Some(project_id), selected_mode == "full")?;
+                if let Some(result) = super::receipt_store::inspect_create_task(&store.db, client.id(), key, &hash)? {
+                    return Ok(result);
+                }
+            }
+            let catalog = crate::providers::list_models(provider).await;
+            super::task_settings::validate_created_model(provider, model, catalog)
+        } else {
+            Ok(())
+        };
         let state = self.app.state::<AppState>();
         let store = state.store.lock().map_err(|error| error.to_string())?;
+        if !crate::feature_controls::get().local_mcp_enabled {
+            return Err("service_disabled: local MCP was switched off during task creation.".into());
+        }
+        receipts::authorize(&store, client.id(), "createTask", Some(project_id), selected_mode == "full")?;
+        // A competing request may have completed while metadata was in flight.
+        // Preserve the exact receipt even when the discovery itself failed.
+        if let Some(result) = super::receipt_store::inspect_create_task(&store.db, client.id(), key, &hash)? {
+            return Ok(result);
+        }
+        catalog_check?;
         use crate::architect::profiles::{create_local_mcp_task, LocalMcpTaskRequest};
 
         let result = create_local_mcp_task(

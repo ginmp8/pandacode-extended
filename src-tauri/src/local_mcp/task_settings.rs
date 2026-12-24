@@ -95,6 +95,42 @@ pub(crate) fn execute(db: &Connection, client_id: &str, name: &str, args: &Value
     }
 }
 
+/// Return only the saved model/profile metadata needed to choose a Team.
+pub(crate) fn profile_page(store: &crate::storage::Store, client_id: &str, args: &Value) -> Result<Value> {
+    super::protocol::validate_arguments("list_team_profiles", args)?;
+    let project_id = args["project_id"].as_str().expect("schema requires project_id");
+    authorize(&store.db, client_id, "read", project_id, false)?;
+    authorize(&store.db, client_id, "teams", project_id, false)?;
+    store.project(project_id)?;
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(4) as usize;
+    let library = crate::architect::profiles::read(store)?;
+    let mut profiles = library.profiles.iter().collect::<Vec<_>>();
+    profiles.sort_by(|left, right| left.id.cmp(&right.id));
+    let total = profiles.len();
+    let items = profiles.into_iter().skip(offset).take(limit).map(|profile| {
+        let setup = &profile.setup;
+        let workers = setup.config.workers.iter().take(8).map(|worker| json!({
+            "id":worker.id,"name":worker.name,"provider":worker.provider,"model":worker.model,
+            "reasoningEffort":worker.reasoning_effort
+        })).collect::<Vec<_>>();
+        json!({
+            "profileId":profile.id,"name":profile.name,
+            "activeProfile":library.active_profile_id.as_deref() == Some(profile.id.as_str()),
+            "coordinator":{"provider":setup.architect.provider,"model":setup.architect.model,
+                "reasoningEffort":setup.architect.reasoning_effort},
+            "workers":workers,"workerCount":setup.config.workers.len(),
+            "workerProfilesTruncated":setup.config.workers.len()>8,
+            "maxParallel":setup.config.max_parallel,"maxAssignments":setup.config.max_assignments,
+            "councilConfigured":setup.config.council.is_some(),
+            "configurationState":"saved_configuration","updatedAt":profile.updated_at
+        })
+    }).collect::<Vec<_>>();
+    Ok(json!({"projectId":project_id,"items":items,
+        "nextOffset":(offset+items.len()<total).then_some(offset+items.len()),
+        "evidence":"Saved profiles only; native admission validates the selected setup."}))
+}
+
 fn get_task_settings(db: &Connection, client_id: &str, args: &Value) -> Result<Value> {
     let task_id = args["task_id"].as_str().expect("schema requires task_id");
     let current = task(db, task_id)?;
@@ -116,7 +152,9 @@ fn get_task_settings(db: &Connection, client_id: &str, args: &Value) -> Result<V
         .map_err(|error| error.to_string())?;
     let team_state = team_content
         .as_deref()
-        .and_then(|content| serde_json::from_str::<Value>(content).ok());
+        .and_then(|content| serde_json::from_str::<Value>(content).ok())
+        .filter(|state| state.get("config").is_some_and(Value::is_object)
+            && state.get("status").is_some_and(Value::is_string));
     let has_team = team_content.is_some();
     let team_access_error = if has_team {
         authorize(
@@ -164,13 +202,24 @@ fn get_task_settings(db: &Connection, client_id: &str, args: &Value) -> Result<V
         requested["council"] = json!({"state":"unavailable"});
         effective["team"] = json!({"state":"unavailable"});
         effective["council"] = json!({"state":"unavailable"});
+        requested["coordinator"] = json!({"state":"unavailable"});
+        effective["coordinator"] = json!({"state":"unavailable"});
+    } else if has_team && team_state.is_none() {
+        blocked.push(json!({"setting":"team","state":"unavailable","reason":"Saved Team settings are unreadable."}));
+        for setting in ["team","council","coordinator"] {
+            requested[setting] = json!({"state":"unavailable"});
+            effective[setting] = json!({"state":"unavailable"});
+        }
     } else {
-        let requested_config = team_state.as_ref().and_then(|state| {
-            state
-                .get("pendingSetup")
-                .and_then(|setup| setup.get("config"))
-                .or_else(|| state.get("config"))
-        });
+        let pending_setup = team_state.as_ref().and_then(|state| state.get("pendingSetup"))
+            .filter(|setup| !setup.is_null());
+        let requested_config = match pending_setup {
+            Some(setup) => setup.get("config").filter(|config| config.is_object()),
+            None => team_state.as_ref().and_then(|state| state.get("config")),
+        };
+        if pending_setup.is_some() && requested_config.is_none() {
+            blocked.push(json!({"setting":"team","state":"unavailable","reason":"Queued Team configuration is unreadable."}));
+        }
         let effective_config = team_state.as_ref().and_then(|state| state.get("config"));
         let team_status = team_state.as_ref().and_then(|state| state.get("status"));
         requested["team"] = requested_config.cloned().unwrap_or(Value::Null);
@@ -187,7 +236,26 @@ fn get_task_settings(db: &Connection, client_id: &str, args: &Value) -> Result<V
             .cloned()
             .unwrap_or(Value::Null);
         if has_team {
+            let coordinator = json!({"provider":current.provider,"model":current.model,
+                "reasoningEffort":current.reasoning_effort,"source":"native_session_record",
+                "state":"saved_configuration","launchEvidence":"get_task_executions"});
+            effective["coordinator"] = coordinator.clone();
+            requested["coordinator"] = match pending_setup {
+                Some(setup) => match setup.get("architect").cloned().and_then(|value|
+                    serde_json::from_value::<crate::architect::profiles::ModelSelection>(value).ok()) {
+                    Some(selection) => json!({"provider":selection.provider,"model":selection.model,
+                        "reasoningEffort":selection.reasoning_effort,"source":"pending_team_setup",
+                        "state":"saved_configuration","launchEvidence":"get_task_executions"}),
+                    None => {
+                        blocked.push(json!({"setting":"coordinator","state":"unavailable","reason":"Queued coordinator selection is unreadable."}));
+                        json!({"state":"unavailable"})
+                    }
+                },
+                None => coordinator,
+            };
         } else {
+            requested["coordinator"] = json!({"state":"not_configured"});
+            effective["coordinator"] = json!({"state":"not_configured"});
             effective["team"] = json!({"state":"not_configured"});
             effective["council"] = json!({"state":"not_configured"});
         }
@@ -450,6 +518,76 @@ mod tests {
             .unwrap();
         assert!(authorize(&db, &paired, "configureTasks", "project-a", false)
             .is_err_and(|error| error.starts_with("client_not_granted:")));
+    }
+
+    #[test]
+    fn saved_profile_discovery_is_scoped_bounded_and_omits_private_guidance() {
+        let mut store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client, _) = super::super::pairing::store::issue_pending(&mut store.db, "Fixture", 1).unwrap();
+        let db = &store.db;
+        db.execute_batch("INSERT INTO projects(id,name,path) VALUES ('a','A','fixture-a'),('b','B','fixture-b');").unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1 WHERE id=?1", [&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES (?1,'read')", [&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_projects VALUES (?1,'a')", [&client]).unwrap();
+        let args=json!({"project_id":"a","limit":1});
+        assert!(profile_page(&store,&client,&args).is_err(),"read alone cannot inspect Team profiles");
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES (?1,'teams')", [&client]).unwrap();
+        let profile=|id: &str| json!({"id":id,"name":id,"updatedAt":1,"setup":{
+            "architect":{"provider":"codex","model":"fixture-model","reasoningEffort":"max"},
+            "config":{"workers":[{"id":"worker","name":"Worker","provider":"codex","model":"fixture-worker","reasoningEffort":"max"}],
+                "maxParallel":2,"maxAssignments":5,"maxRounds":0,"workspace":"shared","summaryLimit":0,
+                "leadGuidance":"do-not-expose-private-guidance"}
+        }});
+        let library=json!({"enabled":true,"activeProfileId":"b","lastSetup":null,
+            "leadGuidance":"do-not-expose-global-guidance","profiles":[profile("b"),profile("a")]});
+        db.execute("UPDATE architect_library SET content=?1 WHERE id=1", [library.to_string()]).unwrap();
+        let first=profile_page(&store,&client,&args).unwrap();
+        assert_eq!(first["items"][0]["profileId"],"a");
+        assert_eq!(first["items"][0]["coordinator"]["reasoningEffort"],"max");
+        assert_eq!(first["items"][0]["workers"][0]["model"],"fixture-worker");
+        assert_eq!(first["nextOffset"],1);
+        assert!(!first.to_string().contains("do-not-expose"));
+        let second=profile_page(&store,&client,&json!({"project_id":"a","offset":1,"limit":1})).unwrap();
+        assert_eq!(second["items"][0]["profileId"],"b");
+        assert_eq!(second["items"][0]["activeProfile"],true);
+        assert!(second["nextOffset"].is_null());
+        assert!(profile_page(&store,&client,&json!({"project_id":"b"})).unwrap_err().starts_with("project_not_granted:"));
+        assert!(profile_page(&store,&client,&json!({"project_id":"a","limit":5})).is_err());
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&client]).unwrap();
+        assert!(profile_page(&store,&client,&args).unwrap_err().starts_with("client_not_granted:"));
+    }
+
+    #[test]
+    fn settings_distinguish_pending_coordinator_and_native_configuration() {
+        let mut store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client, _) = super::super::pairing::store::issue_pending(&mut store.db, "Fixture", 1).unwrap();
+        let db = &store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES ('a','A','fixture-a')", []).unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1 WHERE id=?1", [&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES (?1,'read')", [&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_projects VALUES (?1,'a')", [&client]).unwrap();
+        let task=store.create_session("a","codex","current-model","ask").unwrap();
+        let saved=json!({"status":"running","config":{"workers":[{"id":"old"}]},
+            "pendingSetup":{"architect":{"provider":"codex","model":"next-model","reasoningEffort":"max"},
+                "config":{"workers":[{"id":"next"}]}}});
+        db.execute("INSERT INTO architect_teams(session_id,content) VALUES (?1,?2)",
+            params![task.id,saved.to_string()]).unwrap();
+        let args=json!({"task_id":task.id});
+        let denied=execute(db,&client,"get_task_settings",&args).unwrap();
+        assert_eq!(denied["effective"]["coordinator"]["state"],"unavailable");
+        assert!(!denied.to_string().contains("next-model"));
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES (?1,'teams')", [&client]).unwrap();
+        let settings=execute(db,&client,"get_task_settings",&args).unwrap();
+        assert_eq!(settings["requested"]["coordinator"]["model"],"next-model");
+        assert_eq!(settings["requested"]["coordinator"]["reasoningEffort"],"max");
+        assert_eq!(settings["effective"]["coordinator"]["model"],"current-model");
+        assert_eq!(settings["effective"]["coordinator"]["state"],"saved_configuration");
+        assert_eq!(settings["effective"]["coordinator"]["launchEvidence"],"get_task_executions");
+        assert_eq!(settings["requested"]["team"]["workers"][0]["id"],"next");
+        assert_eq!(settings["effective"]["team"]["config"]["workers"][0]["id"],"old");
+        db.execute("UPDATE architect_teams SET content='null' WHERE session_id=?1", [&task.id]).unwrap();
+        let unreadable=execute(db,&client,"get_task_settings",&args).unwrap();
+        assert_eq!(unreadable["effective"]["coordinator"]["state"],"unavailable");
     }
 
     #[test]

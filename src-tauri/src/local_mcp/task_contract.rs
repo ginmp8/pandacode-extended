@@ -125,7 +125,7 @@ pub(crate) fn tool_catalog() -> Vec<Value> {
     vec![
         json!({
             "name":"configure_task",
-            "description":"Configure one group at a time on an idle pending task owned by this client: native harness/model/effort/mode/project fields, attach its checkout to a worktree, apply per-thread Token Saver settings, select a saved Team profile, or change Council settings. These changes use their native owners and do not start the task. Attachments are per-turn and unsupported here.",
+            "description":"Configure one group at a time on an idle pending task owned by this client: native harness/model/effort/mode/project fields, attach its checkout to a worktree, apply per-thread Token Saver settings, select a saved Team profile or explicit coordinator/worker setup, or change Council settings. Use list_team_profiles to discover saved profile IDs. These changes use their native owners and do not start the task. Attachments are per-turn and unsupported here.",
             "inputSchema":configure_schema(),
             "outputSchema":{
                 "type":"object",
@@ -141,7 +141,7 @@ pub(crate) fn tool_catalog() -> Vec<Value> {
         }),
         json!({
             "name":"get_task_settings",
-            "description":"Read requested and effective harness, model, effort, permission, worktree, Token Saver, Team and Council settings, with explicit status for unavailable options.",
+            "description":"Read saved requested and effective harness, model, effort, permission, worktree, Token Saver, Team, coordinator and Council settings. Distinguish queued coordinator selection from current native configuration; use get_task_executions for launch evidence.",
             "inputSchema":get_schema(),
             "outputSchema":{
                 "type":"object",

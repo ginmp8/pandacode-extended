@@ -59,6 +59,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         [
             "list_harnesses",
             "list_models",
+            "list_team_profiles",
             "list_council_reviewers",
             "get_capability_inventory",
             "list_projects",

@@ -625,6 +625,11 @@ impl DesktopExecutor {
         }
         match name {
             "get_capability_inventory" => Ok(super::protocol::capability_inventory()),
+            "list_team_profiles" => {
+                let state = self.app.state::<AppState>();
+                let store = state.store.lock().map_err(|error| error.to_string())?;
+                super::task_settings::profile_page(&store, client.id(), args)
+            }
             "list_harnesses" | "list_models" | "list_council_reviewers" => {
                 {
                     let state = self.app.state::<AppState>();

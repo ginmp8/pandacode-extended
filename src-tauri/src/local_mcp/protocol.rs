@@ -245,6 +245,7 @@ fn tool_catalog() -> Vec<Value> {
     let mut tools: Vec<Value> = [
         ("list_harnesses", "Discover local installed harness types without exposing executable paths", json!({"type":"object","properties":{},"additionalProperties":false})),
         ("list_models", "Discover a harness's advertised model IDs and reasoning efforts; no inference", json!({"type":"object","properties":{"provider":{"type":"string","enum":task_contract::PROVIDERS},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["provider"],"additionalProperties":false})),
+        ("list_team_profiles", "Page saved Team profile IDs and model selections for use in an authorized project; configuration only, no lead guidance, native launch or global settings changes", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":4}},"required":["project_id"],"additionalProperties":false})),
         ("list_council_reviewers", "Discover native Council reviewer eligibility for a task owned by this client", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":16}},"required":["task_id"],"additionalProperties":false})),
         ("get_capability_inventory", "Read the versioned public action permission matrix and explicit unsupported workflow operations; pairing is required, but an owner grant is not", json!({"type":"object","properties":{},"additionalProperties":false})),
         ("list_projects", "Page registered projects available to this client using the durable project ID cursor", json!({"type":"object","properties":{"cursor":{"type":"string","maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false})),
@@ -293,6 +294,7 @@ pub(super) fn capability_inventory() -> Value {
             "list_project_branches" | "list_project_worktrees" | "list_tasks" |
             "get_task_status" => (vec!["read"], "granted_project", ""),
             "get_task_settings" => (vec!["read"], "granted_project", "teams to inspect Team/Council settings"),
+            "list_team_profiles" => (vec!["read", "teams"], "granted_project", "saved profile selection only; no launch evidence"),
             "list_council_reviewers" => (vec!["read", "configureTasks", "teams"], "owned_task", "fullAccess when configuring a full-mode task"),
             "create_task" => (vec!["createTasks"], "granted_project", "fullAccess for full mode"),
             "configure_task" => (vec!["configureTasks"], "owned_task", "teams for Team/Council; fullAccess for full mode"),
@@ -313,7 +315,7 @@ pub(super) fn capability_inventory() -> Value {
         json!({"tool":name,"state":"implemented","requiredGrants":grants,
             "scope":scope,"conditional":conditional})
     }).collect::<Vec<_>>();
-    json!({"inventoryVersion":3,"transport":"windows_desktop_stdio",
+    json!({"inventoryVersion":4,"transport":"windows_desktop_stdio",
         "readPolicy":"Any granted non-fullAccess capability implies read within the granted project scope.",
         "evidencePolicy":"Implemented identifies an exposed native or protocol path, not a successful real harness run.",
         "actions":actions,
@@ -512,6 +514,7 @@ mod tests {
             [
                 "list_harnesses",
                 "list_models",
+                "list_team_profiles",
                 "list_council_reviewers",
                 "get_capability_inventory",
                 "list_projects",
@@ -560,6 +563,14 @@ mod tests {
                 assert!(!action["requiredGrants"].as_array().unwrap().is_empty());
             }
         }
+        let profiles = actions.iter().find(|item| item["tool"] == "list_team_profiles").unwrap();
+        assert_eq!(profiles["requiredGrants"], json!(["read","teams"]));
+        assert_eq!(profiles["scope"], "granted_project");
+        assert_eq!(inventory["inventoryVersion"], 4);
+        assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","limit":4})).is_ok());
+        assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","limit":5})).is_err());
+        assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","client_id":"other"})).is_err());
+        assert!(validate_arguments("list_team_profiles", &json!({})).is_err());
         let push = actions.iter().find(|item| item["tool"] == "push_task").unwrap();
         assert_eq!(push["requiredGrants"], json!(["pushTasks"]));
         assert!(!inventory["unsupported"].as_array().unwrap().iter().any(|item| item["operation"] == "push_task"));

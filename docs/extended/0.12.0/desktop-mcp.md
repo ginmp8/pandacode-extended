@@ -47,7 +47,7 @@ Native Windows execution and packaged UI validation remain pending.
 
 ## Versioned discovery and bounded lists
 
-A paired client can call `get_capability_inventory` before an owner action grant. Inventory version 1 describes the required grants, target scope, conditional authority and explicitly unavailable workflow operations. This is a static public contract, not a grant, provider acknowledgement or proof of runtime acceptance. The service still validates the current grant for each protected action. `list_projects` returns at most 20 scoped records, preserves the `projects` array, and returns `nextCursor` based on the last project ID. `list_tasks` returns at most 20 results per page even if a larger limit is requested, with the actual `pageLimit`; use the returned continuation. Project names and task titles are bounded previews with explicit preview flags.
+A paired client can call `get_capability_inventory` before an owner action grant. The inventory (introduced in version 1, currently version 4) describes the required grants, target scope, conditional authority and explicitly unavailable workflow operations. This is a static public contract, not a grant, provider acknowledgement or proof of runtime acceptance. The service still validates the current grant for each protected action. `list_projects` returns at most 20 scoped records, preserves the `projects` array, and returns `nextCursor` based on the last project ID. `list_tasks` returns at most 20 results per page even if a larger limit is requested, with the actual `pageLimit`; use the returned continuation. Project names and task titles are bounded previews with explicit preview flags.
 
 ## Live steering
 
@@ -60,6 +60,12 @@ Owner grants `commitTasks`, `pushTasks`, and `draftPullRequests` are independent
 ### Native progress and provider-handoff evidence (inventory version 3)
 
 `get_task_events` pages durable ordered metadata across owned coordinator and worker runs, using an event-ID cursor. Only fixed lifecycle kinds are captured, not prompts, raw tool arguments, output, credentials or private provider thread identifiers. Each run retains its first 128 progress entries, reports omissions, and always retains its terminal outcome. Events are not reconstructed for older runs. `get_task_executions` distinguishes preparation, the configuration actually handed to the provider entry point, and structured provider-reported thread settings. The handoff receipt verifies the exact captured Token Saver guidance by digest in the provider input; it does not assert that the external harness executed or obeyed that guidance. Missing provider acknowledgements and historical handoff fields remain null. Schema v77 installs additive metadata tables. Real coordinator/worker Luna Max, native Full Access and Ultra behavior still require the packaged Windows acceptance fixture.
+
+### Saved Team discovery and coordinator readback (inventory version 4)
+
+Call `list_team_profiles` with the ID of an authorized registered project and optional `offset`/`limit` (default four, maximum four). The paired client needs project read access and the independent `teams` grant. Use `nextOffset` to continue. The read-only page contains stable profile IDs, names, saved coordinator and worker model/effort selections, saved limits, and whether a Council is configured. A profile with more than eight worker profiles is explicitly marked truncated. Lead guidance, model catalogs, credentials and task content are not returned. A discovered profile does not change any global defaults or prove that its models are installed or admitted. Select a profile by `configure_task.team.profile_id`, or provide an explicit setup; native configuration and Full Access grants still apply.
+
+`get_task_settings` exposes the requested coordinator from a queued native Team setup and the effective saved coordinator from the current session independently. They are marked `saved_configuration`, not execution evidence. A missing or unreadable queued selection is reported as unavailable rather than as the current coordinator. Clients without `teams` cannot inspect Team/Council/coordinator configuration. Use `get_task_executions` and run-specific results to establish actual harness delivery and worker behavior.
 
 ### Reading one accepted turn (schema v78)
 

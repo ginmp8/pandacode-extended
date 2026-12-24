@@ -2857,7 +2857,8 @@ function closeMenus({ preserveDesignMode = false } = {}): void {
 }
 function closeContentMenus(): void {
   // A Team menu waiting for profiles can open from the replacement trigger after a composer redraw.
-  if (['team-trigger', 'architect-setup-trigger', 'model-picker-trigger'].includes(pendingMenuOpen?.anchor.id ?? '')) return;
+  if (['team-trigger', 'architect-setup-trigger', 'model-picker-trigger', 'default-model'].includes(pendingMenuOpen?.anchor.id ?? '')) return;
+  if (modelPickerCleanup && document.querySelector('#settings-page:not([hidden]) #default-model[aria-expanded="true"]')) return;
   // Workspace controls, GitHub row menus and the Design mode popover survive transcript and composer updates.
   const anchor = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
   if (jevTestCleanup || anchor?.matches('#task-menu-trigger, #view-menu, #project-filter') || anchor?.closest('#sidebar-bots-panel, #github-hub')) return;
@@ -2940,8 +2941,19 @@ function loadModels(id: ProviderId): Promise<ProviderModel[]> {
         if (id === 'local' && models.length) entry.installed = true;
         if (providersKnown) keepProviderCatalog(state.providers);
       }
-      if (session()?.provider === id) { refreshModelLabels(); renderComposer(); }
-      else refreshTeamProgress();
+      if (session()?.provider === id) {
+        refreshModelLabels();
+        // The picker itself requests these catalogs. Rebuilding the composer from
+        // that response would close the very picker waiting for the new entries,
+        // including the Settings picker while the composer is covered.
+        if (modelPickerCleanup || pendingMenuOpen?.anchor.matches('#model-picker-trigger,#default-model')) {
+          syncTeamButton();
+          refreshDefaultAgent();
+        } else {
+          renderComposer();
+        }
+      } else refreshTeamProgress();
+      if (changed) window.dispatchEvent(new CustomEvent(TEAM_MODELS_EVENT, { detail: id }));
     }
     return models;
   }).catch(error => { if (modelCatalogs.get(id)?.pending === pending) modelCatalogs.delete(id); throw error; });
@@ -9809,6 +9821,7 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
       await configureComposerModel(selected, providerId, model, { current, generation, device });
     }),
   });
+  if (modelPickerCleanup) modelPickerCleanup.taskId = selected.id;
 }
 /** Deploy: pick a connected platform, then a new task in this project ships it end to end. */
 async function showDeploy(anchor: HTMLElement): Promise<void> {
@@ -10852,6 +10865,7 @@ function coverWorkspace(covered: boolean): void {
   for (const pane of document.querySelectorAll<HTMLElement>('.workspace>:is(.sidebar,.main-pane,.inspector)')) pane.inert = covered || pane.dataset.leaving !== undefined;
 }
 function closeSettings(): void {
+  if (modelPickerCleanup || pendingMenuOpen?.anchor.id === 'default-model') closeModelPicker();
   settingsView?.dispose(); settingsView = undefined;
   // Embedded settings can change the next Claude launch without a configuration event.
   resetPrewarm();

@@ -1032,7 +1032,7 @@ fn start_services(app: tauri::AppHandle) {
                 .and_then(|store| store.due_limit_resumes(crate::storage::now() + 1000).ok())
                 .unwrap_or_default();
             for session_id in due {
-                if state.agents.lock().map(|agents| agents.contains_key(&session_id)).unwrap_or(true) {
+                if crate::registry_locks::lock_agents(&state.agents).map(|agents| agents.contains_key(&session_id)).unwrap_or(true) {
                     continue;
                 }
                 // Generic limit recovery must not start another turn on an

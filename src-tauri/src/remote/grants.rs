@@ -47,7 +47,7 @@ const CONTROL: [&str; 10] = ["task.send", "task.steer", "task.stop", "task.teamR
 /// Needs `full`: starting work, merging, and acting as a bot. Anything not listed anywhere
 /// is `full`-only too.
 #[cfg(test)]
-const FULL_ONLY: [&str; 5] = ["task.start", "task.pullMerge", "bot.message", "bot.pause", "orchestration.respond"];
+const FULL_ONLY: [&str; 4] = ["task.start", "task.pullMerge", "bot.message", "bot.pause"];
 
 /// A `methods/` registry method's declared grant; built-in methods are listed above.
 fn registry_access(method: &str) -> Option<Access> {

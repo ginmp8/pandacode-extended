@@ -278,7 +278,7 @@ pub(crate) fn start_desktop_watchdog(app: tauri::AppHandle) {
                 break;
             }
             // Snapshot running IDs and release Agents before the dispatch fence.
-            let running_sessions = match state.agents.lock() {
+            let running_sessions = match crate::registry_locks::lock_agents(&state.agents) {
                 Ok(agents) => agents.keys().cloned().collect::<Vec<_>>(),
                 Err(error) => {
                     eprintln!("desktop: SuperAgent running session inspection failed: {error}");
@@ -351,7 +351,7 @@ fn interrupt_desktop_attempts_with_observers(
         // Match scheduler dispatch (fence -> Agents -> Store), and join an
         // older in-flight registry insertion before choosing exact handles.
         // Registrar must recheck its captured OpenEpoch under Agents.
-        let live = agents.lock().map_err(|error| error.to_string())?;
+        let live = crate::registry_locks::lock_agents(agents).map_err(|error| error.to_string())?;
         let store = shared.lock().map_err(|error| error.to_string())?;
         if !close_is_current() { return Ok(()); }
         let now = storage::now();
@@ -395,7 +395,7 @@ fn interrupt_desktop_attempts_with_observers(
     // here: the registry may have changed while waiting for the effect fence.
     // Even if another close supersedes this token now, stop exact retired
     // provider handles; the next drain cannot rediscover a retired DB row.
-    let agents = agents.lock().map_err(|error| error.to_string())?;
+    let agents = crate::registry_locks::lock_agents(agents).map_err(|error| error.to_string())?;
     for session in retired {
         if let (Some(expected), Some(run)) = (captured.get(&session), agents.get(&session)) {
             if &run.run_id == expected && !run.stopped.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5008,7 +5008,7 @@ fn settle_native_delivery_failure(
         return Ok(false);
     };
     let fence = effects::lock_shared_dispatch(&state.store)?;
-    let agents = state.agents.lock().map_err(|error| error.to_string())?;
+    let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|error| error.to_string())?;
     let store = state.store.lock().map_err(|error| error.to_string())?;
     if ticket.id != witness.ticket_id || ticket.revision != witness.ticket_revision
         || ticket.active_assignment_id.as_deref() != Some(witness.assignment_id.as_str())
@@ -6320,7 +6320,7 @@ pub async fn superagent_preflight(
     orchestration_id: String, objective: String, coordinated: bool,
 ) -> Result<ManualPreflight> {
     require_main_window(&window)?;
-    let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
+    let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?
         .keys().cloned().collect();
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let config = configuration(&store, &orchestration_id)?;
@@ -6353,7 +6353,7 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
     }
     let (ticket, launch, worker_id) = {
         let _fence = effects::lock_shared_dispatch(&state.store)?;
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
+        let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store=state.store.lock().map_err(|e|e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {
@@ -6723,7 +6723,7 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
     }
     let (ticket,launch,coordinator_id,capability_context) = {
         let _fence = effects::lock_shared_dispatch(&state.store)?;
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
+        let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {
@@ -6764,7 +6764,7 @@ pub async fn superagent_dispatch_worker(window: tauri::WebviewWindow,
     let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     let (ticket,thread,worker_id,plan) = {
         let _fence = effects::lock_shared_dispatch(&state.store)?;
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
+        let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e|e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {
@@ -6849,7 +6849,7 @@ pub async fn superagent_dispatch_worker_with_write_grant(
     }
     let (ticket,thread,worker_id,plan) = {
         let _fence = effects::lock_shared_dispatch(&state.store)?;
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
+        let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e|e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {
@@ -7002,7 +7002,7 @@ pub async fn superagent_retry(window: tauri::WebviewWindow,
     let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     let (ticket,thread,worker_id,mode) = desktop_retry_with_lock_observer(
         &state.store, &ticket_id,
-        || Ok(state.agents.lock().map_err(|e| e.to_string())?.keys().cloned().collect()),
+        || Ok(crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?.keys().cloned().collect()),
         || {},
         || crate::tray::open_epoch() == Some(epoch),
     )?;
@@ -7219,7 +7219,7 @@ pub async fn superagent_archive_demand(
     require_main_window(&window)?;
     // Native launch registers under Agents -> Store. Keep that ordering and
     // hold the registry through archive so a live handle cannot slip past it.
-    let agents=state.agents.lock().map_err(|e|e.to_string())?;
+    let agents=crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?;
     let live_sessions=agents.keys().cloned().collect::<Vec<_>>();
     let store=state.store.lock().map_err(|e|e.to_string())?;
     demand_archive::set_with_live_sessions(&store,&ticket_id,expected_revision,true,&live_sessions)

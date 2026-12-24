@@ -233,7 +233,7 @@ async fn admit(app:&tauri::AppHandle,item:PendingIssue,epoch:crate::tray::OpenEp
     let admitted={
         let state=app.state::<AppState>();
         let fence=superagent::effects::lock_shared_dispatch(&state.store)?;
-        let agents=state.agents.lock().map_err(|e|e.to_string())?;
+        let agents=crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?;
         let active=agents.keys().cloned().collect::<Vec<_>>();
         let mut store=state.store.lock().map_err(|e|e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) { return Ok(false); }

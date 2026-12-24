@@ -354,7 +354,7 @@ fn ipc_set_advance_accept_mirror_refusal_and_profile_stripping() {
 
 #[test]
 fn dispatch_schema_validation_and_critique_forces_read_only() {
-    assert_eq!(TOOL_CATALOG_VERSION, 14);
+    assert_eq!(TOOL_CATALOG_VERSION, 16);
     let schema = dispatch_tool(false);
     let props = &schema["inputSchema"]["properties"]["assignments"]["items"]["properties"];
     assert_eq!(
@@ -2438,10 +2438,11 @@ fn refinement_round_requires_a_fresh_model_when_one_is_available() {
 
 #[test]
 fn design_workers_launch_with_phase_appropriate_permissions() {
-    for implement in [false, true] {
+    for (implement, parent_mode) in [(false, "ask"), (true, "ask"), (true, "full")] {
         let root = TempCheckout::new();
         let config = DesignModeConfig { implement, ..DesignModeConfig::default() };
         let (state, sid) = setup_team(root.path(), multi_model_config(Some(config)));
+        state.store.lock().unwrap().db.execute("UPDATE sessions SET mode=?2 WHERE id=?1", params![sid, parent_mode]).unwrap();
         write_design_doc(root.path(), VALID_DESIGN_DOC_V1);
         write_tokens(root.path());
         write_sample_board(root.path(), "existing.html");
@@ -2474,7 +2475,7 @@ fn design_workers_launch_with_phase_appropriate_permissions() {
         if implement {
             design_mode::advance(&state, &sid).unwrap();
             let worker = dispatch("implement", ["src"]);
-            assert_mode(&worker, "full", false);
+            assert_mode(&worker, parent_mode, false);
         }
     }
 }
@@ -3889,6 +3890,7 @@ fn disabling_design_mode_mid_run_stops_sandboxed_workers_and_clears_stale_refusa
             implement: true,
         })),
     );
+    state.store.lock().unwrap().db.execute("UPDATE sessions SET mode='full' WHERE id=?1", [&sid]).unwrap();
     write_design_doc(root.path(), VALID_DESIGN_DOC_V1);
     write_tokens(root.path());
     write_sample_board(root.path(), "v1.html");
@@ -4165,6 +4167,7 @@ fn implement_workers_may_spawn_writable_subworkers_while_pre_implement_stay_sand
             implement: true,
         })),
     );
+    state.store.lock().unwrap().db.execute("UPDATE sessions SET mode='full' WHERE id=?1", [&sid]).unwrap();
     write_design_doc(root.path(), VALID_DESIGN_DOC_V1);
     write_tokens(root.path());
 

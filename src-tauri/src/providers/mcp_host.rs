@@ -270,9 +270,9 @@ fn server_name_with(key: &[u8; 32], provider: &str, session_id: &str) -> String 
         server_name_suffix(key, provider, session_id)
     };
     if provider == "antigravity" {
-        // agy declares each tool as `mcp_<server>_<tool>` and drops any name over 64
-        // characters, so this 22-character name leaves room for 37-character tool names.
-        format!("pandacode_{}", &suffix[..12])
+        // agy drops declarations longer than 64 characters. Keep the same 48-bit
+        // suffix while shortening the prefix for longer Council tool names.
+        format!("pc_{}", &suffix[..12])
     } else if uses_ephemeral_server_name(provider) {
         format!("{SERVER_NAME}_{}", &suffix[..16])
     } else {
@@ -3947,7 +3947,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_ne!(first.server_name(), SERVER_NAME, "{provider}");
-            let prefix = if provider == "antigravity" { "pandacode_" } else { "pandacode_architect_" };
+            let prefix = if provider == "antigravity" { "pc_" } else { "pandacode_architect_" };
             let suffix = first.server_name().strip_prefix(prefix).unwrap_or_else(|| panic!("{provider}"));
             assert_eq!(suffix.len(), if provider == "antigravity" { 12 } else { 16 }, "{provider}");
             assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()), "{provider}");
@@ -3958,7 +3958,7 @@ mod tests {
                 .unwrap();
             assert_ne!(first.server_name(), other.server_name(), "{provider} must name another task differently");
             if provider == "antigravity" {
-                assert!(first.server_name().len() <= 22, "agy needs room for 37-character tool names");
+                assert!(first.server_name().len() <= 15, "agy needs room for 44-character tool names");
             }
             assert_eq!(first.kimi_config()["name"], first.server_name());
             assert_eq!(first.zcode_config()["name"], first.server_name());
@@ -3989,7 +3989,7 @@ mod tests {
             let suffix = name.rsplit('_').next().unwrap();
             assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
         }
-        assert_eq!(server_name_with(&launch, "antigravity", "task-1").len(), 22, "#707: agy keeps its short name");
+        assert_eq!(server_name_with(&launch, "antigravity", "task-1").len(), 15, "#707: agy keeps its short name");
         assert_eq!(server_name_with(&launch, "opencode", "task-1").len(), SERVER_NAME.len() + 17);
         // Different providers get different suffixes for the same task, not only different prefixes.
         let suffix = |provider: &str| server_name_suffix(&launch, provider, "task-1");

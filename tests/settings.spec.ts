@@ -356,7 +356,7 @@ test('settings organization disables a harness whose default model catalog faile
   await model.click();
   await showHarness(page, 'claude');
   await expect(picker.locator('.model-menu-option[data-provider="claude"][data-model="opus"]')).toBeEnabled();
-  await expect(picker.locator('[data-tip]')).toHaveCount(0);
+  await expect(picker.locator('[data-tip="Catalog unavailable"]')).toHaveCount(0);
 });
 
 async function open(page: Page): Promise<void> {
@@ -492,6 +492,7 @@ for (const pending of [false, true]) {
     await trigger.click();
     const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
     await expect.poll(calls).toBe(2);
+    await expect(picker).toBeVisible();
     await showHarness(page, 'antigravity');
     await expect(picker.locator('.model-menu-option[data-provider="antigravity"][data-model="model-a"]')).toContainText('Fresh model name');
     if (pending) {

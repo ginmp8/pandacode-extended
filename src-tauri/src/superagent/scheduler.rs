@@ -873,7 +873,7 @@ pub async fn superagent_start_demand(
     }
     let (ticket,coordinator_id,workers,capabilities)={
         let fence=super::effects::lock_shared_dispatch(&state.store)?;
-        let active=state.agents.lock().map_err(|error|error.to_string())?
+        let active=crate::registry_locks::lock_agents(&state.agents).map_err(|error|error.to_string())?
             .keys().cloned().collect::<Vec<_>>();
         let mut store=state.store.lock().map_err(|error|error.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {

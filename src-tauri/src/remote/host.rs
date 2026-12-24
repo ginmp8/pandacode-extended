@@ -19,7 +19,7 @@ mod message_fields;
 use message_fields::{mark_unreadable, MessageFields};
 pub(super) mod task_reads;
 
-pub(crate) const METHODS: [&str; 34] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "orchestration.respond", "batch", "pair.redeem"];
+pub(crate) const METHODS: [&str; 33] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "batch", "pair.redeem"];
 pub(crate) const OFF: &str = "Remote control is off on this computer";
 pub(crate) const MAX_TEXT: usize = 100 * 1024;
 const SUBSCRIPTION: Duration = Duration::from_secs(10 * 60);
@@ -199,7 +199,6 @@ pub(crate) enum Call {
     BotThread { bot_id: String },
     BotMessage { bot_id: String, text: String, send_id: Option<String> },
     BotPause { bot_id: String, paused: bool },
-    OrchestrationRespond(super::orchestrate::links::RemoteResponse),
     Batch(Vec<std::result::Result<Call, String>>),
     /// A method from the registry in `methods/` (docs/remote-access.md, "Adding a method").
     Ext(super::methods::Parsed),
@@ -239,7 +238,6 @@ impl Call {
             Self::BotThread { .. } => "bot.thread",
             Self::BotMessage { .. } => "bot.message",
             Self::BotPause { .. } => "bot.pause",
-            Self::OrchestrationRespond(_) => "orchestration.respond",
             Self::Batch(_) => "batch",
             Self::Ext(parsed) => parsed.name,
         }
@@ -558,7 +556,6 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         "bots.list" => Call::BotsList,
         "bot.thread" => Call::BotThread { bot_id: id_param(params, "botId")? },
         "bot.message" => Call::BotMessage { bot_id: id_param(params, "botId")?, text: text_param(params, "text")?, send_id: optional_id(params, "sendId")? },
-        "orchestration.respond" => Call::OrchestrationRespond(super::orchestrate::links::RemoteResponse::parse(params)?),
         "bot.pause" => Call::BotPause { bot_id: id_param(params, "botId")?, paused: params.get("paused").and_then(Value::as_bool).ok_or("Missing paused.")? },
         "batch" => Call::Batch(batch_calls(params)?),
         "chat.start" if params["provider"].as_str() == Some("local") => {
@@ -2086,7 +2083,6 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let _ = app.emit("bots-changed", ());
             Ok(json!({}))
         }
-        Call::OrchestrationRespond(response) => response.run(app, full_access).await,
         Call::Batch(_) => Err("Nested batch calls are not supported.".into()),
         Call::Ext(parsed) => parsed.call.run(super::methods::Ctx { app, from, full_access }).await,
     }

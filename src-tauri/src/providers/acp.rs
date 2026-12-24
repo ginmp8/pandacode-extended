@@ -6978,7 +6978,7 @@ mod tests {
 
     #[test]
     fn acp_host_tool_for_reads_antigravity_declarations_only_for_the_active_server() {
-        let server = "pandacode_0123456789ab";
+        let server = "pc_0123456789ab";
         let declared = format!("mcp_{server}_pandacode_checkpoint_worker");
         assert_eq!(acp_host_tool_for("antigravity", server, &declared), Some("pandacode_checkpoint_worker"));
         assert_eq!(
@@ -6989,7 +6989,7 @@ mod tests {
             "MCP Tool pandacode_checkpoint_worker".to_owned(),
             "pandacode_checkpoint_worker".to_owned(),
             "mcp_pandacode_architect_pandacode_checkpoint_worker".to_owned(),
-            "mcp_pandacode_fedcba987654_pandacode_checkpoint_worker".to_owned(),
+            "mcp_pc_fedcba987654_pandacode_checkpoint_worker".to_owned(),
             format!("mcp_{server}__pandacode_checkpoint_worker"),
             format!("mcp_{server}pandacode_checkpoint_worker"),
             format!("mcp_{server}_Pandacode_Checkpoint"),
@@ -7009,7 +7009,7 @@ mod tests {
     /// declined or wait for the user.
     #[test]
     fn antigravity_plan_mode_passes_verified_team_tools_and_keeps_every_block() {
-        let server = "pandacode_0123456789ab";
+        let server = "pc_0123456789ab";
         let mut cfg = config("antigravity");
         cfg.mode = "plan".into();
         let mut p = Protocol::new(cfg);
@@ -7063,7 +7063,7 @@ mod tests {
         assert!(allowed(&p.receive(perm("tc-joined", "MCP Tool pandacode_checkpoint_worker", Some("other"))).unwrap()));
         // ...but only when that frame names this run's server.
         for (id, title) in [
-            ("tc-other-server", "mcp_pandacode_fedcba987654_pandacode_checkpoint_worker".to_owned()),
+            ("tc-other-server", "mcp_pc_fedcba987654_pandacode_checkpoint_worker".to_owned()),
             ("tc-fixed-server", "mcp_pandacode_architect_pandacode_checkpoint_worker".to_owned()),
             ("tc-bare-frame", "MCP Tool pandacode_checkpoint_worker".to_owned()),
         ] {

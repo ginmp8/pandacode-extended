@@ -520,7 +520,7 @@ pub(crate) async fn deliver_superagent(
     let state = app.state::<AppState>();
     let (session_id, witness) = {
         let _fence = crate::superagent::effects::lock_shared_dispatch(&state.store).map_err(Unowned)?;
-        let agents = state.agents.lock().map_err(|error| Unowned(error.to_string()))?;
+        let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|error| Unowned(error.to_string()))?;
         let store = state.store.lock().map_err(|error| Unowned(error.to_string()))?;
         if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0
             || crate::tray::open_epoch() != Some(epoch)

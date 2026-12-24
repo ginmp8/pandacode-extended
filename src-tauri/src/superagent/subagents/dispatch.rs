@@ -228,7 +228,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle,epoch:crate::tray::OpenEpoch)-
         let candidate={
             let state=app.state::<AppState>();
             let _fence=super::super::effects::lock_shared_dispatch(&state.store)?;
-            let agents=state.agents.lock().map_err(|e|e.to_string())?;
+            let agents=crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?;
             let active=agents.keys().cloned().collect::<Vec<_>>();
             let mut store=state.store.lock().map_err(|e|e.to_string())?;
             if crate::tray::open_epoch() != Some(epoch) { return Ok(admitted); }

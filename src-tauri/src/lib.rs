@@ -14658,6 +14658,12 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             _ => {}
         }
     }
+    // A `pandacode://open?session=<id>` link only opens an existing task.
+    #[cfg(target_os = "macos")]
+    if let tauri::RunEvent::Opened { urls } = &event {
+        deep_link::open_urls(app, urls);
+        return;
+    }
     // A Dock click: other PandaCode windows can be up while the main one is hidden, so always show it.
     #[cfg(target_os = "macos")]
     if matches!(event, tauri::RunEvent::Reopen { .. }) {

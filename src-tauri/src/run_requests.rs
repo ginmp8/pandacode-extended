@@ -57,7 +57,7 @@ pub(crate) fn record_request_event(
 pub(crate) use crate::registry_locks::{lock_agents, lock_store, RegistryGuard};
 #[cfg(debug_assertions)]
 pub(crate) use crate::registry_locks::registry_held;
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 use crate::registry_locks::store_held;
 
 /// Records and shows a confirmed automatic stop: its transcript notes and its error event.
@@ -177,7 +177,7 @@ mod tests {
                     }
                     continue;
                 }
-                if !name.ends_with(".rs") || name.contains("tests") || name == "run_requests.rs" {
+                if !name.ends_with(".rs") || name.contains("tests") || matches!(name.as_ref(), "run_requests.rs" | "registry_locks.rs") {
                     continue;
                 }
                 let source = std::fs::read_to_string(&path).unwrap();

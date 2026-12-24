@@ -2046,11 +2046,19 @@ function cardFootHtml(sessionId: string, changes: TurnChanges[]): string {
 }
 const turnInputs = markupShared();
 const turnMarkup = markupCache<Message>();
+/** The only saved error row allowed to offer Retry in the current local thread. */
+function retryTargetId(sessionId: string, thread: Thread): number | undefined {
+  const task = session();
+  if (webMode || sessionId !== state.sessionId || task?.id !== sessionId
+      || thread.messages !== state.messages || task.archived || taskStage(task) === 'completed'
+      || task.remoteDevice || task.cloud || teams.get(sessionId) || isRunning(sessionId)) return undefined;
+  return retryErrorId(thread.messages, task.status);
+}
 function markupEnv(sessionId: string, chatRows: boolean, thread = shownThread()): string {
   const task = state.sessions.find(task => task.id === sessionId);
   return JSON.stringify([
     sessionId, sessionId === state.sessionId, chatRows, thread.provider,
-    Boolean(task?.remoteDevice), teams.has(sessionId), activityExpanded(),
+    Boolean(task?.remoteDevice), teams.has(sessionId), activityExpanded(), retryTargetId(sessionId, thread),
     state.view === 'board', projectRunner.available(), lastHandoff(thread.messages),
     thread.messages.filter(message => message.role === 'handoff').map(message => [message.id, message.sessionId, message.content]),
     state.providers.map(provider => [provider.id, provider.name]), schedulesVersion(),
@@ -2467,10 +2475,7 @@ function messageHtml(m: Message, afterTrace = false, actions = true, thread = sh
   }
   if (m.role === 'status') return renderToolStatus(m.content);
   if (m.role === 'error') {
-    const task = session();
-    const retriable = !webMode && task?.id === m.sessionId && !task.remoteDevice && !task.cloud
-      && !task.archived && !teams.get(task.id) && !isRunning(task.id)
-      && retryErrorId(thread.messages, task.status) === m.id;
+    const retriable = retryTargetId(m.sessionId, thread) === m.id;
     const retry = retriable ? `<button type="button" class="secondary-button" data-action="retry-last-turn" data-session="${escape(m.sessionId)}" data-error-id="${m.id}" aria-label="Retry the failed turn">Retry</button>` : '';
     return `<div class="message-error">${icon('alert')}<span>${escape(savedErrorText(m.content))}</span>${retry}</div>`;
   }
@@ -7824,8 +7829,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       const id = element.dataset.session, expectedErrorId = Number(element.dataset.errorId);
       const task = session();
       if (!id || task?.id !== id || !Number.isSafeInteger(expectedErrorId) || expectedErrorId <= 0
-          || configuringSessions.has(id) || isRunning(id) || task.archived || teams.get(id)
-          || task.remoteDevice || task.cloud || webMode || retryErrorId(state.messages, task.status) !== expectedErrorId) break;
+          || configuringSessions.has(id) || retryTargetId(id, shownThread()) !== expectedErrorId) break;
       configuringSessions.add(id);
       try {
         await call('retry_last_turn', { sessionId: id, expectedErrorId });

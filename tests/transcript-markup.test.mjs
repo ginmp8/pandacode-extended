@@ -3,17 +3,20 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { markupCache } from '../src/transcript-rows.ts';
+import { retryErrorId } from '../src/thread-errors.ts';
 
 /* The open thread serves each saved turn's markup from a cache (savedTurnHtml in src/main.ts) that holds while the
  * turn's `parts` and `markupEnv` are unchanged. A new input to turnHtml that is in neither would serve stale rows
  * without any test noticing, so the code of turnHtml and the functions it draws a turn with (in main.ts and the modules it calls) is pinned here. When this
  * fails: check every value the changed code reads; anything that is not the turn's own messages must be in savedTurnHtml's
  * `parts` or in `markupEnv`. Then record the new hash below. */
-// Pin the actual merged renderer. Error rows still use messageHtml/cardErrorsHtml; the separate upstream
-// persistent error-dismissal UI and IPC are not yet integrated. Its standalone tests remain unchanged.
+// Pin the merged renderer and Retry eligibility. The separate upstream persistent
+// error-dismissal UI and IPC are not yet integrated.
 const PINNED = {
-  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml',
+  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml', 'retryTargetId', 'session', 'isRunning',
     'messageHtml', 'activityHtml', 'accountSwitchHtml', 'userContent', 'foldedLabelHtml', 'changesRow', 'changesFoot', 'steerStateHtml', 'formatTime', 'loadSentImage', 'activityExpanded', 'provider', 'savedToolKey'],
+  'src/thread-errors.ts': ['retryErrorId', 'errorText', 'stripErrorPrefix', 'parseTurnFailure', 'allowedLoginCommand'],
+  'src/task-board.ts': ['taskStage'],
   'src/message-actions.ts': ['messageActionsHtml'],
   'src/schedules-thread.ts': ['scheduledMark', 'workflowStep'],
   'src/turn-changes.ts': ['renderTurnChanges', 'turnChangesFoot', 'fileTree'],
@@ -27,7 +30,7 @@ const PINNED = {
   'src/message-attachments.ts': ['attachmentChips'],
   'src/transcript-host.ts': ['lastHandoff', 'turnMessages', 'markupShared'],
 };
-const RECORDED = 'd34eaa3edcdfa945';
+const RECORDED = 'b3dd4b73662cd3d7';
 
 /** A top-level function's text in `file`, from its declaration to the next top-level statement. */
 function functionText(file, name) {
@@ -90,4 +93,29 @@ test('the merged saved-row renderers use the cache and invalidate it for externa
   assert.ok(functionText('src/main.ts', 'loadSentImage').includes('turnInputs.bump()'));
   assert.ok(source.includes('savedTurnHtml(turn, s.id, Boolean(bot), env)'));
   assert.ok(source.includes('savedTurnHtml(turn, id, false, env, thread)'));
+});
+
+test('Retry visibility and cached turn markup share the same current failure identity', () => {
+  const env = functionText('src/main.ts', 'markupEnv');
+  const renderer = functionText('src/main.ts', 'messageHtml');
+  assert.ok(env.includes('retryTargetId(sessionId, thread)'), 'the cache key must contain the same retry target as the renderer');
+  assert.ok(renderer.includes('retryTargetId(m.sessionId, thread) === m.id'));
+  const target = functionText('src/main.ts', 'retryTargetId');
+  for (const check of ['state.sessionId', 'webMode', 'task.archived', 'task.remoteDevice', 'task.cloud', 'teams.get', 'isRunning', 'retryErrorId(thread.messages, task.status)']) assert.ok(target.includes(check), check);
+
+  const cache = markupCache();
+  const user = { id: 1, role: 'user' }, error = { id: 2, role: 'error' };
+  const rows = [user, error];
+  let renders = 0;
+  function render(thread, status) {
+    const target = retryErrorId(thread, status);
+    return cache(user, [user, error], JSON.stringify([target]), () => (++renders, target === error.id ? 'Retry' : 'No Retry'));
+  }
+  assert.equal(render(rows, 'running'), 'No Retry');
+  assert.equal(render(rows, 'error'), 'Retry', 'failure classification invalidates saved markup without changing the old turn');
+  assert.equal(render(rows, 'error'), 'Retry');
+  assert.equal(renders, 2);
+  assert.equal(render([...rows, { id: 3, role: 'user' }], 'error'), 'No Retry', 'a new prompt invalidates an older retry');
+  assert.equal(render(rows, 'error'), 'Retry');
+  assert.equal(render(rows, 'idle'), 'No Retry');
 });

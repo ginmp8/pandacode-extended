@@ -63,3 +63,17 @@ test('draft PR target verification stays read-only on the guarded desktop surfac
   assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
   assert.equal(web.includes(name), false, 'no web command exposure');
 });
+
+test('exact linked-thread Observe fetch retains its desktop-only native contract', () => {
+  const name = 'superagent_source_fetch_thread';
+  const qualified = `superagent::events::${name},`;
+  const definition = read('src-tauri/src/superagent/events.rs');
+  assert.ok(read('src/preview-superagent.ts').includes(`case '${name}':`), 'existing preview command contract');
+  assert.match(definition, /pub async fn superagent_source_fetch_thread\([\s\S]*?\{\s*require_main_window\(&window\)\?;/);
+  assert.equal(mainRegistry.split(qualified).length - 1, 1, 'main desktop registration');
+  assert.equal(lib.split(qualified).length - 1, 1, 'exactly one registration');
+  assert.equal(web.includes(name), false, 'no web command exposure');
+  const fetch = definition.slice(definition.indexOf('pub async fn superagent_source_fetch_thread(')).split('\n}\n')[0];
+  assert.ok(fetch.indexOf('prepare_fetch(&store') < fetch.indexOf('crate::github::observe_event('));
+  assert.ok(fetch.indexOf('crate::github::observe_event(') < fetch.indexOf('record_fetched_event(&store'));
+});

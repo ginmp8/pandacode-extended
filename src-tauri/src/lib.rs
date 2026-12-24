@@ -5628,6 +5628,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         superagent::events::superagent_source_observe,
         superagent::events::superagent_source_poll_authenticated,
         superagent::events::superagent_source_observe_check_run,
+        superagent::events::superagent_source_fetch_thread,
         superagent::events::superagent_source_link_thread,
         superagent::events::superagent_source_link_issue_pull,
         superagent::events::superagent_source_unlink_thread,

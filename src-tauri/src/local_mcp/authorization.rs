@@ -119,6 +119,25 @@ pub(crate) fn authorize_team_action(db: &Connection, client_id: &str, task_id: &
     Ok(())
 }
 
+/// Resume only a local root owned by this still-paired client. A durable
+/// receipt does not replace current project, Team and Full Access grants.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn authorize_resume_team(db: &Connection, client: &str, task: &str) -> Result<()> {
+    authorize(db, client, "submitTurn", None, false)?;
+    let owned: Option<(String, String, String)> = db.query_row(
+        "SELECT s.project_id,s.mode,s.provider FROM sessions s
+         JOIN local_mcp_tasks t ON t.session_id=s.id
+         WHERE s.id=?1 AND t.client_id=?2 AND t.project_id=s.project_id
+           AND s.remote_device IS NULL AND s.cloud IS NULL AND s.archived=0 AND s.draft=0",
+        params![task,client], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).optional().map_err(|e|e.to_string())?;
+    let (project,mode,provider) = owned.ok_or("task_not_owned: Team recovery requires a client-owned local root task.")?;
+    authorize(db, client, "submitTurn", Some(&project), mode == "full")?;
+    authorize(db, client, "teams", Some(&project), mode == "full")?;
+    validate_full_access_provider(&provider, &mode)?;
+    Ok(())
+}
+
 /// Admission for live steering. The current paired owner, project, native run
 /// and grants must still match; a previous receipt or prompt cannot authorize
 /// an instruction to a replacement run, another task, or a worker session.

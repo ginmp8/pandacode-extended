@@ -1236,6 +1236,148 @@ fn state_fixture() -> (AppState, String) {
         sid,
     )
 }
+#[test]
+fn paired_mcp_resume_recovers_exact_team_once_and_rolls_back_failed_writes() {
+    let (state, sid) = state_fixture();
+    call(&state,&sid,"pandacode_dispatch_workers",json!({"assignments":[assignment("recover","fast","src/recover"),assignment("done","fast","src/done")]})).unwrap();
+    let paused = control_state(&state, &sid, "pause").unwrap();
+    let paused = {
+        let store = state.store.lock().unwrap();
+        let mut team = paused;
+        team.workers[1].status = "completed".into();
+        team.pending_setup = Some(profiles::TeamSetup {
+            architect: profiles::ModelSelection { provider:"claude".into(), model:"resume-model".into(), reasoning_effort:None },
+            config: team.config.clone(),
+        });
+        save(&store,&mut team).unwrap();
+        team
+    };
+    let (client, other) = {
+        let mut store = state.store.lock().unwrap();
+        let (client, _) = crate::local_mcp::pairing::store::issue_pending(&mut store.db, "Resume fixture", 1).unwrap();
+        let (other, _) = crate::local_mcp::pairing::store::issue_pending(&mut store.db, "Other fixture", 1).unwrap();
+        for principal in [&client, &other] {
+            store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1", [principal]).unwrap();
+            for cap in ["submitTurns", "teams"] {
+                store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,?2)", params![principal,cap]).unwrap();
+            }
+        }
+        let project = store.session(&sid).unwrap().project_id;
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,?3,0)", params![sid,client,project]).unwrap();
+        (client, other)
+    };
+    let request = McpWorkerRequest { client_id:&client,receipt_key:"resume-one",payload_hash:"hash" };
+    let wrong = McpWorkerRequest { client_id:&other,receipt_key:"resume-one",payload_hash:"hash" };
+    assert!(resume_mcp_team_state(&state,&sid,paused.generation,paused.revision,&wrong).unwrap_err().starts_with("task_not_owned:"));
+    assert!(resume_mcp_team_state(&state,&sid,paused.generation-1,paused.revision,&request).unwrap_err().starts_with("configuration_changed:"));
+    assert!(resume_mcp_team_state(&state,&sid,paused.generation,paused.revision+1,&request).unwrap_err().starts_with("configuration_changed:"));
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute("UPDATE sessions SET mode='full' WHERE id=?1",[&sid]).unwrap();
+    }
+    assert!(resume_mcp_team_state(&state,&sid,paused.generation,paused.revision,&request).unwrap_err().starts_with("full_access_denied:"));
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute("UPDATE sessions SET mode='ask' WHERE id=?1",[&sid]).unwrap();
+        store.db.execute_batch("CREATE TRIGGER reject_mcp_resume BEFORE UPDATE ON architect_teams BEGIN SELECT RAISE(ABORT,'inert fixture failed save'); END;").unwrap();
+    }
+    assert!(resume_mcp_team_state(&state,&sid,paused.generation,paused.revision,&request).is_err());
+    {
+        let store = state.store.lock().unwrap();
+        let persisted = load(&store,&sid).unwrap().unwrap();
+        assert_eq!(persisted.generation,paused.generation);
+        assert!(persisted.pending_setup.is_some());
+        assert_eq!(store.session(&sid).unwrap().model,"default");
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM local_mcp_receipts WHERE operation='resume_task_team'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        store.db.execute_batch("DROP TRIGGER reject_mcp_resume").unwrap();
+    }
+    let (result, changed) = resume_mcp_team_state(&state,&sid,paused.generation,paused.revision,&request).unwrap();
+    let resumed = changed.unwrap();
+    assert_eq!(resumed.generation,paused.generation+1);
+    assert_eq!(resumed.objective,paused.objective);
+    assert_eq!(resumed.status,"running");
+    assert!(resumed.pending_setup.is_none());
+    assert_eq!(state.store.lock().unwrap().session(&sid).unwrap().model,"resume-model");
+    assert_eq!(resumed.workers[0].id,paused.workers[0].id);
+    assert_eq!(resumed.workers[0].status,"queued");
+    assert_eq!(resumed.workers[1].id,paused.workers[1].id);
+    assert_eq!(resumed.workers[1].status,"completed");
+    assert_eq!(result["launchEvidence"],false);
+    let (replay, changed) = resume_mcp_team_state(&state,&sid,paused.generation,paused.revision,&request).unwrap();
+    assert_eq!(replay,result);
+    assert!(changed.is_none());
+    let conflict = McpWorkerRequest { payload_hash:"changed", ..request };
+    assert!(resume_mcp_team_state(&state,&sid,paused.generation,paused.revision,&conflict).unwrap_err().starts_with("idempotency_conflict:"));
+    let new_key = McpWorkerRequest { client_id:&client,receipt_key:"new",payload_hash:"hash" };
+    assert!(resume_mcp_team_state(&state,&sid,resumed.generation,resumed.revision,&new_key).unwrap_err().starts_with("task_not_pending:"));
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM local_mcp_receipts WHERE operation='resume_task_team'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        store.db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1",[&client]).unwrap();
+    }
+    let request = McpWorkerRequest { client_id:&client,receipt_key:"resume-one",payload_hash:"hash" };
+    assert!(resume_mcp_team_state(&state,&sid,paused.generation,paused.revision,&request).unwrap_err().starts_with("client_not_granted:"));
+}
+
+#[test]
+fn paired_mcp_resume_cannot_activate_privileged_council_saved_by_ui() {
+    let (state, sid) = state_fixture();
+    control_state(&state, &sid, "pause").unwrap();
+    let client = {
+        let mut store = state.store.lock().unwrap();
+        let (client, _) = crate::local_mcp::pairing::store::issue_pending(&mut store.db, "Resume fixture", 1).unwrap();
+        store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[&client]).unwrap();
+        for cap in ["submitTurns","teams"] {
+            store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,?2)", params![client,cap]).unwrap();
+        }
+        let project=store.session(&sid).unwrap().project_id;
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,?3,0)",params![sid,client,project]).unwrap();
+        client
+    };
+    let request=McpWorkerRequest{client_id:&client,receipt_key:"recover",payload_hash:"hash"};
+    for (pending, review) in [(false,false),(false,true),(true,false),(true,true)] {
+        let paused = {
+            let store=state.store.lock().unwrap();
+            let mut team=load(&store,&sid).unwrap().unwrap();
+            team.config.council=Some(CouncilConfig::default());
+            team.pending_setup=None;
+            let mut config=team.config.clone();
+            let council=config.council.as_mut().unwrap();
+            if review {
+                council.review_permissions=Some(reviewer_security::ReviewerPermissionSelection{authorization_id:"ui-authority".into(),grants:vec![]});
+            } else {
+                council.post_acceptance_issue=Some(council::PostAcceptanceIssue{authorization_id:"ui-authority".into(),repository:"owner/repo".into()});
+            }
+            if pending {
+                team.pending_setup=Some(profiles::TeamSetup{architect:profiles::ModelSelection{provider:"claude".into(),model:"different".into(),reasoning_effort:None},config});
+            } else {
+                team.config=config;
+            }
+            save(&store,&mut team).unwrap();
+            team
+        };
+        assert!(resume_mcp_team_state(&state,&sid,paused.generation,paused.revision,&request).unwrap_err().starts_with("permission_denied:"));
+        let store=state.store.lock().unwrap();
+        let persisted=load(&store,&sid).unwrap().unwrap();
+        assert_eq!(persisted.generation,paused.generation);
+        assert_eq!(persisted.status,"paused");
+        assert_eq!(persisted.config,paused.config);
+        assert_eq!(persisted.pending_setup,paused.pending_setup);
+        assert_eq!(store.session(&sid).unwrap().model,"default");
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM local_mcp_receipts WHERE operation='resume_task_team'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+    let ordinary={
+        let store=state.store.lock().unwrap();
+        let mut team=load(&store,&sid).unwrap().unwrap();
+        team.config.council=Some(CouncilConfig::default());
+        team.pending_setup=None;
+        save(&store,&mut team).unwrap();
+        team
+    };
+    let (_,changed)=resume_mcp_team_state(&state,&sid,ordinary.generation,ordinary.revision,&request).unwrap();
+    assert_eq!(changed.unwrap().config.council,Some(CouncilConfig::default()));
+}
+
 fn call(state: &AppState, sid: &str, name: &str, args: Value) -> Result<Value> {
     let gen = load(&state.store.lock().unwrap(), sid)?.unwrap().generation;
     dispatch_state(state, sid, gen, name, args, &AtomicBool::new(false)).map(|x| x.0)

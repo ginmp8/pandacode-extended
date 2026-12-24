@@ -555,7 +555,7 @@ pub(super) fn workers(store: &crate::storage::Store, client_id: &str, args: &Val
             "launchEvidence":false}));
     }
     let next = offset + items.len();
-    Ok(json!({"taskId":task_id,"generation":team.generation,"revision":team.dispatch_revision,
+    Ok(json!({"taskId":task_id,"generation":team.generation,"revision":team.dispatch_revision,"snapshotRevision":team.revision,
         "teamStatus":team.status,"items":items,"hasMore":next<team.workers.len(),
         "nextOffset":(next<team.workers.len()).then_some(next)}))
 }

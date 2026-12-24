@@ -690,6 +690,14 @@ impl DesktopExecutor {
             "create_task" => self.create_task(client, args).await,
             "submit_turn" => self.submit_turn(client, args).await,
             "steer_task" => self.steer_task(client,args).await,
+            "resume_task_team" => {
+                let hash = receipts::payload_hash(args)?;
+                crate::architect::mcp_resume_team(&self.app,
+                    args["task_id"].as_str().expect("validated task id"),
+                    args["generation"].as_u64().expect("validated generation"),
+                    args["snapshot_revision"].as_u64().expect("validated snapshot revision"),
+                    client.id(), args["idempotency_key"].as_str().expect("validated receipt key"), &hash)
+            }
             "configure_task" | "get_task_settings" => self.task_settings(client, name, args).await,
             "get_task_status" => self.get_task_status(client, args),
             "get_task_results" => {

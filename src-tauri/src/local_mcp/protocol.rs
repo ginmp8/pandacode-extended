@@ -257,6 +257,7 @@ fn tool_catalog() -> Vec<Value> {
         ("create_task", "Create a pending task in a registered project; submit_turn is the separate native start operation", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"provider":{"type":"string","minLength":1,"maxLength":40},"model":{"type":"string","minLength":1,"maxLength":200},"mode":{"type":"string","enum":["ask","auto","review","plan","full"]},"title":{"type":"string","minLength":1,"maxLength":160},"description":{"type":"string","maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["project_id","provider","model","title","description","idempotency_key"],"additionalProperties":false})),
         ("submit_turn", "Admit a turn to a pending or settled local task with optional small inline image attachments; retry returns the same durable turn ID, not a harness-start assertion", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"prompt":{"type":"string","minLength":1,"maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128},"attachments":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["image"]},"name":{"type":"string","minLength":1,"maxLength":128},"data_url":{"type":"string","minLength":1,"maxLength":40960}},"required":["kind","name","data_url"],"additionalProperties":false}}},"required":["task_id","prompt","idempotency_key"],"additionalProperties":false})),
         ("steer_task", "Send an additional instruction to one exact running native task execution without starting a replacement run; retries replay its acceptance receipt", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"run_id":{"type":"string","minLength":1,"maxLength":128},"prompt":{"type":"string","minLength":1,"maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","run_id","prompt","idempotency_key"],"additionalProperties":false})),
+        ("resume_task_team", "Resume the exact paused, failed or interrupted native Team objective; accepted recovery is not a launch receipt", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"generation":{"type":"integer","minimum":0,"maximum":9007199254740991u64},"snapshot_revision":{"type":"integer","minimum":0,"maximum":9007199254740991u64},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","generation","snapshot_revision","idempotency_key"],"additionalProperties":false})),
         ("get_task_status", "Read a task's canonical status and native approval/input state", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id"],"additionalProperties":false})),
         ("get_task_results", "Read redacted saved assistant results from an owned task or its worker, optionally restricted to a recorded run_id; follow nextCursor across messages and within long messages, no tool or user transcript; oversized messages are explicitly withheld", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"run_id":{"type":"string","minLength":1,"maxLength":128},"worker_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":40},"limit":{"type":"integer","minimum":1,"maximum":4}},"required":["task_id"],"additionalProperties":false})),
         ("list_task_workers", "List owned Team workers with their native saved configuration, status and current generation; saved settings are not launch evidence", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["task_id"],"additionalProperties":false})),
@@ -300,6 +301,7 @@ pub(super) fn capability_inventory() -> Value {
             "configure_task" => (vec!["configureTasks"], "owned_task", "teams for Team/Council; fullAccess for full mode"),
             "submit_turn" => (vec!["submitTurns"], "owned_task", "teams for Team; fullAccess for full mode; settled local task only"),
             "steer_task" => (vec!["submitTurns"], "owned_task", "exact active root run; teams for Team; fullAccess for full mode"),
+            "resume_task_team" => (vec!["submitTurns", "teams"], "owned_task", "exact paused/failed/interrupted Team revision and generation; fullAccess for full mode"),
             "get_task_delivery" => (vec!["read"], "owned_task", "verified attached worktree; local snapshot only"),
             "stage_task_files" | "commit_task" => (vec!["commitTasks"], "owned_task", "settled attached worktree; exact branch and HEAD; explicit paths or staged digest"),
             "push_task" => (vec!["pushTasks"], "owned_task", "settled clean worktree; exact branch and HEAD; verified GitHub origin; no force"),
@@ -315,7 +317,7 @@ pub(super) fn capability_inventory() -> Value {
         json!({"tool":name,"state":"implemented","requiredGrants":grants,
             "scope":scope,"conditional":conditional})
     }).collect::<Vec<_>>();
-    json!({"inventoryVersion":5,"transport":"windows_desktop_stdio",
+    json!({"inventoryVersion":6,"transport":"windows_desktop_stdio",
         "readPolicy":"Any granted non-fullAccess capability implies read within the granted project scope.",
         "evidencePolicy":"Implemented identifies an exposed native or protocol path, not a successful real harness run.",
         "actions":actions,
@@ -526,6 +528,7 @@ mod tests {
                 "create_task",
                 "submit_turn",
                 "steer_task",
+                "resume_task_team",
                 "get_task_status",
                 "get_task_results",
                 "list_task_workers",
@@ -552,6 +555,20 @@ mod tests {
     }
 
     #[test]
+    fn resume_team_schema_requires_exact_generation_revision_and_key() {
+        let valid=json!({"task_id":"task","generation":2,"snapshot_revision":4,"idempotency_key":"resume"});
+        assert!(validate_arguments("resume_task_team",&valid).is_ok());
+        for key in ["generation","snapshot_revision","idempotency_key"] {
+            let mut missing=valid.clone();missing.as_object_mut().unwrap().remove(key);
+            assert!(validate_arguments("resume_task_team",&missing).is_err());
+        }
+        let mut bad=valid.clone();bad["generation"]=json!(2.5);
+        assert!(validate_arguments("resume_task_team",&bad).is_err());
+        let mut bad=valid;bad["snapshot_revision"]=json!(-1);
+        assert!(validate_arguments("resume_task_team",&bad).is_err());
+    }
+
+    #[test]
     fn capability_inventory_covers_every_public_tool_and_keeps_publication_explicit() {
         let inventory = capability_inventory();
         let actions = inventory["actions"].as_array().unwrap();
@@ -566,7 +583,7 @@ mod tests {
         let profiles = actions.iter().find(|item| item["tool"] == "list_team_profiles").unwrap();
         assert_eq!(profiles["requiredGrants"], json!(["read","teams"]));
         assert_eq!(profiles["scope"], "granted_project");
-        assert_eq!(inventory["inventoryVersion"], 5);
+        assert_eq!(inventory["inventoryVersion"], 6);
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","limit":4})).is_ok());
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","limit":5})).is_err());
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","client_id":"other"})).is_err());

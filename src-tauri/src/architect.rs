@@ -2349,7 +2349,7 @@ fn save_settled_with_design(
 #[serde(rename_all = "camelCase")]
 pub struct ArchitectReadSnapshot {
     #[serde(flatten)]
-    team: TeamSnapshot,
+    pub(crate) team: TeamSnapshot,
     council_findings: Vec<council::CouncilFinding>,
     council_historical_reported_findings: Vec<council::CouncilHistoricalReportedFinding>,
     council_reported_findings: Vec<council::CouncilHistoricalReportedFinding>,

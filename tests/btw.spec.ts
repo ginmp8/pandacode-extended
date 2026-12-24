@@ -325,9 +325,11 @@ test('a saved side reply replaces the live reply when session refresh finishes l
       w.__btwFinish(sessionId, 'Final background answer.');
     }, id);
     await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseBtwReload)).toBe('function');
-    await expect.poll(async () => (await calls(page, 'get_messages')).filter(call => call.args.sessionId === id).length).toBeGreaterThan(reads);
-    // Allow the already-loaded history to paint while the finishing stream is still retained.
-    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    // The reconciled response handoff reads the session before its final page. Until that first
+    // read completes the live reply remains visible, and no duplicate saved reply is rendered.
+    await expect(log(page)).toContainText('Final background answer.');
+    await expect(log(page).locator('.btw-stream-region .live-message')).toHaveCount(1);
+    expect((await calls(page, 'get_messages')).filter(call => call.args.sessionId === id).length).toBe(reads);
   } finally {
     await page.evaluate(() => {
       const w = window as any;
@@ -335,6 +337,7 @@ test('a saved side reply replaces the live reply when session refresh finishes l
       w.__releaseBtwReload?.();
     });
   }
+  await expect.poll(async () => (await calls(page, 'get_messages')).filter(call => call.args.sessionId === id).length).toBeGreaterThan(reads);
   await expect(answers(page)).toHaveCount(1);
   await expect(answers(page)).toContainText('Final background answer.');
   await expect(log(page).locator('.btw-stream-region .live-message')).toHaveCount(0);
@@ -455,7 +458,7 @@ async function openSide(page: Page, question = 'first question'): Promise<string
   await expect(answers(page)).toHaveCount(1); await idle(page);
   return (await calls(page, 'send_message')).at(-1).args.sessionId;
 }
-test('side /recap stays on its originating task when navigation overtakes slash resolution', async ({ page }) => {
+test('side /recap restores its originating draft when navigation overtakes slash resolution', async ({ page }) => {
   // /recap is a Codex app command; the default preview task uses Claude.
   await page.locator('.task-item[data-id="session-2"]').click();
   await expect(prompt(page)).toHaveAttribute('data-session-id', 'session-2');
@@ -482,10 +485,10 @@ test('side /recap stays on its originating task when navigation overtakes slash 
   await page.getByRole('button', { name: 'Open side thread as a full thread', exact: true }).click();
   await expect(page.locator(`.task-item[data-id="${originalSide}"]`)).toHaveAttribute('aria-current', 'page');
   await page.evaluate(() => (window as any).__releaseBtwSlash());
-  await expect.poll(() => calls(page, 'send_message').then(list => list.length)).toBe(before + 1);
-  const sent = (await calls(page, 'send_message')).at(-1);
-  expect(sent.args.sessionId).toBe(originalSide);
-  expect(sent.args.text).toContain('Summarize this conversation concisely: objective, changes, important decisions, validation, and remaining work.');
+  // Losing panel ownership must not send into any task. Restore the exact submitted draft
+  // to the now-full original side thread once the pending resolution settles.
+  await expect(page.locator('#prompt')).toHaveValue('/recap ');
+  expect(await calls(page, 'send_message')).toHaveLength(before);
   expect(await calls(page, 'create_session')).toHaveLength(1);
 });
 
@@ -670,7 +673,7 @@ test('a side thread approval is answered in the panel', async ({ page }) => {
   await expect(page.locator('.btw-head small')).toHaveText(/^Needs your input/);
   await expect(page.locator('#approval-bar .approval-bar')).toHaveCount(0);
   await bar.getByRole('button', { name: 'Approve', exact: true }).click();
-  await expect.poll(() => calls(page, 'respond_approval').then(list => list.map(call => call.args))).toEqual([{ sessionId: sideId, requestId: 'side-approval', approved: true }]);
+  await expect.poll(() => calls(page, 'respond_approval').then(list => list.map(call => call.args))).toEqual([{ sessionId: sideId, requestId: 'side-approval', approved: true, attended: true }]);
   await expect(bar).toHaveCount(0);
 });
 
@@ -856,7 +859,10 @@ base('mounted side transcript recovers from a rejected reconnect history read', 
     let streaming = false;
     const session = { id: 'reconnect-fixture', title: 'Fixture', provider: 'codex' };
     const widget = new BtwPanel({
+      mainId: () => 'reconnect-main', generation: () => 1,
       side: () => ({ session, hiddenThrough: 0 }),
+      reportVisible: () => Promise.resolve(), hydrateLive: () => undefined, sendBlocked: () => false,
+      releaseStream: () => undefined, workspacePath: () => '', providerFor: () => 'codex',
       call: () => new Promise((resolve, reject) => reads.push({ resolve, reject })),
       running: () => streaming, streaming: () => streaming,
       waiting: () => false, mainRunning: () => false, draft: () => '',

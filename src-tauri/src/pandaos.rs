@@ -19,18 +19,16 @@ use tokio::io::AsyncReadExt;
 #[path = "pandaos_validate.rs"]
 mod validate;
 /// The SSH target rules, shared with the PandaOS relay tunnel (`remote/tunnel.rs`).
-pub(crate) use validate::{validate_host, validate_port, validate_ssh_user};
+pub(crate) use validate::{validate_host, validate_port};
 #[path = "pandaos_consent.rs"]
 mod consent;
-pub(crate) use consent::{claude_install_settings, ensure_prompting_launch, install_target, InstallTarget, Ledger as InstallLedger, INSTALL_DATA};
+pub(crate) use consent::{claude_install_settings, install_target, InstallTarget, Ledger as InstallLedger};
 #[cfg(test)]
-pub(crate) use consent::Refusal;
+pub(crate) use consent::{Refusal, INSTALL_DATA};
 pub(crate) use validate::{
     lock_file, parse_boat_url, probe_address_refused, validate_https_boat_url, validate_probe_addrs,
     validate_probe_literal, WriteLock, PROBE_ADDRESS_ERROR,
 };
-#[cfg(test)]
-pub(crate) use validate::FORCE_DOT_LOCK;
 use validate::*;
 
 const FILE_NAME: &str = "pandaos.json";

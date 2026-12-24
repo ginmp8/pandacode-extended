@@ -144,7 +144,7 @@ impl Run for Archive {
             }
             let settled = !task.archived || !self.archived;
             let task = if settled && task.task_stage != stage {
-                crate::set_task_stage(ctx.app.clone(), ctx.state(), self.session_id.clone(), stage.to_owned()).await?
+                crate::set_task_stage(ctx.app.clone(), ctx.state(), self.session_id.clone(), stage.to_owned(), Some(false)).await?
             } else {
                 task
             };
@@ -426,7 +426,7 @@ impl Run for SetStage {
             allow_task_mode(&task.mode, None, ctx.full_access)?;
             // A woken lead dispatches workers, which run in full access.
             super::allow_remote_team_for(&ctx.state(), &self.session_id, ctx.full_access).await?;
-            let task = crate::set_task_stage(ctx.app.clone(), ctx.state(), self.session_id, self.stage).await?;
+            let task = crate::set_task_stage(ctx.app.clone(), ctx.state(), self.session_id, self.stage, Some(false)).await?;
             changed(ctx.app);
             Ok(goal_reply(&task))
         })

@@ -392,8 +392,8 @@ impl Run for Roster {
 // Accept and finish on the Council card" would leave the phone with no card to press.
 
 /// The snapshot both Council methods answer with, the same one `task.team` sends (phones decode one type).
-fn council_reply(team: crate::architect::TeamSnapshot) -> Value {
-    super::super::host::remote_team_reply(&team)
+fn council_reply(snapshot: crate::architect::ArchitectReadSnapshot) -> Value {
+    super::super::host::remote_team_reply(&snapshot.team)
 }
 
 #[derive(Debug)]
@@ -409,7 +409,26 @@ fn council_config_param(params: &Value) -> Result<Option<CouncilConfig>> {
         target: read("target")?.as_f64().ok_or("Invalid council.target.")?,
         max_rounds: read("maxRounds")?.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("Invalid council.maxRounds.")?,
         reviewers: read("reviewers")?.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("Invalid council.reviewers.")?,
+        ..CouncilConfig::default()
     }))
+}
+
+/// Preserve desktop-owned advanced configuration when a legacy phone changes numeric settings.
+fn legacy_council_update(requested: Option<CouncilConfig>, current: Option<CouncilConfig>) -> Result<Option<CouncilConfig>> {
+    Ok(match (requested, current) {
+        (Some(requested), Some(existing)) => Some(CouncilConfig {
+            target: requested.target, max_rounds: requested.max_rounds,
+            reviewers: if existing.reviewer_bot_ids.is_empty() && existing.composition.is_none() {
+                requested.reviewers
+            } else { existing.reviewers },
+            ..existing
+        }),
+        (None, Some(existing)) if !existing.reviewer_bot_ids.is_empty() || existing.composition.is_some()
+            || existing.review_permissions.is_some() || existing.post_acceptance_issue.is_some()
+            || !existing.optional_skill_ids.is_empty() || !existing.required_check_skill_ids.is_empty() =>
+            return Err("Change advanced Council configuration on the desktop.".into()),
+        (requested, _) => requested,
+    })
 }
 
 impl Run for SetCouncil {
@@ -422,6 +441,12 @@ impl Run for SetCouncil {
             super::allow_remote_team_for(&ctx.state(), &session_id, ctx.full_access).await?;
             // Nobody at this Mac changed it: the lead turn it may start is unattended, as `team.resume`'s is.
             crate::turn_origin::wake_unattended(&session_id);
+            let council = {
+                let state = ctx.state();
+                let store = state.store.lock().map_err(|e| e.to_string())?;
+                let current = architect::load(&store, &session_id)?.and_then(|team| team.config.council);
+                legacy_council_update(council, current)?
+            };
             let team = architect::architect_set_council(ctx.app.clone(), ctx.state(), session_id, council, Some(false)).await?;
             team.map_or_else(|| Err("This task has no team.".into()), |team| Ok(council_reply(team)))
         })
@@ -555,6 +580,23 @@ mod tests {
             let act = body.find(&format!("{marker}(")).unwrap_or_else(|| panic!("{name} calls {marker}"));
             assert!(drive < gate && gate < act, "{name} gates before it acts");
         }
+    }
+
+    #[test]
+    fn legacy_phone_council_settings_keep_desktop_reviewer_selection() {
+        let advanced = CouncilConfig {
+            reviewers: 2, reviewer_bot_ids: vec!["review-a".into(), "review-b".into()],
+            optional_skill_ids: vec!["review-skill".into()], ..CouncilConfig::default()
+        };
+        let requested = CouncilConfig { target: 8.5, max_rounds: 5, reviewers: 0, ..CouncilConfig::default() };
+        let updated = legacy_council_update(Some(requested.clone()), Some(advanced.clone())).unwrap().unwrap();
+        assert_eq!((updated.target, updated.max_rounds, updated.reviewers), (8.5, 5, 2));
+        assert_eq!(updated.reviewer_bot_ids, advanced.reviewer_bot_ids);
+        assert_eq!(updated.optional_skill_ids, advanced.optional_skill_ids);
+        assert!(legacy_council_update(None, Some(advanced)).is_err());
+        let ordinary = legacy_council_update(Some(requested), Some(CouncilConfig::default())).unwrap().unwrap();
+        assert_eq!(ordinary.reviewers, 0);
+        assert!(legacy_council_update(None, Some(CouncilConfig::default())).unwrap().is_none());
     }
 
     #[test]

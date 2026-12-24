@@ -183,14 +183,15 @@ async fn post(ctx: Ctx<'_>, this: Post) -> Result<Value> {
     let (channel_id, requested) = (this.channel_id.clone(), this.recipients.clone());
     // Decide the fan-out and prove this device may wake every bot before anything is queued.
     let recipients = with_store(&ctx, move |store| {
-        let room = desktop::get(store, &channel_id)?;
+        let room = desktop::shared_channel(store, &channel_id)?;
         let recipients = intended_recipients(&room, &requested)?;
         allow_members(store, &room, &recipients, full_access)?;
         Ok(recipients)
     })
     .await?;
     let (app, channel_id, text) = (ctx.app.clone(), this.channel_id, this.text);
-    desktop::post(&app, &channel_id, &text, Some(recipients)).await?;
+    desktop::post_with_check(app.clone(), ctx.state(), channel_id, text, Some(recipients), None,
+        move |store, room, recipients| allow_members(store, room, recipients, full_access)).await?;
     Ok(json!({"posted": true}))
 }
 

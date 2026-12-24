@@ -181,7 +181,13 @@ test('CI lints and tests every engine crate, builds siblings before app tests an
     }
   }
   for (const body of [job(ci, 'rust'), job(ci, 'rust-platforms'), await workflow('release-smoke.yml')]) {
-    assert.match(body, /npm run engines:build -- release\n(?: *#.*\n)* *cargo test --locked --release .*real_audio/);
+    const smoke = body.split('npm run engines:build -- release\n')[1]?.split(/\n {6}- /)[0];
+    assert.ok(smoke, 'release engine build must precede the real audio command in the same step');
+    assert.match(smoke, /^ +cargo test --locked --release .*real_audio.*--exact --ignored --nocapture.*tee .*real-audio\.log/m);
+    assert.match(smoke, /grep -q 'test result: ok\. 1 passed'/);
+    if (body.includes('audio-smoke-identity.mjs')) {
+      assert.match(smoke, /cargo test --locked --release .*--no-run[\s\S]*node scripts\/release\/audio-smoke-identity\.mjs record[\s\S]*export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER[\s\S]*cargo test --locked --release .*real_audio/);
+    }
   }
   const filters = job(ci, 'computer').split('--lib -- ')[1].split('\n')[0].replace(/'$/, '').split(' ');
   for (const name of [
@@ -203,9 +209,16 @@ test('all six release rows use the CI speech CPU flags and gate the upload on pa
     if (target === 'linux-x86_64') assert.ok(job(ci, 'rust').includes(`TRANSCRIBE_CMAKE_ARGS: '${flags}'`));
     else assert.ok(platforms.includes(`target: ${target}, transcribe_cmake: '${flags}'`), target);
   }
-  assert.match(release, /run: node scripts\/release\/build.mjs[\s\S]*run: node scripts\/release\/ci-startup-smoke.mjs\s+- uses: actions\/upload-artifact/);
-  const smoke = release.split('- name: Check packaged app startup')[1].split('- uses:')[0];
+  assert.match(release, /^ +run: .*node scripts\/release\/build.mjs.*\n[\s\S]*run: node scripts\/release\/ci-startup-smoke.mjs[\s\S]*- uses: actions\/upload-artifact/m);
+  const build = release.split('- name: Build installer')[1].split(/\n {6}- /)[0];
+  assert.match(build, /runner\.os == 'macOS' && 'bash scripts\/release\/retry-macos-dmg-build\.sh' \|\| 'node scripts\/release\/build.mjs'/);
+  assert.match(await readFile(join(root, 'scripts/release/retry-macos-dmg-build.sh'), 'utf8'), /node scripts\/release\/build.mjs/);
+  const smoke = release.split('- name: Check packaged app startup')[1].split(/\n {6}- /)[0];
+  assert.match(smoke, /run: node scripts\/release\/ci-startup-smoke.mjs/);
   assert.doesNotMatch(smoke, /\bif:|continue-on-error:/);
+  const upload = release.split('- uses: actions/upload-artifact')[1].split(/\n {6}- /)[0];
+  assert.doesNotMatch(upload, /\bif:|continue-on-error:/);
+  assert.match(upload, /if-no-files-found: error/);
 });
 
 test('unknown targets fail before packaging without helpers', async () => {

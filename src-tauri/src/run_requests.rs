@@ -56,7 +56,9 @@ pub(crate) fn record_request_event(
 // miss a caller holding the other API's lock in the event sink.
 pub(crate) use crate::registry_locks::{lock_agents, lock_store, RegistryGuard};
 #[cfg(debug_assertions)]
-pub(crate) use crate::registry_locks::{registry_held, store_held};
+pub(crate) use crate::registry_locks::registry_held;
+#[cfg(test)]
+use crate::registry_locks::store_held;
 
 /// Records and shows a confirmed automatic stop: its transcript notes and its error event.
 pub(crate) fn show_settled_stop(app: &tauri::AppHandle, store: &Arc<Mutex<Store>>, settled: worker_approvals::Settled) {

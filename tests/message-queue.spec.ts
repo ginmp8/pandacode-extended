@@ -15,7 +15,10 @@ const emit = (page: Page, event: Record<string, unknown>) => page.evaluate(event
 // Preview boot is a fixture precondition, not part of the queue interaction budget.
 const test = base.extend<{ appearance: { theme: string; scale: number } | null; queueReady: void }>({
   appearance: [null, { option: true }],
-  queueReady: [async ({ page, appearance }, use) => {
+  queueReady: [async ({ page, appearance }, use, testInfo) => {
+    // Exercise the macOS-only computer-use UI on hosted Linux browsers, without changing the production platform gate.
+    if (testInfo.title.includes('unattended')) await page.addInitScript(() =>
+      Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' }));
     if (appearance) await page.addInitScript(({ theme, scale }) => {
       localStorage.setItem('pandacode.theme', theme);
       localStorage.setItem('pandacode.uiScale', String(scale));

@@ -728,13 +728,18 @@ pub(crate) fn view_in_as(root: &Path, repo: Option<&str>, kind: &str, number: i6
 
 /// Open issues and pull requests matching the picker's query.
 pub fn search(root: &Path, query: &str, limit: usize) -> Result<Vec<Item>, String> {
+    search_as(root, query, limit, Trust::Desktop)
+}
+/// [`search`] with the caller's trust: the phone's `github.search` passes
+/// `Trust::phone(full_access)` so `gh`'s `git` runs with the hardened environment.
+pub(crate) fn search_as(root: &Path, query: &str, limit: usize, trust: Trust) -> Result<Vec<Item>, String> {
     let query = valid_query(query)?;
     let limit = limit.clamp(1, 20).to_string();
     let mut items = Vec::new();
     if let Ok(number) = query.trim_start_matches('#').parse::<i64>() {
         if number > 0 {
             for kind in ["issue", "pull"] {
-                if let Ok(value) = view(root, kind, number, "number,title,state,url,author,isDraft") {
+                if let Ok(value) = view_as(root, kind, number, "number,title,state,url,author,isDraft", trust) {
                     items.extend(item(kind, &value));
                 }
             }
@@ -749,7 +754,7 @@ pub fn search(root: &Path, query: &str, limit: usize) -> Result<Vec<Item>, Strin
         if !query.is_empty() {
             args.push(&search);
         }
-        let value = json(&run_gh(root, &args, TIMEOUT)?)?;
+        let value = json(&run_gh_as(root, &args, TIMEOUT, trust)?)?;
         items.extend(value.as_array().into_iter().flatten().filter_map(|v| item(kind, v)));
     }
     Ok(items)
@@ -1025,6 +1030,143 @@ pub(crate) fn review_pull_as(root: &Path, repo: &str, number: i64, event: Review
     let args = pr_review_args(repo, number, event, body);
     run_gh_as(root, &args.iter().map(String::as_str).collect::<Vec<_>>(), TIMEOUT, trust)?;
     Ok(())
+}
+
+fn valid_draft_pr_repository(repository: &str) -> bool {
+    if repository.len() > 200 {
+        return false;
+    }
+    let mut parts = repository.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default();
+    let valid_component = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+            })
+    };
+    parts.next().is_none() && valid_component(owner) && valid_component(name)
+}
+
+fn valid_draft_pr_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 200
+        && !branch.starts_with('-')
+        && !branch.ends_with('.')
+        && !branch.ends_with('/')
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.contains("@{")
+        && !branch.bytes().any(|byte| {
+            !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'))
+        })
+}
+
+fn encode_path_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push_str(&format!("{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn branch_sha(
+    root: &Path,
+    repository: &str,
+    branch: &str,
+    run_gh: &mut impl FnMut(&Path, &[&str], Duration) -> Result<Capture, String>,
+) -> Result<String, String> {
+    let endpoint = format!(
+        "repos/{repository}/branches/{}",
+        encode_path_component(branch)
+    );
+    let value = run_gh(root, &["api", &endpoint], TIMEOUT).and_then(|capture| json(&capture))?;
+    let name = text(&value, "name");
+    let sha = value
+        .get("commit")
+        .map(|commit| text(commit, "sha"))
+        .unwrap_or_default();
+    if name != branch
+        || !(40..=64).contains(&sha.len())
+        || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("GitHub did not verify the exact branch in the selected repository.".into());
+    }
+    Ok(sha)
+}
+
+/// Revalidate the Ticket project's actual repository and pushed head. The base
+/// must be an existing branch in that same repository. This function only
+/// performs reads; it never pushes or creates a branch.
+pub(crate) fn verify_draft_pull_request_target(
+    root: &Path,
+    repository: &str,
+    head: &str,
+    base: &str,
+) -> Result<String, String> {
+    let mut run_gh = |root: &Path, args: &[&str], timeout| run_gh(root, args, timeout);
+    verify_draft_pull_request_target_with(root, repository, head, base, &mut run_gh)
+}
+
+pub(crate) fn verify_draft_pull_request_target_with(
+    root: &Path,
+    repository: &str,
+    head: &str,
+    base: &str,
+    run_gh: &mut impl FnMut(&Path, &[&str], Duration) -> Result<Capture, String>,
+) -> Result<String, String> {
+    if !valid_draft_pr_branch(head) || !valid_draft_pr_branch(base) || head == base {
+        return Err("Choose distinct valid head and base branches.".into());
+    }
+    if !valid_draft_pr_repository(repository) {
+        return Err("Provide one exact GitHub repository in owner/name form.".into());
+    }
+
+    let status = crate::workspace::git_status(root, Trust::Desktop)?;
+    if !status.is_repo || status.branch != head {
+        return Err("The head must be the active Ticket worker's current repository branch.".into());
+    }
+    if !status.files.is_empty() {
+        return Err("The active Ticket checkout must be clean before creating a draft pull request.".into());
+    }
+    let local_head = crate::workspace::checked(crate::workspace::run_git_bounded(
+        root,
+        &["rev-parse", "HEAD"],
+        256,
+        false,
+        Duration::from_secs(10),
+    )?)?;
+    let local_head = String::from_utf8(local_head.bytes)
+        .map_err(|_| "Git returned an unreadable local head commit.")?;
+    let local_head = local_head.trim();
+    if !(40..=64).contains(&local_head.len())
+        || !local_head.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("Git did not return an exact local head commit.".into());
+    }
+
+    let remote = run_gh(
+        root,
+        &["repo", "view", "--json", "nameWithOwner,defaultBranchRef,url"],
+        TIMEOUT,
+    )
+    .and_then(|capture| json(&capture))?;
+    if text(&remote, "nameWithOwner") != repository {
+        return Err("The repository must match the active Ticket project's GitHub remote.".into());
+    }
+    let pushed_head = branch_sha(root, repository, head, run_gh)?;
+    if pushed_head != local_head {
+        return Err("The active Ticket head is not pushed at its current commit.".into());
+    }
+    branch_sha(root, repository, base, run_gh)?;
+    Ok(pushed_head)
 }
 
 #[cfg(test)]

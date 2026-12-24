@@ -166,7 +166,7 @@ fn member_ids(store: &Store, channel_id: &str) -> Result<Vec<String>> {
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
 
-fn shared_channel(store: &Store, id: &str) -> Result<SharedChannel> {
+pub(crate) fn shared_channel(store: &Store, id: &str) -> Result<SharedChannel> {
     let row: (String, String, Option<String>, bool, i64) = store.db
         .prepare_cached("SELECT id,name,lead_bot_id,archived,updated_at FROM bot_shared_channels WHERE id=?1")
         .and_then(|mut statement| statement.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional())
@@ -1595,6 +1595,16 @@ pub async fn bot_shared_channel_archive(app:tauri::AppHandle,state:State<'_,AppS
 
 #[tauri::command]
 pub async fn bot_shared_channel_post(app:tauri::AppHandle,state:State<'_,AppState>,channel_id:String,text:String,recipients:Option<Vec<String>>,council:Option<crate::architect::CouncilConfig>) -> Result<()> {
+    post_with_check(app, state, channel_id, text, recipients, council, |_, _, _| Ok(())).await
+}
+
+/// Same native post path for a paired remote caller, with its authorization rechecked
+/// against the actual room and recipients before the transaction persists any assignment.
+pub(crate) async fn post_with_check(
+    app: tauri::AppHandle, state: State<'_, AppState>, channel_id: String, text: String,
+    recipients: Option<Vec<String>>, council: Option<crate::architect::CouncilConfig>,
+    check: impl Fn(&Store, &SharedChannel, &[String]) -> Result<()> + Send + Sync,
+) -> Result<()> {
     let text=text.trim().to_owned();
     if text.is_empty() || text.chars().count()>MAX_TEXT { return Err("Write a channel message under 16,384 characters.".into()); }
     let (channel,message_id,recipients)={
@@ -1602,6 +1612,7 @@ pub async fn bot_shared_channel_post(app:tauri::AppHandle,state:State<'_,AppStat
         let channel=shared_channel(&store,&channel_id)?;
         if channel.archived { return Err("This channel is deleted.".into()); }
         let recipients=route_recipients(&channel.member_ids,channel.lead_bot_id.as_deref(),recipients.as_deref().unwrap_or_default())?;
+        check(&store, &channel, &recipients)?;
         if let Some(config) = &council {
             crate::architect::validate_channel_reviewers(&store, config, &channel.member_ids, &recipients)?;
         }

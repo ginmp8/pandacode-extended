@@ -31,7 +31,8 @@ html .btw-composer:has(.btw-input:placeholder-shown) .send-button:not(.stop-butt
 /* The queue at panel width: its status line ellipsizes and the row's buttons wrap under the text. */
 .btw-panel .queue-panel{min-width:0}
 .btw-panel .queue-heading{min-width:0}
-.btw-panel .queue-next{min-width:0;overflow:hidden;text-overflow:ellipsis;display:block}
+.btw-panel .queue-next{min-width:0;overflow:hidden;text-overflow:ellipsis;display:block;white-space:normal}
+.btw-panel .queue-agent{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap}
 .btw-panel .queue-row{flex-wrap:wrap}
 .btw-panel .queue-text{min-width:0;flex:1 1 60%}
 .btw-panel .queue-actions{flex:1 1 100%;flex-wrap:wrap;justify-content:flex-end;min-width:0}

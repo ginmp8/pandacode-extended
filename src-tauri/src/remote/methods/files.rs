@@ -514,6 +514,10 @@ fn display_path(path: &str) -> String {
 #[derive(Debug)]
 struct Projects;
 
+pub(in crate::remote) fn project_display_name(project: &crate::storage::Project) -> &str {
+    project.display_name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&project.name)
+}
+
 impl Run for Projects {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
@@ -531,7 +535,7 @@ impl Run for Projects {
                         let root = Path::new(&project.path);
                         json!({
                             "id": project.id,
-                            "name": project.name,
+                            "name": project_display_name(&project),
                             "path": display_path(&project.path),
                             "repo": crate::github_hub::project_repo(root),
                             "chat": crate::chats::is_chat_folder(root),

@@ -30,9 +30,9 @@
   },
   "release_dates_sha": "362a1ce136bf4aef4dcf25b7095711fe30f21641",
   "release_history": {
-    "version": "0.3.193",
-    "release_sha": "2a04d3e163dd1c33df4489f248930d293281db34",
-    "tree_sha": "84198fe5c35d3f29d822aa4088ab4db47bd26c03",
+    "version": "0.3.199",
+    "release_sha": "c7a0fdb7d71e41a2c1e8643a587ddd0ceb4d0522",
+    "tree_sha": "eb3b71f8287940887e7c74261b8857721d156a89",
     "release_notes": {
       "0.2.0": "45c3c27cd49a2acae8efad420c7287f70f41ca2c",
       "0.2.1": "da4ae3c975c456aa30c4fe75de2ef5c3e7f2752e",
@@ -183,6 +183,12 @@
       "0.3.191": "f6eee1823064fae37f894677b74c33191e8d9f08",
       "0.3.192": "7bcace68e0ad3e9ed2616fa4582277d2c484f3c5",
       "0.3.193": "3778952b0df878f87bca65a652f36b7a036f50a1",
+      "0.3.194": "0d6e83868c511847b41d8572f2d724bc2e3e8b3f",
+      "0.3.195": "3da8b99ddbe8c98e966723da1437cbdb3616eba6",
+      "0.3.196": "830fcde58a2a0d0a9636510deac9602f2f977fab",
+      "0.3.197": "0b6fb40817545f1db330872a0c3f505f81fd59e2",
+      "0.3.198": "f277e58264b9e8ff42a0bc153823990380ad5565",
+      "0.3.199": "d975f8b1dbd443b71b4b324f13894dc266542487",
       "0.3.2": "85d0cae68d0fddbb9f5624f4471b14cc1c9876be",
       "0.3.20": "3eb94d08313cc36f98d94cc78263c2cda308917b",
       "0.3.21": "740359556e1f7197de22801f89f73d81ed82e798",
@@ -271,20 +277,20 @@
       "0.3.98": "c54489bbe4be2d4a4b68c6f8848bf4d9eddb2ec0",
       "0.3.99": "7a073a0eb48fafd1df869ff62415c982cb975f07"
     },
-    "release_dates_sha": "cbb1240294d3d7021cc94bff44961102386642cc"
+    "release_dates_sha": "f637a572352e08eb64b77ea0d12eddf96d6abe14"
   },
   "reconciliation_candidate": {
     "status": "unverified",
-    "version": "0.3.193",
-    "release_sha": "2a04d3e163dd1c33df4489f248930d293281db34",
-    "tree_sha": "84198fe5c35d3f29d822aa4088ab4db47bd26c03",
-    "source_commit": "2a04d3e163dd1c33df4489f248930d293281db34"
+    "version": "0.3.199",
+    "release_sha": "c7a0fdb7d71e41a2c1e8643a587ddd0ceb4d0522",
+    "tree_sha": "eb3b71f8287940887e7c74261b8857721d156a89",
+    "source_commit": "c7a0fdb7d71e41a2c1e8643a587ddd0ceb4d0522"
   },
   "reconciliation_candidate_source": {
-    "version": "0.3.193",
-    "source_commit": "2a04d3e163dd1c33df4489f248930d293281db34",
-    "release_sha": "2a04d3e163dd1c33df4489f248930d293281db34",
-    "tree_sha": "84198fe5c35d3f29d822aa4088ab4db47bd26c03",
-    "release_note_sha": "3778952b0df878f87bca65a652f36b7a036f50a1"
+    "version": "0.3.199",
+    "release_sha": "c7a0fdb7d71e41a2c1e8643a587ddd0ceb4d0522",
+    "tree_sha": "eb3b71f8287940887e7c74261b8857721d156a89",
+    "source_commit": "c7a0fdb7d71e41a2c1e8643a587ddd0ceb4d0522",
+    "release_note_sha": "d975f8b1dbd443b71b4b324f13894dc266542487"
   }
 }

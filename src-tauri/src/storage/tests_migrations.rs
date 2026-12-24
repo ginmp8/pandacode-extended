@@ -903,6 +903,7 @@ fn upgrades_extended_v32_database_without_losing_tasks_or_bot_settings() {
             DROP TABLE bot_shared_channels;
             DROP TABLE bot_messages;
             ALTER TABLE bots DROP COLUMN skills;
+            DROP TRIGGER IF EXISTS temp.local_provider_requires_local_task;
             ALTER TABLE sessions DROP COLUMN cloud;
             ALTER TABLE sessions DROP COLUMN remote_backfill_base;
             PRAGMA user_version=32;

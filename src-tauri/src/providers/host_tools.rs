@@ -676,7 +676,12 @@ impl Protocol {
     /// apply is reported; the run's sink handles it (only a team worker's run acts on it) and
     /// never saves or shows it.
     pub(super) fn approval_step(&mut self, id: &str, approved: bool) -> Step {
-        self.decision_step(id, approved, true)
+        let (approved, refused) = self.install_gate(id, approved);
+        let mut step = self.decision_step(id, approved, true);
+        if let Some(message) = refused {
+            step.events.push(self.event("status", message, None));
+        }
+        step
     }
     /// `report`: whether a decision nothing can take is reported. The run's own cleanup
     /// (`cancel_requests`) never reports one: nothing waits on it any more.

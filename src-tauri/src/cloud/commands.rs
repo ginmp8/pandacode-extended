@@ -770,6 +770,11 @@ impl LateListSlot {
 }
 
 fn list_provider(provider: &str) -> Result<Vec<Machine>> {
+    if provider == "boat" {
+        // A legacy credential without its verified endpoint is an explicit error,
+        // never a reason to call an assumed default server or silently list nothing.
+        return super::boat::list_connected();
+    }
     if provider == "aws" {
         // Include Windows desktops as well as the Linux machines available to cloud agents.
         return Aws::connected().map_or_else(|_| Ok(Vec::new()), |aws| aws.list());

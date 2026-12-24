@@ -214,7 +214,7 @@ fn a_run_refuses_unattended_steers_from_admission_before_its_host_exists() {
     // The mark is set before the run is visible to a steer, and checked under the same lock as the send.
     let lib = include_str!("../lib.rs");
     let prepare = &lib[lib.find("fn prepare_task_run_in_project(").unwrap()..];
-    let mark = prepare.find("turn_origin::computer_run(&session_id, admission.computer_tools)").unwrap();
+    let mark = prepare.find("turn_origin::computer_run(&session_id, admission.computer_tools && native_desktop.is_none() && !reviewer_boundary)").unwrap();
     assert!(mark < prepare.find("agents.insert(").unwrap());
     let launch = &lib[lib.find("async fn launch_operation_admitted(").unwrap()..];
     let launch = &launch[..launch.find("\n}\n").unwrap()];

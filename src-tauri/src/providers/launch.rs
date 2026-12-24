@@ -974,8 +974,10 @@ mod tests {
         let body = &providers[start..start + providers[start..].find("\n}\n").unwrap()];
         for build in ["warm::take_for_run(", "provider_command("] {
             let at = body.find(build).unwrap_or_else(|| panic!("{build}"));
-            let line = &body[body[..at].rfind('\n').unwrap()..at];
-            assert!(line.contains("crate::disclaim::launching(&config.session_id, ||"), "{build} is built outside the launch scope: {line}");
+            let prefix = &body[..at];
+            let scope = prefix.rfind("crate::disclaim::launching(&config.session_id, ||").expect("launch scope");
+            let between = &prefix[scope..];
+            assert!(!between.contains("})") && between.len() < 200, "{build} is built outside the launch scope: {between}");
         }
     }
     #[test]

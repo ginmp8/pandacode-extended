@@ -341,15 +341,14 @@ impl Store {
         Ok(sessions)
     }
     pub fn session(&self, sid: &str) -> Result<Session> {
-        let mut session = self
-            .db
-            .prepare_cached(SESSION_SQL)
-            .and_then(|mut statement| statement.query_row([sid], Self::session_row))
-            .optional()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| String::from(SESSION_NOT_FOUND))?;
-        self.attach_links(std::slice::from_mut(&mut session))?;
-        Ok(session)
+        // Share the desktop decoder, but never return the display placeholders
+        // to callers that route work or mutate a task.
+        let task = self.display_session(sid)?;
+        if task.unreadable_fields.is_empty() {
+            Ok(task)
+        } else {
+            Err(format!("Task has unreadable saved fields: {}.", task.unreadable_fields.join(", ")))
+        }
     }
 
     /// Reads a few columns of one task through the statement cache, without the full row and

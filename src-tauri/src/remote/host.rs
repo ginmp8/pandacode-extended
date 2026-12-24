@@ -1810,6 +1810,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             }).await
         }
         Call::WorkspaceImage { session_id, path, variant, offset } => {
+            super::grants::check(app, from, "task.workspaceImage")?;
             let root = task_root(&state, &session_id).await?;
             let full = super::methods::files::device_from_has_full(app, from);
             crate::blocking(move || {
@@ -5641,6 +5642,8 @@ mod tests {
         let request = |nonce: &str| json!({"ts": now, "nonce": nonce});
         assert_eq!(admit(&inner, "viewer"), Err(OFF.to_string()));
         inner.settings.host_enabled = true;
+        assert_eq!(admit(&inner, "viewer"), Err("PandaCode Connect is disabled. Enable it in Settings.".into()));
+        inner.settings.connection_enabled = true;
         assert_eq!(admit(&inner, "viewer"), Ok(false));
         inner.settings.remote_full_access = true;
         assert_eq!(admit(&inner, "viewer"), Ok(true));

@@ -7952,7 +7952,7 @@ fn dispatch_tool(child: bool) -> Value {
     let s = json!({"type":"string"});
     let mut item = json!({"key":id,"profileId":id,"provider":s,"model":s,"reasoningEffort":s,"name":s,"prompt":s,"dependsOn":{"type":"array","items":id},"files":files_schema(),"readOnly":{"type":"boolean"}});
     let description = if child {
-        "Parallel sub-workers inherit scope/access; dependsOn siblings. Resume with results.".to_string()
+        "Dispatch only if needed, otherwise do it yourself. Scope/access inherit; dependsOn: siblings.".to_string()
     } else {
         item["replaces"] = json!({"type":"string","description":"Replace failed worker or failed check; \"auto\" tries other/stronger models at most twice; retains changes."});
         item["replaceReason"] = json!({"type":"string","description":"Failed check."});
@@ -7961,7 +7961,7 @@ fn dispatch_tool(child: bool) -> Value {
         item["reviewerBotId"] = json!({"type":"string"});
         item["designPhase"] = json!({"type":"string","enum":["philosophy","system","variation","critique","implement"]});
         item["designLabel"] = s;
-        "Dispatch batch → IDs. Router picks auto/omitted profiles when routing is on; choose explicit models only on request. Mixed Council: councilSource per seat, reviewerBotId for selected_bot; distinct required seats per source. S2 forceEscalation only on explicit user request for a fresh round of new reviewer seats; schedule enabled sources only. Repo-relative files: [] reserves checkout. Disjoint writers/readOnly may overlap; dependsOn uses IDs.".into()
+        "Start assignments as one parallel batch; returns IDs. With profileId \"auto\" or omitted, route when enabled; explicit models on request. Council: distinct seats per enabled councilSource; reviewerBotId for selected_bot. forceEscalation only on explicit request for fresh seats. Repo-relative files: [] reserves checkout. Disjoint writers/readOnly may overlap; dependsOn IDs.".into()
     };
     let mut properties = json!({"assignments":{"type":"array","items":{"type":"object","properties":item,"required":["key","name","prompt","files"]}}});
     if !child {
@@ -7992,7 +7992,7 @@ fn sub_worker_catalog() -> Vec<Value> {
     let id = json!({"type":"string"});
     vec![
         dispatch_tool(true),
-        tool("sub_workers","Sub-workers: list/read/followup/cancel. Page or checkpoint read; omitted scope inherits.",json!({"action":{"type":"string","enum":["list","read","followup","cancel"]},"offset":{"type":"integer"},"checkpoint":{"type":"boolean"},"workerId":id,"key":id,"prompt":{"type":"string"},"reasoningEffort":{"type":"string"},"files":files_schema(),"readOnly":{"type":"boolean"},"reason":{"type":"string"}}),&["action"]),
+        tool("sub_workers","List/read/followup/cancel children; paged/checkpoint read; scope inherits.",json!({"action":{"type":"string","enum":["list","read","followup","cancel"]},"offset":{"type":"integer"},"checkpoint":{"type":"boolean"},"workerId":id,"key":id,"prompt":{"type":"string"},"reasoningEffort":{"type":"string"},"files":files_schema(),"readOnly":{"type":"boolean"},"reason":{"type":"string"}}),&["action"]),
     ]
 }
 /// The architect tool a `sub_workers` action stands for, and its arguments without `action`.
@@ -8721,9 +8721,12 @@ fn summaries(team: &TeamSnapshot, offset: usize, owner: Option<&str>) -> Value {
 }
 /// The current stock registry includes ZCode's native team MCP bridge. Role
 /// specific custody and reviewer scope are checked at admission and launch.
-fn validate_worker_role(provider: &str, _is_council_reviewer: bool) -> Result<()> {
+fn validate_worker_role(provider: &str, is_council_reviewer: bool) -> Result<()> {
     if !HARNESSES.contains(&provider) {
         return Err("Unknown Architect worker harness.".into());
+    }
+    if provider == "zcode" && !is_council_reviewer {
+        return Err("ZCode currently supports Council reviewer seats only; ordinary Architect workers need the native host-tool bridge.".into());
     }
     Ok(())
 }
@@ -14354,7 +14357,8 @@ mod team_meta_heal_tests {
         save(&original, &mut team).unwrap();
         let triggers = team_meta_triggers(&original.db);
         assert_eq!(triggers, storage::TEAM_META_TRIGGERS);
-        original.db.execute_batch("PRAGMA user_version=39; DROP TABLE architect_team_meta;").unwrap();
+        original.db.pragma_update(None, "user_version", storage::SCHEMA_VERSION + 1).unwrap();
+        original.db.execute_batch("DROP TABLE architect_team_meta;").unwrap();
 
         let reopened = Store::open(&path).unwrap();
         assert!(!reopened.team_meta_usable());

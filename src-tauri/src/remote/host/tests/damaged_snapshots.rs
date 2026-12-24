@@ -17,7 +17,8 @@ fn connect_and_desktop_decode_the_same_saved_messages() {
     }
     let bad = store.insert_message(&task.id, "handoff", "").unwrap();
     store.db.execute("UPDATE messages SET content=X'FF' WHERE id=?1", [bad]).unwrap();
-    let desktop = store.messages(&task.id, None).unwrap();
+    assert!(store.messages(&task.id, None).unwrap_err().contains("unreadable"));
+    let desktop = store.listed_message_page(&task.id, None).unwrap().messages.into_iter().map(|row| row.message).collect::<Vec<_>>();
     assert_eq!(desktop.iter().map(|msg| msg.content.as_str()).collect::<Vec<_>>(),
         ["Résumé 🐼", handoff, "Résumé 🐼", handoff, UNAVAILABLE_CONTENT]);
     for page in [MessagePaging::After { after_id: 0, limit: 5 }, MessagePaging::Tail { limit: 5 }, MessagePaging::Before { before_id: bad + 1, limit: 5 }] {
@@ -40,7 +41,7 @@ fn connect_and_desktop_decode_the_same_saved_messages() {
         ("handoff", &[0x17, b'q'], UNAVAILABLE_CONTENT), // SQLite JSONB string, valid UTF-8 bytes.
     ] {
         store.db.execute("UPDATE messages SET role=?2,content=?3 WHERE id=?1", rusqlite::params![bad, role, content]).unwrap();
-        let desktop = store.messages(&task.id, None).unwrap();
+        let desktop = store.listed_message_page(&task.id, None).unwrap().messages.into_iter().map(|row| row.message).collect::<Vec<_>>();
         let remote = messages_page(&store.db, &task.id, bad - 1).unwrap();
         assert_eq!(desktop.last().unwrap().content, expected);
         assert_eq!(remote["messages"][0]["content"], expected);

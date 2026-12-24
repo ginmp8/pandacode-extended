@@ -1031,11 +1031,12 @@ const fakeHome = '/Users/Me';
 
 // 1. Safe in-cwd targets pass.
 assert.equal(isSafePlanReadTool('read', { path: 'safe.txt' }, projDir, fakeHome), true);
-assert.equal(isSafePlanReadTool('read', { file_path: 'src/main.ts' }, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('read', { path: 'src/main.ts' }, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('read', { file_path: 'src/main.ts' }, projDir, fakeHome), false);
 assert.equal(isSafePlanReadTool('read', { path: 'src/../safe.txt' }, projDir, fakeHome), true);
 assert.equal(isSafePlanReadTool('grep', { pattern: 'export', path: 'src', glob: '*.ts' }, projDir, fakeHome), true);
 assert.equal(isSafePlanReadTool('find', { path: 'src', pattern: '*.ts' }, projDir, fakeHome), true);
-assert.equal(isSafePlanReadTool('ls', {}, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('ls', {}, projDir, fakeHome), false);
 assert.equal(isSafePlanReadTool('ls', { path: 'src' }, projDir, fakeHome), true);
 
 // 2. Sensitive paths, outside-cwd paths, symlink + `..` escapes, and bad flags fail closed.

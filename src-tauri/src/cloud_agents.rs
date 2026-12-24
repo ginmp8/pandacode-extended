@@ -262,8 +262,11 @@ mod tests {
     fn version_27_adds_the_cloud_column_and_the_session_shows_it() {
         let path = std::env::temp_dir().join(format!("pandacode-cloud-{}.sqlite3", uuid::Uuid::new_v4()));
         {
-            let store = Store::open(&path).unwrap();
-            store.db.execute_batch("ALTER TABLE sessions DROP COLUMN cloud; PRAGMA user_version=26;").unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("storage/fixtures/stock-v25.sql")).unwrap();
+            db.execute_batch(include_str!("storage/fixtures/stock-v26-tail.sql")).unwrap();
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 26);
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('sessions') WHERE name='cloud'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         }
         let store = Store::open(&path).unwrap();
         assert_eq!((crate::storage::SCHEMA_VERSION, store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap()), (crate::storage::SCHEMA_VERSION, crate::storage::SCHEMA_VERSION));

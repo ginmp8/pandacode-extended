@@ -407,7 +407,7 @@ test('Classic gates saved teams and search without changing the active roster', 
   await menu.locator('[data-view="h:local"]').click();
   await search.fill('Ship crew');
   const crew = menu.getByRole('option', { name: 'Agent team · Ship crew' });
-  await expect(crew).toContainText('3 models');
+  await expect(crew).toContainText('3 workers');
   await search.press('Enter');
   await expect(teamTrigger(page)).toHaveAccessibleName('Ship crew: on');
   expect((await calls(page, 'architect_configure')).at(-1).args.config.workers).toHaveLength(3);

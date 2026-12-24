@@ -506,7 +506,6 @@ fn disconnect_from(store: &impl ConnectionStore) -> Result<()> {
     store.remove_secret().map_err(|e| format!("Could not remove the boat key, so boat is still connected: {e}"))
 }
 
-#[allow(dead_code, reason = "PandaOS connection settings are deferred (#164)")]
 pub(super) fn list_connected() -> Result<Vec<Machine>> {
     match Boat::saved()? {
         Some(boat) => http::block(boat.list()),

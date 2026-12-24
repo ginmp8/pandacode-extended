@@ -7,12 +7,25 @@ use super::*;
 
 #[test]
 fn repair_restores_projects_before_adding_its_additive_columns() {
-    let (_directory, path) = current_database("missing-projects");
+    // Exercise additive stock repair using the historical writer, not a stamped
+    // Extended database with its domain's project records removed.
+    let directory = TempDir::new("missing-projects-stock");
+    let mut db = Connection::open(directory.0.join("store.db")).unwrap();
+    db.execute_batch(include_str!("../fixtures/stock-v37.sql")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE projects;").unwrap();
+    repair_v38_objects(&mut db, 37).unwrap();
+    assert!(project_columns_present(&db).unwrap());
+    assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 37);
+
+    // A damaged canonical Extended profile must refuse, not silently replace
+    // the project identities used by established mandates with an empty table.
+    let (_canonical, path) = current_database("missing-projects-stamped");
     let mut db = Connection::open(path).unwrap();
     db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE projects;").unwrap();
-
-    repair_v38_objects(&mut db, SCHEMA_VERSION).unwrap();
-    assert!(project_columns_present(&db).unwrap());
+    let refusal = repair_v38_objects(&mut db, SCHEMA_VERSION).unwrap_err();
+    assert!(refusal.contains("unrecognized or incomplete layout"), "{refusal}");
+    let count: i64 = db.query_row("SELECT count(*) FROM sqlite_schema WHERE name='projects'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
     assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
 }
 

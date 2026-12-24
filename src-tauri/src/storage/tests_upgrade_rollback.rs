@@ -1019,6 +1019,7 @@ fn assert_released_model_row(db: &Connection, reported_model: Option<&str>) {
 fn assert_stock_v37_added_user_tables(db: &Connection, stock: &Snapshot, model_audit: bool) {
     const EXPECTED: &[&str] = &[
         "bot_capability_preferences",
+        "bot_detached_threads",
         "extended_bot_channel_actions",
         "extended_bot_channel_history",
         "extended_bot_channel_history_overrides",

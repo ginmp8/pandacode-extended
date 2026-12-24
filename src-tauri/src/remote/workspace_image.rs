@@ -398,10 +398,13 @@ mod tests {
         let host = include_str!("host.rs");
         let arm = &host[host.find("Call::WorkspaceImage { session_id, path, variant, offset } =>").unwrap()..];
         let arm = &arm[..arm.find("\n        }\n").unwrap()];
-        assert!(arm.contains("grants::scope_name(app, from)"));
-        assert!(arm.contains("Some(\"full\") => true"));
-        assert!(arm.contains("Some(\"view\" | \"control\") => false"));
-        assert!(arm.contains("This device is not approved."));
-        assert!(arm.contains("checked_image_data_url(&root, &path, full)"));
+        let check = arm.find("grants::check(app, from, \"task.workspaceImage\")?").unwrap();
+        let scope = arm.find("files::device_from_has_full(app, from)").unwrap();
+        let read = arm.find("files::checked_image_data_url(&root, &path, full)?").unwrap();
+        assert!(check < scope && scope < read);
+        let policy = include_str!("methods/files.rs");
+        let full = &policy[policy.find("pub(crate) fn device_from_has_full(").unwrap()..];
+        let full = &full[..full.find("\n}\n").unwrap()];
+        assert!(full.contains("grants::check(app, from, FULL_PROBE).is_ok()"));
     }
 }

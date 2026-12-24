@@ -335,7 +335,6 @@ INSERT INTO bot_channels(id,bot_id,kind,label,config,created_at)
     VALUES('channel','bot-1','web','Bench chat','{"paired":true}',135);
 INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,brief_version,updated_at)
     VALUES('bot-1','channel','web-visitor','lead',3,136);
-INSERT INTO bot_detached_threads(session_id,bot_id) VALUES('draft-kept','bot-1');
 INSERT INTO bot_pairings(channel_id,sender_id,sender_name,status,code,created_at)
     VALUES('channel','visitor','Test visitor','approved','fixture-code',137);
 INSERT INTO bot_tasks(session_id,bot_id,brief_version) VALUES('worker','bot-2',4);
@@ -528,6 +527,7 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
     }
     // These are migration outputs, not historical Council or SuperAgent rows.
     for (table, expected_columns) in POST_V37_SUPERAGENT_TABLES.iter().copied().chain([
+        ("bot_detached_threads", &["session_id", "bot_id"][..]),
         ("task_model_runs", &["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"][..]),
         ("extended_channel_council_terminal_receipts", &["delivery_id", "reply_message_id", "revision", "visible_sha256", "followup_sha256"][..]),
         ("extended_channel_council_required_posts", &["message_id"][..]),

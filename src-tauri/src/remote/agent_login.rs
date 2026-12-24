@@ -383,10 +383,11 @@ mod tests {
     fn a_refusal_keeps_its_whole_grant_command() {
         use super::super::grants::{refusal, waiting_for_approval, Scope};
         let device = "3f2a9c1e-7b4d-4e8a-9c21-5d6f7a8b9c0d";
-        let command = format!("`sudo panda-connect grant {device} full`");
+        let instructions = format!("this device (ID {device}) full access there in PandaCode, Remote access › Devices");
         for text in [refusal(Scope::View, "pandaos-server", device, "agents.signIn.start"), refusal(Scope::Control, "pandaos-server", device, "agents.signIn.status"), waiting_for_approval("pandaos-server", device, "agents.signIn.start")] {
             let clean = clean_error(&text);
-            assert!(clean.contains(&command), "{clean}");
+            assert!(clean.contains(&instructions), "{clean}");
+            assert!(!clean.contains("sudo panda-connect"), "desktop host requires its native approval UI");
             assert_eq!(clean, flat(&text), "nothing cut");
             assert_eq!(shown_error("start", &text, device, None), clean, "a refusal is shown whole");
         }

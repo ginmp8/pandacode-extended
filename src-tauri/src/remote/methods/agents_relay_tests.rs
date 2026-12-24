@@ -121,7 +121,7 @@ async fn the_methods_answer_a_whole_sign_in_through_the_relay_path() {
     // A device with Control is refused, with how to grant this one Full.
     let control = FakeHost { scope: Scope::Control, ..host.clone() };
     let refused = ask(&control, "start", None, None).await.unwrap_err();
-    assert!(refused.starts_with("Signing agents in on Home NAS needs Full access.") && refused.contains(&format!("`sudo panda-connect grant {ME} full`")), "{refused}");
+    assert!(refused.starts_with("Signing agents in on Home NAS needs Full access.") && refused.contains(&format!("this device (ID {ME}) full access there in PandaCode, Remote access › Devices › Full")), "{refused}");
     assert!(ask(&control, "status", None, None).await.is_err());
     let _ = std::fs::remove_file(&saved);
 }

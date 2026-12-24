@@ -1138,6 +1138,15 @@ fn ask_lead_reason(tool: &str) -> String {
 }
 
 // The same name predicate is used for provider labels and native tool names.
+fn full_access_allows(name: &str, input: &Value) -> bool {
+    let bare = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map(|(_, tool)| tool)
+        .unwrap_or(name);
+    crate::cloud::deploy::always_ask_as(bare, input).is_none()
+}
+
 fn always_ask_tool_name(name: &str) -> Option<&'static str> {
     crate::cloud::deploy::ALWAYS_ASK.iter()
         .find(|tool| name == **tool || name.strip_suffix(**tool).is_some_and(|prefix| prefix.ends_with("__")))
@@ -3607,8 +3616,43 @@ impl Protocol {
             data[LASTING_ONLY] = json!(true);
             data[LASTING_DECLINABLE] = json!(declinable(&value));
         }
+        if let Some(ledger) = &mut self.install {
+            match ledger.bind(&request_id, &value, &text, lasting_only(&value)) {
+                Ok(binding) => {
+                    event.data.get_or_insert_with(|| json!({}))[crate::pandaos::INSTALL_DATA] = json!(binding);
+                }
+                Err(refusal) => {
+                    // Declined before anyone sees it: there is no verified one-time target to approve.
+                    self.pending.insert(request_id.clone(), value);
+                    set_decline_reason(&self.config.session_id, &request_id, refusal.message());
+                    let declined = self.approval_step(&request_id, false);
+                    step.write.extend(declined.write);
+                    step.events.extend(declined.events);
+                    step.events.push(self.event("status", refusal.message(), None));
+                    return;
+                }
+            }
+        }
         self.pending.insert(request_id, value);
         step.events.push(event);
+    }
+    /// A locked install run applies an Approve only through its one-shot, target-bound record;
+    /// anything else becomes a decline. Returns the decision to apply and the refusal shown.
+    fn install_gate(&mut self, id: &str, approved: bool) -> (bool, Option<&'static str>) {
+        let Some(ledger) = &mut self.install else { return (approved, None) };
+        if !approved {
+            ledger.forget(id);
+            return (false, None);
+        }
+        match ledger.consume(id, self.pending.get(id)) {
+            Ok(_) => (true, None),
+            Err(refusal) => {
+                if self.pending.contains_key(id) {
+                    set_decline_reason(&self.config.session_id, id, refusal.message());
+                }
+                (false, Some(refusal.message()))
+            }
+        }
     }
     fn approve(&mut self, id: &str, approved: bool) -> Option<Value> {
         if self.config.provider == "muse" {
@@ -3632,10 +3676,11 @@ impl Protocol {
                 if self.config.provider == "commandcode" && commandcode::is_plan_approval(&request) {
                     return Some(commandcode::plan_decision(&request, approved));
                 }
-                let kinds = if approved {
-                    ["allow_once", "allow_always"]
-                } else {
-                    ["reject_once", "reject_always"]
+                let kinds: &[&str] = match (approved, self.install.is_some()) {
+                    // A locked install run grants one command at a time, never a standing rule.
+                    (true, true) => &["allow_once"],
+                    (true, false) => &["allow_once", "allow_always"],
+                    (false, _) => &["reject_once", "reject_always"],
                 };
                 let selected = kinds.iter().find_map(|kind| {
                     options.and_then(|o| o.iter().find(|o| o["kind"].as_str() == Some(kind)))
@@ -4638,6 +4683,11 @@ impl Protocol {
                         // Plan mode investigates: interactive sessions run safe reads and
                         // web lookups; unattended workers and Design-only leads stay
                         // confined to `cwd` and never auto-approve outbound web calls.
+                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
+                    } else if self.config.mode == "full" && !self.config.reviewer_boundary && self.install.is_none()
+                        && full_access_allows(&name, &value["request"]["input"])
+                    {
+                        // The explicitly authorized Full task still cannot auto-approve protected cloud/paid operations.
                         step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
                     } else {
                         self.approval(
@@ -7991,7 +8041,7 @@ echo --include-hook-events
         cfg.reviewer_policy = Some(ReviewerToolPolicy::NativeReadOnly);
         for (provider, _) in PROVIDERS {
             cfg.provider = provider.into();
-            if matches!(provider, "alibaba" | "cursor" | "goose") {
+            if matches!(provider, "alibaba" | "cursor" | "goose" | "qwen" | "letta" | "fx" | "vibe" | "local") {
                 assert!(enforce_reviewer_policy(&cfg, false).unwrap_err().contains("read_only_unsupported"), "{provider}");
                 assert!(enforce_reviewer_policy(&cfg, true).unwrap_err().contains("read_only_unsupported"), "{provider}");
                 continue;

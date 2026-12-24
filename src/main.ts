@@ -410,6 +410,7 @@ function refreshDesignTeam(sessionId: string): void {
 let architectView: ArchitectView | undefined;
 let architectLoading: Promise<ArchitectView> | undefined;
 let architectSetupCleanup: (() => void) | undefined;
+let architectSetupTaskId: string | undefined;
 let jevTestCleanup: (() => void) | undefined;
 let jevTestRequest = 0;
 let architectSetupRequest = 0;
@@ -563,6 +564,7 @@ async function showArchitectSetup(anchor: HTMLElement, pendingDesignMode?: Desig
   const { openArchitectSetup } = await import('./architect').finally(release);
   const live = liveAnchor(anchor);
   if (epoch !== menuEpoch || request !== architectSetupRequest || architectSetupCleanup || !live || task.id !== state.sessionId || taskBusyConfiguring(task.id)) return;
+  architectSetupTaskId = task.id;
   architectSetupCleanup = openArchitectSetup(live, async () => {
     const [team, library, providers] = await Promise.all([loadTeam(task.id), call<TeamLibrary>('architect_profiles').then(lib => { noteTeamLibrary(lib); return lib; }), knownProviders()]);
     while (provisionalCorrections.has(task.id) || (providersKnown && provisionalTasks.has(task.id) && !taskBusyConfiguring(task.id))) {
@@ -605,7 +607,7 @@ async function showArchitectSetup(anchor: HTMLElement, pendingDesignMode?: Desig
         } finally { configuringSessions.delete(task.id); }
       }),
     };
-  }, () => { architectSetupCleanup = undefined; });
+  }, () => { architectSetupCleanup = undefined; architectSetupTaskId = undefined; }, () => task.id === state.sessionId ? liveAnchor(live) : undefined);
 }
 /** Team mode needs no setup: the task's selected model leads, and the lead (or the user's prompt) picks worker models. */
 const TEAM_TIP = 'Your model leads and starts agents. Name workers in your prompt to pick them.';
@@ -2859,6 +2861,7 @@ function closeContentMenus(): void {
   // A Team menu waiting for profiles can open from the replacement trigger after a composer redraw.
   if (['team-trigger', 'architect-setup-trigger', 'model-picker-trigger', 'default-model'].includes(pendingMenuOpen?.anchor.id ?? '')) return;
   if (modelPickerCleanup && document.querySelector('#settings-page:not([hidden]) #default-model[aria-expanded="true"]')) return;
+  if (architectSetupCleanup && architectSetupTaskId === state.sessionId) return;
   // Workspace controls, GitHub row menus and the Design mode popover survive transcript and composer updates.
   const anchor = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
   if (jevTestCleanup || anchor?.matches('#task-menu-trigger, #view-menu, #project-filter') || anchor?.closest('#sidebar-bots-panel, #github-hub')) return;
@@ -2946,7 +2949,7 @@ function loadModels(id: ProviderId): Promise<ProviderModel[]> {
         // The picker itself requests these catalogs. Rebuilding the composer from
         // that response would close the very picker waiting for the new entries,
         // including the Settings picker while the composer is covered.
-        if (modelPickerCleanup || pendingMenuOpen?.anchor.matches('#model-picker-trigger,#default-model')) {
+        if (modelPickerCleanup || architectSetupCleanup || pendingMenuOpen?.anchor.matches('#model-picker-trigger,#default-model,#architect-setup-trigger')) {
           syncTeamButton();
           refreshDefaultAgent();
         } else {

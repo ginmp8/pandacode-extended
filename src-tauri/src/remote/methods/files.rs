@@ -114,26 +114,23 @@ pub(crate) fn target_param(params: &Value) -> Result<Target> {
 
 /// The target's project id and checkout. Bot workspaces and mirrored tasks are refused.
 pub(crate) async fn resolve(state: &AppState, target: &Target) -> Result<(String, PathBuf)> {
-    match target {
-        Target::Task(session_id) => {
-            // Round 19: a bot task's workspace is refused by `sessionId` as by `projectId`.
-            let task = super::super::host::workspace_task(state, session_id).await?;
-            Ok((task.project_id, task_root(state, session_id).await?))
+    let (store, target) = (state.store.clone(), target.clone());
+    crate::blocking(move || resolve_from(&*store.lock().map_err(|e| e.to_string())?, &target)).await
+}
+
+pub(super) fn resolve_from(store: &crate::storage::Store, target: &Target) -> Result<(String, PathBuf)> {
+    let (project_id, session_id, bot_error) = match target {
+        Target::Task(id) => {
+            let task = super::super::host::task_reads::checkout(store, id)?;
+            (task.project_id, Some(id.as_str()), super::super::host::BOT_WORKSPACE_REFUSED)
         }
-        Target::Project(project_id) => {
-            let store = state.store.clone();
-            let project_id = project_id.clone();
-            crate::blocking(move || {
-                let store = store.lock().map_err(|e| e.to_string())?;
-                if crate::bots::project_ids(&store)?.contains(&project_id) {
-                    return Err("That project belongs to a bot.".into());
-                }
-                let root = store.workspace_root(&project_id, None)?;
-                Ok((project_id, root))
-            })
-            .await
-        }
+        Target::Project(id) => (id.clone(), None, "That project belongs to a bot."),
+    };
+    if crate::bots::project_ids(store)?.contains(&project_id) {
+        return Err(bot_error.into());
     }
+    let root = store.workspace_root(&project_id, session_id)?;
+    Ok((project_id, root))
 }
 
 /// A search query: 1 to 512 bytes, no NUL (the desktop's own bounds).

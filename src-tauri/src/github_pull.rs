@@ -574,7 +574,8 @@ mod tests {
         // Round 22: `task.pullDetect` looks in every GitHub remote, each lookup pinned to its URL's repo.
         let detect = &code[code.find("github_pull::detect_in_as(").expect("task.pullDetect")..];
         assert!(call_args(&detect["github_pull::detect_in_as(".len()..]).contains("&repos"));
-        assert!(code.contains("github_hub::github_remotes(&root)"));
+        assert!(code.contains("github_hub::github_remotes(&repo_root)"));
+        assert!(code.contains("github_pull::pinned_repo(&repo_root, prior_url.as_deref())"));
         assert!(code.matches("github_pull::pinned_repo(").count() >= 3, "the repo comes from the link or origin");
     }
 

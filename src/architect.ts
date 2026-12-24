@@ -41,7 +41,7 @@ type SetupOptions = {
 type SetupController = (() => void) & { hasChildMenu: () => boolean };
 
 /** A lightweight, anchored editor. The task remains usable without a modal scrim. */
-export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<SetupOptions>, onClose: () => void): () => void {
+export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<SetupOptions>, onClose: () => void, findAnchor?: () => HTMLElement | undefined): () => void {
   const panel = document.createElement('section');
   panel.className = 'architect-setup-popover floating-menu';
   panel.id = `team-setup-${crypto.randomUUID()}`;
@@ -52,10 +52,19 @@ export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<Setu
   const host = panel.querySelector<HTMLElement>('#architect-setup-host')!;
   let closed = false, frame = 0, setup: SetupController | undefined;
   const expanded = anchor.getAttribute('aria-expanded'), controls = anchor.getAttribute('aria-controls');
+  function refreshAnchor(): boolean {
+    if (anchor.isConnected) return true;
+    const replacement = findAnchor?.();
+    if (!replacement?.isConnected) return false;
+    anchor = replacement;
+    anchor.setAttribute('aria-expanded', 'true');
+    anchor.setAttribute('aria-controls', panel.id);
+    return true;
+  }
   function position(): void {
     frame = 0;
     if (closed) return;
-    if (!anchor.isConnected) { close(false); return; }
+    if (!refreshAnchor()) { close(false); return; }
     const view = window.visualViewport;
     const left = (view?.offsetLeft ?? 0) + 12, top = (view?.offsetTop ?? 0) + 12;
     const width = Math.max(0, (view?.width ?? innerWidth) - 24), height = Math.max(0, (view?.height ?? innerHeight) - 24);
@@ -93,7 +102,7 @@ export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<Setu
   }
   function outside(event: PointerEvent): void {
     const target = event.target as HTMLElement;
-    if (panel.contains(target) || anchor.contains(target)) return;
+    if (panel.contains(target) || (refreshAnchor() && anchor.contains(target))) return;
     // Model and profile pickers are portalled next to this surface, not inside it.
     if (setup?.hasChildMenu() && target.closest('.floating-menu')) return;
     close(false);
@@ -120,7 +129,8 @@ export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<Setu
   window.visualViewport?.addEventListener('resize', schedulePosition);
   window.visualViewport?.addEventListener('scroll', schedulePosition);
   void load().then(fullSetupTeam).then(options => {
-    if (closed || !anchor.isConnected) return;
+    if (closed) return;
+    if (!refreshAnchor()) { close(false); return; }
     setup = mountArchitectSetup(host, options); position();
     if (document.activeElement === panel) panel.querySelector<HTMLElement>('.team-library-picker:not(:disabled), .architect-model:not(:disabled), .architect-setup-heading button')?.focus({ preventScroll: true });
   }).catch(cause => {

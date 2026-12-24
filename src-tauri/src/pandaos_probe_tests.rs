@@ -79,7 +79,6 @@ fn install_lock_survives_sidecar_deletion_and_database_reopen() {
     ]).to_string()).unwrap();
     assert!(store.is_pandaos_install_locked(&legacy.id).unwrap());
     assert!(!store.is_pandaos_install_locked(&ordinary.id).unwrap());
-    store.db.pragma_update(None, "user_version", 37).unwrap();
     drop(store);
     let store = crate::Store::open(&db).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -109,10 +108,10 @@ fn install_chat_creation_rolls_back_when_lock_write_fails() {
 
 #[test]
 fn install_chats_require_a_prompting_harness_and_an_install_operation() {
-    for provider in ["claude", "glm", "mimo", "alibaba", "grok", "pi", "omp", "cline", "kilo", "hermes", "antigravity", "github-copilot", "vibe"] {
+    for provider in ["claude", "glm", "mimo", "alibaba", "grok", "pi", "omp", "cline", "kilo", "hermes", "antigravity", "github-copilot"] {
         assert!(enforce_install_provider_lock(provider, || Ok(true)).is_ok(), "{provider}");
     }
-    for provider in ["codex", "cursor", "devin", "deepseek", "muse", "zcode", "kimi", "opencode", "commandcode", "unknown", ""] {
+    for provider in ["codex", "cursor", "devin", "deepseek", "muse", "zcode", "kimi", "opencode", "commandcode", "vibe", "unknown", ""] {
         assert!(enforce_install_provider_lock(provider, || Ok(true)).is_err(), "{provider}");
         assert!(enforce_install_provider_lock(provider, || Ok(false)).is_ok(), "{provider}");
     }
@@ -135,7 +134,7 @@ fn database_install_lock_guards_reconfiguration_and_run_admission() {
         assert_eq!(store.configure(&task.id, "codex", "default", None).err().unwrap(), provider_error);
         store.update(&task.id, Some("Install".into()), None, None, None).unwrap();
         store.update(&task.id, None, None, None, Some("ask".into())).unwrap();
-        store.configure(&task.id, "vibe", "default", None).unwrap();
+        assert!(store.configure(&task.id, "vibe", "default", None).is_err());
         store.configure(&task.id, "glm", "default", None).unwrap();
         task.id
     };

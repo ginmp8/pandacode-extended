@@ -5723,6 +5723,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         superagent::scheduler::superagent_demand_plan,
         superagent::scheduler::superagent_start_demand,
         superagent::auto::superagent_auto_status,
+        superagent::auto::superagent_auto_authorize,
+        superagent::auto::superagent_auto_revoke,
         bots::discovery::superagent_capability_candidates,
         bots::discovery::bot_capability_profile,
         bots::discovery::bot_capability_question,

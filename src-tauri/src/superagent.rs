@@ -4266,6 +4266,9 @@ fn admit_role_with_grant_inner(
                    AND grant.repository=source.repository
                    AND lower(grant.actor_filter)=lower(source.actor_filter)
                    AND grant.event_kind='issues.opened'
+                   AND grant.team_consent_sha256 IS NOT NULL
+                   AND sa_auto_intake.occurred_at>=grant.authorized_at
+                   AND sa_auto_intake.created_at>=grant.authorized_at
                    AND sa_auto_intake.repository=source.repository
                    AND lower(sa_auto_intake.event_actor)=lower(source.actor_filter))",
             params![link.source_id,link.delivery_id,ticket_id,now,link.source_revision],
@@ -11684,6 +11687,10 @@ mod tests {
     #[test]
     fn github_auto_admission_and_source_receipt_commit_or_roll_back_together() {
         let mut store=fixture();
+        let checkout=std::env::temp_dir().join(format!("sa-auto-consent-{}",storage::id()));
+        std::fs::create_dir_all(&checkout).unwrap();
+        store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
+            [checkout.to_string_lossy().as_ref()]).unwrap();
         let team=enabled(&store);
         let now=storage::now();
         store.db.execute(
@@ -11710,6 +11717,10 @@ mod tests {
                'issues.opened','operator',2,?1,?2)",
             params![now-1000,now+60_000],
         ).unwrap();
+        let source=events::source(&store,"auto-source").unwrap();
+        let (consent,_)=auto::consent_fingerprint(&store,&source).unwrap();
+        store.db.execute("UPDATE sa_auto_source_grants SET team_consent_sha256=?1 WHERE source_id='auto-source'",
+            [&consent]).unwrap();
         store.db.execute(
             "INSERT INTO sa_auto_intake(
                source_id,delivery_id,subject_key,event_actor,repository,
@@ -11746,6 +11757,8 @@ mod tests {
             |r|r.get(0),
         ).unwrap();
         assert_eq!(associated,ticket.id);
+        assert!(auto::ticket_authorized(&store,&ticket.id).unwrap(),
+            "current native Team consent authorizes the admitted root");
         let count:i64=store.db.query_row(
             "SELECT COUNT(*) FROM sa_audit
                WHERE ticket_id=?1 AND kind='demand_auto_plan_requested'",
@@ -11758,12 +11771,19 @@ mod tests {
         ).unwrap();
         assert_eq!(same.id,ticket.id);
         assert!(!launched,"identical replay must not dispatch another Coordinator");
+        store.db.execute("UPDATE bots SET mode='full' WHERE id='worker'",[]).unwrap();
+        assert!(!auto::ticket_authorized(&store,&ticket.id).unwrap(),
+            "changed Worker authority cannot borrow prior source consent");
+        store.db.execute("UPDATE bots SET mode='plan' WHERE id='worker'",[]).unwrap();
+        assert!(auto::ticket_authorized(&store,&ticket.id).unwrap(),
+            "unchanged original profile remains the positive control");
         store.db.execute(
             "UPDATE sa_auto_source_grants SET revoked_at=?1
              WHERE source_id='auto-source'",[storage::now()],
         ).unwrap();
         assert!(!auto::ticket_authorized(&store,&ticket.id).unwrap(),
             "revoking the source grant must fence the associated Demand");
+        std::fs::remove_dir_all(checkout).unwrap();
     }
 
     #[test]

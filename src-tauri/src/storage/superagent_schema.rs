@@ -3,7 +3,8 @@
 use super::{Connection, Result, SCHEMA_VERSION};
 
 pub(super) const INCOMPATIBLE: &str = "This profile uses the unified SuperAgent schema with an unrecognized or incomplete layout. Use its matching PandaCode build.";
-const FAMILY: &str = "extended-superagent-council-v71";
+const FAMILY: &str = "extended-superagent-council-v72";
+const PREVIOUS_FAMILY: &str = "extended-superagent-council-v71";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lineage { Legacy, Official, OfficialRosterV47, Reconciled }
@@ -176,14 +177,16 @@ pub(super) fn classify(db: &Connection) -> Result<Lineage> {
         [], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     if stamped {
-        if version < SCHEMA_VERSION || !has_columns(db, "pandacode_reconciled_schema", &["id","family"])? {
+        if version < 71 || !has_columns(db, "pandacode_reconciled_schema", &["id","family"])? {
             return Err(INCOMPATIBLE.into());
         }
         let valid: bool = db.query_row(
             "SELECT count(*)=1 AND COALESCE(max(id=1 AND family=?1),0)=1 FROM pandacode_reconciled_schema",
-            [FAMILY], |row| row.get(0),
+            [if version==71 {PREVIOUS_FAMILY} else {FAMILY}], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
-        if !valid || (version == SCHEMA_VERSION && !canonical_shape(db)?) {
+        let has_consent=has_columns(db,"sa_auto_source_grants",&["team_consent_sha256"])?;
+        if !valid || (version <= SCHEMA_VERSION && !canonical_shape(db)?)
+            || (version==71 && has_consent) || (version==72 && !has_consent) {
             return Err(INCOMPATIBLE.into());
         }
         return Ok(Lineage::Reconciled);
@@ -209,14 +212,29 @@ pub(super) fn classify(db: &Connection) -> Result<Lineage> {
 /// Stamp only after both lineages' DDL has succeeded, inside the outer
 /// migration transaction. Unknown/incomplete canonical shapes roll back.
 pub(super) fn stamp(db: &Connection) -> Result<()> {
-    if db.is_autocommit() || !canonical_shape(db)? {
+    if db.is_autocommit() || !canonical_shape(db)?
+        || !has_columns(db,"sa_auto_source_grants",&["team_consent_sha256"])? {
         return Err("Incomplete reconciled SuperAgent/Council schema.".into());
     }
-    db.execute_batch("CREATE TABLE pandacode_reconciled_schema(
+    db.execute_batch("CREATE TABLE IF NOT EXISTS pandacode_reconciled_schema(
         id INTEGER PRIMARY KEY CHECK(id=1), family TEXT NOT NULL);")
         .map_err(|e| e.to_string())?;
-    db.execute("INSERT INTO pandacode_reconciled_schema(id,family) VALUES(1,?1)", [FAMILY])
-        .map_err(|e| e.to_string())?;
+    let changed=db.execute("INSERT INTO pandacode_reconciled_schema(id,family) VALUES(1,?1)
+        ON CONFLICT(id) DO UPDATE SET family=excluded.family WHERE family=?2",
+        [FAMILY,PREVIOUS_FAMILY]).map_err(|e| e.to_string())?;
+    if changed!=1 {return Err("Unexpected reconciliation marker during upgrade.".into());}
+    Ok(())
+}
+
+/// The old grant does not acquire authority from the migration. NULL remains
+/// revocable legacy evidence; only a newly confirmed native dialog can pin it.
+pub(super) fn upgrade_auto_consent(db:&Connection)->Result<()> {
+    if db.is_autocommit() {return Err("Auto consent migration requires a transaction.".into());}
+    if !has_columns(db,"sa_auto_source_grants",&["team_consent_sha256"])? {
+        db.execute_batch("ALTER TABLE sa_auto_source_grants ADD COLUMN team_consent_sha256 TEXT
+            CHECK(team_consent_sha256 IS NULL OR length(team_consent_sha256)=64);")
+            .map_err(|e|e.to_string())?;
+    }
     Ok(())
 }
 
@@ -700,3 +718,34 @@ CREATE TRIGGER IF NOT EXISTS sa_approved_plan_reservation_audit AFTER INSERT ON 
 #[cfg(test)]
 #[path = "superagent_schema_v47_tests.rs"]
 mod historical_v47_tests;
+
+#[cfg(test)]
+mod auto_consent_migration_tests {
+    use super::*;
+
+    #[test]
+    fn previous_source_grant_stays_unbound_and_revocable_after_consent_upgrade() {
+        // Freeze the actual old grant table shape, not a down-stamped new Store.
+        let mut db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sa_auto_source_grants (
+            source_id TEXT PRIMARY KEY, source_revision INTEGER NOT NULL,
+            repository TEXT NOT NULL, actor_filter TEXT NOT NULL, event_kind TEXT NOT NULL,
+            operator_login TEXT NOT NULL, max_daily_tasks INTEGER NOT NULL,
+            authorized_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+            last_polled_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER);
+            INSERT INTO sa_auto_source_grants(source_id,source_revision,repository,actor_filter,
+                event_kind,operator_login,max_daily_tasks,authorized_at,expires_at)
+            VALUES('old',1,'owner/repo','contributor','issues.opened','owner',2,10,20);").unwrap();
+        let tx=db.transaction().unwrap();
+        upgrade_auto_consent(&tx).unwrap();
+        upgrade_auto_consent(&tx).unwrap();
+        tx.commit().unwrap();
+        let row:(Option<String>,Option<i64>,i64)=db.query_row(
+            "SELECT team_consent_sha256,revoked_at,max_daily_tasks FROM sa_auto_source_grants WHERE source_id='old'",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row,(None,None,2));
+        assert!(db.execute("UPDATE sa_auto_source_grants SET team_consent_sha256='invalid'",[]).is_err());
+        db.execute("UPDATE sa_auto_source_grants SET revoked_at=15 WHERE source_id='old'",[]).unwrap();
+        assert_eq!(db.query_row("SELECT revoked_at FROM sa_auto_source_grants WHERE source_id='old'",[],|r|r.get::<_,i64>(0)).unwrap(),15);
+    }
+}

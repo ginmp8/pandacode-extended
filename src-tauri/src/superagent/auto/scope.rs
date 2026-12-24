@@ -157,7 +157,7 @@ pub(super) fn current(store:&Store,src:&events::EventSource)->Result<Option<Nati
 }
 
 pub(super) fn ready(store:&Store,src:&events::EventSource)->Result<bool> {
-    if active_grant(store,src,storage::now())?.is_none() {return Ok(false);}
+    if active_grant(store,src,storage::now())?.is_none() || !team_consent_current(store,src)? {return Ok(false);}
     if !configuration(store,&src.orchestration_id)?.enabled {return Ok(false);}
     // A valid authenticated source grant is enough for the native bot's
     // Full Access. An optional legacy scope is still checked if present.

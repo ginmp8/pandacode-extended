@@ -961,11 +961,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
                 ? '<button type="button" data-sa-auto-revoke="' + safe(autoStatus.sourceId) +
                   '">Revoke Auto and stop associated native Tickets</button>'
                 : '<form data-sa-form="auto-authorization">' +
-                  '<p>Confirm the exact GitHub source, actor and finite intake limit. The chosen Worker uses native Full Access; no additional tool permissions are created.</p>' +
+                  '<p>Confirm the exact GitHub source, actor and finite intake limit. Workers use the Team’s configured native permission mode; no additional tool permissions are created.</p>' +
                   '<label>Maximum new Demands per rolling 24h' +
                   '<input name="maxDailyTasks" type="number" min="1" max="20" required value="' +
                   safe(autoDailyLimit) + '"></label>' +
-                  '<p>The source is admitted under its finite native authorization; Worker tools follow the existing Full Access mode.</p>' +
+                  '<p>The source is admitted under its finite native authorization; Worker tools follow the existing native mode, including Full Access only when selected.</p>' +
                   '<button type="submit" class="primary-button">Authorize GitHub source</button>' +
                   '</form>') +
               '</section>' : '') +
@@ -2907,7 +2907,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     if (target.dataset.saAutoRevoke) {
       const sourceId = target.dataset.saAutoRevoke;
       const src = sources.find(src => src.id === sourceId);
-      if (!src || !autoStatus?.enabled || autoStatus.sourceId !== sourceId) return;
+      if (!src || !autoStatus?.grantActive || autoStatus.sourceId !== sourceId) return;
       ask('Revoke this exact read-only GitHub Auto source? All pending admissions will be blocked; existing matching native Tickets are stopped, and ordinary Observe receipts remain intact.',async () => {
         const outcome=await call<AutoSourceStatus>('superagent_auto_revoke',{
           sourceId,expectedRevision:src.policyRevision,

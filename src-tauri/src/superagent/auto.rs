@@ -1,7 +1,8 @@
 //! Native GitHub Auto intake, strictly opt-in and limited to authenticated,
 //! bounded issue-opened metadata. Incoming issue content is never a permission.
-//! Auto may create read-only Demand Tickets; it cannot approve results, write
-//! files, push, comment, merge, deploy or broaden the original Team scope.
+//! Auto starts a read-only Coordinator under the exact confirmed Team.
+//! Admitted Workers retain their native permission modes; the source grant
+//! itself cannot approve results, grant tools, push, comment, merge or deploy.
 
 use super::{configuration,events,require_main_window};
 use crate::{bots,storage::{self,Store},AppState,Result};
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS sa_auto_source_grants (
     actor_filter TEXT NOT NULL,
     event_kind TEXT NOT NULL CHECK(event_kind='issues.opened'),
     operator_login TEXT NOT NULL,
+    team_consent_sha256 TEXT CHECK(team_consent_sha256 IS NULL OR length(team_consent_sha256)=64),
     max_daily_tasks INTEGER NOT NULL CHECK(max_daily_tasks BETWEEN 1 AND 20),
     authorized_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL CHECK(expires_at>authorized_at),
@@ -108,6 +110,58 @@ fn active_grant(
     Ok(result)
 }
 
+fn grant_marker(store:&Store,source_id:&str)->Result<Option<(i64,Option<i64>)>> {
+    store.db.query_row("SELECT authorized_at,revoked_at FROM sa_auto_source_grants WHERE source_id=?1",
+        [source_id],|row|Ok((row.get(0)?,row.get(1)?)))
+        .optional().map_err(|error|error.to_string())
+}
+
+/// Bind native Auto consent to the exact Team policy and current role profiles.
+pub(crate) fn consent_fingerprint(store:&Store,src:&events::EventSource)->Result<(String,String)> {
+    let team=configuration(store,&src.orchestration_id)?;
+    if !team.enabled || team.team_version<=0 || team.worker_bot_ids.is_empty()
+        || crate::feature_controls::get().bots_paused {
+        return Err("GitHub Auto requires an enabled Team and unpaused native roles.".into());
+    }
+    let configured=super::load_team_version_snapshot(&store.db,&team.id,team.team_version)?;
+    let mut roles=Vec::new();
+    let mut labels=vec![format!("Team execution policy: {}",configured.policy.autonomy)];
+    for role in &configured.roles {
+        let profile=super::effective_role_snapshot(&store.db,&role.role,role.ordinal,&role.bot_id)?;
+        let bot=bots::get(store,&role.bot_id)?;
+        if bot.paused || profile.effective_config_sha256.is_none() || profile.project_path.is_none()
+            || (role.role=="worker" && bot.project_id!=team.project_id) {
+            return Err("A native Auto role is unavailable or its project changed.".into());
+        }
+        // Hash the native tool-affecting profile and checkout, not mutable
+        // memory history that a normal admitted Worker may update.
+        let mut config=profile.effective_config.ok_or("Missing Auto role configuration.")?;
+        if let Some(object)=config.as_object_mut() {object.remove("memoryVersion");}
+        let declared_path=profile.project_path.ok_or("Missing Auto role checkout.")?;
+        let canonical=std::fs::canonicalize(&declared_path)
+            .map_err(|_|"A native Auto role's checkout is unavailable.")?;
+        roles.push(serde_json::json!({"role":role.role,"ordinal":role.ordinal,"botId":role.bot_id,
+            "configuration":config,"projectPath":declared_path,"canonicalCheckout":canonical.to_string_lossy()}));
+        labels.push(format!("{}: {} ({}/{}, native mode {})",role.role,bot.name,bot.provider,bot.model,bot.mode));
+    }
+    let bytes=serde_json::to_vec(&serde_json::json!({
+        "team":team,"policy":configured.policy,"roles":roles,
+    })).map_err(|e|e.to_string())?;
+    Ok((super::sha256_hex(&bytes),labels.join("
+")))
+}
+
+/// A legacy grant is still visible and revocable, but cannot silently
+/// authorize the newly connected native Auto execution path.
+fn team_consent_current(store:&Store,src:&events::EventSource)->Result<bool> {
+    let pinned:Option<String>=store.db.query_row(
+        "SELECT team_consent_sha256 FROM sa_auto_source_grants WHERE source_id=?1 AND source_revision=?2",
+        params![src.id,src.policy_revision],|r|r.get::<_,Option<String>>(0),
+    ).optional().map_err(|e|e.to_string())?.flatten();
+    let Some(pinned)=pinned else {return Ok(false)};
+    Ok(consent_fingerprint(store,src).is_ok_and(|(current,_)|current==pinned))
+}
+
 pub(crate) fn ticket_authorized(store:&Store,ticket_id:&str)->Result<bool> {
     let linked:Option<(String,String,String)>=store.db.query_row(
         "SELECT source_id,delivery_id,ticket_id FROM sa_auto_intake
@@ -121,11 +175,13 @@ pub(crate) fn ticket_authorized(store:&Store,ticket_id:&str)->Result<bool> {
         return Ok(true);
     };
     let src=events::source(store,&source_id)?;
-    if active_grant(store,&src,storage::now())?.is_none() {return Ok(false)}
+    if active_grant(store,&src,storage::now())?.is_none() || !team_consent_current(store,&src)? {return Ok(false)}
     let current:bool=store.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sa_auto_intake
-           WHERE source_id=?1 AND delivery_id=?2 AND ticket_id=?3
-             AND state='admitted' AND source_revision=?4)",
+        "SELECT EXISTS(SELECT 1 FROM sa_auto_intake intake
+           JOIN sa_auto_source_grants grant ON grant.source_id=intake.source_id
+           WHERE intake.source_id=?1 AND intake.delivery_id=?2 AND intake.ticket_id=?3
+             AND intake.state='admitted' AND intake.source_revision=?4
+             AND intake.occurred_at>=grant.authorized_at AND intake.created_at>=grant.authorized_at)",
         params![source_id,delivery_id,root_ticket_id,src.policy_revision],
         |r|r.get(0),
     ).map_err(|e|e.to_string())?;
@@ -263,6 +319,7 @@ pub async fn superagent_auto_authorize(
     allowed_paths:Option<Vec<String>>,allowed_test:Option<String>,
 )->Result<AutoStatus> {
     require_main_window(&window)?;
+    let epoch=crate::tray::open_epoch().ok_or("GitHub Auto consent requires the open local desktop.")?;
     if !(1..=MAX_DAILY).contains(&max_daily_tasks) {
         return Err("Auto tasks per day must be between 1 and 20.".into());
     }
@@ -272,7 +329,7 @@ pub async fn superagent_auto_authorize(
         .await.map_err(|e|e.to_string())??;
     let paths=allowed_paths.unwrap_or_default();
     let command=allowed_test.unwrap_or_default();
-    let (src,team_name,approved_scope)={
+    let (src,team_name,approved_scope,consent_hash,role_labels,previous_grant)={
         let store=state.store.lock().map_err(|e|e.to_string())?;
         let src=events::source(&store,&source_id)?;
         let team=configuration(&store,&src.orchestration_id)?;
@@ -285,7 +342,9 @@ pub async fn superagent_auto_authorize(
             return Err("Auto is already authorized; revoke before changing its scope.".into());
         }
         let scope=scope::preflight(&store,&src,&paths,&command)?;
-        (src,team.name,scope)
+        let (fingerprint,roles)=consent_fingerprint(&store,&src)?;
+        let previous=grant_marker(&store,&source_id)?;
+        (src,team.name,scope,fingerprint,roles,previous)
     };
     use tauri_plugin_dialog::{DialogExt,MessageDialogButtons};
     let execution_details=if let Some(scope)=&approved_scope {
@@ -299,7 +358,7 @@ pub async fn superagent_auto_authorize(
     };
     let dialog=window.dialog().message(format!(
         "Authorize bounded authenticated GitHub Auto admission?\n\n\
-         Team: {team_name}\nRepository: {}\nAllowed GitHub actor: {}\n\
+         Team: {team_name}\n{role_labels}\nRepository: {}\nAllowed GitHub actor: {}\n\
          Event: issues.opened\nSigned-in operator: {login}\n\
          Maximum Demands per rolling 24h: {max_daily_tasks}\n\
          Grant expiration: 24 hours\n{execution_details}\n\
@@ -318,35 +377,46 @@ pub async fn superagent_auto_authorize(
     let (send,recv)=tokio::sync::oneshot::channel();
     dialog.show(move |approved|{let _=send.send(approved);});
     if !recv.await.unwrap_or(false) {return Err("GitHub Auto was not authorized.".into());}
+    let current_login=tokio::task::spawn_blocking(authenticated_login)
+        .await.map_err(|e|e.to_string())??;
+    if current_login!=login || crate::tray::open_epoch()!=Some(epoch) {
+        return Err("GitHub operator or native desktop changed while consent was open.".into());
+    }
     let store=state.store.lock().map_err(|e|e.to_string())?;
     let current=events::source(&store,&source_id)?;
     let team=configuration(&store,&current.orchestration_id)?;
     if current.policy_revision!=expected_revision || !eligible(&current) || !team.enabled ||
         current.repository!=src.repository || current.actor_filter!=src.actor_filter ||
-        current.event_kind!=src.event_kind ||
+        current.event_kind!=src.event_kind || current.orchestration_id!=src.orchestration_id ||
+        crate::feature_controls::get().bots_paused ||
+        grant_marker(&store,&source_id)?!=previous_grant ||
         active_grant(&store,&current,storage::now())?.is_some() {
         return Err("GitHub source or Team changed during authorization; reload and retry.".into());
     }
-    if scope::preflight(&store,&current,&paths,&command)? != approved_scope {
+    if consent_fingerprint(&store,&current)?.0!=consent_hash
+        || scope::preflight(&store,&current,&paths,&command)? != approved_scope {
         return Err("GitHub Auto source scope changed while local consent was open.".into());
     }
     let now=storage::now();
     let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
     tx.execute(
         "INSERT INTO sa_auto_source_grants(source_id,source_revision,repository,
-           actor_filter,event_kind,operator_login,max_daily_tasks,authorized_at,
+           actor_filter,event_kind,operator_login,team_consent_sha256,max_daily_tasks,authorized_at,
            expires_at,revoked_at)
-         VALUES(?1,?2,?3,?4,'issues.opened',?5,?6,?7,?8,NULL)
+         VALUES(?1,?2,?3,?4,'issues.opened',?5,?6,?7,?8,?9,NULL)
          ON CONFLICT(source_id) DO UPDATE SET source_revision=excluded.source_revision,
            repository=excluded.repository,actor_filter=excluded.actor_filter,
            event_kind=excluded.event_kind,operator_login=excluded.operator_login,
+           team_consent_sha256=excluded.team_consent_sha256,
            max_daily_tasks=excluded.max_daily_tasks,authorized_at=excluded.authorized_at,
            expires_at=excluded.expires_at,revoked_at=NULL",
         params![src.id,src.policy_revision,src.repository,src.actor_filter,
-            login,i64::from(max_daily_tasks),now,now+GRANT_TTL_MS],
+            login,consent_hash,i64::from(max_daily_tasks),now,now+GRANT_TTL_MS],
     ).map_err(|e|e.to_string())?;
     scope::persist(&tx,&current,approved_scope.as_ref(),now)?;
-    tx.commit().map_err(|e|e.to_string())?;
+    if !crate::tray::commit_desktop_if_current(||crate::tray::open_epoch()==Some(epoch),tx)? {
+        return Err("The original native desktop closed before authorization.".into());
+    }
     status(&store,&source_id)
 }
 
@@ -525,8 +595,8 @@ mod tests {
         ).unwrap();
 
         for id in ["root","worker","grandchild"] {
-            assert!(ticket_authorized(&store,id).unwrap(),
-                "the descendant must use the original authorized root Ticket");
+            assert!(!ticket_authorized(&store,id).unwrap(),
+                "the descendant must not use a legacy unbound root grant");
         }
         assert!(ticket_authorized(&store,"manual").unwrap(),
             "unrelated manual Tickets do not need a GitHub Auto grant");

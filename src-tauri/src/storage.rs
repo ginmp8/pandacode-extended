@@ -255,7 +255,8 @@ pub(crate) use schema_v38::{
 /// Version 48 adds Council terminal receipts.
 /// Version 49 adds Shared Channel Council opt-in markers.
 /// Version 71 reconciles official SuperAgent v70 with upstream storage and #163 Council.
-pub const SCHEMA_VERSION: i64 = 71;
+/// Version 72 binds future GitHub Auto grants to exact native Team consent.
+pub const SCHEMA_VERSION: i64 = 72;
 
 // The legacy and unified SuperAgent histories reused migration versions.
 // Earlier write/effect grants and extended receipt fields are incompatible too,
@@ -993,29 +994,32 @@ impl Store {
             }
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
             if upgrade_started.is_some() {
-                if version < 45 || official {
-                    upgrade_v38(&migration)?;
+                if lineage != superagent_schema::Lineage::Reconciled {
+                    if version < 45 || official {
+                        upgrade_v38(&migration)?;
+                    }
+                    migration.execute_batch(superagent_schema::LEGACY_CONTINUATION_SCHEMA)
+                        .map_err(|e| e.to_string())?;
+                    migration.execute_batch(superagent_schema::LEGACY_PLAN_RESERVATION_SCHEMA)
+                        .map_err(|e| e.to_string())?;
+                    let official_version = if official { version } else { version.min(43) };
+                    superagent_schema::upgrade_official(
+                        &migration, official_version, lineage == superagent_schema::Lineage::OfficialRosterV47,
+                    )?;
+                    // Native snapshots must exist and validate before reconstructing
+                    // history. An existing column includes intentional immutable NULLs.
+                    crate::superagent::migrate_original_admission_bindings(
+                        &migration, official && version >= 48,
+                    )?;
+                    // The #163 Council schema and historical terminal receipts remain authoritative.
+                    migration.execute_batch(crate::bots::shared_channels::COUNCIL_TERMINAL_SCHEMA)
+                        .map_err(|e| e.to_string())?;
+                    crate::bots::upgrade_council_required(&migration)?;
+                    crate::bots::backfill_council_required_from_terminal_receipts(&migration)?;
                 }
-                migration.execute_batch(superagent_schema::LEGACY_CONTINUATION_SCHEMA)
-                    .map_err(|e| e.to_string())?;
-                migration.execute_batch(superagent_schema::LEGACY_PLAN_RESERVATION_SCHEMA)
-                    .map_err(|e| e.to_string())?;
-                let official_version = if official { version } else { version.min(43) };
-                superagent_schema::upgrade_official(
-                    &migration, official_version, lineage == superagent_schema::Lineage::OfficialRosterV47,
-                )?;
-                // Native snapshots must exist and validate before reconstructing
-                // history. An existing column includes intentional immutable NULLs.
-                crate::superagent::migrate_original_admission_bindings(
-                    &migration, official && version >= 48,
-                )?;
-                // The #163 Council schema and historical terminal receipts remain authoritative.
-                migration.execute_batch(crate::bots::shared_channels::COUNCIL_TERMINAL_SCHEMA)
-                    .map_err(|e| e.to_string())?;
-                crate::bots::upgrade_council_required(&migration)?;
-                crate::bots::backfill_council_required_from_terminal_receipts(&migration)?;
+                superagent_schema::upgrade_auto_consent(&migration)?;
                 superagent_schema::stamp(&migration)?;
-                migration.execute_batch("PRAGMA user_version=71;").map_err(|e| e.to_string())?;
+                migration.execute_batch("PRAGMA user_version=72;").map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
             if let Some(started) = upgrade_started {

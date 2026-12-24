@@ -39,6 +39,68 @@ pub(super) fn projects_page(mut projects: Vec<(String, String)>, args: &Value) -
     Ok(json!({"projects":projects,"hasMore":has_more,"nextCursor":next}))
 }
 
+/// New task pages use immutable creation time and the task ID as a tie-breaker.
+/// Existing numeric cursors retain the pre-v5 offset ordering; a fresh listing
+/// adopts the stable cursor. This is a live listing, not a frozen snapshot.
+pub(super) fn tasks_page(db: &Connection, client: &str, args: &Value) -> Result<Value, String> {
+    super::protocol::validate_arguments("list_tasks", args)?;
+    let project = args["project_id"].as_str().expect("schema requires project_id");
+    super::authorization::authorize(db, client, "read", Some(project), false)?;
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)", [project], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if !exists { return Err("project_not_found: project is not registered.".into()); }
+    let limit = args["limit"].as_u64().unwrap_or(20).min(20) as usize;
+    let cursor = args["cursor"].as_str().unwrap_or_default();
+    let (legacy_offset, created, after_id) = if cursor.is_empty() {
+        (None, None, String::new())
+    } else if let Some(encoded) = cursor.strip_prefix("v1:") {
+        let (cursor_project, created, id): (String, i64, String) =
+            serde_json::from_str(encoded).map_err(|_| "invalid_cursor: malformed task continuation.")?;
+        if cursor_project != project || id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            return Err("invalid_cursor: continuation does not match the project or task identity.".into());
+        }
+        (None, Some(created), id)
+    } else {
+        let offset = cursor.parse::<u32>().ok().filter(|n| *n <= 10_000)
+            .ok_or("invalid_cursor: expected a returned task continuation or legacy numeric offset under 10000.")?;
+        (Some(offset), None, String::new())
+    };
+    fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, Value)> {
+        let id = row.get::<_, String>(0)?;
+        let title = row.get::<_, String>(1)?;
+        let preview = super::protocol::redacted_text(&title, 256);
+        let item = json!({"taskId":id,"title":preview,"titlePreview":preview!=title,
+            "status":row.get::<_,String>(2)?,"stage":row.get::<_,String>(3)?,"updatedAt":row.get::<_,i64>(4)?});
+        Ok((id, row.get(5)?, item))
+    }
+    let sql = if legacy_offset.is_some() {
+        "SELECT id,title,status,task_stage,updated_at,created_at FROM sessions WHERE project_id=?1 AND archived=0 AND draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY updated_at DESC,id DESC LIMIT ?2 OFFSET ?3"
+    } else {
+        "SELECT id,title,status,task_stage,updated_at,created_at FROM sessions
+         WHERE project_id=?1 AND archived=0 AND draft=0 AND id NOT IN (SELECT session_id FROM architect_workers)
+           AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
+         ORDER BY created_at DESC,id DESC LIMIT ?4"
+    };
+    let mut statement = db.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = if let Some(offset) = legacy_offset {
+        statement.query_map(params![project, limit as i64 + 1, offset], row)
+    } else {
+        statement.query_map(params![project, created, after_id, limit as i64 + 1], row)
+    }.map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    let has_more = rows.len() > limit;
+    let next_cursor = if has_more {
+        if let Some(offset) = legacy_offset {
+            Some((offset + limit as u32).to_string())
+        } else {
+            let (id, created, _) = &rows[limit - 1];
+            Some(format!("v1:{}", serde_json::to_string(&(project, created, id)).map_err(|e| e.to_string())?))
+        }
+    } else { None };
+    let items = rows.into_iter().take(limit).map(|r| r.2).collect::<Vec<_>>();
+    Ok(json!({"items":items,"nextCursor":next_cursor,"pageLimit":limit,"hasMore":has_more,
+        "paginationOrder":if legacy_offset.is_some() {"updated_at_offset_legacy"} else {"created_at_desc"}}))
+}
+
 /// List persisted associations, not arbitrary Git worktrees or raw paths.
 pub(super) fn project_worktrees(db: &Connection, client: &str, args: &Value) -> Result<Value, String> {
     let project = args["project_id"].as_str().ok_or("invalid_arguments: project_id required.")?;
@@ -285,6 +347,54 @@ mod tests {
         assert_eq!(next["projects"][1]["projectId"],"d");
         assert_eq!(next["nextCursor"],Value::Null);
         assert!(projects_page(vec![],&json!({"limit":21})).is_err());
+    }
+
+    #[test]
+    fn task_cursor_is_stable_scoped_and_survives_deleted_anchor() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client, _) = super::super::pairing::store::issue_pending(&mut store.db, "Client", 1).unwrap();
+        let db = &store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture'),('q','Other','other')", []).unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=0 WHERE id=?1", [&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')", [&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_projects VALUES(?1,'p'),(?1,'q')", [&client]).unwrap();
+        for (id, project, time, archive, draft) in [
+            ("a","p",10,0,0), ("b","p",20,0,0), ("c","p",20,0,0), ("d","p",40,0,0),
+            ("archived","p",90,1,0), ("draft","p",90,0,1), ("other","q",90,0,0),
+        ] {
+            db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,draft)
+                VALUES(?1,?2,?1,'codex','default','ask','idle',?3,?3,?4,?5)",
+                params![id,project,time,archive,draft]).unwrap();
+        }
+        let first = tasks_page(db, &client, &json!({"project_id":"p","limit":2})).unwrap();
+        assert_eq!(first["items"][0]["taskId"], "d");
+        assert_eq!(first["items"][1]["taskId"], "c");
+        assert_eq!(first["hasMore"], true);
+        assert!(first["nextCursor"].as_str().unwrap().starts_with("v1:"));
+        let cursor = first["nextCursor"].clone();
+        db.execute_batch("DELETE FROM sessions WHERE id='c';
+            UPDATE sessions SET updated_at=100 WHERE id='a';
+            INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                VALUES('new','p','new','codex','default','ask','idle',101,101);").unwrap();
+        let next = tasks_page(db, &client, &json!({"project_id":"p","limit":2,"cursor":cursor})).unwrap();
+        assert_eq!(next["items"][0]["taskId"], "b");
+        assert_eq!(next["items"][1]["taskId"], "a");
+        assert_eq!(next["nextCursor"], Value::Null);
+        assert_eq!(next["hasMore"], false);
+        assert!(tasks_page(db, &client, &json!({"project_id":"q","cursor":cursor})).is_err());
+        for invalid in ["v1:bad", "v1:[\"p\",1,\"\"]", "10001", "invalid"] {
+            assert!(tasks_page(db, &client, &json!({"project_id":"p","cursor":invalid})).is_err());
+        }
+        // An existing numeric continuation keeps its old update-time semantics.
+        let legacy = tasks_page(db, &client, &json!({"project_id":"p","limit":1,"cursor":"1"})).unwrap();
+        assert_eq!(legacy["items"][0]["taskId"], "a");
+        assert_eq!(legacy["nextCursor"], "2");
+        let fresh = tasks_page(db, &client, &json!({"project_id":"p","limit":100})).unwrap();
+        assert_eq!(fresh["pageLimit"], 20);
+        assert_eq!(fresh["items"][0]["taskId"], "new");
+        assert_eq!(fresh["items"].as_array().unwrap().len(), 4);
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&client]).unwrap();
+        assert!(tasks_page(db, &client, &json!({"project_id":"p","cursor":cursor})).is_err());
     }
 
     #[test]

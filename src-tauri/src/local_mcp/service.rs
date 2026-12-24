@@ -837,38 +837,9 @@ impl DesktopExecutor {
     }
 
     fn list_tasks(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {
-        let project_id = args["project_id"]
-            .as_str()
-            .ok_or("invalid_arguments: project_id is required.")?;
-        let offset = match args.get("cursor").and_then(Value::as_str) {
-            Some(cursor) if !cursor.is_empty() => cursor.parse::<u32>().map_err(|_| {
-                "invalid_cursor: cursor must be a numeric page offset under 10000.".to_string()
-            })?,
-            _ => 0,
-        };
-        if offset > 10_000 {
-            return Err("invalid_cursor: cursor must be a numeric page offset under 10000.".into());
-        }
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(20)
-            .min(20) as u32;
         let state = self.app.state::<AppState>();
         let store = state.store.lock().map_err(|error| error.to_string())?;
-        receipts::authorize(&store, client.id(), "read", Some(project_id), false)?;
-        let mut statement = store.db.prepare("SELECT id,title,status,task_stage,updated_at FROM sessions WHERE project_id=?1 AND archived=0 AND draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY updated_at DESC,id DESC LIMIT ?2 OFFSET ?3")
-            .map_err(|error| error.to_string())?;
-        let rows = statement.query_map(rusqlite::params![project_id, limit as i64 + 1, offset as i64], |row| {
-            let title: String = row.get(1)?;
-            let preview = super::protocol::redacted_text(&title, 256);
-            Ok(json!({"taskId":row.get::<_,String>(0)?,"title":preview,"titlePreview":preview!=title,"status":row.get::<_,String>(2)?,"stage":row.get::<_,String>(3)?,"updatedAt":row.get::<_,i64>(4)?}))
-        }).map_err(|error| error.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|error| error.to_string())?;
-        let mut items = rows;
-        let has_more = items.len() > limit as usize;
-        items.truncate(limit as usize);
-        let next_cursor = has_more.then(|| (offset + limit).to_string());
-        Ok(json!({"items":items,"nextCursor":next_cursor,"pageLimit":limit}))
+        super::task_observation::tasks_page(&store.db, client.id(), args)
     }
 
     fn create_task(&self, client: &AuthenticatedClient, args: &Value) -> Result<Value> {

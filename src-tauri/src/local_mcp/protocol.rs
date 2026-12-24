@@ -253,7 +253,7 @@ fn tool_catalog() -> Vec<Value> {
         ("register_project", "Register an existing local project folder without moving it", json!({"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["path","idempotency_key"],"additionalProperties":false})),
         ("list_project_branches", "Page native local branches in an authorized registered project; the native catalog is capped at 200 branches", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":200},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["project_id"],"additionalProperties":false})),
         ("list_project_worktrees", "Page registered worktree associations for tasks owned by this client in the specified project; does not enumerate other clients' checkouts or prove filesystem existence", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["project_id"],"additionalProperties":false})),
-        ("list_tasks", "List tasks in a project", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":1024},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["project_id"],"additionalProperties":false})),
+        ("list_tasks", "List tasks in a project; follow the opaque nextCursor in descending task creation order", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"cursor":{"type":"string","maxLength":1024},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["project_id"],"additionalProperties":false})),
         ("create_task", "Create a pending task in a registered project; submit_turn is the separate native start operation", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"provider":{"type":"string","minLength":1,"maxLength":40},"model":{"type":"string","minLength":1,"maxLength":200},"mode":{"type":"string","enum":["ask","auto","review","plan","full"]},"title":{"type":"string","minLength":1,"maxLength":160},"description":{"type":"string","maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["project_id","provider","model","title","description","idempotency_key"],"additionalProperties":false})),
         ("submit_turn", "Admit a turn to a pending or settled local task with optional small inline image attachments; retry returns the same durable turn ID, not a harness-start assertion", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"prompt":{"type":"string","minLength":1,"maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128},"attachments":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["image"]},"name":{"type":"string","minLength":1,"maxLength":128},"data_url":{"type":"string","minLength":1,"maxLength":40960}},"required":["kind","name","data_url"],"additionalProperties":false}}},"required":["task_id","prompt","idempotency_key"],"additionalProperties":false})),
         ("steer_task", "Send an additional instruction to one exact running native task execution without starting a replacement run; retries replay its acceptance receipt", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"run_id":{"type":"string","minLength":1,"maxLength":128},"prompt":{"type":"string","minLength":1,"maxLength":8192},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["task_id","run_id","prompt","idempotency_key"],"additionalProperties":false})),
@@ -315,7 +315,7 @@ pub(super) fn capability_inventory() -> Value {
         json!({"tool":name,"state":"implemented","requiredGrants":grants,
             "scope":scope,"conditional":conditional})
     }).collect::<Vec<_>>();
-    json!({"inventoryVersion":4,"transport":"windows_desktop_stdio",
+    json!({"inventoryVersion":5,"transport":"windows_desktop_stdio",
         "readPolicy":"Any granted non-fullAccess capability implies read within the granted project scope.",
         "evidencePolicy":"Implemented identifies an exposed native or protocol path, not a successful real harness run.",
         "actions":actions,
@@ -566,7 +566,7 @@ mod tests {
         let profiles = actions.iter().find(|item| item["tool"] == "list_team_profiles").unwrap();
         assert_eq!(profiles["requiredGrants"], json!(["read","teams"]));
         assert_eq!(profiles["scope"], "granted_project");
-        assert_eq!(inventory["inventoryVersion"], 4);
+        assert_eq!(inventory["inventoryVersion"], 5);
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","limit":4})).is_ok());
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","limit":5})).is_err());
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","client_id":"other"})).is_err());

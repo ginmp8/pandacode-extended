@@ -537,6 +537,9 @@ test('file explorer: keeps the mounted tree during a same-workspace refresh', as
     await route.fulfill({ response, body });
   });
   await page.reload();
+  await expect(page.locator('html[data-ready]')).toHaveCount(1, { timeout: 15_000 });
+  await page.locator('.task-item[data-id="session-1"]').click();
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
   await expect(item(page, 'README.md').or(page.locator('#files-toggle[aria-pressed="false"]'))).toBeVisible();
   await showExplorer(page);
   await item(page, 'src').click();

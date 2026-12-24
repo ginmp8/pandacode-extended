@@ -338,6 +338,12 @@ mod tests {
         assert_eq!(checked_image_data_url(&dir, "alias.png", true).unwrap_err(), "That file is not available.");
         assert_eq!(checked_image_data_url(&dir, "key.png", true).unwrap_err(), HARD_LINK_REFUSED);
         assert!(checked_image_data_url(&dir, "plain.png", false).unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(checked_search_file(&dir, &dir.join("plain.png"), false, 64), Some(b"png-bytes".to_vec()));
+        assert!(checked_search_file(&dir, &dir.join("plain.png"), false, 1).is_none());
+        assert!(checked_search_file(&dir, &dir.join(".env"), false, 64).is_none());
+        assert!(checked_search_file(&dir, &dir.join(".git/config"), true, 64).is_none());
+        assert!(checked_search_file(&dir, &dir.join("key.png"), true, 64).is_none());
+        assert!(checked_search_file(&dir, &dir.join("alias.png"), true, 64).is_none());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(outside);
     }
@@ -356,6 +362,21 @@ mod tests {
         assert_eq!(checked_image_data_url(&root, "large.png", true).unwrap_err(), IMAGE_UNAVAILABLE);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn bounded_search_reads_a_regular_file_without_following_git_metadata() {
+        let root = std::env::temp_dir().join(format!("pandacode-search-image-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("plain.txt"), b"needle").unwrap();
+        std::fs::write(root.join("plain.png"), b"png-bytes").unwrap();
+        std::fs::write(root.join(".git/config"), b"needle").unwrap();
+        let root = root.canonicalize().unwrap();
+        assert!(checked_image_data_url(&root, "plain.png", false).unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(checked_search_file(&root, &root.join("plain.txt"), false, 64), Some(b"needle".to_vec()));
+        assert!(checked_search_file(&root, &root.join("plain.txt"), false, 1).is_none());
+        assert!(checked_search_file(&root, &root.join(".git/config"), true, 64).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

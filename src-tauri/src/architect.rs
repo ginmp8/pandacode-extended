@@ -12606,7 +12606,6 @@ fn lead_review(store: &Store, team: &TeamSnapshot, all: bool, design_summary: Op
     let gate = coordination::Gate::new(store, coordination::Roster::Team(team), "architect");
     review_summaries_in(Some(store), team, all, design_summary, &|id| gate.withholds(id))
 }
-#[cfg(test)]
 /// The worker list of a lead turn. `all` lists every direct worker (a review needs the whole
 /// set to finish); otherwise only changed or unsettled ones, which is all an update or failure
 /// turn acts on, and the rest are counted. A worker `hidden` names keeps its id, name and status.

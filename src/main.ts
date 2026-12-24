@@ -673,8 +673,9 @@ const trayStateChanged = () => { const id = state.sessionId; if (id) syncTraySta
 function teamButton(s: Session): string {
   if (s.remoteDevice) return '';
   const on = Boolean(teams.get(s.id)), busy = teamToggles.has(s.id);
-  return classicTeamSetup()
-    ? `<button type="button" class="composer-team-button" data-action="architect-setup" aria-label="Architect & workers" aria-description="${on ? 'On' : 'Off'}" aria-pressed="${on}" aria-busy="${busy}" ${busy ? 'disabled' : ''} data-tip="Architect & workers: ${on ? 'on' : 'off'}">${icon('team')}<span class="sr-only">Team</span></button>`
+  const config = teams.get(s.id)?.config;
+  return classicTeamSetup() && !config?.auto && !config?.rosterOnly
+    ? `<button type="button" id="architect-setup-trigger" class="composer-team-button" data-action="architect-setup" aria-label="Architect & workers" aria-description="${on ? 'On' : 'Off'}" aria-pressed="${on}" aria-busy="${busy}" ${busy ? 'disabled' : ''} data-tip="Architect & workers: ${on ? 'on' : 'off'}">${icon('team')}<span class="sr-only">Team</span></button>`
     : `<button type="button" id="team-trigger" class="composer-team-button" data-action="team-menu" aria-description="${escape(teamTip(s))}" data-tip="${escape(teamTip(s))}" aria-label="${escape(teamName(s))}" aria-haspopup="dialog" aria-expanded="false" aria-busy="${busy}" ${on ? 'data-on' : ''}>${teamButtonHtml(s)}</button>`;
 }
 /** Panda Router's global mode, cached for the Team button and menu; Settings announces every status it shows. */
@@ -783,9 +784,11 @@ async function showTeamMenu(anchor: HTMLElement): Promise<void> {
   const routed = routing?.enabled === true;
   // A kind replaces a named agent team, and turns routing on when it is off (or its status is unknown).
   const note = current === 'named' ? `Replaces ${label}` : '';
+  const named = library ? namedTeams(library).filter(profile => !isTeam(team?.config, profile)) : [];
   const items = [
     { id: 'off', label: 'No team', description: 'A single agent', leading: icon('bot') },
     ...(current === 'named' ? [{ id: 'named', label, description: 'Agent team', leading: toned(icon('team'), 'team') }] : []),
+    ...named.map(profile => ({ id: `profile:${profile.id}`, label: profile.name, description: 'Agent team', leading: toned(icon('team'), 'team') })),
     ...(!routed || current === 'lead' ? [{ id: 'lead', label: 'Team', description: 'The lead picks models', leading: toned(icon('team'), 'team') }] : []),
     ...TEAM_KINDS.map((k, index) => ({ id: k.id, label: k.label, description: note || k.description, leading: toned(k.leading, 'team'), heading: index ? undefined : routed ? TEAM_KINDS_HINT : TEAM_KINDS_OFF_HINT })),
   ].map(item => ({ ...item, selected: item.id === current }));
@@ -793,6 +796,13 @@ async function showTeamMenu(anchor: HTMLElement): Promise<void> {
   let turnedOn = false;
   await showChoices(anchor, { title: 'Team', width: 320, items, afterClose: () => { if (turnedOn && task.id === state.sessionId) renderComposer(); }, onSelect: async id => {
     if (id === current || id === 'named') return;
+    if (id.startsWith('profile:')) {
+      const profile = named.find(item => id === `profile:${item.id}`);
+      if (!profile) throw new Error('This agent team no longer exists.');
+      await saveTeamProfile(task, profile, () => canChange() && !isRunning(task.id));
+      turnedOn = true;
+      return;
+    }
     if (id === 'off') { await setTeam(task, false); return; }
     // The team turns on first, so a refusal leaves the global mode alone; an automatic team only changes kind.
     const keep = team && !team.config.rosterOnly && team.config.auto;
@@ -2847,7 +2857,7 @@ function closeMenus({ preserveDesignMode = false } = {}): void {
 }
 function closeContentMenus(): void {
   // A Team menu waiting for profiles can open from the replacement trigger after a composer redraw.
-  if (pendingMenuOpen?.anchor.id === 'team-trigger') return;
+  if (['team-trigger', 'architect-setup-trigger', 'model-picker-trigger'].includes(pendingMenuOpen?.anchor.id ?? '')) return;
   // Workspace controls, GitHub row menus and the Design mode popover survive transcript and composer updates.
   const anchor = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
   if (jevTestCleanup || anchor?.matches('#task-menu-trigger, #view-menu, #project-filter') || anchor?.closest('#sidebar-bots-panel, #github-hub')) return;
@@ -3304,10 +3314,11 @@ function workerSlot(turn: TranscriptTurn, sessionId: string, topLevel = false): 
  *  it follows the live activity at the end of the thread. */
 function refreshTeamProgress(): void {
   const live = document.querySelector<HTMLElement>('#team-progress-host');
-  if (!live) return;
   const team = teams.get(state.sessionId), workers = team?.workers ?? [];
   const slots = [...document.querySelectorAll<HTMLElement>('#transcript .team-progress-slot')].map(slot => ({ slot, start: Number(slot.dataset.turnStart) }));
-  const placed = new Map<HTMLElement, typeof workers>([[live, []], ...slots.map(({ slot }) => [slot, []] as [HTMLElement, typeof workers])]);
+  if (!live && !slots.length) return;
+  const placed = new Map<HTMLElement, typeof workers>(slots.map(({ slot }) => [slot, []] as [HTMLElement, typeof workers]));
+  if (live) placed.set(live, []);
   // Only a turn that is still streaming has no saved place yet. Workers spawned before it
   // started (a coordination turn whose message hasn't loaded yet) keep their saved place.
   const startedAt = state.streams.get(state.sessionId)?.startedAt;
@@ -3315,8 +3326,8 @@ function refreshTeamProgress(): void {
     let index = -1;
     slots.forEach((slot, at) => { if (slot.start <= worker.createdAt) index = at; });
     const turn = slots[Math.max(index, 0)];
-    const host = !turn || (startedAt !== undefined && worker.createdAt >= startedAt && index === slots.length - 1) ? live : turn.slot;
-    placed.get(host)!.push(worker);
+    const host = live && (!turn || (startedAt !== undefined && worker.createdAt >= startedAt && index === slots.length - 1)) ? live : turn?.slot;
+    if (host) placed.get(host)!.push(worker);
   }
   const asking = (sessionId: string) => architectView?.needsInput(sessionId) ?? false;
   for (const [host, shown] of placed) updateTeamProgress(host, team, state.providers, shown, asking);

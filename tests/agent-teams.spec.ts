@@ -37,6 +37,7 @@ const test = base.extend<{ teamPreview: void; coldTeamPreview: void; classicTeam
   // The assertions and their order are unchanged; only the setup has a separate bounded budget.
   namedTeamPreview: [async ({ page, teamPreview: _teamPreview }, use) => {
     await openAgents(page);
+    await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).check();
     const { lead, other } = await createTeam(page, 'Reviewers');
     await expect(settings(page).getByRole('listitem').filter({ hasText: 'Reviewers' })).toContainText(`2 models · led by ${lead}`);
     await closeSettings(page);
@@ -406,7 +407,7 @@ test('Classic gates saved teams and search without changing the active roster', 
   await menu.locator('[data-view="h:local"]').click();
   await search.fill('Ship crew');
   const crew = menu.getByRole('option', { name: 'Agent team · Ship crew' });
-  await expect(crew).toContainText('3 workers');
+  await expect(crew).toContainText('3 models');
   await search.press('Enter');
   await expect(teamTrigger(page)).toHaveAccessibleName('Ship crew: on');
   expect((await calls(page, 'architect_configure')).at(-1).args.config.workers).toHaveLength(3);
@@ -487,8 +488,8 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await picker(page).locator('.model-menu-option:not(.model-menu-team):not([disabled])').first().click();
   await expect(picker(page)).toBeHidden();
   expect((await calls(page, 'architect_configure')).at(-1).args).toMatchObject({ config: null });
-  await expect(page.locator('#team-trigger')).toHaveAccessibleName('Team: off');
-  await expect(page.locator('#team-trigger')).not.toHaveAttribute('data-on');
+  await expect(page.getByRole('button', { name: 'Architect & workers', exact: true })).toHaveAttribute('aria-pressed', 'false');
+
   await expect(modelButton(page)).not.toContainText('Reviewers');
 });
 
@@ -500,7 +501,7 @@ test('a named agent team can be removed using the Team menu', async ({ page, nam
   await expect(page.locator('#team-trigger')).toHaveAccessibleName('Reviewers: on');
   await page.locator('#team-trigger').click();
   await page.getByRole('menuitemradio', { name: 'No team', exact: true }).click();
-  await expect(page.locator('#team-trigger')).toHaveAccessibleName('Team: off');
+  await expect(page.getByRole('button', { name: 'Architect & workers', exact: true })).toHaveAttribute('aria-pressed', 'false');
   expect((await calls(page, 'architect_configure')).at(-1).args).toMatchObject({ config: null });
   await expect(modelButton(page)).not.toContainText('Reviewers');
 });

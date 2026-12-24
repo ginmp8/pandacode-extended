@@ -1,3 +1,4 @@
+import { showHarness } from './model-picker-helper';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
 // Settings is a full page (a region over the workspace) with a vertical list of groups.
@@ -7,7 +8,7 @@ const dialog = (page: Page) => page.getByRole('region', { name: 'Settings', exac
 const tab = (page: Page, name: string) => dialog(page).getByRole('tab', { name, exact: true });
 const panel = (page: Page, name: string) => dialog(page).getByRole('tabpanel', { name, exact: true });
 const back = (page: Page) => dialog(page).getByRole('button', { name: 'Back to the workspace', exact: true });
-const GROUPS = ['Recommended', 'General', 'Notifications', 'Appearance', 'Voice', 'Agents', 'Schedules', 'Tools', 'Feature controls', 'Git', 'Connections', 'About'];
+const GROUPS = ['Recommended', 'General', 'Notifications', 'Appearance', 'Voice', 'Agents', 'Local Models', 'Schedules', 'Tools', 'Feature controls', 'Git', 'Connections', 'About'];
 const FIRST: Record<string,string> = { Agents: 'Harnesses', Tools: 'Add-ons', Connections: 'Cloud sandboxes' };
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
 const tokenColor = (target: Locator, token: string) => target.evaluate((node, token) => {
@@ -302,6 +303,7 @@ test('settings organization selects the default provider and model without chang
   await page.getByRole('dialog', { name: 'Default agent', exact: true }).getByRole('menuitemradio', { name: 'Claude Code', exact: true }).click();
   const model = page.getByRole('button', { name: 'Default model for new tasks', exact: true });
   await model.click();
+  await showHarness(page, 'claude');
   await page.locator('.model-menu-option[data-provider="claude"][data-model="opus"]').click();
   await expect(model).toContainText('Opus');
   await back(page).click();
@@ -346,11 +348,13 @@ test('settings organization disables a harness whose default model catalog faile
   const model = page.getByRole('button', { name: 'Default model for new tasks', exact: true });
   await model.click();
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
+  await showHarness(page, 'claude');
   await expect(picker.locator('[data-tip="Catalog unavailable"]').first()).toBeAttached();
   await expect(picker.locator('.model-menu-option[data-provider="claude"]').first()).toBeDisabled();
   await page.keyboard.press('Escape');
   await page.evaluate(() => { (window as any).__allowDefaultModels = true; });
   await model.click();
+  await showHarness(page, 'claude');
   await expect(picker.locator('.model-menu-option[data-provider="claude"][data-model="opus"]')).toBeEnabled();
   await expect(picker.locator('[data-tip]')).toHaveCount(0);
 });
@@ -488,7 +492,8 @@ for (const pending of [false, true]) {
     await trigger.click();
     const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
     await expect.poll(calls).toBe(2);
-    await expect(picker.getByRole('option', { name: 'Antigravity · Fresh model name', exact: true })).toBeVisible();
+    await showHarness(page, 'antigravity');
+    await expect(picker.locator('.model-menu-option[data-provider="antigravity"][data-model="model-a"]')).toContainText('Fresh model name');
     if (pending) {
       await page.evaluate(() => (window as any).__refreshModels.releaseFirst());
       await expect.poll(() => page.evaluate(() => (window as any).__refreshModels.firstFinished)).toBe(true);
@@ -497,7 +502,8 @@ for (const pending of [false, true]) {
     await expect(trigger).toContainText('Fresh model name');
     await page.keyboard.press('Escape');
     await trigger.click();
-    await expect(picker.getByRole('option', { name: 'Antigravity · Fresh model name', exact: true })).toBeVisible();
+    await showHarness(page, 'antigravity');
+    await expect(picker.locator('.model-menu-option[data-provider="antigravity"][data-model="model-a"]')).toContainText('Fresh model name');
     await expect(picker.getByRole('option', { name: 'Antigravity · Old model name', exact: true })).toHaveCount(0);
     expect(await calls()).toBe(2);
   });
@@ -594,9 +600,14 @@ test('settings organization lists the reconciled harnesses and receives deferred
   await expect(prompt(page)).toBeEnabled();
   await settings(page);
   await tab(page, 'Agents').click();
-  for (const id of ['alibaba', 'cursor']) {
-    await expect(page.locator(`.provider-diagnostic[data-provider="${id}"] .settings-installed`)).toHaveText('Installed');
-  }
+  await expect(page.locator('.provider-diagnostic[data-provider="cursor"] .settings-installed')).toHaveText('Installed');
+  await tab(page, 'Providers').click();
+  await expect(dialog(page).getByRole('heading', { name: /Alibaba Token Plan/ })).toBeVisible();
+  await tab(page, 'Harnesses').click();
+  await page.getByRole('button', { name: 'Default model for new tasks', exact: true }).click();
+  await showHarness(page, 'alibaba');
+  await expect(page.getByRole('dialog', { name: 'Harness and model' }).locator('.model-menu-option[data-provider="alibaba"][data-available="true"]').first()).toBeEnabled();
+  await page.keyboard.press('Escape');
   const row = page.locator('.provider-diagnostic[data-provider="cursor"]');
   await row.locator('summary').click();
   await expect(row.locator('.settings-provider-version')).toHaveText('Checking…');

@@ -451,6 +451,7 @@ fn peers_of(devices: &[super::Device], own_id: &str) -> Vec<Peer> {
 
 /// Tests: the approved scope `device` holds in the grants in `dir` (`view`, `control`, `full`), as `host.hello` reports it.
 #[cfg(all(test, unix))]
+#[allow(dead_code, reason = "Reserved for deferred PandaOS live relay integration tests")]
 pub(crate) fn scope_in(dir: &Path, device: &super::Device) -> Option<&'static str> {
     let peer = peers_of(std::slice::from_ref(device), "").pop()?;
     approved_name(Grants::load(dir).scope_of(&peer))

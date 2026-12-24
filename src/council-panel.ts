@@ -1407,7 +1407,7 @@ function paintStrip(slot: HTMLElement, team: TeamSnapshot | null, known: boolean
   const strip = slot.querySelector<HTMLElement>(':scope > .council-strip');
   if (!strip) return;
   loaded(id);
-  const entered = motion(id, 'strip', 'shown', strip, element => [releaseOnEnd(element.animate([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 180, easing: 'ease-out' }))], { fromNothing: true });
+  const entered = motion(id, 'strip', 'shown', strip, element => [releaseOnEnd(element.animate([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 180, easing: 'ease-out' }))]);
   // The entrance carries the children; record their baseline without replaying their animations.
   const state = strip.querySelector<HTMLElement>('.council-strip-state');
   motion(id, 'strip-state', state?.textContent ?? '', entered.length ? null : state, element => fade(element, 180, 0.4));

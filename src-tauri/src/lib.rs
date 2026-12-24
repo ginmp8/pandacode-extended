@@ -14433,10 +14433,8 @@ fn load_workspace_settings(app: tauri::AppHandle, dir: &std::path::Path) -> Resu
     let data = dir.to_path_buf();
     background_startup("cline-mcp-sweep", move || providers::sweep_cline_mcp_settings(&data));
     connections::setup(dir)?;
-    // A damaged pandaos.json must not block startup; the PandaOS settings report it instead.
-    if let Err(error) = pandaos::setup(dir) {
-        eprintln!("PandaOS targets are unavailable: {error}");
-    }
+    // PandaOS installation remains unavailable in this desktop milestone (#164).
+    // Historical install locks are still checked at admission; no target setup is activated.
     account_pool::setup(dir);
     model_routing::setup(dir);
     model_health::setup(dir);

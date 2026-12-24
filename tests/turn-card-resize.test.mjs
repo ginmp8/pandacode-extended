@@ -33,20 +33,24 @@ function fixture() {
   }
   const exports = {};
   const dependencies = {
-    './dom.ts': { escape: value => value },
-    './transcript-scroll.ts': { preserveTranscriptPosition: target => {
+    './dom.ts': { escape: value => value, syncCodeScrollIn() {} },
+    './motion.ts': { releaseOnEnd: animation => animation },
+    './streaming-markdown.ts': { MEMORY_SHED: 'memory-shed' },
+    './stream-priority.ts': { onTypingStart() {}, typingRecently: () => false },
+    './transcript-window.ts': { isOpeningTranscript: () => false },
+    './transcript-scroll.ts': { isFollowingTranscript: () => false, preserveTranscriptPosition: target => {
       assert.equal(target, transcript);
       scroll.push('capture'); return () => scroll.push('restore');
     } },
     './turn-activity.ts': { formatDuration: String },
     './reduced-motion': { prefersReducedMotion: () => false, animateMotion: (_body, keyframes) => {
       animations.push(Array.from(keyframes, frame => frame.height));
-      return {};
+      return { addEventListener() {}, cancel() {} };
     } },
     './turn-card.css': {},
   };
   runInNewContext(outputText, {
-    exports, document, Element, ResizeObserver, MutationObserver,
+    exports, document, window: { addEventListener() {} }, Element, ResizeObserver, MutationObserver,
     require: path => { assert.ok(Object.hasOwn(dependencies, path), path); return dependencies[path]; },
     getComputedStyle: () => ({ fontSize: '10px', getPropertyValue: () => '0' }),
     requestAnimationFrame: callback => { const id = ++nextFrame; frames.set(id, callback); return id; },
@@ -130,9 +134,11 @@ test('live growth cannot regress to an earlier queued observer height', () => {
   f.deliver(card, 100); f.flush();
   f.deliver(card, 120);
   card.text(160); f.flush();
-  card.text(180);
+  // A mutation invalidates the queued 120px observation, then layout reports 160px.
+  assert.notDeepEqual(f.animations.at(-1), ['100px', '120px']);
+  f.deliver(card, 160); f.flush();
+  card.text(180); f.deliver(card, 180); f.flush();
   assert.deepEqual(f.animations.at(-1), ['160px', '180px']);
   f.deliver(card, 200); f.flush();
-  card.text(220);
-  assert.deepEqual(f.animations.at(-1), ['200px', '220px'], 'a newer ordinary resize remains the growth baseline');
+  card.text(220); f.deliver(card, 220); f.flush();  assert.deepEqual(f.animations.at(-1), ['200px', '220px'], 'a newer ordinary resize remains the growth baseline');
 });

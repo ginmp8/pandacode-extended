@@ -23,7 +23,7 @@ import { previewNormalChunkEnd } from './preview-stream-clock';
 import { invokeBots, previewBotBusy } from './preview-bots';
 import { invokeRemote, previewRemoteStart } from './preview-remote';
 import { installPreviewComputer, invokeComputer } from './preview-computer';
-import { isPreviewInstallChat, requirePreviewInstallHarness } from './preview-pandaos';
+import { isPreviewInstallChat } from './preview-pandaos';
 import { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-core';
 import { assertDesignWritable, createPreviewDesign } from './preview-design';
 import { previewProgress } from './preview-progress';

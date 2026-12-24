@@ -42,6 +42,7 @@ regex = "1"
 flate2 = "=1.1.10"
 libc = "0.2"
 base64 = "0.22"
+sha1 = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
@@ -107,6 +108,8 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 [dev-dependencies]
 # Paused tokio clock for deterministic usage-check timing tests (test builds only).
 tokio = { version = "1", features = ["test-util"] }
+# Application-defined SQL functions for the JSON parse probe in architect tests.
+rusqlite = { version = "0.41.1", features = ["functions"] }
 
 # Full optimization for release builds; thin LTO across one codegen unit keeps build times tractable.
 [profile.release]

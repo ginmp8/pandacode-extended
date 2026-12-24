@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 
-// Exercise the actual controller and policy. Only native IPC, the updater plugin,
-// browser scheduling and unused view dependencies are replaced.
+// Exercise the real controller's last admission check before it hands off to the
+// native, exclusive installer. The native installer owns locking, signing and restart.
 const mocks = {
   './bridge': 'export const nativeDesktop=true, preview=false; export const call=(...args)=>globalThis.__appUpdateFixture.call(...args);',
-  './about-settings': 'export const PROJECT_LINKS={releases:"https://example.invalid"};',
+  './project-links': 'export const PROJECT_LINKS={releases:"https://example.invalid"};',
   './error-text': 'export const errorText=(cause)=>String(cause);',
-  './dom': 'export const icon=()=>"";',
-  './motion': 'export const enterView=()=>{};',
+  '@tauri-apps/api/app': 'export const getVersion=async()=>"1";',
+  '@tauri-apps/api/core': 'export class Channel {}',
   '@tauri-apps/plugin-updater': 'export const check=async()=>globalThis.__appUpdateFixture.update;',
 };
 const controllerURL = new URL('../src/app-updates.ts', import.meta.url).href;
@@ -22,12 +22,10 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
 } });
 const { startAppUpdates } = await import(controllerURL);
 test.after(() => hooks.deregister());
-
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
 async function fixture(t, initial = 'automatic') {
-  let now = 1_000_000, busy = false, tick, onInput, installs = 0, restarts = 0, signs = 0;
-  let releaseSign;
-  const signing = new Promise(resolve => { releaseSign = resolve; });
+  let now = 1_000_000, busy = false, tick, onInput, installs = 0, downloads = 0;
   const previous = new Map();
   function replace(name, value) {
     previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -42,71 +40,68 @@ async function fixture(t, initial = 'automatic') {
   t.mock.method(Date, 'now', () => now);
   replace('localStorage', { getItem: () => initial, setItem() {} });
   replace('addEventListener', (_name, callback) => { onInput = callback; });
-  replace('window', { setTimeout() {}, setInterval(callback) { tick = callback; } });
+  replace('window', { setTimeout: () => 1, clearTimeout() {}, setInterval(callback) { tick = callback; return 2; }, clearInterval() {} });
   replace('__appUpdateFixture', {
-    update: { version: '0.4.0', async download() {}, async install() { installs++; } },
-    async call(command) {
+    update: { rid: 7, version: '0.4.0' },
+    async call(command, args) {
       if (command === 'app_update_install_supported') return true;
-      if (command === 'local_sign_app') { if (++signs === 1) await signing; return; }
-      if (command === 'restart_app') { restarts++; return; }
-      throw new Error(`Unexpected command: ${command}`);
+      if (command === 'app_update_publish') return;
+      if (command === 'app_update_download') { assert.equal(args.rid, 7); downloads++; return 8; }
+      if (command === 'app_update_install') { assert.equal(args.rid, 8); installs++; return true; }
+      throw new Error('Unexpected command: ' + command);
     },
   });
   const app = startAppUpdates({ busy: () => busy, notify() {} });
   await app.check();
-  return {
-    app, releaseSign, tick: () => tick(), idle: () => { now += 120_001; },
-    input: () => onInput(), busy: value => { busy = value; },
-    counts: () => [installs, restarts], signs: () => signs,
-  };
+  function beforeNativeInstall(action) {
+    const unsubscribe = app.subscribe(() => {
+      if (app.state.kind === 'installing') { unsubscribe(); action(); }
+    });
+  }
+  return { app, beforeNativeInstall, tick: async () => { tick(); await flush(); },
+    idle: () => { now += 120_001; }, input: () => onInput(), busy: value => { busy = value; },
+    counts: () => [installs, downloads] };
 }
 
 for (const mode of ['off', 'notify']) {
-  test(`switching to ${mode} during automatic pre-install signing does not install`, async t => {
+  test('switching to ' + mode + ' before native install prevents automatic dispatch', async t => {
     const f = await fixture(t);
     assert.equal(f.app.state.kind, 'ready');
-    f.idle(); f.tick();
-    assert.equal(f.signs(), 1);
-    f.app.setMode(mode);
-    f.releaseSign(); await flush();
-    assert.deepEqual(f.counts(), [0, 0]);
+    f.beforeNativeInstall(() => f.app.setMode(mode));
+    f.idle(); await f.tick();
+    assert.deepEqual(f.counts(), [0, 1]);
     assert.equal(f.app.state.kind, 'ready');
-    f.tick(); await flush();
-    assert.deepEqual(f.counts(), [0, 0]);
+    await f.tick();
+    assert.deepEqual(f.counts(), [0, 1]);
     await f.app.restart();
     assert.deepEqual(f.counts(), [1, 1]);
   });
 }
 
-test('an agent starting during signing defers installation until idle and not busy', async t => {
+test('an agent starting before native admission defers installation until idle and not busy', async t => {
   const f = await fixture(t);
-  f.idle(); f.tick();
-  assert.equal(f.signs(), 1);
-  f.busy(true); f.releaseSign(); await flush();
-  assert.deepEqual(f.counts(), [0, 0]);
+  f.beforeNativeInstall(() => f.busy(true));
+  f.idle(); await f.tick();
+  assert.deepEqual(f.counts(), [0, 1]);
   assert.equal(f.app.state.kind, 'ready');
-  f.busy(false); f.tick(); await flush();
+  f.busy(false); await f.tick();
   assert.deepEqual(f.counts(), [1, 1]);
 });
 
-test('new user input during automatic signing defers installation until idle again', async t => {
+test('new user input before native admission defers automatic installation until idle again', async t => {
   const f = await fixture(t);
-  f.idle(); f.tick();
-  assert.equal(f.signs(), 1);
-  f.input(); f.releaseSign(); await flush();
-  assert.deepEqual(f.counts(), [0, 0]);
-  f.tick(); await flush();
-  assert.deepEqual(f.counts(), [0, 0]);
-  f.idle(); f.tick(); await flush();
+  f.beforeNativeInstall(f.input);
+  f.idle(); await f.tick();
+  assert.deepEqual(f.counts(), [0, 1]);
+  await f.tick();
+  assert.deepEqual(f.counts(), [0, 1]);
+  f.idle(); await f.tick();
   assert.deepEqual(f.counts(), [1, 1]);
 });
 
 test('an explicitly requested update in Off mode still installs without waiting for idle', async t => {
   const f = await fixture(t, 'off');
   assert.equal(f.app.state.kind, 'available');
-  const completion = f.app.restart();
-  await flush();
-  assert.equal(f.signs(), 1);
-  f.releaseSign(); await completion;
+  await f.app.restart();
   assert.deepEqual(f.counts(), [1, 1]);
 });

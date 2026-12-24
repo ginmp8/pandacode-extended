@@ -120,6 +120,9 @@ const liveGrowth = typeof MutationObserver === 'undefined' ? undefined : new Mut
     if (content?.isConnected && content.parentElement && content.closest('.turn-card-reply.is-live')) contents.add(content);
   }
   for (const content of contents) {
+    // A mutation after observer delivery invalidates the queued measurement.
+    // The next observer delivery supplies the new layout without forcing one here.
+    pendingResizes.delete(content);
     const before = sizes.get(content), body = content.parentElement!, growth = growths.get(body);
     // A running growth already sets the body's height; it hands over to a hold if it ends before this text lays out.
     if (growth) growth.dirty = true;
@@ -221,6 +224,8 @@ export function syncReplyClamp(target: Element): void {
   const content = target.closest<HTMLElement>(REPLY_CONTENT) ?? reply?.querySelector<HTMLElement>(REPLY_CONTENT);
   const body = content?.parentElement;
   if (!reply || !content || !body || !content.isConnected || reply.classList.contains('is-live')) return;
+  // The synchronous clamp has a fresher measurement than a pending observer entry.
+  pendingResizes.delete(content);
   syncOverflow(reply, content, content.offsetHeight, clampHeight(body), true);
 }
 

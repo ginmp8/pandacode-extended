@@ -1,5 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+const hooks = registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.endsWith('/src/message-queue.ts')) {
+    if (specifier === './dom') return next(new URL('../src/dom.ts', import.meta.url).href, context);
+    if (specifier === './app-mentions') return { url: 'data:text/javascript,export const unattendedMarks = () => undefined;', shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+test.after(() => hooks.deregister());
 
 // A minimal DOM double lets us replace a composer list between drag events deterministically.
 // The production interaction listeners and reorder algorithm are exercised, not reimplemented.

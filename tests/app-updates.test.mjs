@@ -9,7 +9,7 @@ async function desktop(t, candidate = null, call = async () => false) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 });
   const globals = {
     window: { setTimeout, clearTimeout, setInterval: t.mock.fn(setInterval), clearInterval },
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: { getItem: () => 'automatic', setItem() {} },
     addEventListener(name, listener) { if (name === "keydown") window.input = listener; }, candidate, updaterCall: call,
   };
   for (const [key, value] of Object.entries(globals)) {

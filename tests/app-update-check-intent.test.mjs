@@ -5,8 +5,9 @@ import { register } from 'node:module';
 // Exercise the real updater controller; only the browser/native network boundary is replaced.
 const modules = {
   './bridge': `export const nativeDesktop = true, preview = false; export const call = (...args) => globalThis.__updateFixture.call(...args);`,
-  './about-settings': `export const PROJECT_LINKS = { releases: 'https://example.test/releases' };`,
+  './project-links': `export const PROJECT_LINKS = { releases: 'https://example.test/releases' };`,
   './error-text': `export const errorText = (cause, fallback) => cause?.message ?? fallback;`,
+  '@tauri-apps/api/app': 'export const getVersion = async () => "1";',
   '@tauri-apps/plugin-updater': `export const check = () => globalThis.__updateFixture.check();`,
 };
 register('data:text/javascript,' + encodeURIComponent(`const modules = ${JSON.stringify(modules)};
@@ -32,6 +33,7 @@ function fixture(t, savedMode) {
   const replacements = {
     __updateFixture: {
       call(command) {
+        if (command === 'app_update_publish') return Promise.resolve();
         assert.equal(command, 'app_update_install_supported');
         return known.promise;
       },
@@ -39,7 +41,7 @@ function fixture(t, savedMode) {
     },
     localStorage: { getItem: () => savedMode, setItem() {} },
     addEventListener() {},
-    window: { setTimeout: fn => scheduled.push(fn), setInterval() {} },
+    window: { setTimeout: fn => scheduled.push(fn), clearTimeout() {}, setInterval() {}, clearInterval() {} },
   };
   for (const [key, value] of Object.entries(replacements)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -75,7 +77,7 @@ for (const mode of ['automatic', 'notify']) {
 
 test('Off does not disable an explicit check', { timeout: 3000 }, async t => {
   const { updates, known, scheduled, requests } = fixture(t, 'off');
-  scheduled[0]();
+  assert.equal(scheduled.length, 0, 'Off schedules no automatic check');
   assert.equal(requests(), 0);
   const done = updates.check();
   known.resolve(true);

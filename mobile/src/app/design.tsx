@@ -506,20 +506,6 @@ export default function DesignScreen() {
       { text: 'Discard', style: 'destructive', onPress: discard },
     ]);
   };
-  const saving = busy === 'new';
-  const cancel = () => {
-    if (saving) return;
-    const discard = () => {
-      setDraft(null);
-      setText('');
-      setError('');
-    };
-    if (!text.trim()) return discard();
-    Alert.alert(DISCARD_TITLE, 'Your comment isn’t posted.', [
-      { text: 'Keep Editing', style: 'cancel' },
-      { text: 'Discard', style: 'destructive', onPress: discard },
-    ]);
-  };
   const submit = async () => {
     const body = text.trim();
     if (!draft || staleAnchor || !canPin || !body || busy || commentLimit(body).over) return;

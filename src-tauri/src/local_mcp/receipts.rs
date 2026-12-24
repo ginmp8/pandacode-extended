@@ -254,7 +254,7 @@ pub fn authorize_task_start(store: &Store, session_id: &str, capability: &str) -
         mode == "full",
     )?;
     if has_team { authorize(store, &client_id, "teams", Some(&project_id), mode == "full")?; }
-    super::authorization::validate_full_access_provider(&provider, &mode)?;
+    super::authorization::validate_mcp_provider_mode(&provider, &mode)?;
     // Architect admission subsequently synchronizes the worker's mode to the
     // parent under the same Store lock, including replacement and retry.
     super::authorization::validate_full_access_provider(&execution.provider, &mode)

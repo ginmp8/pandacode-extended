@@ -49,3 +49,18 @@ test('task creation checks authorized receipts before strict discovery, then rec
   assert.match(inspect,/decide_receipt\(/);
   assert.doesNotMatch(inspect,/INSERT INTO|UPDATE |DELETE FROM/);
 });
+
+test('create and configure share native selection checks; full Team modes validate the current and pending roster', () => {
+  const creation = service.slice(service.indexOf('async fn create_task('),service.indexOf('async fn submit_turn('));
+  assert.ok(creation.includes('validate_native_selection(provider, model, selected_mode, None)'));
+  assert.ok(creation.lastIndexOf('validate_native_selection(') < creation.indexOf('let result = create_local_mcp_task('));
+  const config = settings.slice(settings.indexOf('fn prepare_core_selection('),settings.indexOf('fn validate_catalog_selection('));
+  assert.ok(config.includes('validate_native_selection(provider, model, mode, reasoning_effort.as_deref())'));
+  assert.ok(config.includes('validate_team_mode_change('));
+  const auth = read('src-tauri/src/local_mcp/authorization.rs');
+  assert.ok(auth.includes('crate::providers::review_supported(provider, mode)'));
+  const roster = settings.slice(settings.indexOf('fn validate_team_mode_change('),settings.indexOf('#[cfg(test)]\nmod tests'));
+  assert.ok(roster.includes('pendingSetup'));
+  assert.ok(roster.includes('validate_mcp_provider_mode(&setup.architect.provider, mode)'));
+  assert.ok(roster.includes('validate_mcp_provider_mode(&worker.provider, mode)'));
+});

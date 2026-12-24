@@ -101,6 +101,17 @@ pub(crate) fn validate_full_access_provider(provider: &str, mode: &str) -> Resul
     Ok(())
 }
 
+/// Refuse a permission mode the actual provider cannot execute as requested.
+pub(crate) fn validate_mcp_provider_mode(provider: &str, mode: &str) -> Result<()> {
+    if !crate::storage::valid_permission_mode(mode) {
+        return Err("invalid_arguments: mode is not a supported native permission mode.".into());
+    }
+    validate_full_access_provider(provider, mode)?;
+    crate::providers::review_supported(provider, mode).map_err(|_| {
+        "invalid_arguments: review mode is only supported by Claude Code, GLM and MiMo; this provider uses a different native approval contract.".to_owned()
+    })
+}
+
 /// External worker writes share native Team admission and never inherit a lead's
 /// authority solely because the client supplied a worker or task ID.
 pub(crate) fn authorize_team_action(db: &Connection, client_id: &str, task_id: &str, cancel: bool) -> Result<()> {
@@ -115,7 +126,7 @@ pub(crate) fn authorize_team_action(db: &Connection, client_id: &str, task_id: &
     let full = !cancel && mode == "full";
     authorize(db, client_id, capability, Some(&project), full)?;
     authorize(db, client_id, "teams", Some(&project), full)?;
-    if !cancel { validate_full_access_provider(&provider, &mode)?; }
+    if !cancel { validate_mcp_provider_mode(&provider, &mode)?; }
     Ok(())
 }
 
@@ -134,7 +145,7 @@ pub(crate) fn authorize_resume_team(db: &Connection, client: &str, task: &str) -
     let (project,mode,provider) = owned.ok_or("task_not_owned: Team recovery requires a client-owned local root task.")?;
     authorize(db, client, "submitTurn", Some(&project), mode == "full")?;
     authorize(db, client, "teams", Some(&project), mode == "full")?;
-    validate_full_access_provider(&provider, &mode)?;
+    validate_mcp_provider_mode(&provider, &mode)?;
     Ok(())
 }
 
@@ -153,7 +164,7 @@ pub(crate) fn authorize_steer(db: &Connection, client: &str, task: &str, run: &s
     ).optional().map_err(|e|e.to_string())?;
     let (project,mode,provider) = owned.ok_or("task_not_owned: steering requires a client-owned local root task.")?;
     authorize(db,client,"submitTurn",Some(&project),mode=="full")?;
-    validate_full_access_provider(&provider,&mode)?;
+    validate_mcp_provider_mode(&provider,&mode)?;
     let team: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1)",[task],|row|row.get(0))
         .map_err(|e|e.to_string())?;
     if team { authorize(db,client,"teams",Some(&project),mode=="full")?; }

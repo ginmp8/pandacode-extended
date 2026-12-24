@@ -1614,7 +1614,7 @@ fn configure_state_inner(
     };
     setup.validate()?;
     if mcp_client.is_some() {
-        crate::local_mcp::authorization::validate_full_access_provider(&selection.provider, &session.mode)?;
+        crate::local_mcp::authorization::validate_mcp_provider_mode(&selection.provider, &session.mode)?;
         for worker in &config.workers {
             crate::local_mcp::authorization::validate_full_access_provider(&worker.provider, &session.mode)?;
         }

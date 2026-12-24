@@ -124,7 +124,7 @@ pub(crate) const PROVIDERS: [(&str, &str); 19] = [
 pub(crate) const CLAUDE_SESSION_BOUND_TOOLS: &str = "ScheduleWakeup,Monitor,CronCreate";
 
 /// Never runs an agent-reviewed task under some other policy.
-fn review_supported(provider: &str, mode: &str) -> Result<(), String> {
+pub(crate) fn review_supported(provider: &str, mode: &str) -> Result<(), String> {
     if mode == "review" && !matches!(provider, "claude" | "glm" | "mimo") {
         return Err("Approve for me needs Claude Code's auto mode; this harness has no agent-reviewed approvals. Choose another access mode.".into());
     }

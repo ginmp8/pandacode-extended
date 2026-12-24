@@ -283,6 +283,23 @@ fn core_settings(task: &TaskRow) -> Value {
     })
 }
 
+/// Core selection contract shared by new tasks and native settings changes.
+pub(super) fn validate_native_selection(provider: &str, model: &str, mode: &str, effort: Option<&str>) -> Result<()> {
+    if !PROVIDERS.contains(&provider) {
+        return Err("invalid_arguments: provider is not supported by the native task model.".into());
+    }
+    if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+        return Err("invalid_arguments: model must be a nonempty native model ID under 200 bytes without control characters.".into());
+    }
+    if !MODES.contains(&mode) {
+        return Err("invalid_arguments: mode is not a supported native permission mode.".into());
+    }
+    super::authorization::validate_mcp_provider_mode(provider, mode)?;
+    crate::providers::validate_reasoning_effort(provider, effort).map_err(|error| {
+        format!("invalid_arguments: reasoning_effort is unavailable for {provider}: {error}.")
+    })
+}
+
 /// Immutable readback used to detect any concurrent configuration change while
 /// native model metadata is discovered outside the Store lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,26 +346,7 @@ pub(super) fn prepare_core_selection(db: &Connection, client_id: &str, args: &Va
     } else {
         current.reasoning_effort.clone()
     };
-    if !PROVIDERS.contains(&provider) {
-        return Err(
-            "invalid_arguments: provider is not supported by the native task model.".into(),
-        );
-    }
-    if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
-        return Err("invalid_arguments: model must be a nonempty native model ID under 200 bytes without control characters.".into());
-    }
-    if !MODES.contains(&mode) || !crate::storage::valid_permission_mode(mode) {
-        return Err("invalid_arguments: mode is not a supported native permission mode.".into());
-    }
-    super::authorization::validate_full_access_provider(provider, mode)?;
-    if mode == "review" && !matches!(provider, "claude" | "glm" | "mimo") {
-        return Err("invalid_arguments: review mode is only supported by Claude Code, GLM and MiMo; this provider uses a different native approval contract.".into());
-    }
-    crate::providers::validate_reasoning_effort(provider, reasoning_effort.as_deref()).map_err(
-        |error| {
-            format!("invalid_arguments: reasoning_effort is unavailable for {provider}: {error}.")
-        },
-    )?;
+    validate_native_selection(provider, model, mode, reasoning_effort.as_deref())?;
 
     authorize(
         db,
@@ -389,6 +387,14 @@ pub(super) fn prepare_core_selection(db: &Connection, client_id: &str, args: &Va
     if (provider_changed || model_changed || reasoning_effort != current.reasoning_effort) && has_team_snapshot(db, task_id)? {
         return Err("unsupported_tool: this task has architect team settings; changing its provider, model or reasoning must use the native architect setup path so its team roster stays consistent.".into());
     }
+    if mode != current.mode && mode == "full" && has_team_snapshot(db, task_id)? {
+        authorize(db, client_id, "teams", &current.project_id, mode == "full")?;
+        if project_changed {
+            authorize(db, client_id, "teams", project_id, mode == "full")?;
+        }
+        validate_team_mode_change(db, task_id, mode)?;
+    }
+
 
     let provider = provider.to_owned();
     let model = model.to_owned();
@@ -561,9 +567,93 @@ fn has_team_snapshot(db: &Connection, task_id: &str) -> Result<bool> {
     .map_err(|error| error.to_string())
 }
 
+/// A root permission change must be realizable for the existing Team, including
+/// a queued native setup and already-created worker sessions. This does not
+/// grant any worker a new permission; final dispatch still checks the root.
+fn validate_team_mode_change(db: &Connection, task_id: &str, mode: &str) -> Result<()> {
+    use super::authorization::validate_mcp_provider_mode;
+    let raw: String = db.query_row("SELECT content FROM architect_teams WHERE session_id=?1",[task_id],|r|r.get(0))
+        .map_err(|error|error.to_string())?;
+    let saved: Value = serde_json::from_str(&raw)
+        .map_err(|_|"invalid_arguments: saved Team configuration is unreadable.")?;
+    let config: crate::architect::TeamConfig = serde_json::from_value(saved["config"].clone())
+        .map_err(|_|"invalid_arguments: saved Team configuration is unreadable.")?;
+    for worker in &config.workers {
+        validate_mcp_provider_mode(&worker.provider, mode)?;
+    }
+    if let Some(pending) = saved.get("pendingSetup").filter(|value| !value.is_null()) {
+        let setup: crate::architect::profiles::TeamSetup = serde_json::from_value(pending.clone())
+            .map_err(|_|"invalid_arguments: pending Team setup is unreadable.")?;
+        validate_mcp_provider_mode(&setup.architect.provider, mode)?;
+        for worker in &setup.config.workers {
+            validate_mcp_provider_mode(&worker.provider, mode)?;
+        }
+    }
+    let mut statement = db.prepare("WITH RECURSIVE lineage(session_id) AS (
+        SELECT ?1 UNION SELECT workers.session_id FROM architect_workers workers
+        JOIN lineage ON workers.parent_session_id=lineage.session_id
+    ) SELECT sessions.provider FROM lineage JOIN sessions ON sessions.id=lineage.session_id WHERE sessions.id<>?1")
+        .map_err(|error|error.to_string())?;
+    for provider in statement.query_map([task_id],|r|r.get::<_,String>(0)).map_err(|error|error.to_string())? {
+        validate_mcp_provider_mode(&provider.map_err(|error|error.to_string())?, mode)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_selection_validation_rejects_unsupported_modes_and_model_ids() {
+        assert!(validate_native_selection("claude","custom","review",None).is_ok());
+        assert!(validate_native_selection("codex","default","review",None).unwrap_err().starts_with("invalid_arguments:"));
+        assert!(validate_native_selection("codex","gpt-6-luna","full",Some("max")).is_ok());
+        assert!(validate_native_selection("kimi","default","full",None).unwrap_err().starts_with("full_access_denied:"));
+        assert!(validate_native_selection("codex","default","unknown",None).is_err());
+        assert!(validate_native_selection("invalid","default","ask",None).is_err());
+        assert!(validate_native_selection("codex","bad\nmodel","ask",None).is_err());
+        assert!(validate_native_selection("codex","","ask",None).is_err());
+        assert!(validate_native_selection("codex",&"é".repeat(101),"ask",None).is_err());
+    }
+
+    #[test]
+    fn changing_pending_team_to_full_checks_all_current_and_pending_selections() {
+        let mut store=crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client,_)=super::super::pairing::store::issue_pending(&mut store.db,"Fixture",1).unwrap();
+        let db=&store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[&client]).unwrap();
+        for capability in ["configureTasks","fullAccess"] {
+            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,?2)",params![client,capability]).unwrap();
+        }
+        let task=store.create_session("p","codex","default","ask").unwrap();
+        db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,client]).unwrap();
+        let config=json!({"workers":[{"id":"worker","name":"Worker","provider":"kimi","model":"default","reasoningEffort":null}],
+            "maxParallel":1,"maxRounds":1,"maxAssignments":2,"workspace":"shared","summaryLimit":0});
+        let mut saved=json!({"status":"paused","config":config});
+        db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",params![task.id,saved.to_string()]).unwrap();
+        let args=json!({"task_id":task.id,"mode":"full"});
+        let update = |saved:&Value| db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1",params![task.id,saved.to_string()]).unwrap();
+        assert!(execute(db,&client,"configure_task",&args).unwrap_err().starts_with("capability_required:"));
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'teams')",[&client]).unwrap();
+        assert!(execute(db,&client,"configure_task",&args).unwrap_err().starts_with("full_access_denied:"));
+        saved["config"]["workers"][0]["provider"]=json!("codex");update(&saved);
+        saved["pendingSetup"]=json!({"architect":{"provider":"kimi","model":"default","reasoningEffort":null},"config":saved["config"].clone()});update(&saved);
+        assert!(execute(db,&client,"configure_task",&args).unwrap_err().starts_with("full_access_denied:"));
+        saved["pendingSetup"]["architect"]["provider"]=json!("claude");
+        saved["pendingSetup"]["config"]["workers"][0]["provider"]=json!("kimi");update(&saved);
+        assert!(execute(db,&client,"configure_task",&args).unwrap_err().starts_with("full_access_denied:"));
+        saved["pendingSetup"]["config"]["workers"][0]["provider"]=json!("codex");update(&saved);
+        let actual=store.create_session("p","kimi","default","ask").unwrap();
+        db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'existing',?2)",params![task.id,actual.id]).unwrap();
+        assert!(execute(db,&client,"configure_task",&args).unwrap_err().starts_with("full_access_denied:"));
+        assert_eq!(store.session(&task.id).unwrap().mode,"ask");
+        db.execute("UPDATE sessions SET provider='codex' WHERE id=?1",[&actual.id]).unwrap();
+        let result=execute(db,&client,"configure_task",&args).unwrap();
+        assert_eq!(result["effective"]["mode"],"full");
+        assert_eq!(store.session(&actual.id).unwrap().mode,"ask"); // final admission synchronizes; no implicit worker grant.
+    }
 
     #[test]
     fn removed_or_legacy_pairings_cannot_use_stored_task_settings_grants() {

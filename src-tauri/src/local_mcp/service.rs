@@ -882,6 +882,7 @@ impl DesktopExecutor {
                     return Ok(result);
                 }
             }
+            super::task_settings::validate_native_selection(provider, model, selected_mode, None)?;
             let catalog = crate::providers::list_models(provider).await;
             super::task_settings::validate_created_model(provider, model, catalog)
         } else {
@@ -899,6 +900,7 @@ impl DesktopExecutor {
             return Ok(result);
         }
         catalog_check?;
+        super::task_settings::validate_native_selection(provider, model, selected_mode, None)?;
         use crate::architect::profiles::{create_local_mcp_task, LocalMcpTaskRequest};
 
         let result = create_local_mcp_task(

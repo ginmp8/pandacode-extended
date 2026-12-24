@@ -1141,6 +1141,32 @@ impl DesktopExecutor {
             return self.attach_task_worktree(client,args).await;
         }
 
+        let core_model_change = ["provider","model","reasoning_effort"].iter().any(|key| args.get(*key).is_some());
+        let owner_group = ["worktree","attachments","token_saver","team","council"].iter().any(|key| args.get(*key).is_some());
+        if core_model_change && !owner_group {
+            let selected = {
+                let state=self.app.state::<AppState>();
+                let store=state.store.lock().map_err(|e| e.to_string())?;
+                receipts::task_for_client(&store,client.id(),task_id,"configureTasks")?;
+                super::task_settings::prepare_core_selection(&store.db,client.id(),args)?
+            };
+            // Metadata discovery is potentially asynchronous; never hold Store
+            // or make an unverified model selection look like provider execution.
+            let catalog = crate::providers::list_models(&selected.provider).await;
+            let evidence = super::task_settings::validate_catalog_selection(&selected,catalog)?;
+            let result = {
+                let state=self.app.state::<AppState>();
+                let store=state.store.lock().map_err(|e| e.to_string())?;
+                if !crate::feature_controls::get().local_mcp_enabled {
+                    return Err("service_disabled: local MCP was switched off during model discovery.".into());
+                }
+                receipts::task_for_client(&store,client.id(),task_id,"configureTasks")?;
+                super::task_settings::apply_core_selection(&store.db,client.id(),args,&selected,evidence)?
+            };
+            let _=self.app.emit("sessions-changed",json!({}));
+            return Ok(result);
+        }
+
         let (owner_setting, core_result) = {
             let state = self.app.state::<AppState>();
             let store = state.store.lock().map_err(|error| error.to_string())?;

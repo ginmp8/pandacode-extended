@@ -17,7 +17,7 @@ const TOKEN_SAVER_UNSUPPORTED: &str = "Token Saver settings are stored in per-th
 const TEAM_UNSUPPORTED: &str = "Team changes must go through architect setup and its scheduler transition; task_settings cannot safely rewrite architect_teams directly.";
 const COUNCIL_UNSUPPORTED: &str = "Council changes must go through the native Council state transition and scheduler; task_settings cannot safely rewrite an architect snapshot directly.";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TaskRow {
     id: String,
     project_id: String,
@@ -32,11 +32,12 @@ struct TaskRow {
     worktree_path: Option<String>,
     worktree_branch: Option<String>,
     resume_id: Option<String>,
+    updated_at: i64,
 }
 
 fn task(db: &Connection, task_id: &str) -> Result<TaskRow> {
     db.query_row(
-        "SELECT id,project_id,provider,model,reasoning_effort,mode,status,task_stage,archived,draft,worktree_path,worktree_branch,resume_id FROM sessions WHERE id=?1",
+        "SELECT id,project_id,provider,model,reasoning_effort,mode,status,task_stage,archived,draft,worktree_path,worktree_branch,resume_id,updated_at FROM sessions WHERE id=?1",
         [task_id],
         |row| Ok(TaskRow {
             id: row.get(0)?,
@@ -52,6 +53,7 @@ fn task(db: &Connection, task_id: &str) -> Result<TaskRow> {
             worktree_path: row.get(10)?,
             worktree_branch: row.get(11)?,
             resume_id: row.get(12)?,
+            updated_at: row.get(13)?,
         }),
     )
     .optional()
@@ -88,7 +90,7 @@ pub(crate) fn execute(db: &Connection, client_id: &str, name: &str, args: &Value
     validate_arguments(name, args)?;
     match name {
         "get_task_settings" => get_task_settings(db, client_id, args),
-        "configure_task" => configure_task(db, client_id, args),
+        "configure_task" => configure_task(db, client_id, args, None),
         _ => Err(
             "unsupported_tool: this local MCP task-settings operation is not implemented.".into(),
         ),
@@ -281,12 +283,21 @@ fn core_settings(task: &TaskRow) -> Value {
     })
 }
 
-fn configure_task(db: &Connection, client_id: &str, args: &Value) -> Result<Value> {
+/// Immutable readback used to detect any concurrent configuration change while
+/// native model metadata is discovered outside the Store lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CoreSelection {
+    current: TaskRow,
+    pub(super) provider: String,
+    pub(super) model: String,
+    pub(super) reasoning_effort: Option<String>,
+    mode: String,
+    project_id: String,
+}
+
+pub(super) fn prepare_core_selection(db: &Connection, client_id: &str, args: &Value) -> Result<CoreSelection> {
+    validate_arguments("configure_task", args)?;
     let task_id = args["task_id"].as_str().expect("schema requires task_id");
-    let transaction = db
-        .unchecked_transaction()
-        .map_err(|error| error.to_string())?;
-    let db = &transaction;
     let current = task(db, task_id)?;
     owns_task(db, client_id, task_id)?;
 
@@ -375,10 +386,69 @@ fn configure_task(db: &Connection, client_id: &str, args: &Value) -> Result<Valu
         ));
     }
 
-    if (provider_changed || model_changed) && has_team_snapshot(db, task_id)? {
-        return Err("unsupported_tool: this task has architect team settings; changing its provider or model must use the native architect setup path so its team roster stays consistent.".into());
+    if (provider_changed || model_changed || reasoning_effort != current.reasoning_effort) && has_team_snapshot(db, task_id)? {
+        return Err("unsupported_tool: this task has architect team settings; changing its provider, model or reasoning must use the native architect setup path so its team roster stays consistent.".into());
     }
 
+    let provider = provider.to_owned();
+    let model = model.to_owned();
+    let mode = mode.to_owned();
+    let project_id = project_id.to_owned();
+    Ok(CoreSelection { current, provider, model, reasoning_effort, mode, project_id })
+}
+
+/// Native picker parity: custom IDs are valid for most harnesses; default is
+/// a harness alias, not a verified model. A known model's advertised effort
+/// is checked explicitly. A failed discovery never invents a model launch.
+pub(super) fn validate_catalog_selection(
+    selection: &CoreSelection,
+    catalog: Result<Vec<crate::providers::ModelInfo>>,
+) -> Result<Value> {
+    let provider = selection.provider.as_str();
+    let model = selection.model.as_str();
+    let strict = matches!(provider, "github-copilot" | "devin");
+    let effort = selection.reasoning_effort.as_deref();
+    let state = if model=="default" {
+        "harness_default_unverified"
+    } else {
+        match catalog {
+            Err(_) if strict => return Err("model_catalog_unavailable: this harness requires an advertised model ID.".into()),
+            Err(_) => "catalog_unavailable",
+            Ok(catalog) => match catalog.iter().find(|item| item.id==model) {
+                None if strict => return Err(format!("invalid_arguments: model {model} is not advertised by {provider}.")),
+                None => "custom_unverified",
+                Some(item) if provider=="opencode" && item.description=="Saved OpenCode model" => "catalog_unavailable",
+                Some(item) => {
+                    if effort.is_some_and(|id| !item.reasoning_efforts.iter().any(|option| option.id==id)) {
+                        return Err(format!("invalid_arguments: reasoning effort is not advertised for {provider}/{model}."));
+                    }
+                    "advertised"
+                }
+            }
+        }
+    };
+    Ok(json!({"state":state,"provider":provider,"model":model,"reasoningEffort":effort,
+        "evidence":"saved_configuration_only","launchEvidence":"get_task_executions"}))
+}
+
+pub(super) fn apply_core_selection(
+    db:&Connection, client_id:&str, args:&Value, expected:&CoreSelection, evidence:Value,
+) -> Result<Value> {
+    let mut result=configure_task(db,client_id,args,Some(expected))?;
+    result["modelSelection"]=evidence;
+    Ok(result)
+}
+
+fn configure_task(db: &Connection, client_id: &str, args: &Value, expected: Option<&CoreSelection>) -> Result<Value> {
+    let task_id = args["task_id"].as_str().expect("schema requires task_id");
+    let transaction = db.unchecked_transaction().map_err(|error| error.to_string())?;
+    let db = &transaction;
+    let selected=prepare_core_selection(db,client_id,args)?;
+    if expected.is_some_and(|original| original!=&selected) {
+        return Err("configuration_changed: task settings changed during model discovery; read settings and retry.".into());
+    }
+    let CoreSelection{current,provider,model,reasoning_effort,mode,project_id}=selected;
+    let project_changed=project_id!=current.project_id;
     let has_core_change = ["provider", "model", "reasoning_effort", "mode", "project_id"]
         .iter()
         .any(|field| args.get(*field).is_some());
@@ -663,6 +733,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(after_revoke.starts_with("client_not_granted:"), "{after_revoke}");
+    }
+
+    #[test]
+    fn core_model_catalog_validation_and_stale_discovery_do_not_mutate_settings() {
+        let mut store=crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client,_)=super::super::pairing::store::issue_pending(&mut store.db,"Fixture",1).unwrap();
+        let db=&store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'configureTasks')",[&client]).unwrap();
+        let session=store.create_session("p","codex","before","ask").unwrap();
+        db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![session.id,client]).unwrap();
+        let advertised=crate::providers::ModelInfo {
+            id:"catalog-model".into(),name:"Fixture".into(),description:"".into(),
+            reasoning_efforts:vec![crate::providers::ReasoningEffortInfo{id:"max".into(),name:"Max".into(),description:"".into()}],
+            default_reasoning_effort:Some("max".into()),context_window:None,
+        };
+        let args=json!({"task_id":session.id,"model":"catalog-model","reasoning_effort":"max"});
+        let selected=prepare_core_selection(db,&client,&args).unwrap();
+        let evidence=validate_catalog_selection(&selected,Ok(vec![advertised.clone()])).unwrap();
+        assert_eq!(evidence["state"],"advertised");
+        assert_eq!(evidence["evidence"],"saved_configuration_only");
+        let invalid=json!({"task_id":session.id,"model":"catalog-model","reasoning_effort":"low"});
+        let rejected=prepare_core_selection(db,&client,&invalid).unwrap();
+        assert!(validate_catalog_selection(&rejected,Ok(vec![advertised.clone()])).is_err());
+        assert_eq!(store.session(&session.id).unwrap().model,"before");
+        db.execute("UPDATE sessions SET model='concurrent' WHERE id=?1",[&session.id]).unwrap();
+        assert!(apply_core_selection(db,&client,&args,&selected,evidence).unwrap_err().starts_with("configuration_changed:"));
+        assert_eq!(store.session(&session.id).unwrap().model,"concurrent");
+        let selected=prepare_core_selection(db,&client,&args).unwrap();
+        let evidence=validate_catalog_selection(&selected,Ok(vec![advertised])).unwrap();
+        let applied=apply_core_selection(db,&client,&args,&selected,evidence).unwrap();
+        assert_eq!(applied["effective"]["model"],"catalog-model");
+        assert_eq!(applied["effective"]["reasoningEffort"],"max");
+        assert_eq!(applied["modelSelection"]["state"],"advertised");
+        let custom=json!({"task_id":session.id,"model":"custom-id"});
+        let custom=prepare_core_selection(db,&client,&custom).unwrap();
+        assert_eq!(validate_catalog_selection(&custom,Ok(vec![])).unwrap()["state"],"custom_unverified");
+        assert_eq!(validate_catalog_selection(&custom,Err("private provider error".into())).unwrap()["state"],"catalog_unavailable");
+        let strict=json!({"task_id":session.id,"provider":"github-copilot","model":"unknown"});
+        let strict=prepare_core_selection(db,&client,&strict).unwrap();
+        assert!(validate_catalog_selection(&strict,Ok(vec![])).is_err());
+        assert!(validate_catalog_selection(&strict,Err("private provider error".into())).is_err());
+        let default=json!({"task_id":session.id,"provider":"github-copilot","model":"default"});
+        let default=prepare_core_selection(db,&client,&default).unwrap();
+        assert_eq!(validate_catalog_selection(&default,Err("unavailable".into())).unwrap()["state"],"harness_default_unverified");
+        db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'null')",[&session.id]).unwrap();
+        let effort=json!({"task_id":session.id,"reasoning_effort":"low"});
+        assert!(prepare_core_selection(db,&client,&effort).unwrap_err().starts_with("unsupported_tool:"));
+        db.execute("DELETE FROM architect_teams WHERE session_id=?1",[&session.id]).unwrap();
+        let selected=prepare_core_selection(db,&client,&effort).unwrap();
+        let evidence=validate_catalog_selection(&selected,Ok(vec![])).unwrap();
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1",[&client]).unwrap();
+        assert!(apply_core_selection(db,&client,&effort,&selected,evidence).unwrap_err().starts_with("client_not_granted:"));
+        assert_eq!(store.session(&session.id).unwrap().reasoning_effort.as_deref(),Some("max"));
     }
 
     #[test]

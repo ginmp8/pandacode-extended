@@ -140,7 +140,11 @@ fn context_usage_accepts_only_bounded_current_usage_metadata() {
                 params![session.id, used, window],
             )
             .unwrap();
-        assert!(store.session(&session.id).unwrap().context_usage.is_none());
+        // The display never exposes invalid counts, while operational reads fail closed.
+        let shown = store.display_session(&session.id).unwrap();
+        assert!(shown.context_usage.is_none(), "({used}, {window})");
+        assert!(!shown.unreadable_fields.is_empty(), "({used}, {window})");
+        assert!(store.session(&session.id).is_err(), "({used}, {window})");
     }
 }
 

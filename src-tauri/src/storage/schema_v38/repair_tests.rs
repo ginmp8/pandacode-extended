@@ -17,6 +17,18 @@ fn repair_restores_projects_before_adding_its_additive_columns() {
     assert!(project_columns_present(&db).unwrap());
     assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 37);
 
+    // A legacy profile with saved sessions but lost project identities must also refuse.
+    let mut legacy = Connection::open(directory.0.join("populated.db")).unwrap();
+    legacy.execute_batch(include_str!("../fixtures/stock-v37.sql")).unwrap();
+    legacy.execute_batch("INSERT INTO projects(id,name,path) VALUES('p','Project','/project');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('s','p','Task','claude','default','ask','idle',1,1);
+        PRAGMA foreign_keys=OFF; DROP TABLE projects;").unwrap();
+    let error = repair_v38_objects(&mut legacy, 37).unwrap_err();
+    assert!(error.contains("saved tasks reference lost projects"), "{error}");
+    assert_eq!(legacy.query_row("SELECT project_id FROM sessions WHERE id='s'", [], |row| row.get::<_, String>(0)).unwrap(), "p");
+    assert_eq!(legacy.query_row("SELECT count(*) FROM sqlite_schema WHERE name='projects'", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+
     // A damaged canonical Extended profile must refuse, not silently replace
     // the project identities used by established mandates with an empty table.
     let (_canonical, path) = current_database("missing-projects-stamped");

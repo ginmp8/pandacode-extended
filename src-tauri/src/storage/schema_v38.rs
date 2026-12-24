@@ -669,6 +669,18 @@ fn repair_v38_objects_in_transaction(
     }
     let started = rebuild_trackers.then(Instant::now);
     if missing_base {
+        // A dropped projects table can be rebuilt only if no surviving session
+        // would become orphaned. Recreating an empty table cannot recover identities.
+        let (projects_exist, sessions_exist): (bool, bool) = repair.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='projects' COLLATE NOCASE),
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sessions' COLLATE NOCASE)",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|error| error.to_string())?;
+        if !projects_exist && sessions_exist && repair.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions)", [], |row| row.get::<_, bool>(0),
+        ).map_err(|error| error.to_string())? {
+            return Err("Cannot restore missing projects while saved tasks reference lost projects.".into());
+        }
         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
     }
     add_project_columns(&repair)?;

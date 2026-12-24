@@ -4,7 +4,7 @@ use super::helpers::active_team_snapshot;
 #[cfg(test)]
 use super::sql::DISCARD_EMPTY_DRAFTS_SQL;
 use super::sql::{
-    IS_EMPTY_DRAFT_SQL, REORDER_SQL, SESSIONS_SQL, SESSION_SQL, SETTLE_ARCHIVED_SQL,
+    IS_EMPTY_DRAFT_SQL, REORDER_SQL, SESSIONS_SQL, SETTLE_ARCHIVED_SQL,
 };
 use super::{
     id, now, resolve_workspace_root, valid_permission_mode, ContextUsage, Project, RemoteDevice,

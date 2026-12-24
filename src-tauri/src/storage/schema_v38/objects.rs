@@ -61,6 +61,7 @@ fn v38_objects_sql() -> &'static str {
             .join(" OR ");
         format!(
             "SELECT type,name,CASE WHEN type='trigger' OR name COLLATE NOCASE='sessions_active_goal' THEN sql END,type='index' AND name COLLATE NOCASE IN ({}) FROM sqlite_master WHERE (type='table' AND name COLLATE NOCASE IN ({})) OR (type='trigger' AND ({triggers})) OR (type='index' AND name COLLATE NOCASE IN ({}))
+                OR (type='table' AND name COLLATE NOCASE IN ('projects','sessions','messages'))
                 OR (type='index' AND name COLLATE NOCASE IN ('architect_teams_status','turn_changes_retained',{}))
                 OR (type='table' AND name COLLATE NOCASE='architect_team_status')
                 OR (type='trigger' AND name COLLATE NOCASE IN ('architect_team_status_insert','architect_team_status_update','architect_team_status_delete'))
@@ -96,6 +97,7 @@ pub(super) fn v38_objects_present(db: &Connection) -> Result<V38Objects> {
         let mut rows = statement.query([])?;
         let mut objects = V38Objects { found: 0, trackers: 0, bot_indexes: 0, legacy: false, missing_base: false, stale_goal_index: false };
         let mut base_indexes = 0;
+        let mut base_tables = 0;
         let mut first_created = [false; UPDATE_TRIGGER_ORDER.len()];
         while let Some(row) = rows.next()? {
             let kind = row.get_ref(0)?.as_str()?;
@@ -105,6 +107,10 @@ pub(super) fn v38_objects_present(db: &Connection) -> Result<V38Objects> {
                 || name.get(.."architect_team_status".len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case("architect_team_status"))
             {
                 objects.legacy = true;
+                continue;
+            }
+            if kind == "table" && ["projects", "sessions", "messages"].iter().any(|table| name.eq_ignore_ascii_case(table)) {
+                base_tables += 1;
                 continue;
             }
             if kind == "index" && BASE_INDEXES.iter().any(|index| name.eq_ignore_ascii_case(index)) {
@@ -136,7 +142,7 @@ pub(super) fn v38_objects_present(db: &Connection) -> Result<V38Objects> {
             }
             objects.found += 1;
         }
-        objects.missing_base = base_indexes < BASE_INDEXES.len();
+        objects.missing_base = base_tables < 3 || base_indexes < BASE_INDEXES.len();
         Ok(objects)
     };
     count().map_err(|e| e.to_string())

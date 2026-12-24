@@ -22,9 +22,9 @@ mod validate;
 pub(crate) use validate::{validate_host, validate_port};
 #[path = "pandaos_consent.rs"]
 mod consent;
-pub(crate) use consent::{claude_install_settings, install_target, InstallTarget, Ledger as InstallLedger};
+pub(crate) use consent::{claude_install_settings, install_target, InstallTarget, Ledger as InstallLedger, INSTALL_DATA};
 #[cfg(test)]
-pub(crate) use consent::{Refusal, INSTALL_DATA};
+pub(crate) use consent::Refusal;
 pub(crate) use validate::{
     lock_file, parse_boat_url, probe_address_refused, validate_https_boat_url, validate_probe_addrs,
     validate_probe_literal, WriteLock, PROBE_ADDRESS_ERROR,

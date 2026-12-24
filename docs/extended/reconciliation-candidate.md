@@ -1,8 +1,8 @@
-# PandaCode 0.3.168 - build provenance
+# PandaCode 0.3.193 - build provenance
 
-- Application/build version: 0.3.168.
-- Last fully verified source baseline: 0.3.108.
-- Frozen upstream PR #119 head: `7f52d249a1793aaa6658fb77ea7a29aefb331ea0`.
-- Integration branch: PR #163, targeting PR #155.
-- Reconciliation status: in progress; publication and production updater signing are blocked pending functional acceptance. Use a test environment and back up app data before installation.
-- Normal distribution artifact naming does not constitute verified source parity. Native CI and remaining remote, model-effort and queue integration contracts remain necessary.
+- Application/build version: 0.3.193.
+- Last fully verified source baseline: 0.3.108 (unchanged).
+- Frozen upstream reconciliation target: release commit `2a04d3e163dd1c33df4489f248930d293281db34`, tree `84198fe5c35d3f29d822aa4088ab4db47bd26c03`.
+- Integration branch: PR #163, targeting PR #155. This is the Extended integration candidate, not a stock upstream tree. Historical release notes and dates are imported byte-for-byte from the frozen target.
+- Reconciliation status: **unverified**. Publication and production updater signing remain blocked pending functional acceptance. Use a test environment and back up app data before installation.
+- Artifact identity describes the frozen input target, not proof that every upstream or Extended behavior is operational. Native CI and release verification still apply. Later upstream releases require their own source reconciliation.

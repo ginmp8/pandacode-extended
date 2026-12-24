@@ -32,7 +32,7 @@ for (const [module, name] of [
   });
 }
 
-for (const name of ['superagent_archive_demand', 'superagent_restore_demand']) {
+for (const name of ['superagent_archive_demand', 'superagent_restore_demand', 'superagent_member_history']) {
   test(`${name} is reachable only through the guarded main desktop registry`, () => {
     const main = lib.slice(lib.indexOf('pub(crate) fn main_invoke_handler('))
       .split('tauri::generate_handler![')[1]?.split('];')[0];

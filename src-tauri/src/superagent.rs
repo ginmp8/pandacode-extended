@@ -2118,6 +2118,65 @@ fn assignments(store: &Store, ticket_id: &str, limit: i64) -> Result<Vec<Assignm
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
 
+/// Minimal native history projection: no objectives, result text or grants.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberHistoryEntry {
+    pub id: String,
+    pub ticket_id: String,
+    pub orchestration_id: String,
+    pub bot_id: String,
+    pub session_id: String,
+    pub state: String,
+    pub attempt: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub archived: bool,
+}
+
+fn member_history(store: &Store, orchestration_id: &str, bot_id: &str,
+    limit: i64, before_created_at: Option<i64>, before_id: Option<&str>,
+) -> Result<Vec<MemberHistoryEntry>> {
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= 128 &&
+        id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !(1..=100).contains(&limit) || !valid_id(orchestration_id) || !valid_id(bot_id) {
+        return Err("Member history requires bounded Team and member IDs and a page size of 1–100.".into());
+    }
+    if before_created_at.is_some() != before_id.is_some()
+        || before_created_at.is_some_and(|at| at <= 0)
+        || before_id.is_some_and(|id| !valid_id(id)) {
+        return Err("Member history cursor requires a positive creation timestamp and assignment ID.".into());
+    }
+    let cfg = configuration(store, orchestration_id)?;
+    if cfg.coordinator_bot_id != bot_id && !cfg.worker_bot_ids.iter().any(|id| id == bot_id)
+        && !cfg.reviewer_bot_ids.iter().any(|id| id == bot_id) {
+        return Err("The bot is not a configured member of this Team.".into());
+    }
+    if let (Some(at), Some(id)) = (before_created_at, before_id) {
+        let scoped: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_assignments a JOIN sa_tickets t ON t.id=a.ticket_id
+             WHERE t.orchestration_id=?1 AND a.bot_id=?2 AND a.created_at=?3 AND a.id=?4)",
+            params![orchestration_id, bot_id, at, id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !scoped { return Err("Member history cursor is stale or belongs to another Team or member.".into()); }
+    }
+    let mut stmt = store.db.prepare(
+        "SELECT a.id,a.ticket_id,t.orchestration_id,a.bot_id,a.session_id,a.state,
+                a.attempt,a.created_at,a.updated_at,archive.ticket_id IS NOT NULL
+         FROM sa_tickets t JOIN sa_assignments a ON a.ticket_id=t.id
+         LEFT JOIN sa_demand_archives archive ON archive.ticket_id=t.id
+         WHERE t.orchestration_id=?1 AND a.bot_id=?2
+           AND (?3 IS NULL OR a.created_at < ?3 OR (a.created_at=?3 AND a.id < ?4))
+         ORDER BY a.created_at DESC,a.id DESC LIMIT ?5",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![orchestration_id, bot_id, before_created_at, before_id, limit], |row| Ok(MemberHistoryEntry {
+        id: row.get(0)?, ticket_id: row.get(1)?, orchestration_id: row.get(2)?,
+        bot_id: row.get(3)?, session_id: row.get(4)?, state: row.get(5)?, attempt: row.get(6)?,
+        created_at: row.get(7)?, updated_at: row.get(8)?, archived: row.get(9)?,
+    })).map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditEntry {
@@ -6274,6 +6333,17 @@ pub async fn superagent_assignments(window: tauri::WebviewWindow,
 }
 
 #[tauri::command]
+pub async fn superagent_member_history(window: tauri::WebviewWindow,
+    state: State<'_, AppState>, orchestration_id: String, bot_id: String,
+    limit: Option<i64>, before_created_at: Option<i64>, before_id: Option<String>,
+) -> Result<Vec<MemberHistoryEntry>> {
+    require_main_window(&window)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    member_history(&store, &orchestration_id, &bot_id, limit.unwrap_or(20),
+        before_created_at, before_id.as_deref())
+}
+
+#[tauri::command]
 pub async fn superagent_activity(window: tauri::WebviewWindow, 
     state: State<'_, AppState>, ticket_id: String, limit: Option<i64>,
 ) -> Result<Vec<AuditEntry>> {
@@ -9024,6 +9094,63 @@ mod tests {
         assert_eq!(list_all_demands_page(
             &readonly, 200, None, None, Some(&second_team.id)
         ).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn member_history_pages_preserve_exact_team_attempts_and_archive() {
+        let store = fixture();
+        let first = enabled(&store);
+        let second = create_configuration(&store, NewOrchestration {
+            name: "Other Team".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        for team in [&first, &second] {
+            for i in 0..21_i64 {
+                let ticket_id = format!("{}-ticket-{i:02}", team.id);
+                let at = 1000 + i / 2;
+                store.db.execute(
+                    "INSERT INTO sa_tickets (id,orchestration_id,request_key,objective,actor,source,
+                     project_id,worker_bot_id,policy_revision,state,created_at,updated_at)
+                     VALUES(?1,?2,?1,'PRIVATE_OBJECTIVE','local-user','manual',?3,'worker',?4,'completed',?5,?5)",
+                    params![ticket_id, team.id, team.project_id, team.policy_revision, at],
+                ).unwrap();
+                store.db.execute(
+                    "INSERT INTO sa_assignments (id,ticket_id,bot_id,session_id,state,attempt,result,created_at,updated_at)
+                     VALUES(?1,?2,'worker',?3,'finished',1,'PRIVATE_RESULT',?4,?4)",
+                    params![format!("{}-attempt-1", ticket_id), ticket_id,
+                        format!("{}-session-1", ticket_id), at],
+                ).unwrap();
+            }
+        }
+        let oldest = format!("{}-ticket-00", first.id);
+        store.db.execute(
+            "INSERT INTO sa_assignments (id,ticket_id,bot_id,session_id,state,attempt,result,created_at,updated_at)
+             VALUES(?1,?2,'worker',?3,'finished',2,'PRIVATE_RESULT',2000,2000)",
+            params![format!("{}-attempt-2", oldest), oldest, format!("{}-session-2", oldest)],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_demand_archives(ticket_id,archived_at,archived_by) VALUES(?1,3000,'local-user')",
+            [&oldest],
+        ).unwrap();
+        let page = member_history(&store, &first.id, "worker", 20, None, None).unwrap();
+        assert_eq!(page.len(), 20);
+        assert_eq!(page[0].session_id, format!("{}-session-2", oldest));
+        let last = page.last().unwrap();
+        let remaining = member_history(&store, &first.id, "worker", 20, Some(last.created_at), Some(&last.id)).unwrap();
+        assert_eq!(remaining.len(), 2);
+        let ids: HashSet<_> = page.iter().chain(&remaining).map(|row| row.id.as_str()).collect();
+        assert_eq!(ids.len(), 22);
+        assert!(page.iter().chain(&remaining).all(|row| row.orchestration_id == first.id && row.bot_id == "worker"));
+        assert!(remaining.iter().any(|row| row.session_id == format!("{}-session-1", oldest) && row.archived));
+        assert!(page[0].archived);
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(!json.contains("PRIVATE_OBJECTIVE") && !json.contains("PRIVATE_RESULT"));
+        assert!(member_history(&store, &second.id, "worker", 20, Some(last.created_at), Some(&last.id)).is_err());
+        assert_eq!(member_history(&store, &second.id, "worker", 20, None, None).unwrap().len(), 20);
+        assert!(member_history(&store, &first.id, "router", 20, None, None).unwrap().is_empty());
+        assert!(member_history(&store, &first.id, "missing-member", 20, None, None).is_err());
+        assert!(member_history(&store, &first.id, "worker", 0, None, None).is_err());
+        assert!(member_history(&store, &first.id, "worker", 20, Some(last.created_at), None).is_err());
     }
 
     #[test]

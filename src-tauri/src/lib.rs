@@ -15181,6 +15181,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         superagent::subagents::superagent_subagents,
         superagent::subagents::superagent_enable_subagents,
         superagent::superagent_assignments,
+        superagent::superagent_member_history,
         superagent::superagent_activity,
         superagent::superagent_snapshot,
         superagent_council_task_request,

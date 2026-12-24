@@ -26,7 +26,7 @@ type TeamSnapshot = {
   roles:Array<{role:string;ordinal:number;botId:string;effectiveConfig:null;effectiveConfigSha256:null}>;
 };
 type Activity = { id:number; kind:string; detail:string; at:number };
-type Assignment = { id:string; botId:string; sessionId:string; attempt:number; state:string };
+type Assignment = { id:string; botId:string; sessionId:string; attempt:number; state:string; createdAt:number; updatedAt:number };
 const activity = new Map<string,Activity[]>(), assignments = new Map<string,Assignment[]>();
 const PREVIEW_OBSERVE_EVENT_KINDS = [
   'issues.opened','issues.edited','issue_comment.created','pull_request.opened',
@@ -229,6 +229,17 @@ export async function invokeSuperagent<T>(
         externalDeliveryVerified:false,checkedAt:Date.now(),readOnly:true,
       };break;
     }
+    case 'superagent_member_history':{
+      const c=get(args.orchestrationId);
+      if (![c.coordinatorBotId,...c.workerBotIds,...c.reviewerBotIds].includes(args.botId))
+        throw Error('Bot is not a configured Team member.');
+      value=(tickets.get(c.id)||[]).flatMap(t=>(assignments.get(t.id)||[])
+        .filter(a=>a.botId===args.botId).map(a=>({...a,ticketId:t.id,orchestrationId:c.id,archived:false})))
+        .filter(a=>args.beforeCreatedAt==null || a.createdAt<args.beforeCreatedAt ||
+          (a.createdAt===args.beforeCreatedAt && a.id<args.beforeId))
+        .sort((a,b)=>b.createdAt-a.createdAt || (a.id<b.id?1:-1)).slice(0,args.limit??20);
+      break;
+    }
     case 'superagent_snapshot':
     case 'superagent_mandate':
     case 'superagent_assignments':
@@ -338,7 +349,7 @@ export async function invokeSuperagent<T>(
       teamSnapshots.set(t.id,makeTeamSnapshot(c));
       tickets.set(c.id,[...(tickets.get(c.id)||[]),t]);
       assignments.set(t.id,[{id:'preview-coordinator-'+t.id,botId:c.coordinatorBotId,
-        sessionId:'preview-coordinator-session-'+t.id,attempt:1,state:'running'}]);
+        sessionId:'preview-coordinator-session-'+t.id,attempt:1,state:'running',createdAt:Date.now(),updatedAt:Date.now()}]);
       activity.set(t.id,[{id:1,kind:'demand_auto_plan_requested',
         detail:'Preview-only Coordinator plan; no native scheduler or bot session was started.',at:Date.now()}]);
       value={ticketId:t.id,orchestrationId:c.id,requestKey:args.requestKey,

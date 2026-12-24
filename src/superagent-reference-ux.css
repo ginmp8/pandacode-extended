@@ -359,3 +359,12 @@
     align-items:flex-start;gap:5px;
   }
 }
+
+/* Native per-member chat history stays within the Team inspector. */
+#superagent-workspace .sa-member-history{display:grid;gap:8px;border-top:1px solid var(--sa-border);padding-top:12px;min-width:0}
+#superagent-workspace .sa-member-history :is(h4,p):not(:where(.markdown *)){margin:0;overflow-wrap:anywhere}
+#superagent-workspace .sa-member-history p:not(:where(.markdown *)){color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+#superagent-workspace .sa-member-history-list{display:grid;gap:6px;list-style:none;margin:0;padding:0;max-height:420px;overflow:auto}
+#superagent-workspace .sa-member-history-list li{display:flex;align-items:center;flex-wrap:wrap;gap:8px;border-top:1px solid var(--sa-border);padding:8px 0}
+#superagent-workspace .sa-member-history-list li>div{flex:1 1 120px;min-width:0;display:grid;gap:3px;overflow-wrap:anywhere}
+#superagent-workspace .sa-member-history-list small:not(:where(.markdown *)){color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading)}

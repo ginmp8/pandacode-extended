@@ -75,6 +75,7 @@ async function mountNativeFixture(page: Page, options: {
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
   demandAdmission?: 'denied'|'launchFailed';
   archiveProviderUnsettled?: boolean;
+  memberHistory?: boolean; memberHistoryCrossTeam?: boolean;
 }={}) {
   await page.evaluate(async opts => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -159,7 +160,7 @@ async function mountNativeFixture(page: Page, options: {
         activity:[],teamSnapshot:null,finalizationGate:'not_pending',
       };
     };
-    mountSuperagent(host,async(command,args={})=>{
+    const mounted=mountSuperagent(host,async(command,args={})=>{
       if(command==='bots_list')return bots as never;
       if(command==='superagent_list')return [
         {...cfg,ticketCount:ticket?1:0,runningCount:ticket?.state==='running'?1:0},
@@ -207,6 +208,24 @@ async function mountNativeFixture(page: Page, options: {
         ['waiting_review','waiting_approval'].includes(ticket.state)
         ?[{...ticket,updatedAt:Date.now(),projectId:'project-1'}]:[]) as never;
       if(command==='superagent_source_thread_links')return [] as never;
+      if(command==='superagent_member_history'){
+        reads.push({command,args});
+        if(!opts.memberHistory) return [] as never;
+        const all=[...Array.from({length:21},(_,i)=>({
+          id:`history-${String(i).padStart(2,'0')}`,ticketId:`ticket-${i}`,orchestrationId:'team-1',
+          botId:'worker',sessionId:`session-${i}`,attempt:1,state:'finished',
+          createdAt:1000+Math.floor(i/2),updatedAt:3000+i,archived:i===0,
+        })),{id:'history-retry',ticketId:'ticket-0',orchestrationId:'team-1',botId:'worker',
+          sessionId:'session-0-retry',attempt:2,state:'finished',createdAt:2000,updatedAt:4000,archived:true},
+          {id:'other-history',ticketId:'other-team-ticket',orchestrationId:'team-2',botId:'worker',
+            sessionId:'other-team-session',attempt:1,state:'finished',createdAt:3000,updatedAt:4000,archived:false}];
+        const list=all.filter(row=>row.orchestrationId===args.orchestrationId && row.botId===args.botId)
+          .filter(row=>args.beforeCreatedAt==null || row.createdAt<Number(args.beforeCreatedAt) ||
+            (row.createdAt===args.beforeCreatedAt && row.id<String(args.beforeId)))
+          .sort((a,b)=>b.createdAt-a.createdAt || (a.id<b.id?1:-1))
+          .slice(0,Number(args.limit));
+        return (opts.memberHistoryCrossTeam ? [all.at(-1)] : list) as never;
+      }
       if(command==='superagent_snapshot')return snapshot(String(args.ticketId)) as never;
       if(command==='superagent_demand_plan'){
         if(ticket?.state==='blocked' && !opts.blockedHasPlan) return null as never;
@@ -306,6 +325,7 @@ async function mountNativeFixture(page: Page, options: {
       }
       throw Error('Unexpected native command: '+command);
     });
+    (window as unknown as {saFixtureRefresh:()=>Promise<void>}).saFixtureRefresh=mounted.refresh;
   },options);
   const host=page.locator('#sa-v2-fixture');
   await expect(host).toHaveAttribute('aria-busy','false',{timeout:30_000});
@@ -410,6 +430,57 @@ test('native Team role picker preserves checked bots and saves ordered IDs only 
     .toEqual(['worker','worker2']);
   expect((calls.at(-1)?.args.input as {reviewerBotIds:string[]}).reviewerBotIds)
     .toEqual(['rev1','rev2']);
+});
+
+test('Team member history opens exact attempts and pages beyond the recent Ticket summary',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,memberHistory:true});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await expect(history).toContainText('No automatic');
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  await expect(history).toContainText('ticket-0');
+  await expect(history).not.toContainText('other-team-ticket');
+  await history.getByRole('button',{name:'Load older chats'}).click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(22);
+  await expect(history).toContainText('Archived');
+  await history.locator('[data-sa-member-chat="history-00"]').click();
+  await history.locator('[data-sa-member-chat="history-retry"]').click();
+  expect(await page.evaluate(()=> (window as unknown as {saFixtureEvents:Array<{sessionId:string;botId:string;isCurrent:()=>boolean}>}).saFixtureEvents
+    .map(({sessionId,botId,isCurrent})=>({sessionId,botId,current:isCurrent()}))))
+    .toEqual([{sessionId:'session-0',botId:'worker',current:false},{sessionId:'session-0-retry',botId:'worker',current:true}]);
+  await history.locator('[data-sa-member-chat="history-00"]').click();
+  await page.evaluate(async()=>{
+    const fixture=window as unknown as {saFixtureEvents:Array<{rememberReturn:()=>void}>;saFixtureRefresh:()=>Promise<void>};
+    fixture.saFixtureEvents.at(-1)!.rememberReturn();
+    await fixture.saFixtureRefresh();
+  });
+  await expect(history.locator('[data-sa-member-chat="history-00"]')).toBeFocused();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(1);
+  await openTeam(host,'Other Private Team');
+  expect(await page.evaluate(()=> (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents
+    .every(event=>!event.isCurrent()))).toBe(true);
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(0);
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(1);
+  await expect(history).toContainText('other-team-ticket');
+  await expect(history).not.toContainText('ticket-0');
+  expect(await page.evaluate(()=> (window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('Team member history refuses a native page from another Team',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,memberHistory:true,memberHistoryCrossTeam:true});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(host.getByRole('alert')).toContainText('another Team or member');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(0);
+  expect(await page.evaluate(()=> (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents)).toEqual([]);
 });
 
 test('Team details expose native bot inspector and scoped Demand tasks tab',async({page})=>{

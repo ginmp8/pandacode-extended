@@ -1,4 +1,5 @@
 import { revealSetting } from './settings-reveal';
+import { navigateMemberChat } from './superagent-member-chat-navigation';
 import { readLatest } from './queued-backstop';
 import { copyToClipboard } from './clipboard.ts';
 
@@ -11134,8 +11135,19 @@ async function showSuperagent(): Promise<void> {
   if (!host.dataset.chatNavigationBound) {
     host.dataset.chatNavigationBound = 'true';
     host.addEventListener('superagent-open-bot-chat', event => {
-      const detail = (event as CustomEvent<{sessionId?:string;botId?:string}>).detail;
+      const detail = (event as CustomEvent<{sessionId?:string;botId?:string;isCurrent?:()=>boolean;rememberReturn?:()=>void}>).detail;
       if (!detail?.sessionId || !detail.botId) return;
+      if (detail.isCurrent) {
+        const isCurrent=detail.isCurrent;
+        void run(navigateMemberChat(detail.botId,detail.sessionId,()=>superagentShown && isCurrent(),{
+          loadThreads: async botId => (await call<import('./bots').BotDetail>('bot_detail',{botId})).threads,
+          reloadSessions: ()=>reloadSessions(),
+          sessionExists: id=>Boolean(taskOf(id)) && !deletedSessions.has(id),
+          closeWorkspace: ()=>{detail.rememberReturn?.();closeSuperagent(false);},
+          selectSession: id=>selectSession(id,true),
+        }));
+        return;
+      }
       void run((async () => {
         const bot = await call<import('./bots').BotDetail>('bot_detail',{
           botId:detail.botId,
@@ -11163,7 +11175,9 @@ async function showSuperagent(): Promise<void> {
       host.setAttribute('role','alert');
     }
   }
-  if (superagentShown) workspace.querySelector<HTMLButtonElement>('[data-action="superagent-back"]')?.focus({ preventScroll: true });
+  const restoredMember=host.dataset.memberHistoryRestored==='true' && host.contains(document.activeElement);
+  delete host.dataset.memberHistoryRestored;
+  if (superagentShown && !restoredMember) workspace.querySelector<HTMLButtonElement>('[data-action="superagent-back"]')?.focus({ preventScroll: true });
 }
 async function showBots(open: { botId?: string; startNew?: boolean } = {}): Promise<void> {
   const dialog = modal(open.startNew ? 'New bot' : 'Bots', '<div id="bots-host"><p role="status">Loading bots…</p></div>', 'bots-dialog');

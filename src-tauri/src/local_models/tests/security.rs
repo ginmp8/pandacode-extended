@@ -175,7 +175,7 @@ async fn local_provider_restores_history_and_streams_an_approved_tool() {
         approval_tools: Default::default(),
     };
     let run = providers::run_with_tools_reporting(
-        RunConfig {
+        RunConfig { reviewer_boundary: false, reviewer_policy: None, native_reviewer_host: None, 
             session_id: task.id,
             provider: "local".into(),
             model: key,

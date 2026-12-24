@@ -846,7 +846,7 @@ pub(crate) fn tray_hide(app: AppHandle) {
 
 #[tauri::command]
 pub(crate) fn tray_quit(app: AppHandle) {
-    quit(&app);
+    app.exit(0);
 }
 
 /// Fits the window to its content; the page scrolls inside past `MAX_HEIGHT`.

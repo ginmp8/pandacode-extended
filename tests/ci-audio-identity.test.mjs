@@ -91,6 +91,9 @@ else
 fi
 `);
   chmodSync(cargo, 0o700);
+  const npm = join(f.dir, 'npm');
+  writeFileSync(npm, '#!/bin/sh\n[ "$*" = "run engines:build -- release" ] || exit 1\necho engines >> "$EVENTS"\n');
+  chmodSync(npm, 0o700);
   const run = (os, arch, extra = {}) => {
     rmSync(events, {force: true});
     rmSync(f.marker, {force: true});
@@ -98,17 +101,18 @@ fi
       ...process.env, PATH: `${f.dir}:${process.env.PATH}`, RUNNER_OS: os, RUNNER_ARCH: arch,
       RUNNER_TEMP: f.dir, GITHUB_WORKSPACE: workspace, ARTIFACT: JSON.stringify(artifact(f.executable)),
       EVENTS: events, EXECUTABLE: f.executable, MARKER: f.marker,
+      CGU_OVERRIDE: arch === 'ARM64' ? '--config profile.release.package.pandacode.codegen-units=16' : '',
       CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: '', BYPASS: '0', MUTATE: '0', ...extra,
     }});
   };
   const apple = run('macOS', 'ARM64');
   assert.equal(apple.status, 0, apple.stderr);
-  assert.equal(readFileSync(events, 'utf8'), 'compile\ntest\n');
+  assert.equal(readFileSync(events, 'utf8'), 'engines\ncompile\ntest\n');
   assert.match(apple.stdout, /verified executable/);
   for (const [os, arch] of [['macOS', 'X64'], ['Linux', 'ARM64']]) {
     const other = run(os, arch);
     assert.equal(other.status, 0, other.stderr);
-    assert.equal(readFileSync(events, 'utf8'), 'test\n');
+    assert.equal(readFileSync(events, 'utf8'), 'engines\ntest\n');
   }
   assert.notEqual(run('macOS', 'ARM64', {BYPASS: '1'}).status, 0, 'missing runner verification must fail even when Cargo reports one passing test');
   assert.notEqual(run('macOS', 'ARM64', {MUTATE: '1'}).status, 0);

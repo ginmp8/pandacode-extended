@@ -1,10 +1,10 @@
-use std::future::Future;
 //! Headless host mode: `pandacode serve` (docs/headless.md) runs the desktop runtime with
 //! no window and no webview on an always-on server, hosting PandaCode Connect clients —
 //! the mobile app and other computers' PandaCode see it as a computer and can start,
 //! watch, steer and approve tasks on it. The window's few real jobs for a server (queue
 //! drain, pull-request links, limit resumes) run natively here instead; see start_services.
 
+use std::future::Future;
 use crate::{message_queue, AppState};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::OpenOptions;
@@ -974,6 +974,20 @@ pub(crate) fn acquire_store_owner(data_dir: &Path) -> Result<StoreOwnerLock, Str
 
 /// The serve-only services: Ctrl-C/SIGTERM, one status line for journald, native limit
 /// resumes, and the queue the previous run left behind.
+pub(crate) fn run_end_hold_reason(successful: bool, stopped: bool, limited: bool, is_bot: bool) -> Option<&'static str> {
+    if is_bot {
+        None
+    } else if limited {
+        Some("limited")
+    } else if stopped {
+        Some("stopped")
+    } else if !successful {
+        Some("failed")
+    } else {
+        None
+    }
+}
+
 fn start_services(app: tauri::AppHandle) {
     let signals = app.clone();
     tauri::async_runtime::spawn(async move {

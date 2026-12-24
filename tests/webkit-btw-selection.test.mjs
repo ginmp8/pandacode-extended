@@ -7,7 +7,10 @@ import { readFileSync } from 'node:fs';
 test('WebKit includes all side-thread regression scenarios', () => {
   const config = readFileSync(new URL('../playwright.webkit.config.ts', import.meta.url), 'utf8');
   const matches = config.match(/testMatch: \[([^\n]+)\]/)?.[1];
-  const grep = config.match(/^\s*grep: \/(.*)\/,?$/m)?.[1];
+  const literal = config.match(/^\s*grep: \/(.*)\/,?$/m)?.[1];
+  const array = config.match(/grep: new RegExp\(\[([\s\S]*?)\]\.map\(/)?.[1];
+  const sources = array ? [...array.matchAll(/^\s*\/(.*)\/,\s*$/gm)].map(match => match[1]) : [];
+  const grep = literal ?? (sources.length ? sources.join('|') : undefined);
   assert.ok(matches?.includes("'**/btw.spec.ts'"));
   assert.ok(grep);
   const filter = new RegExp(grep);

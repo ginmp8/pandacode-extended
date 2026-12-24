@@ -171,7 +171,7 @@ async fn openai_runner_stops_a_stalled_sse_stream_without_waiting_for_the_server
         assert_eq!(reader.read(&mut [0; 1]).await.unwrap(), 0);
     };
     let run = runner::run(
-        RunConfig {
+        RunConfig { reviewer_boundary: false, reviewer_policy: None, native_reviewer_host: None, 
             session_id: "local-sse-stop-test".into(),
             provider: "local".into(),
             model: model_key(&host.id, "test-coder"),

@@ -246,7 +246,7 @@ fn validates_sources_and_names_before_cli_arguments_or_instructions() {
 fn soft_instructions_are_idempotent_on_resumes_and_claude_uses_only_tools() {
     let disabled = BTreeSet::from(["alpha".into(), "beta".into()]);
     for provider in ["codex", "kimi", "pi", "claude", "glm", "mimo"] {
-        let mut config = crate::providers::RunConfig {
+        let mut config = crate::providers::RunConfig { auto_retry: false, install_lock: None, 
             reviewer_boundary: false,
             reviewer_policy: None,
             native_reviewer_host: None,

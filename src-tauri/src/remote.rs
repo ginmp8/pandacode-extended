@@ -2,7 +2,6 @@
 //! socket, host RPC for this computer's tasks, and mirrors: local tasks that run on
 //! another of the user's computers. The desktop connects only after explicit opt-in.
 pub(crate) mod agent_login;
-mod attest;
 mod auth;
 mod bench;
 pub(crate) mod catalog;
@@ -12,6 +11,7 @@ mod crypto;
 pub(crate) mod diagnostics;
 pub(crate) mod grants;
 mod host;
+mod methods;
 mod images;
 #[cfg(test)]
 mod loopback;

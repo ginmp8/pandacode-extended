@@ -1,5 +1,5 @@
 # One directive per line. A guard failure and a stale generation are pure no-ops.
-schema 37
+schema 72
 resource Agents < TryModeWrite < Store < Harnesses
 projection LiveTail max_bytes 524288
 

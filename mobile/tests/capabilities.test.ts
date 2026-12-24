@@ -65,7 +65,11 @@ test('rpc METHODS lists every built-in host method, and feature methods are regi
   const list = host.match(/pub\(crate\) const METHODS: \[&str; \d+\] = \[([^\]]*)\]/)![1];
   const builtIn = [...list.matchAll(/"([^"]+)"/g)].map(m => m[1]);
   assert.ok(builtIn.length > 30);
-  assert.deepEqual([...METHODS].filter(m => m !== 'host.hello').sort(), [...builtIn].sort());
+  // The mobile compatibility core includes methods moved into typed registry modules.
+  const compat = ['files.grep', 'slash.list', 'slash.resolve', 'terminal.list', 'usage.get'];
+  const registry = ['files', 'composer', 'terminal'].map(name => readFileSync(new URL('../../src-tauri/src/remote/methods/' + name + '.rs', import.meta.url), 'utf8')).join('\n');
+  for (const name of compat) assert.ok(registry.includes('"' + name + '"'), name);
+  assert.deepEqual([...METHODS].filter(m => m !== 'host.hello').sort(), [...new Set([...builtIn, ...compat])].sort());
   assert.throws(() => request('thread.testRename', {}), /Unknown remote method/);
   assert.deepEqual(registerMethods(['thread.testRename'] as const), ['thread.testRename']);
   assert.ok(isKnownMethod('thread.testRename'));

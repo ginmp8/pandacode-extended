@@ -20,9 +20,10 @@ test('desktop startup gates second launches before the single-instance plugin st
 
 test('show and close find native windows regardless of how many webviews they host', () => {
   const tray = source('src-tauri/src/tray.rs');
-  const show = tray.slice(tray.indexOf('pub fn show('), tray.indexOf('fn workspace_window('));
+  const show = tray.slice(tray.indexOf('fn present_main('), tray.indexOf('pub fn show('));
   assert.match(show, /app\.get_window\("main"\)[\s\S]*?reopen_main_window/);
   assert.doesNotMatch(show, /get_webview_window/);
+  assert.match(show, /check_main_show\(request\)\?[\s\S]*window.show\(\)[\s\S]*presented\(request/);
   assert.match(source('src-tauri/src/app_menu.rs'), /fn close_focused\([^{]+\{\s*let windows = app\.windows\(\)/);
 });
 
@@ -32,7 +33,10 @@ test('dock and launcher open tasks in main even when it also hosts browser-guest
     const start = rust.indexOf(`pub async fn ${command}(`);
     assert.ok(start >= 0, command);
     const open = rust.slice(start, rust.indexOf('\n}\n', start));
-    assert.match(open, /\.get_webview\("main"\)[\s\S]*?main\.window\(\)[\s\S]*?unminimize\(\)[\s\S]*?show\(\)[\s\S]*?set_focus\(\)[\s\S]*?main\s*\.emit\(\s*"overlay-open-task"/, command);
+    assert.match(open, /request_main_show\(\)[\s\S]*?let (main|window) = crate::tray::show_main_on_ui\(&(?:app|handle), show\)\?[\s\S]*?\1\s*\.emit\(\s*"overlay-open-task"/, command);
+    const tray = source('src-tauri/src/tray.rs');
+    const helper = tray.slice(tray.indexOf('pub(crate) fn show_main_on_ui('), tray.indexOf('pub fn show('));
+    assert.match(helper, /present_main\(app, request\)\?[\s\S]*?app\.get_webview\("main"\)/);
     assert.doesNotMatch(open, /get_webview_window/, command);
   }
 });
@@ -44,8 +48,8 @@ test('a task link reaches main beside browser-guest and waits out a page reload'
   assert.doesNotMatch(deliver, /get_webview_window/);
   assert.match(desktop, /fn take_pending_deep_link\([\s\S]*?\.mark_ready\(\)/);
   // The page's three ends (closed, crashed, reloaded) all reset the queue with the tray.
-  assert.match(desktop, /fn workspace_page_gone\([^{]+\{\s*tray::workspace_unavailable\(\);[\s\S]*?mark_unavailable\(\)/);
-  assert.equal(desktop.match(/tray::workspace_unavailable\(\)/g).length, 1);
+  assert.match(desktop, /fn workspace_page_gone\([^{]+\{\s*tray::workspace_unavailable\(app\);[\s\S]*?mark_unavailable\(\)/);
+  assert.equal(desktop.match(/tray::workspace_unavailable\(app\)/g).length, 1);
   assert.equal(desktop.match(/ workspace_page_gone\((?:app|webview\.app_handle\(\))\);/g).length, 3);
 });
 

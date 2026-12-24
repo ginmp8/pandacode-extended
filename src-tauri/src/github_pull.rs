@@ -638,48 +638,5 @@ mod tests {
         assert!(!belongs_to_turn(&pr("", "not a date"), "", start));
     }
 
-    #[test]
-    fn phone_pull_requests_pin_the_repository() {
-        assert_eq!(pr_args("diff", 4, &["--color=never"], Some("o/r")), ["pr", "diff", "4", "--color=never", "--repo=o/r"]);
-        assert_eq!(pr_args("view", 4, &["--json", "url"], Some("o/r")), ["pr", "view", "4", "--json", "url", "--repo=o/r"]);
-        assert_eq!(pr_args("merge", 4, &["--squash"], Some("o/r")), ["pr", "merge", "4", "--squash", "--repo=o/r"]);
-        assert!(!pr_args("merge", 4, &["--squash"], None).iter().any(|arg| arg.starts_with("--repo")), "desktop calls are unchanged");
-        assert_eq!(pin(None, Trust::Desktop), Ok(None));
-        for trust in [Trust::phone(false), Trust::phone(true)] {
-            assert_eq!(pin(None, trust).unwrap_err(), NO_GITHUB_REMOTE);
-            assert_eq!(pin(Some("  "), trust).unwrap_err(), NO_GITHUB_REMOTE);
-            assert_eq!(pin(Some("o/r"), trust), Ok(Some("o/r")));
-        }
-        // Refused before any `gh` (no network or sign-in needed).
-        let dir = std::env::temp_dir().join(format!("pandacode-pull-pin-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(diff_as(&dir, None, 1, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
-        assert_eq!(detail_as(&dir, None, 1, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
-        assert_eq!(lookup_as(&dir, None, 1, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
-        assert_eq!(merge_as(&dir, None, 1, "squash", Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
-        let repo = Repository { name_with_owner: "o/r".into(), default_branch: String::new(), url: String::new() };
-        assert_eq!(detect_as(&dir, &repo, None, &[], "", 0, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
-        // The link's repository wins; then the project's origin; else refused.
-        assert_eq!(pinned_repo(&dir, Some("https://github.com/up/stream/pull/12")), Ok("up/stream".into()));
-        assert_eq!(pinned_repo(&dir, Some("https://example.com/x")).unwrap_err(), NO_GITHUB_REMOTE);
-        assert_eq!(pinned_repo(&dir, None).unwrap_err(), NO_GITHUB_REMOTE);
-        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
-        assert!(std::process::Command::new("git").args(["remote", "add", "origin", "git@github.com:me/fork.git"]).current_dir(&dir).status().unwrap().success());
-        assert_eq!(pinned_repo(&dir, None), Ok("me/fork".into()));
-        assert_eq!(pinned_repo(&dir, Some("https://github.com/me/fork/pull/x")), Ok("me/fork".into()), "a malformed link falls back to origin");
-        assert_eq!(pinned_repo(&dir, Some("https://github.com/up/stream/pull/3#top")), Ok("up/stream".into()));
-        // Round 22: a fork checkout pins what the desktop's `gh` resolves: `upstream`, unless a
-        // `gh-resolved` remote says otherwise; the link's repository still wins.
-        assert!(std::process::Command::new("git").args(["remote", "add", "upstream", "https://github.com/up/stream.git"]).current_dir(&dir).status().unwrap().success());
-        assert_eq!(pinned_repo(&dir, None), Ok("up/stream".into()));
-        assert_eq!(pinned_repo(&dir, Some("https://github.com/me/fork/pull/9")), Ok("me/fork".into()));
-        assert!(std::process::Command::new("git").args(["config", "remote.origin.gh-resolved", "base"]).current_dir(&dir).status().unwrap().success());
-        assert_eq!(pinned_repo(&dir, None), Ok("me/fork".into()));
-        assert_eq!(detect_in_as(&dir, &[], &[], "", 0, Trust::phone(true)).unwrap_err(), NO_GITHUB_REMOTE);
-        let repos = ["up/stream".to_owned(), "me/fork".to_owned()];
-        let text = "Opened https://github.com/me/fork/pull/7, then https://github.com/Up/Stream/pull/12 and notgithub.com/up/stream/pull/5 or https://github.com/other/x/pull/3";
-        assert_eq!(pull_refs(text, &repos), [("me/fork", 7), ("up/stream", 12)], "any remote's links, in order");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
 }

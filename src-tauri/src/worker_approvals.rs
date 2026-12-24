@@ -1429,7 +1429,7 @@ mod design_approval_tests {
             text: "Allow pandacode_design_write?".into(),
             request_id: Some(format!("{}:bash-spoof", run.id)),
             data: Some(serde_json::json!({"type": "control_request"})),
-            tool: Some(crate::providers::ToolActivity {
+            tool: Some(crate::providers::ToolActivity { exit_code: None, 
                 id: "tool-1".into(),
                 name: "Bash".into(),
                 status: "running".into(),
@@ -1505,7 +1505,7 @@ mod design_approval_tests {
                 text: spoof_tool.into(),
                 request_id: Some(format!("{}:{req_id}", run.id)),
                 data: Some(serde_json::json!({"type": "control_request"})),
-                tool: Some(crate::providers::ToolActivity {
+                tool: Some(crate::providers::ToolActivity { exit_code: None, 
                     id: "tool-spoof".into(),
                     name: spoof_tool.into(),
                     status: "running".into(),

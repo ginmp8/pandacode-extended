@@ -157,7 +157,7 @@ import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, c
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
-import { sharedChannelCouncilComposition, sharedChannelCouncilValidationIssues, showSharedChannelCouncilValidation, restoreSharedChannelCouncilInputs, bindSharedChannelCouncil, toggleSharedChannelCouncil, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
+import type { SharedChannelDetail, SharedChannelSummary, SharedChannelUiOptions } from './bot-shared-channels';
 let sharedChannelsModule: typeof import('./bot-shared-channels') | undefined;
 const loadSharedChannels = lazyModule(() => import('./bot-shared-channels').then(mod => sharedChannelsModule = mod));
 const sharedChannelThreadHtml = (channel: SharedChannelDetail, bots: typeof sidebarBots): string => {
@@ -5629,9 +5629,9 @@ function renderComposer(): void {
     $('#composer-area').innerHTML = channel ? `${sharedChannelActionsHtml(channel, sidebarBots)}${sharedChannelComposerHtml(channel, sidebarBots)}` : '';
     const channelComposer = document.querySelector<HTMLFormElement>('#shared-channel-composer');
     if (!state.sharedChannelPosting.has(state.sharedChannelId)) {
-      restoreSharedChannelCouncilInputs(oldChannelComposer, channelComposer);
+      sharedChannelsModule?.restoreSharedChannelCouncilInputs(oldChannelComposer, channelComposer);
     }
-    bindSharedChannelCouncil(channelComposer);
+    sharedChannelsModule?.bindSharedChannelCouncil(channelComposer);
     const menu = reassign ? document.querySelector<HTMLElement>(`#composer-area .bc-reassign-menu:has([data-message="${CSS.escape(reassign)}"])`) : null;
     if (menu) { menu.hidden = false; menu.previousElementSibling?.setAttribute('aria-expanded', 'true'); }
     const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
@@ -6752,6 +6752,8 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   if (deletedSessions.has(id)) return;
   const s = taskOf(id); if (!s) return;
   if (reason === 'choice') beginOpen();
+  // A direct chat/task pick leaves the channel and saves its unsent draft, including when re-opening the same task.
+  if (state.sharedChannelId) leaveSharedChannel();
   finishPendingDraftOpen();
   // Startup opening the first thread preserves workspace menus like Filter projects (just as redraws do).
   if (!state.sessionId) closeContentMenus(); else closeMenus();
@@ -12152,7 +12154,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'open-shared-channel': if (element.dataset.channel) await openSharedChannel(element.dataset.channel); break;
     case 'close-shared-channel': closeSharedChannel(); break;
     case 'shared-channel-settings': if (state.sharedChannelId) { const { openSharedChannelSettings } = await import('./bot-shared-channels'); await openSharedChannelSettings(state.sharedChannelId, sharedChannelUi()); } break;
-    case 'channel-council': toggleSharedChannelCouncil(element); break;
+    case 'channel-council': (await loadSharedChannels()).toggleSharedChannelCouncil(element); break;
     case 'channel-council-accept': {
       const deliveryId = element.dataset.deliveryId;
       if (deliveryId) {
@@ -12420,7 +12422,10 @@ document.addEventListener('submit', event => {
     const channelId = state.sharedChannelId, data = new FormData(form), text = String(data.get('text') ?? '').trim();
     if (!text) return;
     const councilEnabled = data.get('councilEnabled') === 'on';
-    const composition = councilEnabled ? sharedChannelCouncilComposition(form) : null;
+    // A channel form only mounts after its module loaded. Never post an unvalidated Council if it is unavailable.
+    const channelUI = sharedChannelsModule;
+    if (councilEnabled && !channelUI) { notify('Council setup is still loading. Try again.'); return; }
+    const composition = councilEnabled ? channelUI!.sharedChannelCouncilComposition(form) : null;
     const legacyMode = data.get('councilMode');
     const legacyReviewerBotIds = legacyMode === 'selected'
       ? [...form.querySelectorAll<HTMLInputElement>('[data-bc-legacy-reviewer]:checked:not(:disabled)')].map(input => input.value)
@@ -12429,8 +12434,8 @@ document.addEventListener('submit', event => {
     const target = Number(data.get('councilTarget') ?? 9);
     const maxRounds = Number(data.get('councilMaxRounds') ?? 10);
     if (councilEnabled) {
-      const issues = sharedChannelCouncilValidationIssues(form, composition, target, maxRounds);
-      showSharedChannelCouncilValidation(form, issues, issues.length > 0);
+      const issues = channelUI!.sharedChannelCouncilValidationIssues(form, composition, target, maxRounds);
+      channelUI!.showSharedChannelCouncilValidation(form, issues, issues.length > 0);
       if (issues.length) return;
     }
     if (councilEnabled && !composition && legacyMode === 'selected' && (reviewerBotIds.length < 2 || reviewerBotIds.length > 8)) {

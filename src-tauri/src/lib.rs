@@ -152,7 +152,6 @@ pub use headless::handle_version;
 pub use crash_guard::handle as handle_crash_guard;
 // Native-only task API: no webview command or caller-provided authority is exposed.
 pub use architect::native_council_task;
-pub use voice::local::handle_speech_worker;
 pub use disclaim::handle as handle_disclaim_exec;
 
 pub use usage_keychain::handle_usage_keychain_helper;
@@ -2659,7 +2658,7 @@ mod live_loom {
         let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
         let mut tracker = turn_changes::Tracker::start(root.clone(), cache);
         let mut edit = event(&sid, "tool", "");
-        edit.tool = Some(providers::ToolActivity {
+        edit.tool = Some(providers::ToolActivity { exit_code: None, 
             id: "edit-1".into(),
             name: "Edit".into(),
             status: "running".into(),
@@ -3098,7 +3097,7 @@ mod live_loom {
             let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
             let mut tracker = turn_changes::Tracker::start(root.clone(), cache);
             let mut edit = event(&sid, "tool", "");
-            edit.tool = Some(providers::ToolActivity {
+            edit.tool = Some(providers::ToolActivity { exit_code: None, 
                 id: "edit-1".into(),
                 name: "Edit".into(),
                 status: "running".into(),
@@ -3160,7 +3159,7 @@ mod live_loom {
         let huge_diff = format!("@@ -1,1 +1,1 @@\n+{}\n", "x".repeat(164 * 1024));
         let make_file_change = |id: &str, status: &str, body: String| {
             let mut activity = event(&sid, "tool", "");
-            activity.tool = Some(providers::ToolActivity {
+            activity.tool = Some(providers::ToolActivity { exit_code: None, 
                 id: id.into(),
                 name: "Edit".into(),
                 status: status.into(),
@@ -3255,7 +3254,7 @@ mod live_loom {
             WHEN NEW.role='tool' BEGIN SELECT RAISE(ABORT,'busy'); END;").unwrap();
         let make_tool = |id: &str| {
             let mut t = event(&sid, "tool", "");
-            t.tool = Some(providers::ToolActivity {
+            t.tool = Some(providers::ToolActivity { exit_code: None, 
                 id: id.into(),
                 name: "Read".into(),
                 status: "completed".into(),
@@ -3400,7 +3399,7 @@ mod live_loom {
     }
 
     fn read() -> providers::ToolActivity {
-        providers::ToolActivity {
+        providers::ToolActivity { exit_code: None, 
             id: "read-1".into(),
             name: "Read".into(),
             status: "running".into(),
@@ -14766,7 +14765,6 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         // VMs PandaCode started release their memory when it quits.
         app.state::<vm::Vms>().shutdown();
         // A PandaOS relay's SSH tunnel would outlive the app otherwise.
-        remote::tunnel::kill_all();
         // An agent sign-in's CLI and what it started run in their own process group.
         remote::kill_agent_sign_ins();
         cloud::aws_screen::close(None);

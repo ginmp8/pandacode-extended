@@ -25,7 +25,6 @@ mod stored;
 mod team;
 pub(crate) use host::{instruction, with_host, STREAM_TRACKED_INSTRUCTION, TOOL as TRACK_TOOL};
 pub use stored::{detail, summary};
-pub(crate) use host::{instruction, with_host, TOOL as TRACK_TOOL};
 
 #[cfg(test)]
 const FILES: usize = 6000;

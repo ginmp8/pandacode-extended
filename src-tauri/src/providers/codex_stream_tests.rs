@@ -1,7 +1,7 @@
 use super::*;
 
 fn protocol() -> Protocol {
-    let mut protocol = Protocol::new(RunConfig {
+    let mut protocol = Protocol::new(RunConfig { auto_retry: false, install_lock: None, 
         session_id: "local".into(),
         provider: "codex".into(),
         model: "default".into(),

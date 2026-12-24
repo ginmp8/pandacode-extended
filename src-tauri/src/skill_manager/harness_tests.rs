@@ -115,7 +115,7 @@ fn skill_manager_switchable_and_off_explicit_invocation() {
         &Homes::default(),
     );
     assert!(!items[0].switchable);
-    let mut config = crate::providers::RunConfig {
+    let mut config = crate::providers::RunConfig { auto_retry: false, install_lock: None, 
         session_id: "s".into(),
         provider: "codex".into(),
         model: "default".into(),

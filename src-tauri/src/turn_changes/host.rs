@@ -154,7 +154,7 @@ mod tests {
     }
 
     fn native_edit(tracker: &mut Tracker, status: &str) {
-        let tool = ToolActivity {
+        let tool = ToolActivity { exit_code: None, 
             id: "edit".into(),
             name: "Edit".into(),
             status: status.into(),
@@ -210,7 +210,7 @@ mod tests {
         f.write("src/ours.txt", "one\ntwo\n");
         native_edit(&mut tracker, "completed");
         f.write("src/ours.txt", "one\ntwo\nthree\n");
-        let late = ToolActivity {
+        let late = ToolActivity { exit_code: None, 
             id: "edit-2".into(),
             name: "Edit".into(),
             status: "running".into(),

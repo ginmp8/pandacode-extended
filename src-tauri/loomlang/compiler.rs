@@ -190,11 +190,11 @@ pub fn compile(source: &str) -> Result<String, String> {
                 [] => (),
                 ["end"] => current.take().ok_or("unmatched end")?.emit(&mut out)?,
                 row if current.is_some() => current.as_mut().unwrap().line(row, &order)?,
-                ["schema", "37"] if !schema => {
+                ["schema", "72"] if !schema => {
                     schema = true;
-                    out.push_str("pub const SCHEMA: i64 = 37;\n");
+                    out.push_str("pub const SCHEMA: i64 = 72;\n");
                 }
-                ["schema", ..] => return Err("expected one schema 37 tag".into()),
+                ["schema", ..] => return Err("expected one schema 72 tag".into()),
                 ["resource", chain @ ..] => resource(&mut order, chain)?,
                 ["projection", name, "max_bytes", limit] => {
                     names(&[name])?;

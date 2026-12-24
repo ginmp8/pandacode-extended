@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(warm_key(&task.id, "claude"), "work#1");
         assert_eq!(warm_key(&other.id, "claude"), "", "a warm agent never crosses connections");
 
-        let config = crate::providers::RunConfig {
+        let config = crate::providers::RunConfig { auto_retry: false, install_lock: None, 
             session_id: task.id.clone(),
             provider: "claude".into(),
             model: "default".into(),

@@ -109,7 +109,7 @@ pub(super) async fn mock_reply(socket: &mut tokio::net::TcpStream, status: &str,
 }
 
 pub(super) fn run_config(dir: &Temp, key: String) -> crate::providers::RunConfig {
-    crate::providers::RunConfig {
+    crate::providers::RunConfig { reviewer_boundary: false, reviewer_policy: None, native_reviewer_host: None, 
         session_id: uuid::Uuid::new_v4().to_string(),
         provider: "local".into(),
         model: key,

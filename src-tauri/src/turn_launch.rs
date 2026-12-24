@@ -47,7 +47,7 @@ pub(crate) async fn launch_agent_started(
         session_id,
         text,
         None,
-        crate::OperationAdmission {
+        crate::OperationAdmission { native_claim: None, 
             expected_project,
             goal: None,
             team: None,
@@ -78,7 +78,7 @@ pub(crate) async fn launch_unattended(
         session_id,
         text,
         image_ids,
-        crate::OperationAdmission {
+        crate::OperationAdmission { native_claim: None, 
             expected_project,
             goal: None,
             team: None,

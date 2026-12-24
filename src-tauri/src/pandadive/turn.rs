@@ -129,7 +129,7 @@ async fn dive(config: &RunConfig, sink: &Sink, host: &ToolHost, turn_id: &str, r
     };
     let mut result = Value::Null;
     for call in 0..MAX_CALLS {
-        let mut tool = ToolActivity { id: format!("pandadive-{turn_id}-{call}"), name: super::TOOL.into(), status: "running".into(), input: args.to_string(), output: String::new(), write_paths: None };
+        let mut tool = ToolActivity { exit_code: None,  id: format!("pandadive-{turn_id}-{call}"), name: super::TOOL.into(), status: "running".into(), input: args.to_string(), output: String::new(), write_paths: None };
         sink(event(config, "tool", super::TOOL, Some(tool.clone())));
         *running.lock().unwrap_or_else(|p| p.into_inner()) = Some(tool.clone());
         let outcome = super::PROGRESS.scope(report.clone(), (host.handler)(super::TOOL.into(), args.clone())).await;

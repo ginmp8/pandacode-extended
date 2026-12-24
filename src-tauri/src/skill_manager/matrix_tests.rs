@@ -2,7 +2,7 @@
 use super::*;
 
 fn config(provider: &str, prompt: &str) -> crate::providers::RunConfig {
-    crate::providers::RunConfig {
+    crate::providers::RunConfig { auto_retry: false, install_lock: None, 
         session_id: "skill-guard".into(),
         provider: provider.into(),
         model: "default".into(),

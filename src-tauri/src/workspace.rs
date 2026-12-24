@@ -1186,7 +1186,7 @@ pub enum Hooks {
 /// "Full access for remote tasks" on is treated as the desktop, and a phone with it off gets a
 /// closed [`Gate`] (the checkout's own config refused or neutralised, no lazy fetch, credential
 /// helper, askpass, hooks, auto maintenance or submodules).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Trust {
     Desktop,
     Phone { full_access: bool },

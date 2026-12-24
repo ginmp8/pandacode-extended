@@ -40,7 +40,7 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     Date: { now: () => now },
     pressInFlight: undefined, pressQueued: undefined, bootPending: undefined, creatingTask: false, taskCreation: undefined,
     pendingMessageForks: new Set(), provisionalCorrections: new Map(), newTaskView: () => true, taskBusyConfiguring: () => false,
-    pickHarness: () => ({ id: 'agent' }), providersForChoiceNow: () => [], isChatProject: () => false, launchComposition: () => undefined,
+    unreadableFields: () => [], pickHarness: () => ({ id: 'agent' }), providersForChoiceNow: () => [], isChatProject: () => false, launchComposition: () => undefined,
     defaultTeamConfig: null, pendingDrafts: { parkedDraftFiles: new Map(), retryDrafts: new Map(), handoff: () => undefined, retryDraftForProject: () => undefined, paintDraftFirst() {}, openPendingDraft() {
       state.sessions.push({ id: 'draft' });
       runs.push(shipped.selectPendingDraft('draft', true));

@@ -38,7 +38,7 @@ impl Turn<'_> {
         {
             let mut activity = Activity {
                 turn: self,
-                tool: ToolActivity {
+                tool: ToolActivity { exit_code: None, 
                     id,
                     name: call.name.clone(),
                     status: "running".into(),
@@ -268,7 +268,7 @@ impl Turn<'_> {
         };
         let mut activity = Activity {
             turn: self,
-            tool: ToolActivity {
+            tool: ToolActivity { exit_code: None, 
                 id,
                 name: tool.report_name().into(),
                 status: "running".into(),

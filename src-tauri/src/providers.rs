@@ -8398,7 +8398,7 @@ echo --include-hook-events
     }
 
     pub(super) fn config(provider: &str) -> RunConfig {
-        RunConfig {
+        RunConfig { auto_retry: false, install_lock: None, 
             session_id: "local".into(),
             provider: provider.into(),
             model: "default".into(),
@@ -11668,7 +11668,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
             } else {
                 "What exact token did you reply in your preceding answer? Reply only with that token. Do not use tools or modify files."
             };
-            let cfg = RunConfig {
+            let cfg = RunConfig { auto_retry: false, install_lock: None, 
                 session_id: format!("smoke-{provider}"),
                 provider: provider.clone(),
                 model: model.clone(),

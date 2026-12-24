@@ -727,7 +727,7 @@ mod behavior_tests {
         assert!(advisory_names("codex", &names).is_empty());
         assert_eq!(console_arguments("codex", &names), codex_arguments(&names));
         for provider in ["codex", "opencode"] {
-            let mut config = crate::providers::RunConfig {
+            let mut config = crate::providers::RunConfig { auto_retry: false, install_lock: None, 
                 session_id: "skill-enforcement".into(),
                 provider: provider.into(),
                 model: "default".into(),

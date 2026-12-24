@@ -13,17 +13,17 @@ test('release-profile audio smoke reaches all upstream platforms with required m
   const audio = platforms.split('\n      - name: Real audio smoke (release profile)\n')[1]?.split(/\n      - /)[0];
   assert.ok(audio, 'The matrix release-audio step must be present');
   assert.deepEqual(job.match(/^    timeout-minutes: .*$/gm), [
-    "    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 150 || 120 }}",
-  ], 'The platform job must reserve 150 minutes on macOS and 120 elsewhere');
+    "    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}",
+  ], 'The platform job reserves 330 minutes Intel, 150 ARM Mac, 120 elsewhere');
   assert.deepEqual(audio.match(/^        timeout-minutes: .*$/gm), [
-    "        timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 120 || 75 }}",
-  ], 'The release-audio step must reserve 120 minutes on macOS and 75 elsewhere');
+    "        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 300 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}",
+  ], 'Release audio reserves 300 minutes Intel, 120 ARM Mac, 75 elsewhere');
   assert.match(platforms, /name: Release startup smoke tests \(Windows arm64\)/);
 });
 
 test('release-profile audio smoke runs the named ignored Rust test exactly', () => {
   const exactAudioCommand = 'cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture';
-  assert.equal(ci.split(exactAudioCommand).length - 1, 2, 'both Linux and matrix release jobs select the exact audio test');
+  assert.equal(ci.replaceAll(' --release $CGU_OVERRIDE', ' --release').split(exactAudioCommand).length - 1, 2, 'both Linux and matrix release jobs select the exact audio test');
   assert.equal(ci.split("grep -q 'test result: ok. 1 passed'").length - 1, 2, 'both release jobs reject an exact filter that runs zero tests');
   assert.equal(ci.split("grep -q 'fell back to the default input'").length - 1, 2, 'both release jobs must check JACK/OSS fallback output');
   assert.match(platforms, /if \[ "\$RUNNER_OS" = Linux \]; then grep -q/, 'matrix fallback assertion runs only on Linux');
@@ -60,11 +60,12 @@ test('Apple silicon release audio executes the recorded compile-only artifact th
   const audio = platforms?.split('\n      - name: Real audio smoke (release profile)\n')[1]?.split(/\n      - /)[0];
   assert.ok(audio);
   const gate = 'if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = ARM64 ]; then';
-  const compile = 'cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json-render-diagnostics';
+  const compile = 'cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json-render-diagnostics';
   const record = 'node scripts/release/audio-smoke-identity.mjs record "$RUNNER_TEMP/real-audio-build.jsonl" "$PANDACODE_AUDIO_RECEIPT"';
   const runner = 'export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="bash $GITHUB_WORKSPACE/scripts/release/audio-smoke-runner.sh"';
-  const run = 'cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture';
+  const run = 'cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture';
   const verify = "grep -q 'release audio: verified executable; starting test at'";
+  assert.match(audio, /npm run engines:build -- release/, 'release host needs its release sidecars');
   const positions = [gate, compile, record, runner, run, verify].map(value => audio.indexOf(value));
   assert.ok(positions.every((value, index) => value >= 0 && (index === 0 || value > positions[index - 1])), 'record and install the runner before executing the exact test; require its verification afterward');
   assert.equal(audio.split(gate).length - 1, 2, 'both identity phases are Apple silicon only');

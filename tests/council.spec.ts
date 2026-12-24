@@ -1023,14 +1023,16 @@ test("one thread's slow change does not hold up another's, and the copy says whe
   await expect(button(page)).toHaveAccessibleName('Council: on, target 9.0', { timeout: 3000 });
 });
 
-test('turning Council on with no team redraws the composer once the team starts', async ({ page }) => {
+test('turning Council on with no team updates the composer without losing its draft', async ({ page }) => {
   await open(page);
-  // A redraw replaces the composer form (the prompt node itself is kept, for typing focus).
-  await page.locator('#composer').evaluate(form => { form.dataset.before = 'yes'; });
+  const prompt = page.locator('#composer textarea').first();
+  await prompt.fill('Council draft survives the team change');
   await button(page).click();
   await toggle(page).click();
   await expect(page.locator('#team-trigger')).toHaveAccessibleName(/: on$/);
-  await expect(page.locator('#composer')).not.toHaveAttribute('data-before', 'yes');
+  await expect(button(page)).toHaveAccessibleName(/Council: on/);
+  await expect(prompt).toHaveValue('Council draft survives the team change');
+  await expect(page.locator('#composer')).toHaveCount(1);
 });
 
 test('the note says what the settings do while Council is off', async ({ page }) => {

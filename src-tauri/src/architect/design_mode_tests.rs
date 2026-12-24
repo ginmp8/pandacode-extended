@@ -2049,7 +2049,7 @@ fn observe_write(tracker: &mut crate::turn_changes::Tracker, sid: &str, path: &s
         text: String::new(),
         request_id: None,
         data: None,
-        tool: Some(crate::providers::ToolActivity {
+        tool: Some(crate::providers::ToolActivity { exit_code: None, 
             id: format!("write-{path}"),
             name: "Write".into(),
             status: status.into(),

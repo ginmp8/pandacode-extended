@@ -58,6 +58,8 @@ pub(super) fn preflight(store:&Store,src:&events::EventSource,
     if !team.enabled || !crate::workspace::scoped_writes_supported() {
         return Err("Auto scoped files are unsupported or the Team is disabled.".into());
     }
+    let snapshot=super::super::load_team_version_snapshot(&store.db,&team.id,team.team_version)?;
+    super::super::require_legacy_file_scope(&snapshot.policy.autonomy)?;
     let eligible=team.worker_bot_ids.iter().any(|id| {
         crate::bots::get(store,id).is_ok_and(|bot|
             bot.provider=="codex" && !bot.paused && bot.project_id==team.project_id)
@@ -142,6 +144,8 @@ pub(super) fn current(store:&Store,src:&events::EventSource)->Result<Option<Nati
         pin_checkout(store,&project)?!=checkout {
         return Err("Auto source Team or checkout changed since local authorization.".into());
     }
+    let snapshot=super::super::load_team_version_snapshot(&store.db,&team.id,team.team_version)?;
+    super::super::require_legacy_file_scope(&snapshot.policy.autonomy)?;
     let paths:Vec<String>=serde_json::from_str(&encoded)
         .map_err(|_|"Auto source file consent is malformed.")?;
     super::super::write_grants::validate_paths_in_root(Path::new(&checkout),&paths)?;

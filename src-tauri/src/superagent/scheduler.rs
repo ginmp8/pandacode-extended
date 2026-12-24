@@ -366,6 +366,7 @@ fn stage_initial_demand_write_scope(
     expected_project_id:&str,expected_checkout:Option<&str>,
 )->Result<()> {
     let snapshot=ticket_team_snapshot(store,ticket_id)?;
+    super::require_legacy_file_scope(&snapshot.policy.autonomy)?;
     if snapshot.team_version!=expected_team_version ||
         snapshot.policy.policy_revision!=expected_policy_revision ||
         snapshot.project_id!=expected_project_id {
@@ -435,7 +436,7 @@ fn inherit_initial_demand_paths(
 /// is input context, not delegated authority. Only the pinned Workers can be
 /// named, every item remains initially read-only, and admission still rechecks
 /// all native Ticket/Mandate/project/lease guards.
-fn create_plan(store:&Store,ticket_id:&str,revision:i64,items:&[WorkItemInput])->Result<DemandPlan> {
+fn create_plan(store:&Store,ticket_id:&str,revision:i64,items:&[WorkItemInput],boundary:super::AdmissionCommit<'_>)->Result<DemandPlan> {
     validate_items(items)?;
     let digest=sha256(items)?;
     if let Some(current)=inspect(store,ticket_id)? {
@@ -495,6 +496,7 @@ fn create_plan(store:&Store,ticket_id:&str,revision:i64,items:&[WorkItemInput])-
     ).optional().map_err(|e|e.to_string())?;
     let initial_paths=if let Some((encoded,team_version,policy_revision,project_id,checkout_root))=
         initial_scope {
+        super::require_legacy_file_scope(&snapshot.policy.autonomy)?;
         let root=store.workspace_root(&snapshot.project_id,None)?;
         if team_version!=snapshot.team_version ||
             policy_revision!=snapshot.policy.policy_revision ||
@@ -573,7 +575,7 @@ fn create_plan(store:&Store,ticket_id:&str,revision:i64,items:&[WorkItemInput])-
         params![ticket_id,format!("{} WorkItems ({} require source modifications); plan digest {}",
                 items.len(),items.iter().filter(|item|item.requires_write).count(),digest),now],
     ).map_err(|error|error.to_string())?;
-    tx.commit().map_err(|error|error.to_string())?;
+    boundary.finish(tx)?;
     inspect(store,ticket_id)?.ok_or("WorkItem plan disappeared after admission.".into())
 }
 
@@ -583,9 +585,12 @@ pub async fn superagent_plan_demand(
     ticket_id:String,expected_revision:i64,items:Vec<WorkItemInput>,
 )->Result<DemandPlan> {
     super::require_main_window(&window)?;
+    let epoch=crate::tray::open_epoch().ok_or("Planning requires the open local desktop.")?;
     let plan={
+        let _fence=super::effects::lock_shared_dispatch(&state.store)?;
         let store=state.store.lock().map_err(|error|error.to_string())?;
-        create_plan(&store,&ticket_id,expected_revision,&items)?
+        if crate::tray::open_epoch()!=Some(epoch) { return Err("Original desktop closed before planning.".into()); }
+        create_plan(&store,&ticket_id,expected_revision,&items,super::AdmissionCommit::Desktop(epoch))?
     };
     // Dispatch follows the persisted, validated plan. An unavailable Worker
     // leaves its WorkItem ready instead of losing the operator's plan.
@@ -792,6 +797,8 @@ pub async fn superagent_start_demand(
         let store=state.store.lock().map_err(|e|e.to_string())?;
         let config=configuration(&store,&orchestration_id)?;
         if !config.enabled {return Err("Team must be enabled before initial file authorization.".into());}
+        let team=super::load_team_version_snapshot(&store.db,&config.id,config.team_version)?;
+        super::require_legacy_file_scope(&team.policy.autonomy)?;
         let checkout=store.workspace_root(&config.project_id,None)?;
         super::write_grants::validate_paths_in_root(&checkout,&paths)?;
         let mut codex_worker=false;
@@ -931,7 +938,7 @@ pub async fn superagent_start_demand(
 /// exact still-pending WorkItem and frozen Demand revision.
 fn commit_work_item_write_scopes(
     store:&Store,ticket_id:&str,items:&[(&str,&str)],
-    paths_json:&str,expected_revision:i64,
+    paths_json:&str,expected_revision:i64,boundary:super::AdmissionCommit<'_>,
 )->Result<()> {
     if items.is_empty() {
         return Err("No pending WorkItems were selected for file authorization.".into());
@@ -971,15 +978,15 @@ fn commit_work_item_write_scopes(
             ).map_err(|e|e.to_string())?;
         }
     }
-    tx.commit().map_err(|e|e.to_string())
+    boundary.finish(tx)
 }
 
 fn commit_work_item_write_scope(
     store:&Store,ticket_id:&str,item_id:&str,item_key:&str,
-    paths_json:&str,expected_revision:i64,
+    paths_json:&str,expected_revision:i64,boundary:super::AdmissionCommit<'_>,
 )->Result<()> {
     commit_work_item_write_scopes(
-        store,ticket_id,&[(item_id,item_key)],paths_json,expected_revision,
+        store,ticket_id,&[(item_id,item_key)],paths_json,expected_revision,boundary,
     )
 }
 
@@ -999,6 +1006,7 @@ fn preflight_work_item_write(
             return Err("WorkItem is not waiting for a new file-write authorization.".into());
         }
         let snapshot=ticket_team_snapshot(store,ticket_id)?;
+        super::require_legacy_file_scope(&snapshot.policy.autonomy)?;
         let current=configuration(store,&root.orchestration_id)?;
         if crate::feature_controls::get().bots_paused || !current.enabled ||
             current.team_version!=snapshot.team_version ||
@@ -1044,6 +1052,7 @@ pub async fn superagent_authorize_work_item_write(
     ticket_id:String,expected_revision:i64,item_key:String,allowed_paths:Vec<String>,
 )->Result<DemandPlan> {
     super::require_main_window(&window)?;
+    let epoch=crate::tray::open_epoch().ok_or("File consent requires the open local desktop.")?;
     if !crate::workspace::scoped_writes_supported() {
         return Err("policy_unsupported: scoped file writes are not supported on this platform.".into());
     }
@@ -1073,6 +1082,7 @@ pub async fn superagent_authorize_work_item_write(
         return Err("WorkItem file-write permission was not confirmed.".into());
     }
     let result={
+        let _fence=super::effects::lock_shared_dispatch(&state.store)?;
         let store=state.store.lock().map_err(|error|error.to_string())?;
         preflight_work_item_write(&store,&ticket_id,expected_revision,&item_key,&allowed_paths)?;
         let original=inspect(&store,&ticket_id)?.ok_or("Demand plan not found.")?;
@@ -1080,7 +1090,7 @@ pub async fn superagent_authorize_work_item_write(
             .ok_or("WorkItem not found.")?;
         let paths_json=serde_json::to_string(&allowed_paths).map_err(|error|error.to_string())?;
         commit_work_item_write_scope(
-            &store,&ticket_id,&item.id,&item_key,&paths_json,expected_revision,
+            &store,&ticket_id,&item.id,&item_key,&paths_json,expected_revision,super::AdmissionCommit::Desktop(epoch),
         )?;
         inspect(&store,&ticket_id)?.ok_or_else(||"Demand plan disappeared after write scope.".to_owned())?
     };
@@ -1098,6 +1108,7 @@ pub async fn superagent_authorize_demand_work_item_writes(
     ticket_id:String,expected_revision:i64,allowed_paths:Vec<String>,
 )->Result<DemandPlan> {
     super::require_main_window(&window)?;
+    let epoch=crate::tray::open_epoch().ok_or("File consent requires the open local desktop.")?;
     if !crate::workspace::scoped_writes_supported() {
         return Err("policy_unsupported: scoped file writes are not supported on this platform.".into());
     }
@@ -1147,6 +1158,7 @@ pub async fn superagent_authorize_demand_work_item_writes(
         return Err("Demand WorkItem file-write permission was not confirmed.".into());
     }
     let result={
+        let _fence=super::effects::lock_shared_dispatch(&state.store)?;
         let store=state.store.lock().map_err(|e|e.to_string())?;
         if pending(&store)?!=keys {
             return Err("Pending WorkItems changed during native authorization.".into());
@@ -1157,7 +1169,7 @@ pub async fn superagent_authorize_demand_work_item_writes(
             .collect::<Vec<_>>();
         let paths_json=serde_json::to_string(&allowed_paths).map_err(|e|e.to_string())?;
         commit_work_item_write_scopes(
-            &store,&ticket_id,&items,&paths_json,expected_revision,
+            &store,&ticket_id,&items,&paths_json,expected_revision,super::AdmissionCommit::Desktop(epoch),
         )?;
         inspect(&store,&ticket_id)?
             .ok_or_else(||"Demand plan disappeared after file authorization.".to_owned())?
@@ -1175,7 +1187,8 @@ struct CoordinatorProposal {
 /// Called after the native Coordinator callback has settled, never before.
 /// Parse only the exact structured read-only plan previously opted into by the
 /// local user. An invalid plan is recorded once and never retried in a loop.
-pub(crate) fn capture_coordinator_plans(store:&Store)->Result<usize> {
+pub(crate) fn capture_coordinator_plans(store:&Store,epoch:crate::tray::OpenEpoch)->Result<usize> {
+    if crate::tray::open_epoch()!=Some(epoch) {return Ok(0);}
     let roots={
         let mut statement=store.db.prepare(
             "SELECT t.id,t.revision,t.evidence FROM sa_tickets t
@@ -1196,19 +1209,23 @@ pub(crate) fn capture_coordinator_plans(store:&Store)->Result<usize> {
     };
     let mut accepted=0;
     for (id,revision,evidence) in roots {
+        if crate::tray::open_epoch()!=Some(epoch) {break;}
         let outcome=serde_json::from_str::<CoordinatorProposal>(&evidence)
             .map_err(|_|"Coordinator did not produce a valid structured plan.".to_owned())
-            .and_then(|proposal|create_plan(store,&id,revision,&proposal.work_items));
+            .and_then(|proposal|create_plan(store,&id,revision,&proposal.work_items,super::AdmissionCommit::Desktop(epoch)));
         let (kind,detail)=match outcome {
             Ok(_) => {accepted+=1;("demand_auto_plan_accepted","Validated native Worker DAG")},
             Err(_) => ("demand_auto_plan_rejected",
                 "Invalid or unauthorized Coordinator proposal; use explicit plan correction"),
         };
-        store.db.execute(
+        if crate::tray::open_epoch()!=Some(epoch) {break;}
+        let tx=store.db.unchecked_transaction().map_err(|e|e.to_string())?;
+        tx.execute(
             "INSERT INTO sa_audit(ticket_id,kind,detail,at)
              VALUES(?1,?2,?3,?4)",
             params![id,kind,detail,storage::now()],
         ).map_err(|error|error.to_string())?;
+        if !crate::tray::commit_desktop_if_current(||crate::tray::open_epoch()==Some(epoch),tx)? {break;}
     }
     Ok(accepted)
 }
@@ -1238,14 +1255,19 @@ pub(crate) fn start_native(app:tauri::AppHandle) {
             if state.shutdown.load(std::sync::atomic::Ordering::SeqCst)!=0 {
                 break;
             }
-            let capture={
-                match state.store.lock() {
-                    Ok(store)=>capture_coordinator_plans(&store),
-                    Err(error)=>Err(error.to_string()),
+            let epoch=crate::tray::open_epoch();
+            let capture=if let Some(epoch)=epoch {
+                match super::effects::lock_shared_dispatch(&state.store) {
+                    Ok(_fence)=>match state.store.lock() {
+                        Ok(store)=>capture_coordinator_plans(&store,epoch),
+                        Err(error)=>Err(error.to_string()),
+                    },
+                    Err(error)=>Err(error),
                 }
-            };
+            } else {Ok(0)};
             let progressed=match capture {
-                Ok(_)=>advance(&app).await,
+                Ok(_) if epoch.is_some() && crate::tray::open_epoch()==epoch=>advance(&app).await,
+                Ok(_)=>Ok(0),
                 Err(error)=>Err(error),
             };
             match progressed {
@@ -1418,8 +1440,8 @@ mod tests {
             assert!(super::super::on_run_finished(&store,&session,true,&output).unwrap());
             let settled=get_ticket(&store,&ticket.id).unwrap();
             assert_eq!(settled.state,"queued");
-            assert_eq!(capture_coordinator_plans(&store).unwrap(),1);
-            assert_eq!(capture_coordinator_plans(&store).unwrap(),0);
+            assert_eq!(capture_coordinator_plans(&store,epoch).unwrap(),1);
+            assert_eq!(capture_coordinator_plans(&store,epoch).unwrap(),0);
             let plan=inspect(&store,&ticket.id).unwrap().unwrap();
             assert_eq!(plan.ticket_id,ticket.id);
             assert_eq!(plan.ticket_revision,settled.revision);
@@ -1442,7 +1464,7 @@ mod tests {
             let session=super::super::assignment_session(&store,&cancelled.id).unwrap().unwrap();
             super::super::stop(&store,&cancelled.id).unwrap();
             assert!(!super::super::on_run_finished(&store,&session,true,&output).unwrap());
-            assert_eq!(capture_coordinator_plans(&store).unwrap(),0);
+            assert_eq!(capture_coordinator_plans(&store,epoch).unwrap(),0);
             assert!(inspect(&store,&cancelled.id).unwrap().is_none());
             let (ordinary,launch)=super::super::admit_desktop(&mut store,&cfg.id,
                 "Ordinary coordinated task", "ordinary-coordinated",false,true,
@@ -1760,23 +1782,28 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'audit write rejected'); END;",
         ).unwrap();
         assert!(commit_work_item_write_scope(
-            &store,"root","item","implement",r#"["src/allowed.rs"]"#,2,
+            &store,"root","item","implement",r#"["src/allowed.rs"]"#,2,super::super::AdmissionCommit::Fixture(true),
         ).is_err());
         assert_eq!(store.db.query_row(
             "SELECT COUNT(*) FROM sa_work_item_write_scopes",[],
             |r|r.get::<_,i64>(0),
         ).unwrap(),0,"a failed audit must roll back the executable scope");
         store.db.execute_batch("DROP TRIGGER reject_scope_audit;").unwrap();
+        assert!(commit_work_item_write_scope(
+            &store,"root","item","implement",r#"["src/allowed.rs"]"#,2,super::super::AdmissionCommit::Fixture(false),
+        ).is_err(),"closed desktop must roll back the scope and its audit");
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_work_item_write_scopes",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_audit",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         for _ in 0..2 {
             commit_work_item_write_scope(
-                &store,"root","item","implement",r#"["src/allowed.rs"]"#,2,
+                &store,"root","item","implement",r#"["src/allowed.rs"]"#,2,super::super::AdmissionCommit::Fixture(true),
             ).unwrap();
         }
         assert_eq!(store.db.query_row(
             "SELECT COUNT(*) FROM sa_audit",[],|r|r.get::<_,i64>(0),
         ).unwrap(),1,"an identical replay must not create a second audit");
         assert!(commit_work_item_write_scope(
-            &store,"root","item","implement",r#"["src/other.rs"]"#,2,
+            &store,"root","item","implement",r#"["src/other.rs"]"#,2,super::super::AdmissionCommit::Fixture(true),
         ).is_err(),"a replay cannot broaden the confirmed scope");
     }
 
@@ -1817,7 +1844,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;",
         ).unwrap();
         assert!(commit_work_item_write_scopes(
-            &store,"root",&exact,r#"["src/allowed.rs"]"#,2,
+            &store,"root",&exact,r#"["src/allowed.rs"]"#,2,super::super::AdmissionCommit::Fixture(true),
         ).is_err());
         assert_eq!(store.db.query_row(
             "SELECT COUNT(*) FROM sa_work_item_write_scopes",[],
@@ -1825,14 +1852,19 @@ mod tests {
         ).unwrap(),0,"one failed audit must roll back every scope");
         store.db.execute_batch("DROP TRIGGER reject_second_scope_audit;").unwrap();
         assert!(commit_work_item_write_scopes(
-            &store,"root",&[("first","second")],r#"["src/allowed.rs"]"#,2,
+            &store,"root",&exact,r#"["src/allowed.rs"]"#,2,super::super::AdmissionCommit::Fixture(false),
+        ).is_err(),"closed desktop must roll back every scope");
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_work_item_write_scopes",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM sa_audit",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert!(commit_work_item_write_scopes(
+            &store,"root",&[("first","second")],r#"["src/allowed.rs"]"#,2,super::super::AdmissionCommit::Fixture(true),
         ).is_err(),"an item ID/key mismatch cannot receive a scope");
         assert!(commit_work_item_write_scopes(
-            &store,"root",&exact,r#"["src/allowed.rs"]"#,3,
+            &store,"root",&exact,r#"["src/allowed.rs"]"#,3,super::super::AdmissionCommit::Fixture(true),
         ).is_err(),"a stale root revision cannot grant any child");
         for _ in 0..2 {
             commit_work_item_write_scopes(
-                &store,"root",&exact,r#"["src/allowed.rs"]"#,2,
+                &store,"root",&exact,r#"["src/allowed.rs"]"#,2,super::super::AdmissionCommit::Fixture(true),
             ).unwrap();
         }
         assert_eq!(store.db.query_row(
@@ -1844,7 +1876,7 @@ mod tests {
             |row|row.get::<_,i64>(0),
         ).unwrap(),2,"replay must not duplicate receipt entries");
         assert!(commit_work_item_write_scopes(
-            &store,"root",&exact,r#"["src/other.rs"]"#,2,
+            &store,"root",&exact,r#"["src/other.rs"]"#,2,super::super::AdmissionCommit::Fixture(true),
         ).is_err(),"a confirmed child scope cannot be widened");
     }
 

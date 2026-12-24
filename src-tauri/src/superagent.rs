@@ -4170,6 +4170,17 @@ fn admit_role_with_grant_inner(
         return Err("Ticket admission rejected an unknown execution policy.".into());
     }
     team_snapshot.policy.autonomy = configured_snapshot.policy.autonomy;
+    if authorized_paths.is_some() { require_legacy_file_scope(&team_snapshot.policy.autonomy)?; }
+    if let Some(link)=work_item_link {
+        if is_full_access_autonomy(&team_snapshot.policy.autonomy) || team_snapshot.policy.autonomy=="approval" {
+            let legacy_scope:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_work_item_write_scopes WHERE item_id=?1)
+                  OR EXISTS(SELECT 1 FROM sa_demand_write_scopes WHERE ticket_id=?2)",
+                params![link.item_id,link.root_ticket_id],|r|r.get(0),
+            ).map_err(|e|e.to_string())?;
+            if legacy_scope {require_legacy_file_scope(&team_snapshot.policy.autonomy)?;}
+        }
+    }
     team_snapshot.policy.strategy = configured_snapshot.policy.strategy;
     team_snapshot.policy.max_concurrent_tasks = configured_snapshot.policy.max_concurrent_tasks;
     team_snapshot.policy.max_attempts_per_assignment = configured_snapshot.policy.max_attempts_per_assignment;
@@ -4464,6 +4475,33 @@ pub(crate) fn is_full_access_autonomy(mode: &str) -> bool {
     mode == "full" || mode == "full_auto"
 }
 
+/// Exact legacy file-tool consent is a separate read-only execution path.
+/// Full Access and native approval Workers keep their ordinary harness modes;
+/// never accept a scoped-file dialog and then silently grant either mode.
+fn require_legacy_file_scope(autonomy: &str) -> Result<()> {
+    if is_full_access_autonomy(autonomy) || autonomy=="approval" {
+        return Err("policy_unsupported: scoped file consent applies only to read-only Workers; use the selected native Worker mode without a separate file grant.".into());
+    }
+    Ok(())
+}
+
+/// Older reconciliations could retain a legacy grant while selecting an
+/// unrestricted native mode. Refuse to reuse that contradictory authorization.
+fn native_worker_scope_compatible(store:&Store,ticket_id:&str,autonomy:&str)->Result<()> {
+    if !is_full_access_autonomy(autonomy) && autonomy!="approval" { return Ok(()); }
+    let scoped:bool=store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_worker_write_grants WHERE ticket_id=?1)
+          OR EXISTS(SELECT 1 FROM sa_demand_write_scopes WHERE ticket_id=?1)
+          OR EXISTS(SELECT 1 FROM sa_work_items item
+            LEFT JOIN sa_work_item_write_scopes scope ON scope.item_id=item.id
+            LEFT JOIN sa_demand_write_scopes root ON root.ticket_id=item.ticket_id
+            WHERE item.child_ticket_id=?1 AND (scope.item_id IS NOT NULL OR root.ticket_id IS NOT NULL))",
+        [ticket_id],|r|r.get(0),
+    ).map_err(|e|e.to_string())?;
+    if scoped { return Err("policy_unsupported: the original Ticket carries explicit legacy file consent; create a new native-mode Demand instead of widening it.".into()); }
+    Ok(())
+}
+
 fn native_worker_mode<'a>(bot_mode: &'a str, execution: &str) -> Option<&'a str> {
     match execution {
         mode if is_full_access_autonomy(mode) => Some("full"),
@@ -4688,7 +4726,10 @@ pub(crate) fn read_only_policy(
             && native_worker_mode_recorded(
                 store, &scope.ticket_id, session_id, &assigned_session.mode,
             )?;
-        if native_worker { return Ok(None); }
+        if native_worker {
+            native_worker_scope_compatible(store,&scope.ticket_id,&snapshot.policy.autonomy)?;
+            return Ok(None);
+        }
         return Ok(Some(crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly));
     }
     // A settled or detached assignment still owns this provider session.
@@ -6412,6 +6453,7 @@ fn retry_blocked_locked(
         return Err("SuperAgent remains disabled or globally paused.".into());
     }
     let snapshot = ticket_team_snapshot(store,ticket_id)?;
+    native_worker_scope_compatible(store,ticket_id,&snapshot.policy.autonomy)?;
     let coordinator=bots::get(store,&snapshot.coordinator_bot_id)?;
     let worker=bots::get(store,&ticket_worker(store,ticket_id)?)?;
     let worker_ordinal=snapshot.worker_bot_ids.iter().position(|id| id == &worker.id);
@@ -6554,6 +6596,9 @@ fn prepare_coordinated_worker_inner(
         return Err("Orchestration or bots are paused; coordinated dispatch denied.".into());
     }
     let snapshot = ticket_team_snapshot(store,ticket_id)?;
+    if allowed_paths.is_some() { require_legacy_file_scope(&snapshot.policy.autonomy)?; }
+    native_worker_scope_compatible(store,ticket_id,&snapshot.policy.autonomy)?;
+    if !auto::ticket_authorized(store,ticket_id)? { return Err("Original GitHub Auto authority was revoked.".into()); }
     let coordinator = bots::get(store, &snapshot.coordinator_bot_id)?;
     let worker = bots::get(store, &ticket_worker(store,ticket_id)?)?;
     if coordinator.paused || worker.paused || worker.project_id != snapshot.project_id
@@ -6793,6 +6838,12 @@ pub async fn superagent_dispatch_worker_with_write_grant(
     require_main_window(&window)?;
     let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     write_grants::validate_paths(&allowed_paths)?;
+    {
+        let store=state.store.lock().map_err(|e|e.to_string())?;
+        let ticket=get_ticket(&store,&ticket_id)?;
+        if ticket.revision!=expected_revision || ticket.state!="queued" { return Err("Ticket changed before file consent.".into()); }
+        require_legacy_file_scope(&ticket_team_snapshot(&store,&ticket_id)?.policy.autonomy)?;
+    }
     if !confirm_worker_write_scope(&window,&ticket_id,&allowed_paths).await {
         return Err("Worker file-write authorization was not confirmed by the local user.".into());
     }
@@ -6857,6 +6908,36 @@ fn native_retry_instructions(mode:&str)->&'static str {
 #[cfg(test)]
 mod retry_mode_tests {
     use super::native_retry_instructions;
+    #[test]
+    fn legacy_file_grants_cannot_be_reinterpreted_as_native_worker_authority() {
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sa_worker_write_grants(ticket_id TEXT);
+            CREATE TABLE sa_demand_write_scopes(ticket_id TEXT);
+            CREATE TABLE sa_work_items(id TEXT,ticket_id TEXT,child_ticket_id TEXT);
+            CREATE TABLE sa_work_item_write_scopes(item_id TEXT);
+            INSERT INTO sa_work_items VALUES('item','parent','child');").unwrap();
+        let store=Store::from_test_connection(db);
+        assert!(require_legacy_file_scope("off").is_ok());
+        for mode in ["full","full_auto","approval"] {
+            assert!(require_legacy_file_scope(mode).is_err());
+            assert!(native_worker_scope_compatible(&store,"child",mode).is_ok(),"ordinary native mode stays available");
+        }
+        for (insert,cleanup,ticket) in [
+            ("INSERT INTO sa_worker_write_grants VALUES('child')","DELETE FROM sa_worker_write_grants","child"),
+            ("INSERT INTO sa_demand_write_scopes VALUES('parent')","DELETE FROM sa_demand_write_scopes","parent"),
+            ("INSERT INTO sa_demand_write_scopes VALUES('parent')","DELETE FROM sa_demand_write_scopes","child"),
+            ("INSERT INTO sa_work_item_write_scopes VALUES('item')","DELETE FROM sa_work_item_write_scopes","child"),
+        ] {
+            store.db.execute_batch(insert).unwrap();
+            for mode in ["full","full_auto","approval"] {
+                assert!(native_worker_scope_compatible(&store,ticket,mode).is_err());
+            }
+            assert!(native_worker_scope_compatible(&store,ticket,"off").is_ok());
+            assert!(native_worker_scope_compatible(&store,"unrelated","full").is_ok());
+            store.db.execute_batch(cleanup).unwrap();
+        }
+    }
+
     #[test]
     fn retry_prompt_preserves_native_full_and_approval_semantics() {
         assert!(native_retry_instructions("full").contains("Full Access"));
@@ -7163,6 +7244,7 @@ pub async fn superagent_revoke_worker_write_grant(
     expected_revision: i64,
 ) -> Result<write_grants::WriteGrantSummary> {
     require_main_window(&window)?;
+    let _fence=effects::lock_shared_dispatch(&state.store)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     write_grants::revoke(&store,&ticket_id,&grant_id,expected_revision)
 }

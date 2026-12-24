@@ -5743,6 +5743,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         superagent::superagent_accept_council,
         superagent::superagent_reject,
         superagent::superagent_verify_draft_pull_request_target,
+        superagent::superagent_issue_comment,
         superagent::manifest::superagent_manifest_export,
         superagent::manifest::superagent_manifest_preview,
         superagent::manifest::superagent_manifest_import,

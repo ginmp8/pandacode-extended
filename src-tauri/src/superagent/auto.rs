@@ -427,6 +427,10 @@ pub async fn superagent_auto_revoke(
 )->Result<AutoStatus> {
     require_main_window(&window)?;
     let sessions={
+        // Use the same cross-process fence as the final GitHub effect check.
+        // Never wait for that fence while holding shared Store, and never
+        // reacquire it from Stop while revoking this source.
+        let fence=super::effects::lock_shared_dispatch(&state.store)?;
         let store=state.store.lock().map_err(|e|e.to_string())?;
         let src=events::source(&store,&source_id)?;
         if src.policy_revision!=expected_revision {
@@ -457,11 +461,13 @@ pub async fn superagent_auto_revoke(
         drop(statement);
         for id in ids {
             let children=super::scheduler::sessions_for_root(&store,&id)?;
-            if let Ok((_ticket,session))=super::stop(&store,&id) {
+            if let Ok((_ticket,session))=super::stop_locked(&store,&id,None,&fence) {
                 running.extend(children);
                 if let Some(session)=session {running.push(session);}
             }
         }
+        running.sort();
+        running.dedup();
         running
     };
     for session in sessions {

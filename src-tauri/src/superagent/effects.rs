@@ -403,6 +403,9 @@ fn effect_worker_session_current_for_ticket(
     ticket_id: &str,
     expected_revision: i64,
 ) -> Result<bool> {
+    // Source consent remains an independent authority even after an exact
+    // effect grant. Manual Tickets have no source grant to revoke.
+    if !super::auto::ticket_authorized(store, ticket_id)? { return Ok(false); }
     let scope = active_scope_for_ticket(&store.db, ticket_id, expected_revision)?
         .ok_or_else(|| "The Ticket, revision, mandate, or active worker no longer permits this effect.".to_string())?;
     let pinned=super::ticket_team_snapshot(store,ticket_id)?;
@@ -689,6 +692,9 @@ fn authorize_guarded_with_lock_observer(
     let _dispatch_fence = lock_dispatch_before_wait(&store.path, before_wait)?;
     require_current(still_current)?;
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if !super::auto::ticket_authorized(store, &intent.ticket_id)? {
+        return Err("Native effect authorization unavailable: source consent changed.".into());
+    }
     let scope = active_scope(&tx, intent)?;
     let existing: Option<String> = tx
         .query_row(
@@ -1609,6 +1615,65 @@ mod tests {
             .execute("UPDATE sa_mandates SET revoked=1 WHERE ticket_id=?1", [&id])
             .unwrap();
         assert_eq!(reserve(&store, &intent).unwrap(), Reservation::AlreadyApplied);
+    }
+
+    #[test]
+    fn revoked_auto_source_denies_new_effects_and_pending_dispatch_without_replaying_receipts() {
+        let (store, id) = fixture();
+        let now = storage::now();
+        let team_id: String = store.db.query_row(
+            "SELECT orchestration_id FROM sa_tickets WHERE id=?1", [&id], |r| r.get(0),
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_event_sources(id,orchestration_id,repository,actor_filter,event_kind,
+             mode,policy_revision,created_at,updated_at)
+             VALUES('effect-source',?1,'owner/repo','contributor','issues.opened','observe',1,?2,?2)",
+            params![team_id,now],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_event_decisions(source_id,delivery_id,repository,actor,event_kind,
+             subject_key,sequence,decision,policy_revision,at)
+             VALUES('effect-source','d','owner/repo','contributor','issues.opened','issue:7',7,'observed_permitted',1,?1)",
+            [now],
+        ).unwrap();
+        let source = superagent::events::source(&store,"effect-source").unwrap();
+        let (fingerprint, _) = superagent::auto::consent_fingerprint(&store,&source).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_auto_source_grants(source_id,source_revision,repository,actor_filter,event_kind,
+             operator_login,team_consent_sha256,max_daily_tasks,authorized_at,expires_at)
+             VALUES('effect-source',1,'owner/repo','contributor','issues.opened','operator',?1,2,?2,?3)",
+            params![fingerprint,now-1000,now+60_000],
+        ).unwrap();
+        // Link an otherwise valid running Worker fixture, isolating source
+        // consent from the separate exact effect and native worker checks.
+        // The real Auto admission transaction has its own independent test.
+        let pending = make_intent(&id, "pending effect");
+        let granted = prepare_issue_comment(&id,0,"owner/repo",7,"github:comment:next","granted").unwrap();
+        let never_granted = prepare_issue_comment(&id,0,"owner/repo",7,"github:comment:denied","never granted").unwrap();
+        let applied = prepare_issue_comment(&id,0,"owner/repo",7,"github:comment:applied","applied").unwrap();
+        assert!(effect_worker_session_current(&store,&pending).unwrap(),"manual positive control");
+        store.db.execute(
+            "INSERT INTO sa_auto_intake(source_id,delivery_id,subject_key,event_actor,repository,event_kind,
+             source_revision,occurred_at,state,ticket_id,created_at,updated_at)
+             VALUES('effect-source','d','issue:7','contributor','owner/repo','issues.opened',1,?1,'admitted',?2,?1,?1)",
+            params![now,id],
+        ).unwrap();
+        assert!(superagent::auto::ticket_authorized(&store,&id).unwrap());
+        for intent in [&pending,&granted,&applied] { authorize(&store,intent).unwrap(); }
+        assert_eq!(reserve(&store,&pending).unwrap(),Reservation::Reserved);
+        assert!(validate_pending_dispatch(&store,&pending).is_ok());
+        assert_eq!(reserve(&store,&applied).unwrap(),Reservation::Reserved);
+        settle_applied(&store,&applied,&RemoteCommentEvidence{id:None,url:None,author:None}).unwrap();
+        // Revoke only source authority: the native worker and effect grant
+        // still match. No remote GitHub runner is invoked in this fixture.
+        store.db.execute("UPDATE sa_auto_source_grants SET revoked_at=?1 WHERE source_id='effect-source'",[storage::now()]).unwrap();
+        assert!(!superagent::auto::ticket_authorized(&store,&id).unwrap());
+        assert!(authorize(&store,&never_granted).is_err());
+        assert!(!has_exact_grant(&store,&never_granted).unwrap());
+        assert!(reserve(&store,&granted).is_err());
+        assert!(validate_pending_dispatch(&store,&pending).is_err());
+        assert_eq!(reserve(&store,&applied).unwrap(),Reservation::AlreadyApplied);
+        assert_eq!(unresolved_count(&store,&id).unwrap(),1);
     }
 
     #[test]

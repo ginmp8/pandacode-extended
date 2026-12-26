@@ -81,6 +81,11 @@ async function mountNativeFixture(page: Page, options: {
   activityRows?: number;
   activityFailsOnce?: boolean;
   activityDeferFirst?: boolean;
+  councilObservation?: {
+    nativeStatus:string; nativeRound:number; nativeStale:boolean;
+    nativePassVerified:boolean; ticketArtifactBound:boolean; nativeApproved:boolean;
+    approvalReceipt?: {verdict:string;approved:boolean;cycleId:string;councilArtifactRevision:string};
+  } | null;
 }={}) {
   await page.evaluate(async opts => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -121,6 +126,9 @@ async function mountNativeFixture(page: Page, options: {
         id:'demand-1',orchestrationId:cfg.id,objective:'Fix the native example',
         state:opts.ticketState ?? 'running',revision:2,evidence:null,
       } : null;
+    let councilObservation=opts.councilObservation ?? null;
+    (window as unknown as {saFixtureCouncilObservation:(value:unknown)=>void})
+      .saFixtureCouncilObservation=value=>{councilObservation=value as typeof councilObservation;};
     const mutations:Array<{command:string;args:Record<string,unknown>}>=[];
     const reads:Array<{command:string;args:Record<string,unknown>}>=[];
     let omitRunAssignmentOnRefresh=false;
@@ -178,7 +186,9 @@ async function mountNativeFixture(page: Page, options: {
         attemptInsights:omitRunAssignmentOnRefresh ? [] : [{assignmentId:isChild?'child-attempt':'attempt-1',
           currentAssignment:true,hasResult:false,mandateRevoked:false,
           runBudgetExpired:false,remainingRunBudgetMs:20_000}],
-        activity:auditRows.slice(0,50),teamSnapshot:null,finalizationGate:'not_pending',
+        activity:auditRows.slice(0,50),teamSnapshot:null,
+        council:councilObservation,
+        finalizationGate:opts.councilObservation===undefined ? 'not_pending' : 'council_required',
       };
     };
     const mounted=mountSuperagent(host,async(command,args={})=>{
@@ -1107,6 +1117,67 @@ test('review inbox shows pending Council as pending, not as accepted evidence',a
   await expect(host.getByRole('region',{name:'Cross-Team native review inbox'}))
     .toContainText('Awaiting native Council (not approved)');
   await expect(host.getByRole('button',{name:'Accept evidence'})).toHaveCount(0);
+});
+
+test('Run inspector presents only the adapter-reported task-bound Council receipt',async({page})=>{
+  await page.goto('/?bots=sample');
+  const approved={nativeStatus:'passed',nativeRound:3,nativeStale:false,
+    nativePassVerified:true,ticketArtifactBound:true,nativeApproved:true,
+    approvalReceipt:{verdict:'approved',approved:true,cycleId:'synthetic-cycle-3',
+      councilArtifactRevision:'synthetic-artifact-3'}};
+  const cases=[
+    {name:'unbound passed observation',observation:{...approved,ticketArtifactBound:false,
+      nativeApproved:false,approvalReceipt:undefined},status:'passed',expected:'No current task-bound Council receipt reported'},
+    {name:'stale approval record',observation:{...approved,nativeStale:true},status:'passed',
+      expected:'No current task-bound Council receipt reported'},
+    {name:'inconsistent approval flag',observation:{...approved,nativeApproved:false},status:'passed',
+      expected:'No current task-bound Council receipt reported'},
+    {name:'inconsistent missing receipt',observation:{...approved,approvalReceipt:undefined},status:'passed',
+      expected:'No current task-bound Council receipt reported'},
+    {name:'inconsistent false-approved verdict',observation:{...approved,nativeApproved:false,
+      approvalReceipt:{...approved.approvalReceipt,approved:false}},status:'passed',
+      expected:'No current task-bound Council receipt reported'},
+    ...(['limit','fixing'] as const).map((status,index)=>({
+      name:'reported not_approved:'+status+' receipt',status,
+      observation:{...approved,nativeStatus:status,nativePassVerified:false,nativeApproved:false,
+        approvalReceipt:{...approved.approvalReceipt,verdict:'not_approved:'+status,approved:false,
+          cycleId:'synthetic-negative-cycle-'+(index+1),councilArtifactRevision:''}},
+      expected:'Adapter-reported current task-bound Council receipt: not_approved:'+status+
+        ' · Cycle synthetic-negative-cycle-'+(index+1),
+    })),
+    {name:'absent receipt',observation:{...approved,ticketArtifactBound:false,nativeApproved:false,
+      approvalReceipt:undefined},status:'passed',expected:'No current task-bound Council receipt reported'},
+  ] as const;
+  const host=await mountNativeFixture(page,{withTicket:true,ticketState:'waiting_approval',
+    councilObservation:approved});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const details=host.getByRole('region',{name:'Selected native Demand'});
+  const council=details.getByRole('note',{name:'Native Council observation'});
+  await expect(council).toContainText('Adapter-reported current task-bound Council receipt: approved');
+  await expect(council).toContainText('synthetic-cycle-3');
+  await expect(council).toContainText('synthetic-artifact-3');
+  await expect(council).toContainText('Native team status: passed · Round 3');
+  await expect(details.getByRole('button',{name:'Accept evidence'})).toBeDisabled();
+  for(const item of cases){
+    await page.evaluate(observation=>{
+      (window as unknown as {saFixtureCouncilObservation:(value:unknown)=>void})
+        .saFixtureCouncilObservation(observation);
+    },item.observation);
+    await details.getByRole('button',{name:'Refresh',exact:true}).click({timeout:1500});
+    await expect(council, item.name).toContainText(item.expected,{timeout:1500});
+    await expect(council, item.name).toContainText('Native team status: '+item.status+' · Round 3');
+    await expect(council).not.toContainText('Adapter-reported current task-bound Council receipt: approved');
+    await expect(council).not.toContainText('synthetic-cycle-3');
+    await expect(council).not.toContainText('synthetic-artifact-3');
+    if(item.name.startsWith('reported not_approved:'))
+      await expect(council).not.toContainText('Reviewed artifact');
+    await expect(details.getByRole('button',{name:'Accept evidence'})).toBeDisabled();
+  }
+  const state=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>;
+  }).saFixtureMutations);
+  expect(state).toEqual([]);
 });
 
 test('Team tasks board shows only its own native Demands and per-Demand WorkItems',async({page})=>{

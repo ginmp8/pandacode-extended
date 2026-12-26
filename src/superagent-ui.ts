@@ -174,6 +174,24 @@ interface Activity { id: number; kind: string; detail: string; at: number }
 interface CouncilObservation {
   nativeStatus: string; nativeRound: number; nativeStale: boolean;
   nativePassVerified: boolean; ticketArtifactBound: boolean;
+  nativeApproved?: boolean;
+  approvalReceipt?: {
+    verdict:string; approved:boolean; cycleId:string; councilArtifactRevision:string;
+  } | null;
+}
+function nativeCouncilReceiptLabel(observation:CouncilObservation):string|null {
+  const receipt=observation.approvalReceipt;
+  if(!receipt || !observation.ticketArtifactBound || observation.nativeStale ||
+      observation.nativeApproved!==receipt.approved || !receipt.cycleId) return null;
+  if(receipt.approved) {
+    if(!observation.nativePassVerified || receipt.verdict!=='approved' ||
+        !receipt.councilArtifactRevision) return null;
+  } else if(!receipt.verdict.startsWith('not_approved:') || !receipt.verdict.slice('not_approved:'.length)) {
+    return null;
+  }
+  return 'Adapter-reported current task-bound Council receipt: ' + receipt.verdict +
+    ' · Cycle ' + receipt.cycleId + (receipt.councilArtifactRevision
+      ? ' · Reviewed artifact ' + receipt.councilArtifactRevision : '');
 }
 interface TicketDetails {
   ticket: Ticket; archived?: boolean; mandate: Mandate; assignments: Assignment[];
@@ -936,7 +954,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
             safe(ticketDetails.council.nativeStatus) + ' · Round ' +
             safe(ticketDetails.council.nativeRound) +
             (ticketDetails.council.nativeStale ? ' · stale' : '') +
-            '. Council evidence is authoritative only for an exact Ticket, artifact and verified native cycle; unbound or stale results cannot approve a task. Such unverified evidence cannot authorize SuperAgent completion.</p></section>'
+            '.</p><p>' + safe(nativeCouncilReceiptLabel(ticketDetails.council) ??
+              'No current task-bound Council receipt reported.') +
+            ' This adapter-reported result is display-only and separate from human Ticket approval or completion.</p></section>'
           : '') +
         (canComment
           ? '<section class="sa-effect-editor" aria-label="Explicit GitHub effect"><h5>GitHub issue comment</h5>' +

@@ -161,7 +161,10 @@ export async function locateWindowsInstalledApp(destination) {
   if (companions.length !== 1) throw new Error('NSIS did not install exactly one expected MCP companion (pandacode-mcp.exe).');
   const companion = await lstat(join(destination, companions[0]));
   if (!companion.isFile() || companion.size === 0) throw new Error('Installed MCP companion (pandacode-mcp.exe) is not a regular non-empty file.');
-  return join(destination, binaries[0]);
+  const executable = join(destination, binaries[0]);
+  const app = await lstat(executable);
+  if (!app.isFile() || app.size === 0) throw new Error('Installed PandaCode app (PandaCode.exe) is not a regular non-empty file.');
+  return executable;
 }
 
 // Both launches use one disposable user profile. The first observation

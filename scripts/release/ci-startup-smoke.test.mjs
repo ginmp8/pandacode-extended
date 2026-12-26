@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile, access, symlink } from 'node:fs/promises';
 import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, observeWindowsStartupAndRecovery, locateWindowsInstalledApp, verifyStagedWindowsInstaller, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize } from './ci-startup-smoke.mjs';
 
 test('Linux starts Xvfb before the bus so portal services inherit the display', () => {
@@ -137,6 +137,30 @@ for (const kind of ['valid', 'missing', 'directory', 'empty']) {
     else await assert.rejects(locateWindowsInstalledApp(directory), kind === 'missing'
       ? /NSIS did not install exactly one expected MCP companion/
       : /Installed MCP companion .* is not a regular non-empty file/);
+  });
+}
+
+for (const kind of ['directory', 'empty', 'symlink']) {
+  test(`Windows installed app package presence: ${kind}`, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'pandacode-installed-app-inventory-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const app = join(directory, 'PandaCode.exe');
+    // Keep the companion valid; the malformed app must fail before startup.
+    await writeFile(join(directory, 'pandacode-mcp.exe'), 'fixture companion');
+    if (kind === 'directory') await mkdir(app);
+    else if (kind === 'empty') await writeFile(app, '');
+    else {
+      const target = join(directory, 'fixture-app');
+      await writeFile(target, 'inert app fixture');
+      try {
+        await symlink(target, app, 'file');
+      } catch (error) {
+        if (!['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(error.code)) throw error;
+        t.skip('File symlink creation is unavailable on this platform.');
+        return;
+      }
+    }
+    await assert.rejects(locateWindowsInstalledApp(directory), /Installed PandaCode app .* is not a regular non-empty file/);
   });
 }
 

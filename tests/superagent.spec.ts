@@ -478,7 +478,9 @@ test('leaving and returning to Team overview invalidates the original member cha
   await host.locator('[data-sa-member-inspect="worker"]').click();
   const history=host.getByRole('region',{name:'Native member chat history'});
   await history.getByRole('button',{name:'Load chat history'}).click();
-  const first=history.locator('[data-sa-member-chat="history-00"]');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  // The oldest assignment is on page two; use the initial page's latest retry.
+  const first=history.locator('[data-sa-member-chat="history-retry"]');
   await first.click();
   const current=()=>page.evaluate(()=>
     (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents

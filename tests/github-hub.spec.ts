@@ -388,26 +388,32 @@ test('Actions keeps PR-head evidence, retry identity and stale snapshots separat
     const rawHint = run(24, 11, 'passed', null, { pulls: [175], associations: [] });
     const wrongHeadRepo = run(17, 7, 'passed', head, { headRepoId: 'R_other' });
     const missingHeadRepo = run(18, 7, 'passed', head, { headRepoId: null });
-    const unknownAttempt = run(19, 7, 'passed', head, { attemptVerified: false });
+    const unknownAttempt = run(19, 7, 'passed', head, { attempt: 2, attemptVerified: false });
     let snapshot: unknown = { items: [olderGreen, queued, unverified, otherWorkflow, previousCurrent, replacedAttempt, foreign, retargeted, wrongMerge, mergeRef, targetRef, wrongHeadRepo, missingHeadRepo, unknownAttempt, directTarget, identity1, identity2, rawHint], complete: true };
     let fail = false;
+    let failPulls = false;
     let late: ((value: unknown) => void) | undefined;
     let blockOnce = false;
     Object.defineProperty(window, 'actionsEvidenceFixture', { value: {
       resolveLate: () => late?.({ items: [], complete: true }),
-      set: (mode: 'prior' | 'incomplete' | 'legacy' | 'failure' | 'late' | 'ambiguous') => {
+      set: (mode: 'prior' | 'incomplete' | 'legacy' | 'failure' | 'late' | 'ambiguous' | 'unpaired' | 'complete') => {
         fail = mode === 'failure';
+        failPulls = mode === 'unpaired';
         if (mode === 'late') blockOnce = true;
         if (mode === 'prior') snapshot = { items: [olderGreen, push], complete: true };
         if (mode === 'ambiguous') snapshot = { items: [retargeted, wrongMerge, wrongHeadRepo], complete: true };
-        if (mode === 'incomplete') snapshot = { items: [previousCurrent], complete: false };
+        if (mode === 'incomplete' || mode === 'unpaired') snapshot = { items: [previousCurrent], complete: false };
+        if (mode === 'complete') snapshot = { items: [previousCurrent], complete: true };
         if (mode === 'legacy') snapshot = [];
       },
     } });
     mountGithubHub(document.querySelector('main'), {
       call: async (command: string) => {
         if (command === 'github_repos') return [{ nameWithOwner: repo, url: '/synthetic', pushedAt: stamp, defaultBranch: 'main' }];
-        if (command === 'github_repo_pulls') return [pr];
+        if (command === 'github_repo_pulls') {
+          if (failPulls) throw new Error('synthetic pull-request refresh failure');
+          return [pr];
+        }
         if (command === 'github_repo_runs') {
           if (blockOnce) { blockOnce = false; return new Promise(resolve => { late = resolve; }); }
           if (fail) throw new Error('synthetic refresh failure');
@@ -422,7 +428,7 @@ test('Actions keeps PR-head evidence, retry identity and stale snapshots separat
   const fixture = page.getByRole('main', { name: 'Actions evidence fixture' });
   const run = (id: number) => fixture.locator(`[data-gh-run="${id}"]`);
   const relation = (id: number) => run(id).locator('[data-gh-run-relation]');
-  const mode = async (next: 'prior' | 'incomplete' | 'legacy' | 'failure' | 'late' | 'ambiguous') => {
+  const mode = async (next: 'prior' | 'incomplete' | 'legacy' | 'failure' | 'late' | 'ambiguous' | 'unpaired' | 'complete') => {
     await page.evaluate(value => {
       const w = window as Window & { actionsEvidenceFixture: { set(mode: typeof value): void } };
       w.actionsEvidenceFixture.set(value);
@@ -442,6 +448,7 @@ test('Actions keeps PR-head evidence, retry identity and stale snapshots separat
   await expect(run(24).getByRole('button', { name: 'Open', exact: true })).toBeVisible();
   await expect(relation(20)).toHaveAttribute('data-gh-run-relation', 'current');
   await expect(run(20).locator('[title^="Reported workflow run SHA"]')).toHaveAttribute('title', 'Reported workflow run SHA: ' + 'c'.repeat(40));
+  await expect(run(19).locator('.gh-attempt')).toHaveCount(0);
   await fixture.getByRole('checkbox', { name: 'Latest per pull request' }).check();
   await expect(run(13)).toBeVisible(); // Same workflow name but a different workflow ID.
   await expect(run(9)).toHaveCount(0);
@@ -475,6 +482,11 @@ test('Actions keeps PR-head evidence, retry identity and stale snapshots separat
   await expect(relation(9)).toHaveAttribute('data-gh-run-relation', 'stale');
   await expect(run(9).locator('.gh-status')).toHaveText('Last known: Passed');
   await expect(run(9).locator('.gh-status')).not.toHaveAttribute('data-status', 'passed');
+  await expect(relation(10)).toHaveAttribute('data-gh-run-relation', 'stale');
+  await expect(run(10).locator('.gh-status')).toHaveText('Last known: Passed');
+  await expect(run(10).locator('.gh-status')).not.toHaveAttribute('data-status', 'passed');
+  await expect(run(9).getByRole('button', { name: 'Open', exact: true })).toBeVisible();
+  await expect(run(10).getByRole('button', { name: 'Open', exact: true })).toBeVisible();
   await expect(fixture.getByText('Current-head run status unverified.')).toBeVisible();
   await page.evaluate(async () => {
     const w = window as Window & { actionsEvidenceFixture: { resolveLate(): void } };
@@ -485,4 +497,16 @@ test('Actions keeps PR-head evidence, retry identity and stale snapshots separat
   await mode('legacy');
   await expect(fixture.getByText('Current-head run status unverified.')).toBeVisible();
   await expect(fixture.getByText('No run yet for this PR head.')).toHaveCount(0);
+  await mode('prior');
+  await mode('unpaired');
+  await expect(fixture.getByText('Refresh failed. Latest run status is unverified.')).toBeVisible();
+  for (const id of [9, 10]) {
+    await expect(relation(id)).toHaveAttribute('data-gh-run-relation', 'stale');
+    await expect(run(id).locator('.gh-status')).toHaveText('Last known: Passed');
+    await expect(run(id).locator('.gh-status')).not.toHaveAttribute('data-status', 'passed');
+    await expect(run(id).getByRole('button', { name: 'Open', exact: true })).toBeVisible();
+  }
+  await mode('complete');
+  await expect(relation(9)).toHaveAttribute('data-gh-run-relation', 'current');
+  await expect(run(10)).toHaveCount(0);
 });

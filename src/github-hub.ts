@@ -136,8 +136,16 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       if (pr.status === 'fulfilled') pulls.set(name, { items: pr.value, loading: false, at });
       else pulls.set(name, { loading: false, at, error: message(pr.reason) });
       if (actions.status === 'fulfilled') {
-        runs.set(name, { ...actions.value, pairedPulls: pr.status === 'fulfilled' ? pr.value : previous?.pairedPulls,
-          paired: pr.status === 'fulfilled', loading: false, at, error: pr.status === 'rejected' ? message(pr.reason) : undefined });
+        const paired = pr.status === 'fulfilled';
+        const complete = paired && actions.value.complete;
+        const seen = new Set(actions.value.items.filter(run => Number.isSafeInteger(run.id) && run.id > 0).map(run => run.id));
+        const items = complete ? actions.value.items : uniqueRuns([
+          ...actions.value.items,
+          ...(previous?.items ?? []).filter(run => Number.isSafeInteger(run.id) && run.id > 0 && !seen.has(run.id)),
+        ]);
+        runs.set(name, { ...actions.value, items, complete,
+          pairedPulls: paired ? pr.value : previous?.pairedPulls,
+          paired, loading: false, at, error: pr.status === 'rejected' ? message(pr.reason) : undefined });
       } else {
         runs.set(name, { ...previous, paired: false, loading: false, at: previous?.at ?? 0, error: message(actions.reason) });
       }

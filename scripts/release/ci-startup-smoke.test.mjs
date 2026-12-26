@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
-import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, observeWindowsStartupAndRecovery, locateWindowsInstalledApp, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize } from './ci-startup-smoke.mjs';
+import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, observeWindowsStartupAndRecovery, locateWindowsInstalledApp, verifyStagedWindowsInstaller, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize } from './ci-startup-smoke.mjs';
 
 test('Linux starts Xvfb before the bus so portal services inherit the display', () => {
   assert.deepEqual(linuxStartupCommand('/tmp/build with spaces/PandaCode.AppImage'), { command: 'xvfb-run', args: ['--auto-servernum', '--server-args=-screen 0 1440x940x24', 'dbus-run-session', '--', '/tmp/build with spaces/PandaCode.AppImage'] });
@@ -97,6 +98,29 @@ test('startup observation stops a surviving fixture and bounds installer executi
   await observeProcess(process.execPath, ['-e', 'process.exit(0)'], { ...options, durationMs: 1000, expectExit: true });
   await assert.rejects(observeProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { ...options, expectExit: true }), /timeout/);
 });
+
+for (const kind of ['valid', 'mismatched-bytes', 'wrong-hash', 'missing-sidecar', 'wrong-filename']) {
+  test(`Windows staged installer checksum: ${kind}`, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'pandacode-staged-checksum-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const bundle = join(directory, 'PandaCode_0.3.108_x64-setup.exe');
+    const staged = join(directory, 'PandaCode-Windows-x64-setup.exe');
+    const originalBytes = 'inert bundle fixture';
+    const stagedBytes = kind === 'mismatched-bytes' ? 'different inert fixture' : originalBytes;
+    await writeFile(bundle, originalBytes);
+    await writeFile(staged, stagedBytes);
+    const hash = createHash('sha256').update(stagedBytes).digest('hex');
+    const declaredHash = kind === 'wrong-hash' ? '0'.repeat(64) : hash;
+    const declaredName = kind === 'wrong-filename' ? 'other-setup.exe' : 'PandaCode-Windows-x64-setup.exe';
+    if (kind !== 'missing-sidecar') await writeFile(`${staged}.sha256`, `${declaredHash}  ${declaredName}\n`);
+    if (kind === 'valid') assert.equal(await verifyStagedWindowsInstaller(bundle, staged), hash);
+    else await assert.rejects(verifyStagedWindowsInstaller(bundle, staged), kind === 'mismatched-bytes'
+      ? /Staged Windows installer bytes do not match the startup smoke bundle/
+      : kind === 'missing-sidecar'
+        ? /Staged Windows installer SHA-256 sidecar is missing/
+        : /Staged Windows installer SHA-256 sidecar does not match the artifact/);
+  });
+}
 
 for (const kind of ['valid', 'missing', 'directory', 'empty']) {
   test(`Windows installed companion package presence: ${kind}`, async t => {

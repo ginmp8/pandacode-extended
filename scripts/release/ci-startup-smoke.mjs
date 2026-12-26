@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rmdir, chmod, readFile, stat, lstat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { root, targetConfig } from './common.mjs';
+import { root, targetConfig, digest, releaseDirectory } from './common.mjs';
 
 export function assertHostedRunner(env, target, platform = process.platform) {
   if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || !env.RUNNER_TEMP || !isAbsolute(env.RUNNER_TEMP)) {
@@ -136,6 +136,22 @@ export async function observeProcess(command, args, { env, cwd, durationMs, expe
   }
 }
 
+// The release workflow uploads the staged asset, while startup uses the bundle.
+export async function verifyStagedWindowsInstaller(installer, staged) {
+  const bundleHash = await digest(installer);
+  const stagedHash = await digest(staged);
+  if (bundleHash !== stagedHash) throw new Error('Staged Windows installer bytes do not match the startup smoke bundle.');
+  let sidecar;
+  try {
+    sidecar = await readFile(`${staged}.sha256`, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error('Staged Windows installer SHA-256 sidecar is missing.', { cause: error });
+    throw error;
+  }
+  if (sidecar !== `${stagedHash}  ${basename(staged)}\n`) throw new Error('Staged Windows installer SHA-256 sidecar does not match the artifact.');
+  return stagedHash;
+}
+
 // Packaging evidence only; neither executable is launched by this check.
 export async function locateWindowsInstalledApp(destination) {
   const names = await readdir(destination);
@@ -171,6 +187,10 @@ async function main() {
   const size = (await stat(installer)).size;
   console.log(`Packaged installer: ${size} bytes (${(size / 1024 / 1024).toFixed(1)} MiB; release limit 200 MiB).`);
   validatePackageSize(size);
+  if (target.startsWith('windows-')) {
+    const sha256 = await verifyStagedWindowsInstaller(installer, join(releaseDirectory(version), config.asset));
+    console.log(`Windows staged installer matches bundle and SHA-256 sidecar: ${sha256}`);
+  }
   const directory = await mkdtemp(join(process.env.RUNNER_TEMP, 'pandacode-startup-'));
   const env = smokeEnvironment(process.env, directory);
   try {

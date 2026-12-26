@@ -578,7 +578,7 @@ test('the command palette finds Settings pages by what they hold', async ({ page
   await page.goto('/');
   await page.locator('#prompt').waitFor();
   const shortcut = process.platform === 'darwin' ? 'Meta+K' : 'Control+K';
-  for (const [words, label, panelId] of [['wallpaper', 'Settings › Appearance', 'appearance'], ['api key', 'Settings › Agents › Providers', 'providers'], ['github token', 'Settings › Connections › GitHub', 'github']] as const) {
+  for (const [words, label, panelId] of [['wallpaper', 'Settings › Appearance', 'appearance'], ['api key', 'Settings › Agents › Providers', 'providers'], ['github token', 'Settings › Connections › GitHub', 'github'], ['local mcp', 'Settings › Feature controls', 'features'], ['allow local desktop MCP clients', 'Settings › Feature controls', 'features']] as const) {
     await page.keyboard.press('Escape');
     await page.keyboard.press(shortcut);
     await page.getByRole('textbox', { name: 'Search tasks and commands' }).fill(words);

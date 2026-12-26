@@ -76,6 +76,7 @@ async function mountNativeFixture(page: Page, options: {
   reviewers?: number; council?: boolean; mode?: 'approval'|'full'|'off'; enabled?: boolean;
   withTicket?: boolean; ticketState?: string; blockedHasPlan?: boolean; revoked?: boolean;
   demandPlanFailsOnce?: boolean;
+  demandPlanDeferFirst?: boolean;
   longHistoryDisplay?: {demandObjective:string;workItemObjective:string;blockedReason:string};
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
   demandAdmission?: 'denied'|'launchFailed';
@@ -139,6 +140,14 @@ async function mountNativeFixture(page: Page, options: {
     (window as unknown as {saFixtureOmitRunAssignment:()=>void})
       .saFixtureOmitRunAssignment=()=>{omitRunAssignmentOnRefresh=true;};
     let demandPlanFailuresRemaining=opts.demandPlanFailsOnce ? 1 : 0;
+    let rejectDemandPlanFirst:((cause:Error)=>void)|null=null;
+    let resolveDemandPlanRetry:(()=>void)|null=null;
+    if(opts.demandPlanDeferFirst){
+      (window as unknown as {saFixtureFailDemandPlanFirst:(message:string)=>void})
+        .saFixtureFailDemandPlanFirst=message=>rejectDemandPlanFirst?.(new Error(message));
+      (window as unknown as {saFixtureFinishDemandPlanRetry:()=>void})
+        .saFixtureFinishDemandPlanRetry=()=>resolveDemandPlanRetry?.();
+    }
     const auditRows=Array.from({length:opts.activityRows??0},(_,index)=>({
       id:index+1,kind:'checkpoint',detail:`checkpoint-${String(index+1).padStart(3,'0')}`,
       at:1_700_000_000_000+index,
@@ -282,6 +291,11 @@ async function mountNativeFixture(page: Page, options: {
       } as never;
       if(command==='superagent_demand_plan'){
         reads.push({command,args});
+        const planReadCount=reads.filter(read=>read.command==='superagent_demand_plan').length;
+        if(opts.demandPlanDeferFirst && planReadCount===1)
+          return await new Promise<never>((_resolve,reject)=>{rejectDemandPlanFirst=reject;}) as never;
+        if(opts.demandPlanDeferFirst && planReadCount===2)
+          await new Promise<void>(resolve=>{resolveDemandPlanRetry=resolve;});
         if(demandPlanFailuresRemaining>0){demandPlanFailuresRemaining--;throw Error('Temporary native WorkItem read failure');}
         if(ticket?.state==='blocked' && !opts.blockedHasPlan) return null as never;
         return {
@@ -1233,6 +1247,62 @@ test('Team task timeline reports a failed native WorkItem read and retries it',a
   }).saFixtureMutations);
   expect(mutations).toEqual([]);
 });
+
+for(const moveFocus of [false,true]){
+  test(`Team WorkItem status stays scoped through delayed failure and keyboard retry (${moveFocus?'outside focus retained':'timeline focus restored'})`,async({page})=>{
+  await page.goto('/?bots=sample');
+  await expect(page.locator('#boot-prompt')).toHaveCount(0);
+  await expect(page.locator('#prompt')).toBeVisible();
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,demandPlanDeferFirst:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  const taskButton=team.locator('[data-sa-team-demand-tasks="demand-1"]:not([data-sa-retry-team-plan])');
+  await taskButton.press('Enter');
+  await expect(host).toHaveAttribute('aria-busy','true');
+  const timeline=team.getByRole('region',{name:'Demand task timeline'});
+  const status=timeline.getByRole('status');
+  await expect(status).toHaveText('Loading native WorkItems…');
+  await expect(taskButton).toHaveAttribute('aria-expanded','true');
+  await expect(timeline).not.toContainText('No native WorkItem plan has been issued');
+  await page.evaluate(()=>(window as unknown as {
+    saFixtureFailDemandPlanFirst:(message:string)=>void;
+  }).saFixtureFailDemandPlanFirst('Temporary delayed native WorkItem read failure'));
+  await expect(status).toHaveText('Could not load native WorkItems.');
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(host.getByRole('alert')).toContainText('Temporary delayed native WorkItem read failure');
+  await expect(timeline).not.toContainText('No native WorkItem plan has been issued');
+  const retry=timeline.getByRole('button',{name:'Retry WorkItems'});
+  await expect(retry).toBeFocused();
+  await retry.press('Enter');
+  await expect(status).toHaveText('Loading native WorkItems…');
+  await expect(host).toHaveAttribute('aria-busy','true');
+  if(moveFocus){
+    await page.evaluate(()=>{
+      const control=document.createElement('button');
+      control.id='outside-workitem-focus';control.textContent='Unrelated control';
+      document.body.append(control);control.focus();
+    });
+    await expect(page.locator('#outside-workitem-focus')).toBeFocused();
+  }
+  await page.evaluate(()=>(window as unknown as {saFixtureFinishDemandPlanRetry:()=>void}).saFixtureFinishDemandPlanRetry());
+  await expect(timeline).toContainText('Implement isolated native WorkItem');
+  await expect(status).toHaveText('1 native WorkItem loaded.');
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(taskButton).toHaveAttribute('aria-expanded','true');
+  await expect(timeline).not.toContainText('No native WorkItem plan has been issued');
+  if(moveFocus)await expect(page.locator('#outside-workitem-focus')).toBeFocused();
+  else await expect(taskButton).toBeFocused();
+  const reads=await page.evaluate(()=>(window as unknown as {
+    saFixtureReads:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureReads.filter(read=>read.command==='superagent_demand_plan'));
+  expect(reads).toHaveLength(2);
+  expect(reads.every(read=>read.args.ticketId==='demand-1')).toBe(true);
+  const mutations=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureMutations);
+  expect(mutations).toEqual([]);
+});
+}
 
 test('hiding a failed Team task timeline does not retry its native WorkItem read',async({page})=>{
   await page.goto('/?bots=sample');

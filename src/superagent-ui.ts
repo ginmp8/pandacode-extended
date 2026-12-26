@@ -1114,7 +1114,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
             : !teamPlanLoaded
             ? '<p role="status">Loading native WorkItems…</p>'
             : scopedPlan
-              ? '<ol class="sa-team-task-timeline">' +
+              ? '<p role="status">' + scopedPlan.items.length + ' native WorkItem' +
+                (scopedPlan.items.length===1?'':'s') + ' loaded.</p>' +
+                '<ol class="sa-team-task-timeline">' +
                 scopedPlan.items.map(item => '<li data-native-tone="' + nativeTone(item.state) +
                   '"><div class="sa-demand-meta">' + botPortrait(item.workerBotId) +
                   nativeBadge(item.state) + '</div><strong>' + safe(item.key) +
@@ -2647,6 +2649,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         render();return;
       }
       teamPlanTicketId=ticketId; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
+      const restoreTimelineFocus=target.ownerDocument.activeElement===target;
+      render();
       void work(async()=>{
         try {
           const plan=await call<DemandPlanEvidence|null>('superagent_demand_plan',{ticketId});
@@ -2658,6 +2662,17 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         } catch (cause) {
           if (selected===teamId && teamPlanTicketId===ticketId) teamPlanFailed=true;
           throw cause;
+        }
+      }).finally(()=>{
+        const active=target.ownerDocument.activeElement;
+        const selector='[data-sa-team-demand-tasks="'+CSS.escape(ticketId)+'"]';
+        if (restoreTimelineFocus && teamPlanTicketId===ticketId && selected===teamId &&
+            workspaceView==='team' && teamPanel==='demands' &&
+            (active===target.ownerDocument.body || active===host || active===target ||
+             (active instanceof HTMLElement && host.contains(active) && active.matches(selector)))) {
+          host.querySelector<HTMLButtonElement>(
+            selector+(teamPlanFailed?'[data-sa-retry-team-plan]':':not([data-sa-retry-team-plan])'),
+          )?.focus({preventScroll:true});
         }
       });
       return;

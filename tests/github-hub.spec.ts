@@ -349,6 +349,15 @@ test('Actions keeps PR-head evidence, retry identity and stale snapshots separat
     contentType: 'text/html', body: '<main aria-label="Actions evidence fixture"></main>',
   }));
   await page.goto('/actions-evidence-fixture');
+  await page.addStyleTag({ url: '/src/styles.css' });
+  await page.addStyleTag({ url: '/src/design-system.css' });
+  expect(await page.evaluate(() => {
+    const styles = getComputedStyle(document.documentElement);
+    return {
+      titlebarHeight: Boolean(styles.getPropertyValue('--titlebar-height').trim()),
+      iconSm: Boolean(styles.getPropertyValue('--icon-sm').trim()),
+    };
+  })).toEqual({ titlebarHeight: true, iconSm: true });
   await page.evaluate(async () => {
     const modulePath = '/src/github-hub.ts';
     const { mountGithubHub } = await import(modulePath);

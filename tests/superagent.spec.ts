@@ -1260,19 +1260,20 @@ test('hiding a failed Team task timeline does not retry its native WorkItem read
 test('Close evidence returns from a full Run to the global Demands board',async({page})=>{
   await page.goto('/?bots=sample');
   const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true});
-  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).press('Enter');
   const board=host.getByRole('region',{name:'All Demands across Teams'});
   await expect(board).toBeVisible();
-  await board.locator('[data-sa-open-demand="demand-1"]').click();
+  await board.locator('[data-sa-open-demand="demand-1"]').press('Enter');
   const run=host.getByRole('region',{name:'Selected native Demand'});
   await expect(run).toContainText('Fix the native example');
-  await run.getByRole('button',{name:'View evidence'}).click();
+  await run.getByRole('button',{name:'View evidence'}).press('Enter');
   const evidence=run.getByRole('region',{name:'Ticket evidence'});
   await expect(evidence).toBeVisible();
-  await evidence.getByRole('button',{name:'Close evidence'}).click();
+  await evidence.getByRole('button',{name:'Close evidence'}).press('Enter');
   await expect(board).toBeVisible();
   await expect(board).toContainText('Fix the native example');
   await expect(run).toHaveCount(0);
+  await expect(host.getByRole('region',{name:'Team Demands and Tasks'})).toHaveCount(0);
   await expect(host.getByText('Open a native Demand from Demands / Runs.',{exact:true}))
     .toHaveCount(0);
   const mutations=await page.evaluate(()=>(window as unknown as {
@@ -1281,25 +1282,44 @@ test('Close evidence returns from a full Run to the global Demands board',async(
   expect(mutations).toEqual([]);
 });
 
-test('Close evidence returns from a full Run to Team Demands and Tasks',async({page})=>{
+for(const layout of ['Board','List'] as const){
+ test(`Keyboard Close evidence restores focus to the originating Team Demand timeline (${layout})`,async({page})=>{
   await page.goto('/?bots=sample');
   const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true});
-  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const teamButton=host.locator('[data-sa-team-tasks="team-1"]');
+  await teamButton.focus();
+  await teamButton.press('Enter');
   const board=host.getByRole('region',{name:'Team Demands and Tasks'});
   await expect(board).toBeVisible();
-  await board.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  const presentation=board.getByRole('group',{name:'Team Demand presentation'});
+  const choice=presentation.getByRole('button',{name:layout,exact:true});
+  await choice.press('Enter');
+  await expect(choice).toHaveAttribute('aria-pressed','true');
+  const taskButton=board.locator('[data-sa-team-demand-tasks="demand-1"]');
+  await taskButton.focus();
+  await taskButton.press('Enter');
   const task=board.getByRole('region',{name:'Demand task timeline'});
   await expect(task).toBeVisible();
-  await task.getByRole('button',{name:'Open full Demand timeline'}).click();
+  const origin=task.getByRole('button',{name:'Open full Demand timeline'});
+  await origin.focus();
+  await origin.press('Enter');
   const run=host.getByRole('region',{name:'Selected native Demand'});
   await expect(run).toContainText('Fix the native example');
-  await run.getByRole('button',{name:'View evidence'}).click();
+  const viewEvidence=run.getByRole('button',{name:'View evidence'});
+  await viewEvidence.focus();
+  await viewEvidence.press('Enter');
   const evidence=run.getByRole('region',{name:'Ticket evidence'});
   await expect(evidence).toBeVisible();
-  await evidence.getByRole('button',{name:'Close evidence'}).click();
+  const closeEvidence=evidence.getByRole('button',{name:'Close evidence'});
+  await closeEvidence.focus();
+  await closeEvidence.press('Enter');
   await expect(board).toBeVisible();
   await expect(board).toContainText('Fix the native example');
   await expect(run).toHaveCount(0);
+  await expect(board.locator('[data-sa-team-demand-tasks="demand-1"]')).toHaveAttribute('aria-expanded','true');
+  await expect(choice).toHaveAttribute('aria-pressed','true');
+  await expect(board.getByRole('button',{name:'Open full Demand timeline'})).toBeFocused();
+  await expect(board.getByRole('button',{name:'Open demand',exact:true})).not.toBeFocused();
   await expect(host.getByText('Open a native Demand from Demands / Runs.',{exact:true}))
     .toHaveCount(0);
   const mutations=await page.evaluate(()=>(window as unknown as {
@@ -1307,6 +1327,7 @@ test('Close evidence returns from a full Run to Team Demands and Tasks',async({p
   }).saFixtureMutations);
   expect(mutations).toEqual([]);
 });
+}
 
 test('Delete Demand cancels an active native Ticket and archives it reversibly',async({page})=>{
   await page.goto('/?bots=sample');

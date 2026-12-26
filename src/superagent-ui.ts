@@ -310,6 +310,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let teamPlanTicketId = '', teamPlan: DemandPlanEvidence | null = null, teamPlanLoaded = false,
     teamPlanFailed = false;
   let returnToTeamTasks = false;
+  let teamDemandReturnFocusId = '';
   let demandTeamFilter = '', demandStateFilter = '', demandSearch = '', demandSearchDraft = '';
   let demandProjectFilter = '', demandProjectDraft = '';
   let teamSearch = '', teamStatusFilter: 'all' | 'enabled' | 'disabled' = 'all';
@@ -2670,6 +2671,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       if (returnToTeamTasks) teamPanel='demands';
       inspectedTicket = ''; ticketDetails = null;
       render();
+      if (returnToTeamTasks && teamDemandReturnFocusId) {
+        host.querySelector<HTMLButtonElement>(
+          '.sa-team-task-detail > button[data-sa-open-demand="' + CSS.escape(teamDemandReturnFocusId) + '"]',
+        )?.focus({preventScroll:true});
+        teamDemandReturnFocusId = '';
+      }
       if (returnToTeamTasks && !teamDemandsLoaded && selected) {
         void work(async()=>{ await refreshTeamDemands(selected); });
       } else if (!returnToTeamTasks && !allDemandsLoaded) {
@@ -2935,6 +2942,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       if (!demand || !presets.some(item => item.id === demand.orchestrationId)) return;
       returnToTeamTasks = workspaceView==='team' && teamPanel==='demands' &&
         selected===demand.orchestrationId;
+      teamDemandReturnFocusId = returnToTeamTasks &&
+        target.closest('.sa-team-task-detail') ? demand.id : '';
       selected = demand.orchestrationId;
       workspaceView = 'run';
       tickets = []; inspectedTicket = ''; ticketDetails = null; threadLinks = [];

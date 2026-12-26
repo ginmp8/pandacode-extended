@@ -4018,6 +4018,7 @@ function drawTranscript(preservePosition: boolean): void {
     botThread.decorateTranscript(transcript, bot, s.id, state.messages, botSwitches.get(s.id) ?? [], botMessages.get(s.id) ?? []);
     if (!botThreadMetaLoaded.has(s.id)) void refreshBotThreadMeta(bot, s.id);
   }
+  transcriptView.syncFarRows();
   transcriptRows = s.id;
 }
 const handoffTop = (top: number, liveTop: number): number =>
@@ -12579,7 +12580,11 @@ document.addEventListener('keydown', event => {
 }, true);
 const threadFind = createThreadFind({
   pane: () => document.querySelector<HTMLElement>('.conversation-pane'),
-  transcript: () => document.querySelector<HTMLElement>('#transcript'),
+  transcript: query => {
+    if (query) transcriptView.showForFind(query);
+    return document.querySelector<HTMLElement>('#transcript');
+  },
+  settled: () => transcriptView.countsSettled(),
   release: () => { stickToBottom = false; },
   openReply: keepReplyOpen,
   restoreFocus: () => promptField()?.focus(),

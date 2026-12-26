@@ -1856,6 +1856,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       '<button type="button" data-sa-preview>Preview import</button></div>' +
       (preview ? '<p role="status">' + preview.wouldCreate.length + ' new; ' +
         preview.unchanged.length + ' unchanged. Imported presets will be disabled.</p>' +
+        '<section aria-label="Resolved import preview"><h4>Would create disabled Teams</h4>' +
+        '<ul class="sa-list" aria-label="Would create disabled Teams">' +
+        (preview.wouldCreate.map(name=>'<li>'+safe(name)+'</li>').join('') || '<li>No new Teams.</li>') +
+        '</ul><h4>Unchanged Teams</h4><ul class="sa-list" aria-label="Unchanged Teams">' +
+        (preview.unchanged.map(name=>'<li>'+safe(name)+'</li>').join('') || '<li>No unchanged Teams.</li>') +
+        '</ul></section>' +
         '<button class="primary-button" type="button" data-sa-import>Confirm import</button>' : '') +
       '</section>';
     const teamView = chosen

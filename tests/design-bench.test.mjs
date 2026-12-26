@@ -2424,13 +2424,24 @@ test("gallery supports light and dark schemes with readable controls and token-a
       assert.equal(await stage.evaluate(el => el.style.getPropertyValue('--position')), scrubbed);
       await touch('touchEnd', []);
       await cdp.send('Emulation.resetPageScaleFactor');
+      await stage.evaluate(el => {
+        window.__galleryTouch = { pointerId: null, cancelled: false };
+        el.addEventListener('pointerdown', event => {
+          if (event.isTrusted && event.pointerType === 'touch' && window.__galleryTouch.pointerId === null) window.__galleryTouch.pointerId = event.pointerId;
+        });
+        window.addEventListener('pointercancel', event => {
+          if (event.isTrusted && event.pointerId === window.__galleryTouch.pointerId) window.__galleryTouch.cancelled = true;
+        });
+      });
       await touch('touchStart', [[3, .6]]);
       assert.equal(await stage.getAttribute('data-dragging'), null);
       assert.equal(await stage.evaluate(el => el.style.getPropertyValue('--position')), scrubbed);
       await touch('touchMove', [[3, .7]]);
+      assert.equal(await stage.evaluate(el => el.hasPointerCapture(window.__galleryTouch.pointerId)), true);
       assert.equal(await stage.getAttribute('data-dragging'), '');
       assert.notEqual(await stage.evaluate(el => el.style.getPropertyValue('--position')), scrubbed);
       await touch('touchCancel', []);
+      await page.waitForFunction(() => window.__galleryTouch.cancelled, null, { timeout: 5000 });
       assert.equal(await stage.getAttribute('data-dragging'), null);
       await cdp.detach();
       assert.ok(await page.locator('.slider-label').first().evaluate(el => el.getBoundingClientRect().bottom <= el.closest('details').querySelector('.compare').getBoundingClientRect().top));

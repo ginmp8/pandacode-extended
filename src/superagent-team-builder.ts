@@ -24,6 +24,24 @@ export interface TeamBuilderInput {
   executionMode: 'approval' | 'full';
 }
 
+// These are optional scenario descriptions, never selected bot IDs or policy.
+const SCENARIO_GUIDANCE = new Map([
+  ['Software Development', {
+    purpose: 'Plan, implement and verify a change against a defined objective.',
+    coordinator: 'Break the change into implementation, integration and verification tasks.',
+    workers: 'Implementation and regression testing specialists.',
+    reviewers: 'Independent correctness and regression evidence reviewers.',
+    review: 'Review changed files, build and regression test evidence. Consider With Approval when human decisions are needed before dependent WorkItems advance.',
+  }],
+  ['Issue Resolution', {
+    purpose: 'Reproduce, diagnose and verify a reported issue.',
+    coordinator: 'Clarify the reported behavior, impact and acceptance criteria.',
+    workers: 'Reproduction and diagnosis specialists; correction and retest specialists.',
+    reviewers: 'Independent reproduction and acceptance-criteria reviewers.',
+    review: 'Review reproduction, root cause and retest evidence. Consider With Approval to inspect the diagnosis before dependent WorkItems advance.',
+  }],
+]);
+
 export class GuidedTeamBuilder {
   private visible = false;
   private step = 1;
@@ -209,6 +227,7 @@ export class GuidedTeamBuilder {
           (selectedId === bot.id ? ' selected' : '') +
           (bot.paused ? ' disabled' : '') + '>' +
           safe(bot.name) + (bot.paused ? ' (paused)' : '') + '</option>').join('');
+    const guidance = SCENARIO_GUIDANCE.get(this.template);
     const steps = ['Purpose', 'Team roles', 'Models and Skills',
       'Execution and review', 'Preflight and Save'];
     let content = '';
@@ -221,9 +240,16 @@ export class GuidedTeamBuilder {
         '<label>Team name<input name="builderName" maxlength="120" required value="' +
         safe(this.name) + '" placeholder="Scenario-specific Team"></label>' +
         '<p>One Team can accept multiple Demands. The Coordinator chooses Workers ' +
-        'from their existing Skills, instructions and native project access.</p>';
+        'from their existing Skills, instructions and native project access.</p>' +
+        (guidance ? '<section aria-label="Scenario purpose suggestions"><h5>Suggested purpose</h5><p>' +
+          safe(guidance.purpose) + '</p><p>Suggestions only. Choose your own Team and existing bots.</p></section>' : '');
     } else if (this.step === 2) {
-      content = '<label>Coordinator<select name="builderCoordinator">' +
+      content = (guidance ? '<section aria-label="Scenario role suggestions"><h5>Suggested role specialties</h5>' +
+        '<dl><dt>Coordinator</dt><dd>' + safe(guidance.coordinator) + '</dd>' +
+        '<dt>Workers</dt><dd>' + safe(guidance.workers) + '</dd>' +
+        '<dt>Optional Reviewers</dt><dd>' + safe(guidance.reviewers) + '</dd></dl>' +
+        '<p>Suggestions only. Choose existing bots; no roles are preselected.</p></section>' : '') +
+        '<label>Coordinator<select name="builderCoordinator">' +
         selectOptions(this.coordinatorId) + '</select></label>' +
         renderBotMultiSelect({
           name:'builderWorkers', label:'Workers (1 to 16)',
@@ -255,7 +281,9 @@ export class GuidedTeamBuilder {
         '<p>Native Council Reviewers are independent read-only roles. ' +
         'Skill presence alone does not prove a running harness can invoke it.</p>';
     } else if (this.step === 4) {
-      content = '<fieldset class="sa-mode-choices"><legend>Execution mode</legend>' +
+      content = (guidance ? '<section aria-label="Scenario review suggestions"><h5>Suggested review and evidence</h5><p>' +
+        safe(guidance.review) + '</p><p>Suggestions only. Your selected execution mode and native Council policy stay unchanged.</p></section>' : '') +
+        '<fieldset class="sa-mode-choices"><legend>Execution mode</legend>' +
         '<label class="sa-mode-option"><input type="radio" name="builderExecutionMode" value="approval"' +
           (this.executionMode === 'approval' ? ' checked' : '') +
           '><span><strong>With Approval</strong><small>Every completed WorkItem waits for an explicit human decision before dependents advance.</small></span></label>' +

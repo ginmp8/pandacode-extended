@@ -967,13 +967,55 @@ test('resolved pins keep their number, replies read as messages, and resolved co
   assert.match(source, /author=\{c\.noteTrusted === true [^}]+\} text=\{c\.note\}/);
   assert.match(source, /<Message key=\{reply\.id\} author=\{replyAuthor\(reply, c\)\} at=\{reply\.createdAt\} text=\{reply\.text\} \/>/);
   assert.match(source, /const thread = hideResolved \? allThread\.filter\(c => c\.status === 'open'\) : allThread;/);
-  assert.match(source, /useState\(\(\) => resolvedHidden\(key\)\)/);
+  assert.match(source, /const resolvedKey = JSON\.stringify\(\[device, t\.projectId \?\? '', t\.sessionId \?\? '', name\]\)/);
+  assert.match(source, /const \[resolvedChoice, setResolvedChoice\] = useState<\{ key: string; hide: boolean \} \| null>\(null\)/);
+  assert.match(source, /resolvedChoice\?\.key === resolvedKey \? resolvedChoice\.hide : resolvedHidden\(resolvedKey\)/);
+  assert.match(source, /setResolvedHidden\(resolvedKey, hide\)/);
+  assert.match(source, /setResolvedChoice\(\{ key: resolvedKey, hide \}\)/);
   assert.equal(resolvedHidden('board-a'), false, 'resolved comments show by default');
   setResolvedHidden('board-a', true);
   assert.equal(resolvedHidden('board-a'), true);
   assert.equal(resolvedHidden('board-b'), false, 'remembered per board');
   setResolvedHidden('board-a', false);
   assert.equal(resolvedHidden('board-a'), false);
+});
+
+test('resolved visibility remembers board A when returning from independent local board keys', () => {
+  const board = (device: string, project: string, session: string, name = 'home.html') => JSON.stringify([device, project, session, name]);
+  const a = board('fixture-phone', 'fixture-project', 'fixture-task');
+  const others = [board('fixture-other', 'fixture-project', 'fixture-task'), board('fixture-phone', 'fixture-other', 'fixture-task'), board('fixture-phone', 'fixture-project', 'fixture-other'), board('fixture-phone', 'fixture-project', 'fixture-task', 'other.html')];
+  const separated = [board('fixture:a', 'b', ''), board('fixture', 'a:b', '')];
+  assert.notEqual(separated[0], separated[1], 'tuple preserves separate identity fields');
+  assert.equal(resolvedHidden(a), false);
+  try {
+    setResolvedHidden(a, true);
+    for (const other of others) assert.equal(resolvedHidden(other), false);
+    assert.equal(resolvedHidden(a), true, 'returning to board A keeps its local choice');
+    setResolvedHidden(separated[0], true);
+    assert.equal(resolvedHidden(separated[1]), false);
+    setResolvedHidden(a, false);
+    assert.equal(resolvedHidden(a), false);
+  } finally {
+    setResolvedHidden(a, false);
+    setResolvedHidden(separated[0], false);
+  }
+});
+
+test('resolved display choice is derived for the current board rather than a previous route', () => {
+  const source = readFileSync(new URL('../src/app/design.tsx', import.meta.url), 'utf8');
+  const expression = source.match(/const hideResolved = ([^;]+);/)?.[1];
+  assert.ok(expression, 'derive hideResolved from the current board key on each render');
+  const a = JSON.stringify(['fixture-route-phone', 'fixture-project', 'fixture-task', 'a.html']);
+  const b = JSON.stringify(['fixture-route-phone', 'fixture-project', 'fixture-task', 'b.html']);
+  const derive = (resolvedKey: string, resolvedChoice: { key: string; hide: boolean } | null) =>
+    runInNewContext(expression!, { resolvedKey, resolvedChoice, resolvedHidden });
+  try {
+    setResolvedHidden(a, true);
+    assert.equal(derive(a, { key: a, hide: true }), true);
+    assert.equal(derive(b, { key: a, hide: true }), false, 'old board choice must not hide another board');
+    assert.equal(derive(a, { key: b, hide: false }), true, 'return derives remembered board A value');
+    assert.equal(derive(a, null), true);
+  } finally { setResolvedHidden(a, false); setResolvedHidden(b, false); }
 });
 
 test('the theme and width switch re-requests the preview under its own key and keeps pins to the board’s width', () => {

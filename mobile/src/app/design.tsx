@@ -188,6 +188,7 @@ export default function DesignScreen() {
   const replyAllowed = useHostAllows(device, 'design.reply');
   const replyServed = useHostSupports(device, 'design.reply');
   const key = `${device}/${t.projectId}/${t.sessionId}/${name}`;
+  const resolvedKey = JSON.stringify([device, t.projectId ?? '', t.sessionId ?? '', name]);
   const aspectScope = { device, ...t };
 
   // Theme and width overrides re-request the preview under their own key; the host's render cache and rate limit still apply.
@@ -198,7 +199,8 @@ export default function DesignScreen() {
   const ownWidth = widthChoice === 'board';
   const ownTheme = themeChoice === 'board';
   const aspectBoard = ownWidth ? name : `${name}@${widthChoice}`;
-  const [hideResolved, setHideResolved] = useState(() => resolvedHidden(key));
+  const [resolvedChoice, setResolvedChoice] = useState<{ key: string; hide: boolean } | null>(null);
+  const hideResolved = resolvedChoice?.key === resolvedKey ? resolvedChoice.hide : resolvedHidden(resolvedKey);
   const loadPreview = useCallback(() => previewArtboard(device, t, name, previewOptions(themeChoice, widthChoice)), [keyAndView]); // eslint-disable-line react-hooks/exhaustive-deps
   const commentLoad = useRef(0);
   const loadComments = useCallback(() => {
@@ -363,8 +365,8 @@ export default function DesignScreen() {
 
   const toggleResolved = (hide: boolean) => {
     haptic('selection');
-    setResolvedHidden(key, hide);
-    setHideResolved(hide);
+    setResolvedHidden(resolvedKey, hide);
+    setResolvedChoice({ key: resolvedKey, hide });
     if (hide && selected && allThread.some(c => c.id === selected && c.status === 'resolved')) setSelection(null);
   };
 

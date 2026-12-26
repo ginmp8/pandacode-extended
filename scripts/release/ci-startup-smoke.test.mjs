@@ -122,6 +122,41 @@ for (const kind of ['valid', 'mismatched-bytes', 'wrong-hash', 'missing-sidecar'
   });
 }
 
+for (const kind of ['valid', 'mismatched-bytes', 'wrong-hash', 'missing-sidecar', 'wrong-filename']) {
+  test(`Linux staged AppImage checksum: ${kind}`, async t => {
+    const { verifyStagedLinuxInstaller } = await import('./ci-startup-smoke.mjs');
+    assert.equal(typeof verifyStagedLinuxInstaller, 'function', 'Linux staged artifact verifier must exist');
+    const directory = await mkdtemp(join(tmpdir(), 'pandacode-linux-staged-checksum-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const bundle = join(directory, 'PandaCode_1.2.3_amd64.AppImage');
+    const staged = join(directory, 'PandaCode-Linux-x86_64.AppImage');
+    const original = 'inert Linux AppImage fixture';
+    await writeFile(bundle, original);
+    const bytes = kind === 'mismatched-bytes' ? 'different inert fixture' : original;
+    await writeFile(staged, bytes);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const declaredHash = kind === 'wrong-hash' ? '0'.repeat(64) : hash;
+    const declaredName = kind === 'wrong-filename' ? 'other.AppImage' : 'PandaCode-Linux-x86_64.AppImage';
+    if (kind !== 'missing-sidecar') await writeFile(`${staged}.sha256`, `${declaredHash}  ${declaredName}\n`);
+    if (kind === 'valid') assert.equal(await verifyStagedLinuxInstaller(bundle, staged), hash);
+    else await assert.rejects(verifyStagedLinuxInstaller(bundle, staged), kind === 'mismatched-bytes'
+      ? /Staged Linux AppImage bytes do not match the startup smoke bundle/
+      : kind === 'missing-sidecar'
+        ? /Staged Linux AppImage SHA-256 sidecar is missing/
+        : /Staged Linux AppImage SHA-256 sidecar does not match the artifact/);
+  });
+}
+
+test('Linux staged AppImage guard runs before the packaged startup observation', async () => {
+  const source = await readFile(new URL('./ci-startup-smoke.mjs', import.meta.url), 'utf8');
+  const main = source.slice(source.indexOf('async function main() {'));
+  const beforePreparation = main.slice(0, main.indexOf('const directory = await mkdtemp'));
+  assert.match(beforePreparation, /(?:if|else if) \(target\.startsWith\('linux-'\)\) \{[\s\S]*?await verifyStagedLinuxInstaller\(installer, join\(releaseDirectory\(version\), config\.asset\)\)/);
+  const guard = main.indexOf('await verifyStagedLinuxInstaller(');
+  const launch = main.indexOf('await observeProcess(command, args,');
+  assert.ok(guard >= 0 && launch > guard, 'verify staged AppImage before the existing Linux startup observation');
+});
+
 for (const kind of ['valid', 'missing', 'directory', 'empty']) {
   test(`Windows installed companion package presence: ${kind}`, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'pandacode-installed-inventory-'));

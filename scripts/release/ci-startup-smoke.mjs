@@ -137,19 +137,27 @@ export async function observeProcess(command, args, { env, cwd, durationMs, expe
 }
 
 // The release workflow uploads the staged asset, while startup uses the bundle.
-export async function verifyStagedWindowsInstaller(installer, staged) {
+async function verifyStagedArtifact(installer, staged, label) {
   const bundleHash = await digest(installer);
   const stagedHash = await digest(staged);
-  if (bundleHash !== stagedHash) throw new Error('Staged Windows installer bytes do not match the startup smoke bundle.');
+  if (bundleHash !== stagedHash) throw new Error(`Staged ${label} bytes do not match the startup smoke bundle.`);
   let sidecar;
   try {
     sidecar = await readFile(`${staged}.sha256`, 'utf8');
   } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('Staged Windows installer SHA-256 sidecar is missing.', { cause: error });
+    if (error.code === 'ENOENT') throw new Error(`Staged ${label} SHA-256 sidecar is missing.`, { cause: error });
     throw error;
   }
-  if (sidecar !== `${stagedHash}  ${basename(staged)}\n`) throw new Error('Staged Windows installer SHA-256 sidecar does not match the artifact.');
+  if (sidecar !== `${stagedHash}  ${basename(staged)}\n`) throw new Error(`Staged ${label} SHA-256 sidecar does not match the artifact.`);
   return stagedHash;
+}
+
+export async function verifyStagedWindowsInstaller(installer, staged) {
+  return verifyStagedArtifact(installer, staged, 'Windows installer');
+}
+
+export async function verifyStagedLinuxInstaller(installer, staged) {
+  return verifyStagedArtifact(installer, staged, 'Linux AppImage');
 }
 
 // Packaging evidence only; neither executable is launched by this check.
@@ -193,6 +201,9 @@ async function main() {
   if (target.startsWith('windows-')) {
     const sha256 = await verifyStagedWindowsInstaller(installer, join(releaseDirectory(version), config.asset));
     console.log(`Windows staged installer matches bundle and SHA-256 sidecar: ${sha256}`);
+  } else if (target.startsWith('linux-')) {
+    const sha256 = await verifyStagedLinuxInstaller(installer, join(releaseDirectory(version), config.asset));
+    console.log(`Linux staged AppImage matches bundle and SHA-256 sidecar: ${sha256}`);
   }
   const directory = await mkdtemp(join(process.env.RUNNER_TEMP, 'pandacode-startup-'));
   const env = smokeEnvironment(process.env, directory);

@@ -289,7 +289,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let teamDemands: DemandIndex[] = [], teamDemandsLoaded = false, teamDemandsHasMore = false;
   let teamArchived = false, globalArchived = false;
   let teamDemandLayout: 'board' | 'list' = 'board';
-  let teamPlanTicketId = '', teamPlan: DemandPlanEvidence | null = null, teamPlanLoaded = false;
+  let teamPlanTicketId = '', teamPlan: DemandPlanEvidence | null = null, teamPlanLoaded = false,
+    teamPlanFailed = false;
   let returnToTeamTasks = false;
   let demandTeamFilter = '', demandStateFilter = '', demandSearch = '', demandSearchDraft = '';
   let demandProjectFilter = '', demandProjectDraft = '';
@@ -378,7 +379,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   async function refreshTeamDemands(teamId: string, archived = teamArchived): Promise<void> {
     if (selected !== teamId) return;
     teamDemands=[]; teamDemandsLoaded=false; teamDemandsHasMore=false;
-    teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false;
+    teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
     const rows=await loadTeamDemandPage(teamId,archived);
     if (selected !== teamId || teamArchived !== archived) return;
     teamDemands=rows; teamDemandsHasMore=rows.length === 100; teamDemandsLoaded=true;
@@ -1066,7 +1067,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         ? teamPlan : null;
       const taskList=showingTasks
         ? '<div class="sa-team-task-detail" role="region" aria-label="Demand task timeline">' +
-          (!teamPlanLoaded
+          (teamPlanFailed
+            ? '<p role="status">Could not load native WorkItems.</p>' +
+              '<button type="button" data-sa-team-demand-tasks="' + safe(demand.id) +
+              '" data-sa-retry-team-plan="true">Retry WorkItems</button>'
+            : !teamPlanLoaded
             ? '<p role="status">Loading native WorkItems…</p>'
             : scopedPlan
               ? '<ol class="sa-team-task-timeline">' +
@@ -1983,7 +1988,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     // status as if the native Tickets had already been re-read.
     allDemands = []; allDemandsLoaded = false; allDemandsHasMore = false;
     teamDemands = []; teamDemandsLoaded = false; teamDemandsHasMore = false;
-    teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false;
+    teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
     memberHistory=null;
     recentBotActivityTeamId=''; recentBotActivityLoaded=false;
     recentBotActivity.clear();
@@ -2510,17 +2515,25 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       const demand=teamDemands.find(item=>item.id===ticketId &&
         item.orchestrationId===teamId && Boolean(item.archived)===teamArchived);
       if (!demand || workspaceView!=='team' || teamPanel!=='demands') return;
-      if (teamPlanTicketId===ticketId) {
-        teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false;render();return;
+      const retry=target.hasAttribute('data-sa-retry-team-plan');
+      if (retry && (teamPlanTicketId!==ticketId || !teamPlanFailed)) return;
+      if (!retry && teamPlanTicketId===ticketId) {
+        teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
+        render();return;
       }
-      teamPlanTicketId=ticketId; teamPlan=null; teamPlanLoaded=false;
+      teamPlanTicketId=ticketId; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
       void work(async()=>{
-        const plan=await call<DemandPlanEvidence|null>('superagent_demand_plan',{ticketId});
-        if (selected!==teamId || teamPlanTicketId!==ticketId) return;
-        if (plan?.ticketId && plan.ticketId!==ticketId) {
-          throw new Error('Native WorkItem plan belongs to another Demand.');
+        try {
+          const plan=await call<DemandPlanEvidence|null>('superagent_demand_plan',{ticketId});
+          if (selected!==teamId || teamPlanTicketId!==ticketId) return;
+          if (plan?.ticketId && plan.ticketId!==ticketId) {
+            throw new Error('Native WorkItem plan belongs to another Demand.');
+          }
+          teamPlan=plan; teamPlanLoaded=true;
+        } catch (cause) {
+          if (selected===teamId && teamPlanTicketId===ticketId) teamPlanFailed=true;
+          throw cause;
         }
-        teamPlan=plan; teamPlanLoaded=true;
       });
       return;
     }
@@ -2912,7 +2925,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       tickets = [];
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
       teamDemands=[]; teamDemandsLoaded=false; teamDemandsHasMore=false;
-      teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false;
+      teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
       inspectedAssignmentId = ''; roleRoster = null; effectiveTeam = null; teamStrategy = null;
       sourcesLoaded = false; sources = []; decisionSourceId = ''; decisions = [];
       sourceIntegrity = null;

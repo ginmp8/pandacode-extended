@@ -72,6 +72,7 @@ test('Orchestrations keeps the reference page and five-step wizard layout', asyn
 async function mountNativeFixture(page: Page, options: {
   reviewers?: number; council?: boolean; mode?: 'approval'|'full'|'off'; enabled?: boolean;
   withTicket?: boolean; ticketState?: string; blockedHasPlan?: boolean; revoked?: boolean;
+  demandPlanFailsOnce?: boolean;
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
   demandAdmission?: 'denied'|'launchFailed';
   archiveProviderUnsettled?: boolean;
@@ -118,6 +119,7 @@ async function mountNativeFixture(page: Page, options: {
       } : null;
     const mutations:Array<{command:string;args:Record<string,unknown>}>=[];
     const reads:Array<{command:string;args:Record<string,unknown>}>=[];
+    let demandPlanFailuresRemaining=opts.demandPlanFailsOnce ? 1 : 0;
     const demandQueries:Array<Record<string,unknown>>=[];
     (window as unknown as {saFixtureDemandQueries:typeof demandQueries})
       .saFixtureDemandQueries=demandQueries;
@@ -238,6 +240,8 @@ async function mountNativeFixture(page: Page, options: {
         edges:[{from:'ticket:demand-1',to:'assignment:attempt-1',relation:'owns_attempt'}],
       } as never;
       if(command==='superagent_demand_plan'){
+        reads.push({command,args});
+        if(demandPlanFailuresRemaining>0){demandPlanFailuresRemaining--;throw Error('Temporary native WorkItem read failure');}
         if(ticket?.state==='blocked' && !opts.blockedHasPlan) return null as never;
         return {
         ticketId:'demand-1',ticketRevision:ticket?.revision ?? 2,
@@ -878,6 +882,53 @@ test('Team tasks board shows only its own native Demands and per-Demand WorkItem
   await expect(details).toContainText('Fix the native example');
   await details.getByRole('button',{name:'Back to Team Tasks'}).click();
   await expect(host.getByRole('region',{name:'Team Demands and Tasks'})).toBeVisible();
+});
+
+test('Team task timeline reports a failed native WorkItem read and retries it',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,demandPlanFailsOnce:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await team.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  const timeline=team.getByRole('region',{name:'Demand task timeline'});
+  await expect(timeline).not.toContainText('Loading native WorkItems…');
+  await expect(timeline).toContainText('Could not load native WorkItems.');
+  await expect(host.getByRole('alert')).toContainText('Temporary native WorkItem read failure');
+  await timeline.getByRole('button',{name:'Retry WorkItems'}).click();
+  await expect(timeline).toContainText('Implement isolated native WorkItem');
+  const reads=await page.evaluate(()=>(window as unknown as {
+    saFixtureReads:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureReads.filter(read=>read.command==='superagent_demand_plan'));
+  expect(reads).toHaveLength(2);
+  expect(reads.every(read=>read.args.ticketId==='demand-1')).toBe(true);
+  const mutations=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureMutations);
+  expect(mutations).toEqual([]);
+});
+
+test('hiding a failed Team task timeline does not retry its native WorkItem read',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,demandPlanFailsOnce:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await team.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  const timeline=team.getByRole('region',{name:'Demand task timeline'});
+  await expect(timeline).toContainText('Could not load native WorkItems.');
+  await team.getByRole('button',{name:'Tasks (Hide)'}).click();
+  await expect(timeline).toHaveCount(0);
+  const reads=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureReads:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureReads.filter(read=>read.command==='superagent_demand_plan'));
+  expect(await reads()).toHaveLength(1);
+  await team.getByRole('button',{name:'Tasks (View)'}).click();
+  await expect(timeline).toContainText('Implement isolated native WorkItem');
+  expect(await reads()).toHaveLength(2);
+  const mutations=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureMutations);
+  expect(mutations).toEqual([]);
 });
 
 test('Close evidence returns from a full Run to the global Demands board',async({page})=>{

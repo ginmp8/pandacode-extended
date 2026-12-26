@@ -2527,7 +2527,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     if (target.hasAttribute('data-sa-return-team')) {
       workspaceView = 'team'; render(); return;
     }
-    if (target.hasAttribute('data-sa-back-runs')) {
+    if (target.hasAttribute('data-sa-back-runs') ||
+        (target.hasAttribute('data-sa-close-details') && workspaceView === 'run')) {
       workspaceView = returnToTeamTasks ? 'team' : 'runs';
       if (returnToTeamTasks) teamPanel='demands';
       inspectedTicket = ''; ticketDetails = null;

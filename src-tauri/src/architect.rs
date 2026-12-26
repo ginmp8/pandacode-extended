@@ -12047,6 +12047,35 @@ fn reconcile_nested_child_seats(
             continue;
         };
         let mut decision = latest_nested_decision(store, root, &root.workers[index])?;
+        // OnTrigger first runs a direct reviewer. A scheduler tick can
+        // revisit that live turn before its callback decides whether a child
+        // is needed. Only an exact, still-pending native decision may wait
+        // without child ownership; all other states reconcile below.
+        let worker = &root.workers[index];
+        if nested_config.escalation == council::NestedEscalation::OnTrigger
+            && matches!(worker.status.as_str(), "waiting" | "running")
+            && decision.as_ref().is_some_and(|decision| {
+                decision.phase == council::NestedEscalationPhase::Preliminary
+                    && !decision.finalized
+                    && decision.decided_at_ms == 0
+                    && decision.trigger.is_none()
+                    && decision.preliminary_score.is_none()
+                    && decision.child_session_id.is_none()
+            })
+            && worker.read_only
+            && worker.council.as_ref().is_some_and(|seat| seat.score.is_none())
+            && worker.reviewer_binding.as_ref().is_some_and(|binding| {
+                binding.validate(root, worker).is_ok()
+                    && validate_current_reviewer_authority(store, root, binding).is_ok()
+                    && bot_reviewers::validate_frozen_seat_for_task(
+                        store, &root.session_id, binding, false,
+                    ).is_ok()
+            })
+            && load(store, &worker.session_id).is_ok_and(|team| team.is_none())
+            && load_council_child_link(store, &worker.session_id).is_ok_and(|link| link.is_none())
+        {
+            continue;
+        }
         let preliminary_pending = nested_config.escalation == council::NestedEscalation::OnTrigger
             && root.workers[index].status == "completed"
             && decision.as_ref().is_none_or(|decision| !decision.finalized && decision.phase == council::NestedEscalationPhase::Preliminary);

@@ -12283,6 +12283,137 @@ fn runtime_dispatch_creates_root_and_child_reviewers_for_all_mode_strategy_pairs
     }
 }
 
+#[test]
+fn m4_s2_active_on_trigger_preliminary_ticks_do_not_require_child_ownership() {
+    use council::{
+        CouncilStrategy as Strategy, NestedEscalation as Escalation,
+        NestedEscalationPhase as Phase, SelectedReviewerMode as Mode,
+    };
+    let (state, root_id) = state_fixture();
+    install_two_phase_team(
+        &state,
+        &root_id,
+        0,
+        &[("nested-a", Mode::Nested), ("nested-b", Mode::Nested)],
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let mut root = load(&store, &root_id).unwrap().unwrap();
+        root.config.workers.push(WorkerProfile {
+            id: "priced-nano".into(),
+            name: "Locally priced reviewer".into(),
+            provider: "codex".into(),
+            model: "gpt-5-nano".into(),
+            reasoning_effort: None,
+        });
+        let composition = root
+            .config
+            .council
+            .as_mut()
+            .unwrap()
+            .composition
+            .as_mut()
+            .unwrap();
+        composition.strategy = Strategy::Escalated;
+        for reviewer in &mut composition.selected {
+            reviewer.nested.as_mut().unwrap().escalation = Escalation::OnTrigger;
+        }
+        composition.validate().unwrap();
+        save(&store, &mut root).unwrap();
+    }
+    let ids = dispatch_council_round(
+        &state,
+        &root_id,
+        vec![
+            council_review_assignment(
+                "m4-s2-active-a",
+                Some("priced-nano"),
+                Some("nested-a"),
+                "security",
+            ),
+            council_review_assignment(
+                "m4-s2-active-b",
+                Some("priced-nano"),
+                Some("nested-b"),
+                "quality",
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ids.len(), 2);
+    // Represent admitted preliminary provider turns without launching an
+    // installed or credentialed external harness.
+    mark_council_round_waiting(&state, &root_id, 1);
+    let store = state.store.lock().unwrap();
+    let mut root = load(&store, &root_id).unwrap().unwrap();
+    assert_eq!(root.workers.len(), 2);
+    root.workers[0].status = "running".into();
+    save(&store, &mut root).unwrap();
+    let no_agents = std::collections::HashMap::new();
+    let sessions: i64 = store
+        .db
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    let decisions = root
+        .workers
+        .iter()
+        .map(|worker| {
+            let decision = latest_nested_decision(&store, &root, worker).unwrap().unwrap();
+            assert_eq!(decision.phase, Phase::Preliminary);
+            assert!(!decision.finalized && decision.child_session_id.is_none());
+            assert!(load(&store, &worker.session_id).unwrap().is_none());
+            assert!(load_council_child_link(&store, &worker.session_id).unwrap().is_none());
+            decision
+        })
+        .collect::<Vec<_>>();
+    // A scheduler tick can revisit both preliminary reviews before either
+    // finishes. Their real native decision must remain unchanged.
+    for _ in 0..2 {
+        assert!(!reconcile_nested_child_seats(&store, &no_agents, &mut root).unwrap(),
+            "an active preliminary review has no child ownership receipt yet");
+        assert_eq!(root.workers[0].status, "running");
+        assert_eq!(root.workers[1].status, "waiting");
+        assert!(root.workers.iter().all(|worker| worker.error.is_none()
+            && worker.council.as_ref().unwrap().score.is_none()));
+        for (worker, decision) in root.workers.iter().zip(&decisions) {
+            assert_eq!(
+                latest_nested_decision(&store, &root, worker).unwrap().as_ref(),
+                Some(decision)
+            );
+        }
+        assert!(!verified_council_pass(&store, &root));
+    }
+    // Missing decision and malformed ownership of the exact active reviewer
+    // session are not legitimate pending preliminary states.
+    assert_eq!(
+        store.db.execute(
+            "DELETE FROM architect_requests WHERE parent_session_id=?1
+             AND kind='council_nested_escalation_decision' AND worker_id=?2",
+            params![root_id, root.workers[0].id],
+        ).unwrap(),
+        1
+    );
+    persist_council_record(
+        &store,
+        &root_id,
+        "malformed-preliminary-child-link",
+        "council_child_link",
+        &json!({"childSessionId": root.workers[1].session_id}),
+        &root.workers[1].id,
+    )
+    .unwrap();
+    assert!(reconcile_nested_child_seats(&store, &no_agents, &mut root).unwrap());
+    assert_eq!(root.workers[0].status, "failed");
+    assert!(root.workers[0].error.as_deref().unwrap().contains("no native ownership receipt"));
+    assert_eq!(root.workers[1].status, "failed");
+    assert!(root.workers[1].error.as_deref().unwrap().contains("invalid nested Council ownership link"));
+    assert_eq!(
+        sessions,
+        store.db.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0)).unwrap()
+    );
+    assert!(!verified_council_pass(&store, &root));
+}
+
 // Pinned native security and mixed child-failure regressions from PR #152.
 #[test]
 fn native_nested_child_failure_propagates_beside_a_passing_required_child() {

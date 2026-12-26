@@ -1122,7 +1122,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
                   (item.childTicketState ? ' · Native Ticket: ' + safe(item.childTicketState) : '') +
                   (item.dependsOn.length ? ' · After: ' + safe(item.dependsOn.join(', ')) : '') +
                   '</small><small>' +
-                  safe(workItemProgressHint(item,scopedPlan.items)) + '</small></li>').join('') +
+                  safe(workItemProgressHint(item,scopedPlan.items)) + '</small>' +
+                  (item.state==='blocked' && item.lastReason
+                    ? '<small>Blocked reason: ' + safe(item.lastReason) + '</small>' : '') + '</li>').join('') +
                 '</ol>'
               : '<p>No native WorkItem plan has been issued for this Demand yet.</p>') +
           '<button type="button" data-sa-open-demand="' + safe(demand.id) +

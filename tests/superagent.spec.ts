@@ -227,6 +227,16 @@ async function mountNativeFixture(page: Page, options: {
         return (opts.memberHistoryCrossTeam ? [all.at(-1)] : list) as never;
       }
       if(command==='superagent_snapshot')return snapshot(String(args.ticketId)) as never;
+      if(command==='superagent_graph')return {
+        ticketId:'demand-1',ticketRevision:ticket?.revision??2,truncatedAttempts:false,
+        nodes:[
+          {id:'ticket:demand-1',kind:'ticket',state:ticket?.state??'running',label:'Demand',
+            botId:null,attempt:null,active:true},
+          {id:'assignment:attempt-1',kind:'assignment',state:'running',label:'Attempt 1',
+            botId:'worker',attempt:1,active:true},
+        ],
+        edges:[{from:'ticket:demand-1',to:'assignment:attempt-1',relation:'owns_attempt'}],
+      } as never;
       if(command==='superagent_demand_plan'){
         if(ticket?.state==='blocked' && !opts.blockedHasPlan) return null as never;
         return {
@@ -769,6 +779,52 @@ test('native run inspector opens the exact assigned bot conversation',async({pag
   await host.getByRole('button',{name:'Teams',exact:true}).click();
   expect(await page.evaluate(()=>
     (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents[0].isCurrent())).toBe(false);
+});
+
+test('closing a native assignment returns focus to the exact attempt trigger',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const opener=host.locator('[data-sa-inspect-assignment="attempt-1"]');
+  await opener.focus();
+  await page.keyboard.press('Enter');
+  const inspector=host.getByRole('region',{name:'Native assignment inspector'});
+  await expect(inspector).toBeVisible();
+  await expect(opener).toHaveAttribute('aria-expanded','true');
+  await expect(opener).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(inspector.getByRole('button',{name:'Open Worker chat'})).toBeFocused();
+  await page.keyboard.press('Tab');
+  const close=inspector.getByRole('button',{name:'Close attempt'});
+  await expect(close).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(inspector).toHaveCount(0);
+  await expect(opener).toHaveAttribute('aria-expanded','false');
+  await expect(opener).toBeFocused();
+});
+
+test('closing a graph-opened assignment returns focus to its graph trigger',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  await host.getByRole('button',{name:'Inspect graph'}).click();
+  const opener=host.getByRole('button',{name:'Inspect graph attempt 1'});
+  await expect(opener).toBeVisible();
+  await opener.focus();
+  await page.keyboard.press('Enter');
+  const inspector=host.getByRole('region',{name:'Native assignment inspector'});
+  const attemptTrigger=host.locator('[data-sa-inspect-assignment="attempt-1"]');
+  await expect(inspector).toBeVisible();
+  await expect(attemptTrigger).toHaveAttribute('aria-expanded','true');
+  await expect(inspector).toBeFocused();
+  const close=inspector.getByRole('button',{name:'Close attempt'});
+  await close.focus();
+  await page.keyboard.press('Enter');
+  await expect(inspector).toHaveCount(0);
+  await expect(attemptTrigger).toHaveAttribute('aria-expanded','false');
+  await expect(opener).toBeFocused();
 });
 
 test('a native child WorkItem opens its own bot session, not a separate SuperAgent chat',async({page})=>{

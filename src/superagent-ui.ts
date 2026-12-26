@@ -330,6 +330,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   const guidedBuilder = new GuidedTeamBuilder();
   let rejectingTicket = '', inspectedTicket = '';
   let inspectedAssignmentId = '';
+  let assignmentReturnFocus: { id:string; graph:boolean } | null = null;
   let activityMode: 'all' | 'compact' | 'json' = 'all';
   let activityFilter = '';
   let ticketDetails: TicketDetails | null = null;
@@ -3170,7 +3171,18 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       render(); return;
     }
     if (target.hasAttribute('data-sa-close-assignment')) {
-      inspectedAssignmentId = ''; render(); return;
+      const returnFocus = assignmentReturnFocus;
+      inspectedAssignmentId = ''; assignmentReturnFocus = null; render();
+      if (returnFocus) {
+        const graphTrigger = returnFocus.graph ? Array.from(
+          host.querySelectorAll<HTMLButtonElement>('[data-sa-graph-inspect-assignment]'),
+        ).find(button => button.dataset.saGraphInspectAssignment === returnFocus.id) : null;
+        (graphTrigger ?? Array.from(
+          host.querySelectorAll<HTMLButtonElement>('[data-sa-inspect-assignment]'),
+        ).find(button => button.dataset.saInspectAssignment === returnFocus.id))
+          ?.focus({preventScroll:true});
+      }
+      return;
     }
     if (target.dataset.saGraphInspectAssignment) {
       const assignmentId = target.dataset.saGraphInspectAssignment;
@@ -3186,15 +3198,18 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           snapshot.ticket.id !== inspectedTicket ||
           node.botId !== assignment.botId || node.attempt !== assignment.attempt) return;
       inspectedAssignmentId = assignmentId;
+      assignmentReturnFocus = {id:assignmentId,graph:true};
       render();
       host.querySelector<HTMLElement>('.sa-assignment-inspector')?.focus({preventScroll:true});
       return;
     }
     if (target.dataset.saInspectAssignment) {
+      const assignmentId = target.dataset.saInspectAssignment;
       if (ticketDetails?.ticket.id !== inspectedTicket ||
-          !ticketDetails.assignments.some(item => item.id === target.dataset.saInspectAssignment)) return;
-      inspectedAssignmentId = inspectedAssignmentId === target.dataset.saInspectAssignment
-        ? '' : target.dataset.saInspectAssignment;
+          !ticketDetails.assignments.some(item => item.id === assignmentId)) return;
+      const opening = inspectedAssignmentId !== assignmentId;
+      inspectedAssignmentId = opening ? assignmentId : '';
+      assignmentReturnFocus = opening ? {id:assignmentId,graph:false} : null;
       render();
       return;
     }

@@ -134,7 +134,10 @@ export function mountFeatureControls(host: HTMLElement): () => void {
       host.append(clients);
       disposeClients = mountLocalMcpClients(clients, call);
     }
-    if (focus) host.querySelector<HTMLInputElement>('input[data-feature="' + focus + '"],input[data-direct-routes]')?.focus({ preventScroll: true });
+    if (focus) {
+      const selector = focus === 'directRoutes' ? 'input[data-direct-routes]' : 'input[data-feature="' + focus + '"]';
+      host.querySelector<HTMLInputElement>(selector)?.focus({ preventScroll: true });
+    }
   };
 
   const reload = async (): Promise<void> => {

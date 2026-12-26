@@ -335,6 +335,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let assignmentReturnFocus: { id:string; graph:boolean } | null = null;
   let activityMode: 'all' | 'compact' | 'json' = 'all';
   let activityFilter = '';
+  let activityDisplay: {ticketId:string;teamId:string;limit:number;rows:Activity[]} | null = null;
+  let activityPending = false, activityError = '';
+  let activityContext = '', activityContextVersion = 0, activityRequest = 0;
   let ticketDetails: TicketDetails | null = null;
   // Bounded, opt-in native observations; never a live-presence or completion claim.
   let recentBotActivityTeamId='';
@@ -529,6 +532,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   function render(): void {
     memberChatEpoch.observe(memberChatContext());
     if (!host.isConnected) return;
+    syncActivityContext();
     const focusedControl = captureFocusedControl();
     const multiselectState = captureBotMultiSelectState(host);
     // A different Ticket is a different confidentiality boundary. Native
@@ -616,7 +620,10 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     const commentStatus = issueCommentStatus && inspected &&
       issueCommentStatus.ticketId === inspected.id &&
       issueCommentStatus.ticketRevision === inspected.revision ? issueCommentStatus : null;
-    const activity = (ticketDetails?.activity ?? []).filter(entry => {
+    const nativeActivity = activityDisplay?.ticketId === inspectedTicket &&
+      activityDisplay.teamId === selected ? activityDisplay.rows : (ticketDetails?.activity ?? []);
+    const activityNextLimit = (activityDisplay?.limit ?? 50) < 100 ? 100 : 200;
+    const activity = nativeActivity.filter(entry => {
       const needle = activityFilter.trim().toLowerCase();
       return !needle || (entry.kind + ' ' + entry.detail + ' ' + entry.id).toLowerCase().includes(needle);
     });
@@ -873,8 +880,19 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           '</button>').join('') + '</nav>' +
         '<label class="sa-activity-filter">Filter native activity<input type="search" data-sa-activity-filter value="' +
         safe(activityFilter) + '" placeholder="Event type, detail or ID"></label>' +
-        '<p class="sa-activity-source">' + activity.length + ' native events in view · ' +
-        'bounded latest-50 Ticket snapshot, native audit order. No inferred status.</p>' +
+        '<p class="sa-activity-source">' + nativeActivity.length + ' native events loaded · ' +
+        activity.length + ' match filter · maximum 200, native audit order. No inferred status.</p>' +
+        (activityPending ? '<p role="status">Loading older history; the latest 50 snapshot remains visible.</p>' : '') +
+        (activityError ? '<p role="alert">' + safe(activityError) + '</p>' : '') +
+        (activityError ? '<p>The latest 50 snapshot remains visible; older history was not loaded.</p>' : '') +
+        (activityPending ? '' : activityError
+          ? '<button type="button" data-sa-activity-load="' +
+            safe(String(activityDisplay?.limit ?? 100)) + '">Retry loading older activity</button>'
+          : nativeActivity.length >= (activityDisplay?.limit ?? 50) &&
+            (activityDisplay?.limit ?? 50) < 200
+            ? '<button type="button" data-sa-activity-load="' +
+              safe(String(activityNextLimit)) + '">Load older events (' +
+              activityNextLimit + ')</button>' : '') +
         auditContent +
         '<h5>Linked GitHub threads (context references only)</h5><ul class="sa-linked-threads">' +
         (threadLinks.map(link => '<li>' + safe(link.repository) + ' / ' +
@@ -1930,7 +1948,10 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     restoreFocusedControl(focusedControl);
   }
   async function refreshTicketDetails(): Promise<TicketDetails | null> {
+    syncActivityContext();
     const id = inspectedTicket;
+    const teamId = selected;
+    const contextVersion = activityContextVersion;
     if (!id || !tickets.some(ticket => ticket.id === id)) {
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
       inspectedAssignmentId = ''; return null;
@@ -1978,9 +1999,54 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       // Keep the ticket row and its grant/history pinned to one native revision.
       const index = tickets.findIndex(ticket => ticket.id === id);
       if (index >= 0) tickets[index] = snapshot.ticket;
+      if (workspaceView === 'run' && selected === teamId && activityContextVersion === contextVersion &&
+          snapshot.ticket.orchestrationId === teamId) {
+        const desiredLimit = activityDisplay?.ticketId === id && activityDisplay.teamId === teamId
+          ? activityDisplay.limit : 50;
+        activityDisplay = {ticketId:id,teamId,limit:desiredLimit,rows:snapshot.activity.slice(0,50)};
+        activityPending = false; activityError = '';
+        if (desiredLimit > 50) void loadActivityHistory(desiredLimit);
+      }
       return snapshot;
     }
     return null;
+  }
+  function syncActivityContext(): void {
+    const next = workspaceView === 'run' && inspectedTicket ? selected + '\0' + inspectedTicket : '';
+    if (next === activityContext) return;
+    activityContext = next;
+    activityContextVersion++;
+    activityRequest++;
+    activityDisplay = null;
+    activityPending = false;
+    activityError = '';
+  }
+  async function loadActivityHistory(limit: number): Promise<void> {
+    const id = inspectedTicket, teamId = selected;
+    const ticket = ticketDetails?.ticket;
+    const version = activityContextVersion, request = ++activityRequest;
+    if (!id || workspaceView !== 'run' || !ticket || ticket.id !== id ||
+        ticket.orchestrationId !== teamId || !tickets.some(item =>
+          item.id === id && item.orchestrationId === teamId) ||
+        ![100,200].includes(limit)) return;
+    activityDisplay = {ticketId:id,teamId,limit,rows:ticketDetails!.activity.slice(0,50)};
+    activityPending = true; activityError = '';
+    render();
+    const current = () => request === activityRequest && version === activityContextVersion &&
+      workspaceView === 'run' && selected === teamId && inspectedTicket === id &&
+      ticketDetails?.ticket.id === id && ticketDetails.ticket.orchestrationId === teamId;
+    try {
+      const rows = await call<Activity[]>('superagent_activity',{ticketId:id,limit});
+      if (!current()) return;
+      if (!Array.isArray(rows) || rows.length > limit) throw new Error('Native activity returned an invalid bounded history.');
+      activityDisplay = {ticketId:id,teamId,limit,rows};
+      activityPending = false; activityError = '';
+    } catch (cause) {
+      if (!current()) return;
+      activityPending = false;
+      activityError = cause instanceof Error ? cause.message : 'Native activity could not be loaded.';
+    }
+    render();
   }
   async function reload(): Promise<void> {
     loading = true;
@@ -2448,6 +2514,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       activityMode = mode as typeof activityMode;
       render();
       host.querySelector<HTMLButtonElement>('[data-sa-activity-mode="' + mode + '"]')?.focus({preventScroll:true});
+      return;
+    }
+    if (target.dataset.saActivityLoad) {
+      const limit = Number(target.dataset.saActivityLoad);
+      if ((limit !== 100 && limit !== 200) || activityPending) return;
+      void loadActivityHistory(limit);
       return;
     }
     if (target.dataset.saGlobalDemandLayout) {

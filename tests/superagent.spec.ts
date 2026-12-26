@@ -78,6 +78,9 @@ async function mountNativeFixture(page: Page, options: {
   archiveProviderUnsettled?: boolean;
   memberHistory?: boolean; memberHistoryCrossTeam?: boolean;
   omitRunAssignmentOnRefresh?: boolean;
+  activityRows?: number;
+  activityFailsOnce?: boolean;
+  activityDeferFirst?: boolean;
 }={}) {
   await page.evaluate(async opts => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -124,6 +127,18 @@ async function mountNativeFixture(page: Page, options: {
     (window as unknown as {saFixtureOmitRunAssignment:()=>void})
       .saFixtureOmitRunAssignment=()=>{omitRunAssignmentOnRefresh=true;};
     let demandPlanFailuresRemaining=opts.demandPlanFailsOnce ? 1 : 0;
+    const auditRows=Array.from({length:opts.activityRows??0},(_,index)=>({
+      id:index+1,kind:'checkpoint',detail:`checkpoint-${String(index+1).padStart(3,'0')}`,
+      at:1_700_000_000_000+index,
+    })).reverse();
+    const activityReads:Array<{command:string;args:Record<string,unknown>}> = [];
+    (window as unknown as {saFixtureActivityReads:typeof activityReads}).saFixtureActivityReads=activityReads;
+    let activityFailuresRemaining=opts.activityFailsOnce ? 1 : 0;
+    let activityDeferred:((value:typeof auditRows)=>void)|null=null;
+    (window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity=()=>{
+      if (!activityDeferred || auditRows.length!==55) throw Error('Expected pending 55-row activity response');
+      activityDeferred(auditRows); activityDeferred=null;
+    };
     const demandQueries:Array<Record<string,unknown>>=[];
     (window as unknown as {saFixtureDemandQueries:typeof demandQueries})
       .saFixtureDemandQueries=demandQueries;
@@ -163,7 +178,7 @@ async function mountNativeFixture(page: Page, options: {
         attemptInsights:omitRunAssignmentOnRefresh ? [] : [{assignmentId:isChild?'child-attempt':'attempt-1',
           currentAssignment:true,hasResult:false,mandateRevoked:false,
           runBudgetExpired:false,remainingRunBudgetMs:20_000}],
-        activity:[],teamSnapshot:null,finalizationGate:'not_pending',
+        activity:auditRows.slice(0,50),teamSnapshot:null,finalizationGate:'not_pending',
       };
     };
     const mounted=mountSuperagent(host,async(command,args={})=>{
@@ -233,6 +248,14 @@ async function mountNativeFixture(page: Page, options: {
         return (opts.memberHistoryCrossTeam ? [all.at(-1)] : list) as never;
       }
       if(command==='superagent_snapshot')return snapshot(String(args.ticketId)) as never;
+      if(command==='superagent_activity'){
+        activityReads.push({command,args});
+        if(args.ticketId!=='demand-1')throw Error('Wrong native Ticket');
+        if(activityFailuresRemaining>0){activityFailuresRemaining--;throw Error('Temporary native activity read failure');}
+        if(opts.activityDeferFirst && activityReads.length===1)
+          return await new Promise<typeof auditRows>(resolve=>{activityDeferred=resolve;}) as never;
+        return auditRows.slice(0,Number(args.limit)) as never;
+      }
       if(command==='superagent_graph')return {
         ticketId:'demand-1',ticketRevision:ticket?.revision??2,truncatedAttempts:false,
         nodes:[
@@ -787,6 +810,132 @@ test('native run inspector opens the exact assigned bot conversation',async({pag
   await host.getByRole('button',{name:'Teams',exact:true}).click();
   expect(await page.evaluate(()=>
     (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents[0].isCurrent())).toBe(false);
+});
+
+test('native activity expands older audit history from the selected Ticket',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:55});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity).toContainText('checkpoint-055');
+  await expect(activity).toContainText('checkpoint-006');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-055');
+  await expect(activity).toContainText('checkpoint-055');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-001');
+  await expect(activity).toContainText('No matching native events.');
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureActivityReads:Array<unknown>}).saFixtureActivityReads
+  )).toEqual([]);
+  await activity.getByRole('button',{name:/load older|older activity/i}).click();
+  await expect(activity).toContainText('checkpoint-001');
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureActivityReads:Array<{args:Record<string,unknown>}>})
+      .saFixtureActivityReads.map(read=>read.args)
+  )).toEqual([{ticketId:'demand-1',limit:100}]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity stops at 200 and keeps display mode and filter on Run refresh',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:205});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity).toContainText('checkpoint-205');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-1');
+  await activity.getByRole('button',{name:'JSON'}).click();
+  await activity.getByRole('button',{name:'Load older events (100)'}).click();
+  await expect(activity).toContainText('checkpoint-106');
+  await activity.getByRole('button',{name:'Load older events (200)'}).click();
+  await expect(activity).toContainText('checkpoint-100');
+  await activity.locator('[data-sa-activity-filter]').fill('');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-005');
+  await expect(activity).toContainText('200 native events loaded');
+  await expect(activity.locator('[data-sa-activity-mode="json"]')).toHaveAttribute('aria-pressed','true');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-1');
+  await expect(activity.locator('[data-sa-activity-filter]')).toHaveValue('checkpoint-1');
+  await expect(activity.getByRole('button',{name:/Load older events|Retry older activity/})).toHaveCount(0);
+  await page.evaluate(async()=>(window as unknown as {saFixtureRefresh:()=>Promise<void>}).saFixtureRefresh());
+  await expect(activity.locator('.sa-audit-json')).toContainText('checkpoint-199');
+  await expect(activity.locator('.sa-audit-json')).toContainText('checkpoint-100');
+  const refreshedJson=await activity.locator('.sa-audit-json').innerText();
+  expect(refreshedJson.indexOf('checkpoint-199')).toBeLessThan(refreshedJson.indexOf('checkpoint-100'));
+  await expect(activity.locator('[data-sa-activity-mode="json"]')).toHaveAttribute('aria-pressed','true');
+  await expect(activity.locator('[data-sa-activity-filter]')).toHaveValue('checkpoint-1');
+  await expect(activity.getByRole('button',{name:'Compact'})).toBeVisible();
+  await activity.getByRole('button',{name:'Compact'}).click();
+  await page.evaluate(async()=>(window as unknown as {saFixtureRefresh:()=>Promise<void>}).saFixtureRefresh());
+  await expect(activity.locator('[data-sa-activity-mode="compact"]')).toHaveAttribute('aria-pressed','true');
+  await expect(activity.locator('[data-sa-activity-filter]')).toHaveValue('checkpoint-1');
+  await expect(activity).toContainText('checkpoint-100');
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureActivityReads:Array<{args:Record<string,unknown>}>})
+      .saFixtureActivityReads.map(read=>read.args)
+  )).toEqual([
+    {ticketId:'demand-1',limit:100},{ticketId:'demand-1',limit:200},
+    {ticketId:'demand-1',limit:200},{ticketId:'demand-1',limit:200},
+  ]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity retries a failed scoped read',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:55,activityFailsOnce:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  let activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity.getByRole('button',{name:'Load older events (100)'})).toBeVisible();
+  await activity.getByRole('button',{name:'Load older events (100)'}).click();
+  await expect(activity.getByRole('alert')).toContainText('Temporary native activity read failure');
+  await expect(activity).toContainText('50 native events loaded');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-001');
+  await expect(activity.getByRole('button',{name:'Retry loading older activity'})).toBeVisible();
+  await activity.getByRole('button',{name:'Retry loading older activity'}).click();
+  await expect(activity).toContainText('checkpoint-001');
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await activity.getByRole('button',{name:'Load older events (100)'}).click();
+  await expect(activity).toContainText('checkpoint-001');
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureActivityReads:Array<{args:Record<string,unknown>}>})
+      .saFixtureActivityReads.map(read=>read.args)
+  )).toEqual([
+    {ticketId:'demand-1',limit:100},{ticketId:'demand-1',limit:100},
+    {ticketId:'demand-1',limit:100},
+  ]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity drops a deferred response after leaving the selected Run',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:55,activityDeferFirst:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  let activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity.getByRole('button',{name:'Load older events (100)'})).toBeVisible();
+  await activity.getByRole('button',{name:'Load older events (100)'}).click();
+  await expect(activity.getByRole('status')).toContainText('latest 50 snapshot remains visible');
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity).toContainText('50 native events loaded');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-001');
+  await page.evaluate(()=>(window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity());
+  await expect(activity).toContainText('50 native events loaded');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-001');
+  await expect(activity.getByRole('status')).toHaveCount(0);
+  expect(await page.evaluate(()=>(window as unknown as {
+    saFixtureActivityReads:Array<{args:Record<string,unknown>}>
+  }).saFixtureActivityReads.map(read=>read.args))).toEqual([{ticketId:'demand-1',limit:100}]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
 });
 
 test('returning from a native run worker chat restores the exact fresh attempt and focus',async({page})=>{

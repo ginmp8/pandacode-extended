@@ -39,6 +39,12 @@ pub struct HubRepo {
 #[serde(rename_all = "camelCase")]
 pub struct HubPull {
     pub number: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub head_oid: Option<String>,
+    pub head_repo_id: Option<String>,
+    /// The PR's currently reported test merge commit, not a merge operation.
+    pub merge_test_oid: Option<String>,
     pub title: String,
     pub author: String,
     pub state: String,
@@ -68,6 +74,15 @@ pub struct HubIssue {
 #[serde(rename_all = "camelCase")]
 pub struct HubRun {
     pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub workflow_id: Option<i64>,
+    /// Reported by the run; this is not proof of the actual checkout.
+    pub tested_sha: Option<String>,
+    pub head_repo_id: Option<String>,
+    pub attempt_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub associations: Option<Vec<HubAssociation>>,
     pub workflow: String,
     pub title: String,
     pub branch: String,
@@ -80,8 +95,22 @@ pub struct HubRun {
     pub url: String,
     /// How many times the run was attempted; re-runs count up from 1.
     pub attempt: i64,
-    /// Pull requests in this repository the run's head belongs to (empty for forks).
+    /// Legacy PR numbers for display links; not revision provenance.
     pub pulls: Vec<i64>,
+}
+#[derive(Debug, Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAssociation {
+    pub pull: i64,
+    pub repo: String,
+    /// Association source head, which GitHub can refresh by branch; not the reported run SHA.
+    pub source_head_sha: Option<String>,
+}
+#[derive(Debug, Serialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubRunSnapshot {
+    pub items: Vec<HubRun>,
+    pub complete: bool,
 }
 /// A run's jobs and uploaded artifacts, read when its row is expanded, and its earlier
 /// attempts (newest first) when it was re-run.
@@ -210,30 +239,69 @@ fn author(value: &serde_json::Value) -> String {
     value.get("author").map(|author| text(author, "login")).unwrap_or_default()
 }
 
-pub fn pulls(repo: &str) -> Result<Vec<HubPull>, String> {
+const MAX_SAFE_ID: i64 = 9_007_199_254_740_991;
+
+fn positive_id(value: &serde_json::Value, key: &str) -> Option<i64> {
+    value.get(key)?.as_i64().filter(|n| (1..=MAX_SAFE_ID).contains(n))
+}
+
+fn oid(value: &serde_json::Value, key: &str) -> Option<String> {
+    let sha = value.get(key)?.as_str()?;
+    (matches!(sha.len(), 40 | 64)
+        && sha.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then(|| sha.to_string())
+}
+
+fn node_id(value: &serde_json::Value, key: &str) -> Option<String> {
+    let id = value.get(key)?.as_str()?;
+    (!id.is_empty() && id.len() <= 256
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'/' | b'=')))
+        .then(|| id.to_string())
+}
+
+/// The PR list is already scoped to the requested base repository.
+fn pulls_of(repo: &str, value: &serde_json::Value) -> Result<Vec<HubPull>, String> {
     let repo = valid_repo(repo)?;
-    let fields = "number,title,author,state,isDraft,headRefName,baseRefName,updatedAt,url,reviewDecision,statusCheckRollup,additions,deletions,labels";
-    let capture = run_gh(&account_root(), &["pr", "list", &format!("--repo={repo}"), "--state=open", &format!("--limit={LIST_LIMIT}"), &format!("--json={fields}")], TIMEOUT)?;
-    let value = json(&capture)?;
     let items = value.as_array().ok_or("GitHub returned an unexpected response.")?;
+    let mut counts = std::collections::HashMap::new();
+    for item in items {
+        if let Some(number) = positive_id(item, "number") {
+            *counts.entry(number).or_insert(0usize) += 1;
+        }
+    }
     Ok(items
         .iter()
-        .map(|item| HubPull {
-            number: item.get("number").and_then(|v| v.as_i64()).unwrap_or_default(),
-            title: text(item, "title"),
-            author: author(item),
-            state: state_of(item),
-            head: text(item, "headRefName"),
-            base: text(item, "baseRefName"),
-            updated_at: text(item, "updatedAt"),
-            url: text(item, "url"),
-            review: text(item, "reviewDecision").to_ascii_lowercase(),
-            checks: checks_summary(item.get("statusCheckRollup")),
-            additions: item.get("additions").and_then(|v| v.as_i64()).unwrap_or_default(),
-            deletions: item.get("deletions").and_then(|v| v.as_i64()).unwrap_or_default(),
-            labels: names(item, "labels", "name"),
+        .map(|item| {
+            let number = positive_id(item, "number");
+            let provenance = number.filter(|number| counts.get(number) == Some(&1));
+            HubPull {
+                number: number.unwrap_or_default(),
+                repo: provenance.map(|_| repo.clone()),
+                head_oid: provenance.and_then(|_| oid(item, "headRefOid")),
+                head_repo_id: provenance.and_then(|_| node_id(item.get("headRepository")?, "id")),
+                merge_test_oid: provenance.and_then(|_| oid(item.get("potentialMergeCommit")?, "oid")),
+                title: text(item, "title"),
+                author: author(item),
+                state: state_of(item),
+                head: text(item, "headRefName"),
+                base: text(item, "baseRefName"),
+                updated_at: text(item, "updatedAt"),
+                url: text(item, "url"),
+                review: text(item, "reviewDecision").to_ascii_lowercase(),
+                checks: checks_summary(item.get("statusCheckRollup")),
+                additions: item.get("additions").and_then(|v| v.as_i64()).unwrap_or_default(),
+                deletions: item.get("deletions").and_then(|v| v.as_i64()).unwrap_or_default(),
+                labels: names(item, "labels", "name"),
+            }
         })
         .collect())
+}
+
+pub fn pulls(repo: &str) -> Result<Vec<HubPull>, String> {
+    let repo = valid_repo(repo)?;
+    let fields = "number,title,author,state,isDraft,headRefName,baseRefName,updatedAt,url,reviewDecision,statusCheckRollup,additions,deletions,labels,headRefOid,headRepository,potentialMergeCommit";
+    let capture = run_gh(&account_root(), &["pr", "list", &format!("--repo={repo}"), "--state=open", &format!("--limit={LIST_LIMIT}"), &format!("--json={fields}")], TIMEOUT)?;
+    pulls_of(&repo, &json(&capture)?)
 }
 
 pub fn issues(repo: &str) -> Result<Vec<HubIssue>, String> {
@@ -277,12 +345,114 @@ fn list<'a>(value: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] 
     value.get(key).and_then(|v| v.as_array()).map_or(&[], |items| items.as_slice())
 }
 
-/// Runs from the REST `actions/runs` response.
-pub fn runs_of(value: &serde_json::Value) -> Vec<HubRun> {
-    list(value, "workflow_runs")
-        .iter()
-        .map(|item| HubRun {
-            id: number(item, "id"),
+fn run_repo_id(repo: &str, item: &serde_json::Value) -> Option<i64> {
+    let repository = item.get("repository")?;
+    let name = repository.get("full_name")?.as_str()?;
+    (valid_repo(name).ok()?.as_str() == name && name.eq_ignore_ascii_case(repo))
+        .then(|| positive_id(repository, "id")).flatten()
+}
+
+fn run_head_repository(item: &serde_json::Value) -> Option<(i64, String)> {
+    let repository = item.get("head_repository")?;
+    Some((positive_id(repository, "id")?, node_id(repository, "node_id")?))
+}
+
+fn association_of(
+    repo: &str, item: &serde_json::Value, base_id: i64, head_id: i64,
+) -> (Option<Vec<HubAssociation>>, bool) {
+    let Some(pulls) = item.get("pull_requests").and_then(|value| value.as_array()) else {
+        return (None, false);
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut associations = Vec::new();
+    let mut complete = true;
+    for pull in pulls {
+        let Some(number) = positive_id(pull, "number") else { return (None, false) };
+        let Some(base) = pull.get("base").and_then(|value| value.get("repo"))
+            .and_then(|value| positive_id(value, "id")) else { return (None, false) };
+        if base != base_id {
+            continue; // Explicitly a different base repository.
+        }
+        let Some(head) = pull.get("head") else { return (None, false) };
+        if head.get("repo").and_then(|value| positive_id(value, "id")) != Some(head_id)
+            || !seen.insert(number) {
+            return (None, false);
+        }
+        let source_head_sha = oid(head, "sha");
+        complete &= source_head_sha.is_some();
+        associations.push(HubAssociation { pull: number, repo: repo.to_string(), source_head_sha });
+    }
+    (Some(associations), complete)
+}
+
+/// Unknown event/status or absent branch metadata cannot establish visible coverage.
+fn run_context_known(item: &serde_json::Value) -> bool {
+    let event = item.get("event").and_then(|value| value.as_str());
+    let status = item.get("status").and_then(|value| value.as_str());
+    let conclusion = item.get("conclusion").and_then(|value| value.as_str());
+    let branch = item.get("head_branch").and_then(|value| value.as_str());
+    matches!(event, Some(
+        "branch_protection_rule" | "check_run" | "check_suite" | "create" | "delete"
+        | "deployment" | "deployment_status" | "discussion" | "discussion_comment"
+        | "fork" | "gollum" | "issue_comment" | "issues" | "label" | "merge_group"
+        | "milestone" | "page_build" | "public" | "pull_request" | "pull_request_review"
+        | "pull_request_review_comment" | "pull_request_target" | "push" | "registry_package"
+        | "release" | "repository_dispatch" | "schedule" | "status" | "watch"
+        | "workflow_call" | "workflow_dispatch" | "workflow_run"
+    ))
+        && matches!(status, Some("queued" | "requested" | "pending" | "waiting" | "in_progress" | "completed"))
+        && (status != Some("completed") || matches!(conclusion, Some("success" | "neutral" | "skipped"
+            | "failure" | "cancelled" | "startup_failure" | "timed_out" | "action_required" | "stale")))
+        && branch.is_some_and(|branch| !branch.is_empty() && branch.len() <= 1024
+            && !branch.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+
+/// The visible REST response is complete only when its declared total matches valid rows.
+pub fn runs_of(repo: &str, value: &serde_json::Value) -> HubRunSnapshot {
+    let Ok(repo) = valid_repo(repo) else { return HubRunSnapshot { items: Vec::new(), complete: false } };
+    let Some(rows) = value.get("workflow_runs").and_then(|value| value.as_array()) else {
+        return HubRunSnapshot { items: Vec::new(), complete: false };
+    };
+    let mut complete = value.get("total_count").and_then(|value| value.as_u64()) == Some(rows.len() as u64);
+    let mut ids = std::collections::HashMap::new();
+    let mut repositories = std::collections::HashSet::new();
+    for item in rows {
+        if let Some(id) = positive_id(item, "id") {
+            *ids.entry(id).or_insert(0usize) += 1;
+        }
+        if let Some(id) = run_repo_id(&repo, item) {
+            repositories.insert(id);
+        }
+    }
+    let conflicting_repositories = repositories.len() > 1;
+    let mut items = Vec::with_capacity(rows.len());
+    for item in rows {
+        let Some(id) = positive_id(item, "id") else {
+            complete = false;
+            continue;
+        };
+        let repo_id = if conflicting_repositories { None } else { run_repo_id(&repo, item) };
+        let head_repository = run_head_repository(item);
+        let workflow_id = positive_id(item, "workflow_id");
+        let tested_sha = oid(item, "head_sha");
+        let attempt = positive_id(item, "run_attempt");
+        let unique = ids.get(&id) == Some(&1) && run_context_known(item);
+        let (associations, association_complete) = match
+            (repo_id, head_repository.as_ref(), workflow_id, tested_sha.as_ref(), attempt) {
+                (Some(base), Some((head, _)), Some(_), Some(_), Some(_)) if unique => {
+                    association_of(&repo, item, base, *head)
+                }
+                _ => (None, false),
+            };
+        complete &= association_complete;
+        items.push(HubRun {
+            id,
+            repo: repo_id.map(|_| repo.clone()),
+            workflow_id,
+            tested_sha,
+            head_repo_id: head_repository.map(|(_, node)| node),
+            attempt_verified: attempt.is_some(),
+            associations,
             workflow: text(item, "name"),
             title: text(item, "display_title"),
             branch: text(item, "head_branch"),
@@ -292,17 +462,18 @@ pub fn runs_of(value: &serde_json::Value) -> Vec<HubRun> {
             started_at: text(item, "run_started_at"),
             updated_at: text(item, "updated_at"),
             url: text(item, "html_url"),
-            attempt: number(item, "run_attempt").max(1),
-            pulls: list(item, "pull_requests").iter().map(|pull| number(pull, "number")).filter(|n| *n > 0).collect(),
-        })
-        .collect()
+            attempt: attempt.unwrap_or(1),
+            pulls: list(item, "pull_requests").iter().filter_map(|pull| positive_id(pull, "number")).collect(),
+        });
+    }
+    HubRunSnapshot { items, complete }
 }
 
 /// The repository's most recent workflow runs, newest first.
-pub fn runs(repo: &str) -> Result<Vec<HubRun>, String> {
+pub fn runs(repo: &str) -> Result<HubRunSnapshot, String> {
     let repo = valid_repo(repo)?;
     let capture = run_gh(&account_root(), &["api", &format!("repos/{repo}/actions/runs?per_page={LIST_LIMIT}")], TIMEOUT)?;
-    Ok(runs_of(&json(&capture)?))
+    Ok(runs_of(&repo, &json(&capture)?))
 }
 
 /// At most `limit` bytes of `value`, cut on a character boundary and marked when cut.
@@ -502,11 +673,264 @@ mod tests {
               "run_attempt": 2, "pull_requests": [{ "number": 124, "head": { "ref": "devon/contrast" } }] },
             { "id": 9001, "name": ".github/workflows/bad.yml", "display_title": "push", "head_branch": "main", "event": "push", "status": "completed", "conclusion": "startup_failure", "pull_requests": [] }
         ]});
-        let runs = runs_of(&value);
+        let snapshot = runs_of("o/r", &value);
+        assert!(!snapshot.complete);
+        let runs = snapshot.items;
         assert_eq!(runs.len(), 2);
         assert_eq!((runs[0].attempt, runs[0].pulls.clone(), runs[0].state.as_str(), runs[0].started_at.as_str()), (2, vec![124], "failed", "2026-10-20T10:01:00Z"));
         assert_eq!((runs[1].attempt, runs[1].pulls.len(), runs[1].state.as_str()), (1, 0, "not_started"));
-        assert!(runs_of(&json!({})).is_empty());
+        assert!(runs_of("o/r", &json!({})).items.is_empty());
+    }
+
+    fn exact_run(id: i64, attempt: i64, tested: &str, source: &str) -> serde_json::Value {
+        json!({
+            "id": id, "name": "CI", "workflow_id": 91, "run_attempt": attempt,
+            "repository": {"id": 701, "full_name": "Fixture/Repo"},
+            "head_repository": {"id": 801, "node_id": "R_fixture_head"},
+            "head_sha": tested, "head_branch": "same-branch", "event": "pull_request",
+            "status": "completed", "conclusion": "success",
+            "pull_requests": [{"number": 42, "base": {"repo": {"id": 701}},
+                "head": {"sha": source, "ref": "same-branch", "repo": {"id": 801}}}]
+        })
+    }
+
+    #[test]
+    fn current_pull_head_is_explicit_and_scoped_by_request() {
+        let head = "a".repeat(40);
+        let pulls = pulls_of("fixture/repo", &json!([
+            {"number": 42, "headRefOid": head, "headRepository": {"id": "R_fixture_head"}, "potentialMergeCommit": {"oid": "c".repeat(40)}},
+            {"number": 43, "headRefOid": "not-an-oid", "headRepository": {"id": "malformed id"}, "potentialMergeCommit": {"oid": "not-an-oid"}},
+            {"number": 44, "potentialMergeCommit": null},
+            {"number": 0, "headRefOid": "b".repeat(40)}
+        ])).unwrap();
+        assert_eq!(pulls[0].repo.as_deref(), Some("fixture/repo"));
+        assert_eq!(pulls[0].head_oid.as_deref(), Some(head.as_str()));
+        assert_eq!(pulls[0].head_repo_id.as_deref(), Some("R_fixture_head"));
+        assert_eq!(pulls[0].merge_test_oid, Some("c".repeat(40)));
+        assert_eq!(pulls[1].merge_test_oid, None);
+        assert_eq!(pulls[2].merge_test_oid, None);
+        assert_eq!(pulls[1].head_repo_id, None);
+        assert_eq!(pulls[2].head_repo_id, None);
+        assert_eq!(pulls[1].head_oid, None);
+        assert_eq!(pulls[2].head_oid, None);
+        assert_eq!(pulls[3].repo, None);
+        assert_eq!(pulls[3].head_oid, None);
+        let serialized = serde_json::to_value(&pulls[1]).unwrap();
+        assert_eq!(serialized["repo"], "fixture/repo");
+        assert!(serialized["headOid"].is_null());
+        assert!(serialized["mergeTestOid"].is_null());
+        assert_eq!(serde_json::to_value(&pulls[0]).unwrap()["mergeTestOid"], "c".repeat(40));
+    }
+
+    #[test]
+    fn reported_run_sha_is_independent_of_explicit_associated_source_head() {
+        let current = "a".repeat(40);
+        let other = "b".repeat(40);
+        let merge = "c".repeat(40);
+        let mut first = exact_run(901, 2, &merge, &current);
+        first["pull_requests"].as_array_mut().unwrap().push(json!({
+            "number": 42, "base": {"repo": {"id": 702}}, "head": {"sha": other, "repo": {"id": 802}}
+        }));
+        let earlier = exact_run(902, 1, &other, &other);
+        let refreshed = exact_run(903, 1, &other, &current);
+        let direct = exact_run(904, 3, &current, &current);
+        let snapshot = runs_of("fixture/repo", &json!({
+            "total_count": 4, "workflow_runs": [first, earlier, refreshed, direct]
+        }));
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.items.len(), 4);
+        let first = &snapshot.items[0];
+        assert_eq!(first.repo.as_deref(), Some("fixture/repo"));
+        assert_eq!(first.workflow_id, Some(91));
+        assert_eq!(first.attempt, 2);
+        assert!(first.attempt_verified);
+        assert_eq!(first.head_repo_id.as_deref(), Some("R_fixture_head"));
+        assert_eq!(first.tested_sha.as_deref(), Some(merge.as_str()));
+        assert_eq!(first.pulls, vec![42, 42]); // legacy links only
+        let assoc = first.associations.as_ref().unwrap();
+        assert_eq!(assoc.len(), 1);
+        assert_eq!(assoc[0].pull, 42);
+        assert_eq!(assoc[0].repo, "fixture/repo");
+        assert_eq!(assoc[0].source_head_sha.as_deref(), Some(current.as_str()));
+        assert_eq!(snapshot.items[1].associations.as_ref().unwrap()[0].source_head_sha.as_deref(), Some(other.as_str()));
+        assert_eq!(snapshot.items[1].tested_sha.as_deref(), Some(other.as_str()));
+        // REST associations can be refreshed by branch; reported old SHA must not become the new head.
+        assert_eq!(snapshot.items[2].tested_sha.as_deref(), Some(other.as_str()));
+        assert_eq!(snapshot.items[2].associations.as_ref().unwrap()[0].source_head_sha.as_deref(), Some(current.as_str()));
+        assert_eq!(snapshot.items[3].tested_sha.as_deref(), Some(current.as_str()));
+        assert_eq!(snapshot.items[3].associations.as_ref().unwrap()[0].source_head_sha.as_deref(), Some(current.as_str()));
+        let serialized = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(serialized["complete"], true);
+        assert_eq!(serialized["items"][0]["workflowId"], 91);
+        assert_eq!(serialized["items"][0]["headRepoId"], "R_fixture_head");
+        assert_eq!(serialized["items"][0]["attemptVerified"], true);
+        assert_eq!(serialized["items"][0]["testedSha"], merge);
+        assert_eq!(serialized["items"][0]["associations"][0]["sourceHeadSha"], current);
+    }
+
+    #[test]
+    fn unknown_or_ambiguous_association_does_not_infer_source_head() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let run = exact_run(901, 2, &a, &b);
+        let snapshot = |item| runs_of("fixture/repo", &json!({"total_count": 1, "workflow_runs": [item]}));
+        let mut missing_sha = run.clone();
+        missing_sha["pull_requests"][0]["head"] = json!({"ref": "same-branch", "repo": {"id": 801}});
+        let missing_sha = snapshot(missing_sha);
+        assert!(!missing_sha.complete);
+        let assoc = missing_sha.items[0].associations.as_ref().unwrap();
+        assert_eq!(assoc[0].source_head_sha, None);
+
+        let mut unknown_base = run.clone();
+        unknown_base["pull_requests"][0]["base"] = json!({"repo": {}});
+        let unknown_base = snapshot(unknown_base);
+        assert!(!unknown_base.complete);
+        assert!(unknown_base.items[0].associations.is_none());
+        assert_eq!(unknown_base.items[0].pulls, vec![42]);
+
+        let mut foreign = run.clone();
+        foreign["pull_requests"][0]["base"]["repo"]["id"] = json!(999);
+        let foreign = snapshot(foreign);
+        assert!(foreign.items[0].associations.as_ref().unwrap().is_empty());
+
+        let mut duplicate = run.clone();
+        duplicate["pull_requests"].as_array_mut().unwrap().push(json!({
+            "number": 42, "base": {"repo": {"id": 701}}, "head": {"sha": a, "repo": {"id": 801}}
+        }));
+        let duplicate = snapshot(duplicate);
+        assert!(!duplicate.complete);
+        assert!(duplicate.items[0].associations.is_none());
+        assert_eq!(duplicate.items[0].pulls, vec![42, 42]);
+
+        let mut wrong_head = run.clone();
+        wrong_head["pull_requests"][0]["head"]["repo"]["id"] = json!(802);
+        let wrong_head = snapshot(wrong_head);
+        assert!(!wrong_head.complete);
+        assert!(wrong_head.items[0].associations.is_none());
+        let mut missing_head = run.clone();
+        missing_head["pull_requests"][0]["head"].as_object_mut().unwrap().remove("repo");
+        let missing_head = snapshot(missing_head);
+        assert!(!missing_head.complete);
+        assert!(missing_head.items[0].associations.is_none());
+
+        let mut absent = run.clone();
+        absent.as_object_mut().unwrap().remove("pull_requests");
+        let absent = snapshot(absent);
+        assert!(!absent.complete);
+        assert!(absent.items[0].associations.is_none());
+
+        let mut wrong_repo = run.clone();
+        wrong_repo["repository"]["full_name"] = json!("fixture/other");
+        let wrong_repo = snapshot(wrong_repo);
+        assert!(!wrong_repo.complete);
+        assert!(wrong_repo.items[0].repo.is_none());
+        assert!(wrong_repo.items[0].associations.is_none());
+    }
+
+    #[test]
+    fn run_snapshot_completeness_requires_exact_valid_visible_rows() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let run = exact_run(901, 2, &a, &b);
+        assert!(runs_of("fixture/repo", &json!({"total_count": 0, "workflow_runs": []})).complete);
+        for value in [
+            json!({}),
+            json!({"workflow_runs": []}),
+            json!({"total_count": 0}),
+            json!({"total_count": "0", "workflow_runs": []}),
+            json!({"total_count": 2, "workflow_runs": [run.clone()]}),
+            json!({"total_count": 1, "workflow_runs": [{}]}),
+            json!({"total_count": 2, "workflow_runs": [run.clone(), run.clone()]})
+        ] {
+            assert!(!runs_of("fixture/repo", &value).complete);
+        }
+        for key in ["workflow_id", "run_attempt", "head_sha", "repository", "head_repository"] {
+            let mut malformed = run.clone();
+            malformed.as_object_mut().unwrap().remove(key);
+            let result = runs_of("fixture/repo", &json!({"total_count": 1, "workflow_runs": [malformed]}));
+            assert!(!result.complete, "{key}");
+            assert!(result.items[0].associations.is_none(), "{key}");
+            if key == "run_attempt" { assert_eq!(result.items[0].attempt, 1); assert!(!result.items[0].attempt_verified); }
+            if key == "head_repository" { assert_eq!(result.items[0].head_repo_id, None); }
+        }
+        let duplicate = runs_of("fixture/repo", &json!({"total_count": 2, "workflow_runs": [run.clone(), run.clone()]}));
+        assert!(duplicate.items.iter().all(|item| item.associations.is_none()));
+        let mut malformed_head_node = run.clone();
+        malformed_head_node["head_repository"]["node_id"] = json!("invalid id");
+        let malformed_head_node = runs_of("fixture/repo", &json!({"total_count": 1, "workflow_runs": [malformed_head_node]}));
+        assert!(!malformed_head_node.complete);
+        assert_eq!(malformed_head_node.items[0].head_repo_id, None);
+        assert!(malformed_head_node.items[0].associations.is_none());
+        let mut uppercase = run.clone();
+        uppercase["head_sha"] = json!("A".repeat(40));
+        let uppercase = runs_of("fixture/repo", &json!({"total_count": 1, "workflow_runs": [uppercase]}));
+        assert!(!uppercase.complete);
+        assert_eq!(uppercase.items[0].tested_sha, None);
+        let mut unsafe_workflow = run.clone();
+        unsafe_workflow["workflow_id"] = json!(9_007_199_254_740_992_i64);
+        let unsafe_workflow = runs_of("fixture/repo", &json!({"total_count": 1, "workflow_runs": [unsafe_workflow]}));
+        assert!(!unsafe_workflow.complete);
+        assert_eq!(unsafe_workflow.items[0].workflow_id, None);
+
+        let mut inconsistent = exact_run(902, 1, &a, &b);
+        inconsistent["repository"]["id"] = json!(704);
+        inconsistent["pull_requests"][0]["base"]["repo"]["id"] = json!(704);
+        let inconsistent = runs_of("fixture/repo", &json!({"total_count": 2, "workflow_runs": [run, inconsistent]}));
+        assert!(!inconsistent.complete);
+        assert!(inconsistent.items.iter().all(|item| item.associations.is_none()));
+    }
+
+    #[test]
+    fn duplicate_pull_numbers_keep_display_rows_but_never_prove_a_revision() {
+        let pulls = pulls_of("fixture/repo", &json!([
+            {"number": 42, "headRefOid": "a".repeat(40), "headRepository": {"id": "R_fixture_head"},
+                "potentialMergeCommit": {"oid": "c".repeat(40)}},
+            {"number": 43, "headRefOid": "d".repeat(40), "headRepository": {"id": "R_other_head"}},
+            {"number": 42, "headRefOid": "b".repeat(40), "headRepository": {"id": "R_fixture_head"},
+                "potentialMergeCommit": {"oid": "e".repeat(40)}}
+        ])).unwrap();
+        assert_eq!(pulls.iter().map(|pull| pull.number).collect::<Vec<_>>(), vec![42, 43, 42]);
+        for idx in [0, 2] {
+            assert!(pulls[idx].repo.is_none());
+            assert!(pulls[idx].head_oid.is_none());
+            assert!(pulls[idx].head_repo_id.is_none());
+            assert!(pulls[idx].merge_test_oid.is_none());
+        }
+        assert_eq!(pulls[1].repo.as_deref(), Some("fixture/repo"));
+        assert_eq!(pulls[1].head_oid, Some("d".repeat(40)));
+    }
+
+    #[test]
+    fn missing_or_malformed_run_context_prevents_complete_coverage() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let run = exact_run(901, 2, &a, &b);
+        for field in ["event", "status", "head_branch", "conclusion"] {
+            let mut missing = run.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let snapshot = runs_of("fixture/repo", &json!({"total_count": 1, "workflow_runs": [missing]}));
+            assert!(!snapshot.complete, "{field}");
+            assert_eq!(snapshot.items.len(), 1);
+            assert_eq!(snapshot.items[0].pulls, vec![42]);
+            assert!(snapshot.items[0].associations.is_none(), "{field}");
+        }
+        for (field, invalid) in [
+            ("event", json!("unrecognized_event")), ("event", json!(3)),
+            ("status", json!("unknown")), ("status", json!(null)),
+            ("conclusion", json!(null)), ("conclusion", json!("unknown")),
+            ("conclusion", json!(3)),
+            ("head_branch", json!("")), ("head_branch", json!("bad branch")),
+            ("head_branch", json!(["main"]))
+        ] {
+            let mut malformed = run.clone();
+            malformed[field] = invalid;
+            let snapshot = runs_of("fixture/repo", &json!({"total_count": 1, "workflow_runs": [malformed]}));
+            assert!(!snapshot.complete, "{field}");
+            assert_eq!(snapshot.items.len(), 1);
+            assert_eq!(snapshot.items[0].pulls, vec![42]);
+            assert!(snapshot.items[0].associations.is_none(), "{field}");
+        }
+        assert!(runs_of("fixture/repo", &json!({"total_count": 1, "workflow_runs": [run]})).complete);
     }
 
     #[test]

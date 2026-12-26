@@ -5,7 +5,7 @@
  * request, and a failed or unstarted one can be handed to an agent to fix. A repository without a local checkout can be browsed and cloned. */
 import './github-hub.css';
 import { escape, icon, markdownHtml, morph } from './dom';
-import { runsBody, statusBadge, type DetailsLoad, type HubRun, type RunDetails, type RunFilter } from './github-actions';
+import { runsBody, statusBadge, uniqueRuns, type DetailsLoad, type HubRun, type RunDetails, type RunFilter, type RunsSnapshot } from './github-actions';
 import { cascade, trackSegment } from './motion';
 import { providerLogo } from './provider-logos';
 import { taskStage } from './task-board';
@@ -13,12 +13,18 @@ import { age, connectAdvice, isRecent, issuePrompt, PULL_ACTIONS, pullPrompt, ru
 import type { Project, Session, TaskLink } from './types';
 
 export interface HubRepo { nameWithOwner: string; description: string; private: boolean; fork: boolean; archived: boolean; pushedAt: string; url: string; defaultBranch: string; openIssues: number; language: string }
-export interface HubPull { number: number; title: string; author: string; state: string; head: string; base: string; updatedAt: string; url: string; review: string; checks: string; additions: number; deletions: number; labels: string[] }
+export interface HubPull { number: number; title: string; author: string; state: string; head: string; base: string; updatedAt: string; url: string; review: string; checks: string; additions: number; deletions: number; labels: string[]; repo?: string; headRepoId?: string | null; headOid?: string | null; mergeTestOid?: string | null }
 export interface HubIssue { number: number; title: string; author: string; updatedAt: string; url: string; comments: number; labels: string[]; assignees: string[] }
 export type { HubRun } from './github-actions';
 interface ProjectRepo { projectId: string; repo: string }
 type Tab = 'threads' | 'pulls' | 'issues' | 'actions';
 type Load<T> = { items?: T[]; error?: string; loading: boolean; at: number };
+type RunsLoad = Load<HubRun> & { pairedPulls?: HubPull[]; complete?: boolean; paired?: boolean };
+const normalizeRuns = (result: RunsSnapshot | HubRun[]): RunsSnapshot => {
+  if (Array.isArray(result)) return { items: uniqueRuns(result), complete: false };
+  if (!result || !Array.isArray(result.items)) throw new Error('Invalid workflow-run response');
+  return { items: uniqueRuns(result.items), complete: result.complete === true };
+};
 
 export interface HubHost {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
@@ -60,7 +66,8 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   let runFilter: RunFilter = { event: '', pull: 0, latest: false };
   const expanded = new Set<number>(), details = new Map<string, DetailsLoad>();
   const detailsKey = (run: HubRun) => `${selected}#${run.id}#${run.attempt}#${run.state}`;
-  const pulls = new Map<string, Load<HubPull>>(), issues = new Map<string, Load<HubIssue>>(), runs = new Map<string, Load<HubRun>>();
+  const pulls = new Map<string, Load<HubPull>>(), issues = new Map<string, Load<HubIssue>>(), runs = new Map<string, RunsLoad>();
+  const pairGeneration = new Map<string, number>();
   const loads: Record<Exclude<Tab, 'threads'>, Map<string, Load<unknown>>> = { pulls, issues, actions: runs };
 
   root.classList.add('gh-hub');
@@ -83,6 +90,10 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   async function loadRepos(force = false): Promise<void> {
     if (repos && !force) return;
     reposError = '';
+    // Start an existing selection's paired refresh now, not after the repo list;
+    // it must stop presenting last-known evidence as fresh as soon as Refresh is clicked.
+    const refreshing = force ? selected : '';
+    if (refreshing) void loadItems(true);
     const [list, local] = await Promise.allSettled([host.call<HubRepo[]>('github_repos'), host.call<ProjectRepo[]>('github_project_repos')]);
     if (disposed) return;
     if (local.status === 'fulfilled') mapping = new Map(local.value.map(item => [item.repo, item.projectId]));
@@ -91,7 +102,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       if (!repo()) selected = repos.find(item => mapping.has(item.nameWithOwner))?.nameWithOwner ?? repos[0]?.nameWithOwner ?? '';
     } else { repos = repos ?? []; reposError = list.reason instanceof Error ? list.reason.message : String(list.reason); }
     render();
-    void loadItems(force);
+    if (!refreshing || refreshing !== selected) void loadItems(force);
   }
   async function loadItems(force = false): Promise<void> {
     const name = selected; if (!name) return;
@@ -103,7 +114,44 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       catch (cause) { cache.set(name, { error: cause instanceof Error ? cause.message : String(cause), loading: false, at: Date.now() }); }
       if (!disposed && name === selected) render();
     };
-    await Promise.all([fetch(pulls, 'github_repo_pulls'), fetch(issues, 'github_repo_issues'), fetch(runs, 'github_repo_runs')]);
+    async function fetchPair(): Promise<void> {
+      const previous = runs.get(name);
+      if (!force && (previous?.loading || (previous && !previous.error && Date.now() - previous.at < STALE))) return;
+      const generation = (pairGeneration.get(name) ?? 0) + 1;
+      pairGeneration.set(name, generation);
+      runs.set(name, { ...previous, loading: true, at: previous?.at ?? 0 });
+      const oldPulls = pulls.get(name);
+      pulls.set(name, { ...oldPulls, loading: true, at: oldPulls?.at ?? 0 });
+      if (!disposed && name === selected) render();
+      const [pr, actions] = await Promise.allSettled([
+        host.call<HubPull[]>('github_repo_pulls', { repo: name }).then(items => {
+          if (!Array.isArray(items)) throw new Error('Invalid pull-request response');
+          return items;
+        }),
+        host.call<RunsSnapshot | HubRun[]>('github_repo_runs', { repo: name }).then(normalizeRuns),
+      ]);
+      if (disposed || pairGeneration.get(name) !== generation) return;
+      const at = Date.now();
+      const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
+      if (pr.status === 'fulfilled') pulls.set(name, { items: pr.value, loading: false, at });
+      else pulls.set(name, { loading: false, at, error: message(pr.reason) });
+      if (actions.status === 'fulfilled') {
+        const paired = pr.status === 'fulfilled';
+        const complete = paired && actions.value.complete;
+        const seen = new Set(actions.value.items.filter(run => Number.isSafeInteger(run.id) && run.id > 0).map(run => run.id));
+        const items = complete ? actions.value.items : uniqueRuns([
+          ...actions.value.items,
+          ...(previous?.items ?? []).filter(run => Number.isSafeInteger(run.id) && run.id > 0 && !seen.has(run.id)),
+        ]);
+        runs.set(name, { ...actions.value, items, complete,
+          pairedPulls: paired ? pr.value : previous?.pairedPulls,
+          paired, loading: false, at, error: pr.status === 'rejected' ? message(pr.reason) : undefined });
+      } else {
+        runs.set(name, { ...previous, paired: false, loading: false, at: previous?.at ?? 0, error: message(actions.reason) });
+      }
+      if (name === selected) render();
+    }
+    await Promise.all([fetchPair(), fetch(issues, 'github_repo_issues')]);
   }
 
   function renderRepos(): void {
@@ -167,7 +215,10 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
     if (!items) return load?.error ? emptyState('alert', 'Couldn’t load from GitHub', escape(load.error), '<button type="button" class="secondary-button" data-gh="refresh">Try again</button>') : skeleton(6);
     if (tab === 'pulls') return pullsBody(items as HubPull[], project);
     if (tab === 'issues') return issuesBody(items as HubIssue[], project);
-    return runsBody(items as HubRun[], pulls.get(item.nameWithOwner)?.items, runFilter, query, expanded, run => details.get(detailsKey(run)));
+    const actions = runs.get(item.nameWithOwner);
+    return runsBody(items as HubRun[], actions?.pairedPulls, runFilter, query, expanded,
+      run => details.get(detailsKey(run)), Date.now(), { repo: item.nameWithOwner, paired: actions?.paired === true,
+        complete: actions?.complete === true, at: actions?.at, refreshing: actions?.loading, error: actions?.error });
   }
 
   function threadsBody(project: Project | undefined): string {

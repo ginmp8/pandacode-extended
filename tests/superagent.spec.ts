@@ -1,4 +1,7 @@
-import { test, expect, type Page, type Locator } from '@playwright/test';
+import { test, expect, chromium, type Page, type Locator, type BrowserContext } from '@playwright/test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // This suite loads the complete PandaCode preview, including cold Vite modules.
 // The default 20-second test budget can expire before the existing 30-second
@@ -1882,4 +1885,126 @@ test('Team Demand history keeps long scoped blocked evidence and passive control
     }
   }
   expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('Team Demand Board and List stay usable at real 200% desktop tab zoom',async({baseURL})=>{
+  const origin=new URL(baseURL!).origin;
+  const extensionDir=await mkdtemp(join(tmpdir(),'pandacode-ux18-zoom-extension-'));
+  const profileDir=join(extensionDir,'profile');
+  let context:BrowserContext|undefined;
+  try{
+    await writeFile(join(extensionDir,'manifest.json'),JSON.stringify({
+      manifest_version:3,name:'PandaCode UX-18 zoom test',version:'1.0.0',
+      permissions:['tabs'],host_permissions:[`${origin}/*`],background:{service_worker:'worker.js'},
+    }));
+    await writeFile(join(extensionDir,'worker.js'),'chrome.runtime.onInstalled.addListener(()=>{});');
+    context=await chromium.launchPersistentContext(profileDir,{
+      channel:'chromium',chromiumSandbox:true,headless:process.env.PANDACODE_UX18_HEADED!=='1',viewport:null,
+      baseURL:origin,args:['--window-size=1600,900','--disable-gpu',`--disable-extensions-except=${extensionDir}`,
+        `--load-extension=${extensionDir}`],
+    });
+    const worker=context.serviceWorkers()[0]??await context.waitForEvent('serviceworker',{timeout:10_000});
+    const page=context.pages()[0]??await context.newPage();
+    await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    await page.routeWebSocket('**/*',socket=>{
+      const url=new URL(socket.url()),local=new URL(origin);
+      if(url.hostname===local.hostname&&url.port===local.port)socket.connectToServer();
+      else socket.close();
+    });
+    await page.goto('/?bots=sample');
+    const longHistoryDisplay={
+      demandObjective:'SyntheticDemand'+'D'.repeat(200),
+      workItemObjective:'SyntheticWorkItem'+'W'.repeat(200),
+      blockedReason:'SyntheticBlockedReason'+'R'.repeat(220),
+    };
+    const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,
+      ticketState:'blocked',blockedHasPlan:true,longHistoryDisplay});
+    await page.evaluate(async()=>{
+      const paths=['/src/superagent.css','/src/superagent-reference-ux.css'];
+      const css=await Promise.all(paths.map(async path=>{
+        const response=await fetch(path+'?direct');
+        if(!response.ok)throw Error('Cannot load direct orchestration CSS: '+path);
+        return(await response.text()).replaceAll('#superagent-workspace','#sa-v2-fixture');
+      }));
+      const style=document.createElement('style');
+      style.setAttribute('data-sa-reference-layout-test','');
+      style.textContent=css.join('\n');document.head.appendChild(style);
+    });
+    const baseline=await page.evaluate(()=>({width:window.innerWidth,height:window.innerHeight,
+      scale:window.devicePixelRatio}));
+    const zoom=await worker.evaluate(async(url)=>{
+      const tabs=(globalThis as unknown as {chrome:{tabs:{query(q:object):Promise<Array<{id?:number;url?:string}>>;getZoom(id:number):Promise<number>;setZoom(id:number,factor:number):Promise<void>}}}).chrome.tabs;
+      const tab=(await tabs.query({})).find(item=>item.url===url);
+      if(!tab?.id)throw Error('No active browser tab for actual tab zoom');
+      const before=await tabs.getZoom(tab.id);
+      await tabs.setZoom(tab.id,2);
+      return{tabId:tab.id,before,after:await tabs.getZoom(tab.id)};
+    },page.url());
+    await expect.poll(()=>page.evaluate(()=>window.innerWidth),{timeout:5_000}).toBeLessThan(baseline.width*0.6);
+    const zoomed=await page.evaluate(()=>({width:window.innerWidth,height:window.innerHeight,
+      scale:window.devicePixelRatio}));
+    // Actual Chromium tab zoom changes CSS viewport width and DPR; neither
+    // a manual viewport resize nor deviceScaleFactor alone satisfies this oracle.
+    expect(zoom.before).toBe(1);
+    expect(zoom.after).toBe(2);
+    expect(Math.abs(zoomed.width-baseline.width/2)).toBeLessThanOrEqual(1);
+    expect(zoomed.scale).toBeCloseTo(baseline.scale*2,1);
+    console.log('UX18 real browser tab zoom:',JSON.stringify({baseline,zoom,zoomed}));
+
+    await host.locator('[data-sa-team-tasks="team-1"]').click();
+    const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+    const presentation=team.getByRole('group',{name:'Team Demand presentation'});
+    await team.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+    for(const layout of ['Board','List']){
+      const switchTo=presentation.getByRole('button',{name:layout,exact:true});
+      await switchTo.scrollIntoViewIfNeeded();
+      await switchTo.focus();
+      await expect(switchTo).toBeFocused();
+      await switchTo.press('Enter');
+      await expect(switchTo).toHaveAttribute('aria-pressed','true');
+      const container=team.locator(layout==='Board'?'.sa-demand-board':'.sa-global-demand-list');
+      const card=container.locator('.sa-demand-card[data-sa-demand-team="team-1"]');
+      const timeline=card.getByRole('region',{name:'Demand task timeline'});
+      const workItem=timeline.locator('.sa-team-task-timeline > li');
+      await expect(card).toBeVisible();
+      await expect(card.locator('.sa-demand-card-title')).toHaveText(longHistoryDisplay.demandObjective);
+      await expect(workItem).toContainText(longHistoryDisplay.workItemObjective);
+      await expect(workItem).toContainText('Blocked reason: '+longHistoryDisplay.blockedReason);
+      await expect(team).not.toContainText('Private demand from another Team');
+      const overflow=await team.evaluate(region=>{
+        const selectors=['.sa-demand-toolbar','.sa-demand-board','.sa-global-demand-list',
+          '.sa-demand-card','.sa-team-task-detail','.sa-team-task-timeline > li',
+          '.sa-demand-card-title','.sa-team-task-timeline strong','.sa-team-task-timeline small'];
+        return selectors.flatMap(selector=>Array.from(region.querySelectorAll<HTMLElement>(selector))
+          .map(element=>({selector,delta:element.scrollWidth-element.clientWidth}))
+          .filter(item=>item.delta>2));
+      });
+      expect(overflow,`${layout} has clipped long text at 200% tab zoom`).toEqual([]);
+      for(const control of [
+        team.getByRole('button',{name:'Refresh Team Tasks',exact:true}),
+        presentation.getByRole('button',{name:'Board',exact:true}),
+        presentation.getByRole('button',{name:'List',exact:true}),
+        card.getByRole('button',{name:'Tasks (Hide)',exact:true}),
+        timeline.getByRole('button',{name:'Open full Demand timeline',exact:true}),
+      ]){
+        await control.scrollIntoViewIfNeeded();
+        await expect(control).toBeVisible();
+        const box=(await control.boundingBox())!,regionBox=(await team.boundingBox())!;
+        expect(box.x).toBeGreaterThanOrEqual(Math.max(0,regionBox.x)-2);
+        expect(box.x+box.width).toBeLessThanOrEqual(Math.min(zoomed.width,regionBox.x+regionBox.width)+2);
+        const hit=await control.evaluate(el=>{
+          const bounds=el.getBoundingClientRect();
+          const at=document.elementFromPoint(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+          return at===el||(at!==null&&el.contains(at));
+        });
+        expect(hit,'Action center is obscured or outside the visible viewport').toBe(true);
+      }
+      await switchTo.focus();
+      await expect(switchTo).toBeFocused();
+    }
+    expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+  }finally{
+    try{await context?.close();}
+    finally{await rm(extensionDir,{recursive:true,force:true});}
+  }
 });

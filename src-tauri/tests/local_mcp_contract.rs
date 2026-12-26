@@ -1,5 +1,7 @@
 #[path = "../src/local_mcp/admission.rs"]
 mod admission;
+#[path = "../src/local_mcp/connection_lifecycle.rs"]
+mod connection_lifecycle;
 #[path = "../src/local_mcp/protocol.rs"]
 mod protocol;
 #[path = "../src/local_mcp/receipt_decision.rs"]
@@ -71,6 +73,7 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
             "create_task",
             "submit_turn",
             "steer_task",
+            "resume_task_team",
             "get_task_status",
             "get_task_results",
             "list_task_workers",
@@ -200,34 +203,34 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
 #[test]
 fn client_barriers_reject_queued_calls_and_overlapping_updates_do_not_unblock_early() {
     let gate = AdmissionGate::default();
-    gate.transition(true, || Ok(())).unwrap();
-    let in_flight = gate.admit("host", true).unwrap();
+    let epoch = gate.transition(true, |epoch| Ok(epoch.unwrap())).unwrap();
+    let in_flight = gate.admit("host", true, epoch).unwrap();
     let revoke = gate.block_client("host").unwrap();
     let concurrent_grant_update = gate.block_client("host").unwrap();
 
     assert!(matches!(
-        gate.admit("host", true),
+        gate.admit("host", true, epoch),
         Err(AdmissionError::ClientBlocked)
     ));
     drop(in_flight);
     revoke.wait_for_idle().unwrap();
     drop(revoke);
     assert!(matches!(
-        gate.admit("host", true),
+        gate.admit("host", true, epoch),
         Err(AdmissionError::ClientBlocked)
     ));
 
     concurrent_grant_update.wait_for_idle().unwrap();
     drop(concurrent_grant_update);
-    let admitted_after_update = gate.admit("host", true).unwrap();
+    let admitted_after_update = gate.admit("host", true, epoch).unwrap();
     drop(admitted_after_update);
 }
 
 #[test]
 fn disable_drains_admitted_work_and_serializes_reenable_with_listener_stop() {
     let gate = Arc::new(AdmissionGate::default());
-    gate.transition(true, || Ok(())).unwrap();
-    let in_flight = gate.admit("host", true).unwrap();
+    let epoch = gate.transition(true, |epoch| Ok(epoch.unwrap())).unwrap();
+    let in_flight = gate.admit("host", true, epoch).unwrap();
     let (stop_started_tx, stop_started_rx) = mpsc::channel();
     let (finish_stop_tx, finish_stop_rx) = mpsc::channel();
     let (events_tx, events_rx) = mpsc::channel();
@@ -235,7 +238,7 @@ fn disable_drains_admitted_work_and_serializes_reenable_with_listener_stop() {
     let disable_gate = Arc::clone(&gate);
     let disable = thread::spawn(move || {
         disable_gate
-            .transition(false, || {
+            .transition(false, |_| {
                 stop_events.send("stop-started").unwrap();
                 stop_started_tx.send(()).unwrap();
                 finish_stop_rx.recv().unwrap();
@@ -248,7 +251,7 @@ fn disable_drains_admitted_work_and_serializes_reenable_with_listener_stop() {
     gate.wait_for_enabled_for_test(false);
     assert!(gate.lifecycle_is_locked_for_test());
     assert!(matches!(
-        gate.admit("host", true),
+        gate.admit("host", true, epoch),
         Err(AdmissionError::ServiceDisabled)
     ));
     drop(in_flight);
@@ -263,11 +266,11 @@ fn disable_drains_admitted_work_and_serializes_reenable_with_listener_stop() {
     let enable = thread::spawn(move || {
         enable_attempt_tx.send(()).unwrap();
         enable_gate
-            .transition(true, || {
+            .transition(true, |epoch| {
                 enable_events.send("enable-started").unwrap();
-                Ok(())
+                Ok(epoch.unwrap())
             })
-            .unwrap();
+            .unwrap()
     });
     enable_attempt_rx
         .recv_timeout(Duration::from_secs(2))
@@ -275,11 +278,15 @@ fn disable_drains_admitted_work_and_serializes_reenable_with_listener_stop() {
 
     finish_stop_tx.send(()).unwrap();
     disable.join().unwrap();
-    enable.join().unwrap();
+    let fresh_epoch = enable.join().unwrap();
     assert_eq!(events_rx.recv().unwrap(), "stop-started");
     assert_eq!(events_rx.recv().unwrap(), "stop-finished");
     assert_eq!(events_rx.recv().unwrap(), "enable-started");
-    let admitted_after_enable = gate.admit("host", true).unwrap();
+    assert!(matches!(
+        gate.admit("host", true, epoch),
+        Err(AdmissionError::StaleConnection)
+    ));
+    let admitted_after_enable = gate.admit("host", true, fresh_epoch).unwrap();
     drop(admitted_after_enable);
 }
 

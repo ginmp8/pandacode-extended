@@ -1,3 +1,7 @@
+#[cfg(target_os = "windows")]
+use super::admission::AdmissionEpoch;
+#[cfg(target_os = "windows")]
+use super::connection_lifecycle::connection_io;
 use super::{receipts, AdmissionGate};
 #[cfg(target_os = "windows")]
 use super::{AuthenticatedClient, Protocol, ToolCall, ToolExecutor, ToolFailure};
@@ -19,8 +23,13 @@ use tauri::Emitter;
 use tokio::sync::oneshot;
 
 #[cfg(target_os = "windows")]
-static SERVICE_TASK: OnceLock<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> =
-    OnceLock::new();
+struct RunningService {
+    task: tauri::async_runtime::JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(target_os = "windows")]
+static SERVICE_TASK: OnceLock<Mutex<Option<RunningService>>> = OnceLock::new();
 static ADMISSIONS: OnceLock<AdmissionGate> = OnceLock::new();
 static UI_REPLIES: OnceLock<Mutex<HashMap<String, oneshot::Sender<Value>>>> = OnceLock::new();
 #[cfg(target_os = "windows")]
@@ -44,9 +53,23 @@ fn admissions() -> &'static AdmissionGate {
 }
 
 #[cfg(target_os = "windows")]
-fn admit(client_id: &str) -> Result<super::admission::AdmissionPermit<'static>> {
+fn admit(
+    client_id: &str,
+    epoch: AdmissionEpoch,
+) -> Result<super::admission::AdmissionPermit<'static>> {
     admissions()
-        .admit(client_id, crate::feature_controls::get().local_mcp_enabled)
+        .admit(
+            client_id,
+            crate::feature_controls::get().local_mcp_enabled,
+            epoch,
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn validate_connection(epoch: AdmissionEpoch) -> Result<()> {
+    admissions()
+        .validate_connection_epoch(epoch, crate::feature_controls::get().local_mcp_enabled)
         .map_err(|error| error.to_string())
 }
 
@@ -59,7 +82,7 @@ fn block_client_and_wait(client_id: &str) -> Result<super::AdmissionBarrier<'sta
 }
 
 #[cfg(target_os = "windows")]
-fn service_task() -> &'static Mutex<Option<tauri::async_runtime::JoinHandle<()>>> {
+fn service_task() -> &'static Mutex<Option<RunningService>> {
     SERVICE_TASK.get_or_init(|| Mutex::new(None))
 }
 
@@ -253,26 +276,42 @@ pub(crate) fn set_enabled(app: &AppHandle, enabled: bool) -> Result<()> {
         if enabled {
             Err("App-wide local MCP is currently supported only on Windows.".into())
         } else {
-            admissions().transition(false, || Ok(()))
+            admissions().transition(false, |_| Ok(()))
         }
     }
     #[cfg(target_os = "windows")]
     {
-        admissions().transition(enabled, || {
+        admissions().transition(enabled, |epoch| {
             let mut current = service_task()
                 .lock()
                 .map_err(|_| "Local MCP lifecycle lock was poisoned.")?;
-            if enabled {
-                if current.is_none() {
-                    let handle = app.clone();
-                    *current = Some(tauri::async_runtime::spawn(async move {
-                        if let Err(error) = run_listener(handle).await {
-                            eprintln!("Local MCP named-pipe service stopped: {error}");
-                        }
-                    }));
+            match (enabled, epoch) {
+                (true, Some(epoch)) => {
+                    if current.is_none() {
+                        let handle = app.clone();
+                        let (stop, stop_receiver) = tokio::sync::watch::channel(false);
+                        let task = tauri::async_runtime::spawn(async move {
+                            if let Err(error) = run_listener(handle, epoch, stop_receiver).await {
+                                eprintln!("Local MCP named-pipe service stopped: {error}");
+                            }
+                        });
+                        *current = Some(RunningService { task, stop });
+                    }
                 }
-            } else if let Some(task) = current.take() {
-                task.abort();
+                (false, None) => {
+                    if let Some(service) = current.take() {
+                        // The transition has already closed admissions and
+                        // drained active calls. Now close accepted idle pipes
+                        // before a later listener claims first_pipe_instance.
+                        let _ = service.stop.send(true);
+                        service.task.abort();
+                    }
+                }
+                _ => {
+                    return Err(
+                        "Local MCP lifecycle epoch did not match the requested state.".into(),
+                    );
+                }
             }
             Ok(())
         })
@@ -369,8 +408,28 @@ pub async fn run_stdio() -> Result<()> {
         let mut stdin = BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
         loop {
-            let Some(line) = read_line_bounded(&mut stdin, super::MAX_TOOL_REQUEST_BYTES).await?
-            else {
+            let line = tokio::select! {
+                biased;
+                pipe_state = async {
+                    use tokio::io::AsyncBufReadExt;
+                    pipe_reader.fill_buf().await.map(|bytes| bytes.is_empty())
+                } => match pipe_state {
+                    Ok(true) => {
+                        return Err(
+                            "PandaCode closed the MCP connection while the adapter was idle."
+                                .into(),
+                        )
+                    }
+                    Ok(false) => {
+                        return Err(
+                            "PandaCode sent data without an outstanding MCP request.".into(),
+                        )
+                    }
+                    Err(error) => return Err(error.to_string()),
+                },
+                input = read_line_bounded(&mut stdin, super::MAX_TOOL_REQUEST_BYTES) => input?,
+            };
+            let Some(line) = line else {
                 return Ok(());
             };
             let expects_response = serde_json::from_slice::<Value>(&line)
@@ -409,7 +468,11 @@ pub async fn run_stdio() -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-async fn run_listener(app: AppHandle) -> Result<()> {
+async fn run_listener(
+    app: AppHandle,
+    epoch: AdmissionEpoch,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     use super::transport;
     use std::os::windows::io::AsRawHandle;
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -418,6 +481,22 @@ async fn run_listener(app: AppHandle) -> Result<()> {
     let name = transport::pipe_name().map_err(|error| error.to_string())?;
     let app_executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut first = true;
+    // The enable transition launches this task while keeping the gate closed
+    // until its synchronous callback returns. Wait on the captured epoch, not
+    // a newly acquired epoch, so a stale listener can never revive after off/on.
+    loop {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        if validate_connection(epoch).is_ok() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
     loop {
         let mut options = ServerOptions::new();
         options.reject_remote_clients(true).max_instances(16);
@@ -439,8 +518,9 @@ async fn run_listener(app: AppHandle) -> Result<()> {
             continue;
         }
         let handle = app.clone();
+        let connection_stop = stop.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = handle_connection(handle, pipe).await {
+            if let Err(error) = handle_connection(handle, pipe, epoch, connection_stop).await {
                 eprintln!("Local MCP pipe connection ended: {error}");
             }
         });
@@ -451,18 +531,28 @@ async fn run_listener(app: AppHandle) -> Result<()> {
 async fn handle_connection(
     app: AppHandle,
     pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+    epoch: AdmissionEpoch,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     use tokio::io::{AsyncWriteExt, BufReader};
 
     let (read_half, mut write_half) = tokio::io::split(pipe);
     let mut reader = BufReader::new(read_half);
-    let frame = tokio::time::timeout(
+    let Some(frame) = tokio::time::timeout(
         Duration::from_secs(5),
-        read_line_bounded(&mut reader, PAIRING_FRAME_LIMIT),
+        connection_io(
+            &mut stop,
+            read_line_bounded(&mut reader, PAIRING_FRAME_LIMIT),
+        ),
     )
     .await
     .map_err(|_| "PandaCode pairing timed out.")??
-    .ok_or("Missing PandaCode pairing proof.")?;
+    else {
+        return Ok(());
+    };
+    let Some(frame) = frame else {
+        return Err("Missing PandaCode pairing proof.".into());
+    };
     let hello: PairingHello = serde_json::from_slice(&frame)
         .map_err(|_| "Invalid PandaCode pairing proof.")?;
     let client = {
@@ -472,32 +562,77 @@ async fn handle_connection(
             .map_err(|_| "Local MCP pairing state unavailable.")?
             .ok_or("PandaCode did not accept this client pairing.")?
     };
+    // The listener's epoch was captured before accept. An old pipe must not
+    // gain a fresh session if the service was switched off and back on while
+    // its proof was being read or authenticated.
+    validate_connection(epoch)?;
     drop(frame);
     drop(hello);
-    write_half.write_all(PAIRING_ACK).await.map_err(|_| "Pairing failed.")?;
-    write_half.write_all(b"\n").await.map_err(|_| "Pairing failed.")?;
-    write_half.flush().await.map_err(|_| "Pairing failed.")?;
-    let mut protocol = Protocol::new(client, DesktopExecutor { app });
+    let Some(()) = connection_io(&mut stop, async {
+        write_half
+            .write_all(PAIRING_ACK)
+            .await
+            .map_err(|_| "Pairing failed.")?;
+        write_half
+            .write_all(b"\n")
+            .await
+            .map_err(|_| "Pairing failed.")?;
+        write_half.flush().await.map_err(|_| "Pairing failed.")?;
+        Ok(())
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut protocol = Protocol::new(client, DesktopExecutor { app, epoch });
     loop {
-        let Some(line) = read_line_bounded(&mut reader, super::MAX_TOOL_REQUEST_BYTES).await?
+        let Some(line) = connection_io(
+            &mut stop,
+            read_line_bounded(&mut reader, super::MAX_TOOL_REQUEST_BYTES),
+        )
+        .await?
         else {
             return Ok(());
         };
+        let Some(line) = line else {
+            return Ok(());
+        };
+        // Check each request frame, including protocol metadata calls that do
+        // not dispatch a tool and therefore never reach DesktopExecutor.
+        validate_connection(epoch)?;
         let input = std::str::from_utf8(&line).map_err(|_| "MCP request must be UTF-8.")?;
-        if let Some(response) = protocol.handle(input).await {
+        let Some(response) = connection_io(&mut stop, async {
+            Ok(protocol.handle(input).await)
+        })
+        .await?
+        else {
+            return Ok(());
+        };
+        if let Some(response) = response {
+            // A tool call may have completed just as disable began. Its own
+            // admission permit drains before disable returns; this second
+            // epoch check also suppresses replies from a stale connection.
+            validate_connection(epoch)?;
             let mut response = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
             if response.len() > super::MAX_TOOL_RESULT_BYTES * 2 + 4096 {
                 return Err("MCP response exceeds the configured output limit.".into());
             }
             response.push(b'\n');
-            write_half
-                .write_all(&response)
-                .await
-                .map_err(|error| error.to_string())?;
-            write_half
-                .flush()
-                .await
-                .map_err(|error| error.to_string())?;
+            let Some(()) = connection_io(&mut stop, async {
+                write_half
+                    .write_all(&response)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                write_half
+                    .flush()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            })
+            .await?
+            else {
+                return Ok(());
+            };
         }
     }
 }
@@ -546,6 +681,7 @@ where
 #[cfg(target_os = "windows")]
 struct DesktopExecutor {
     app: AppHandle,
+    epoch: AdmissionEpoch,
 }
 
 #[cfg(target_os = "windows")]
@@ -617,7 +753,7 @@ impl DesktopExecutor {
         name: &str,
         args: &Value,
     ) -> Result<Value> {
-        let _admission = admit(client.id())?;
+        let _admission = admit(client.id(), self.epoch)?;
         {
             let state = self.app.state::<AppState>();
             let store = state.store.lock().map_err(|_| "Local MCP store unavailable.")?;

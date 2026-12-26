@@ -220,6 +220,8 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - name: Run portable local MCP contract
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test local_mcp_contract
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --features mcp-adapter --all-targets -- -D warnings
 

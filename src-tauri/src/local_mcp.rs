@@ -6,6 +6,9 @@
 mod admission;
 #[cfg(not(test))]
 use self::admission::{AdmissionBarrier, AdmissionGate};
+#[cfg(all(not(test), target_os = "windows"))]
+#[path = "local_mcp/connection_lifecycle.rs"]
+mod connection_lifecycle;
 #[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/protocol.rs"]
 mod protocol;

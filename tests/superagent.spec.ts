@@ -486,9 +486,10 @@ test('leaving and returning to Team overview invalidates the original member cha
     (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents
       .map(event=>event.isCurrent()));
   expect(await current()).toEqual([true]);
-  await host.locator('[data-sa-team-tab="execution"]').click();
+  const tabs=host.getByRole('navigation',{name:'Team details'});
+  await tabs.getByRole('button',{name:'Execution and review',exact:true}).click();
   expect(await current()).toEqual([false]);
-  await host.locator('[data-sa-team-tab="overview"]').click();
+  await tabs.getByRole('button',{name:'Overview',exact:true}).click();
   await expect(first).toBeVisible();
   expect(await current()).toEqual([false]);
   await first.click();

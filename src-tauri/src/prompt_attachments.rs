@@ -107,6 +107,10 @@ fn read_bounded(file: File, max: usize) -> Result<Vec<u8>, String> {
 }
 
 fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
+    decode_with_limits(bytes, MAX_DECODE_EDGE as u32, 256 * 1024 * 1024)
+}
+
+fn decode_with_limits(bytes: &[u8], edge: u32, allocation: u64) -> Result<(DynamicImage, ImageFormat), String> {
     let format = image::guess_format(bytes)
         .map_err(|_| "Choose a PNG, JPEG or WebP image. Screenshots and exports work well.")?;
     if !matches!(
@@ -117,9 +121,9 @@ fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_EDGE as u32);
-    limits.max_image_height = Some(MAX_DECODE_EDGE as u32);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(edge);
+    limits.max_image_height = Some(edge);
+    limits.max_alloc = Some(allocation);
     reader.limits(limits);
     let image = reader
         .decode()
@@ -162,6 +166,24 @@ fn thumbnail(image: &DynamicImage) -> Result<String, String> {
 /// Normalize any supported image into a PNG the attachment pipeline accepts and
 /// store it beside browser screenshots, which share their IDs, limits and cleanup.
 pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, String> {
+    import_image_using(dir,source,decode)
+}
+
+/// A paired MCP client supplies bytes, not a host path or existing capture ID.
+/// The smaller decode limits apply only at this external transport boundary.
+#[cfg(any(target_os="windows",test))]
+pub(crate) fn import_mcp_image(dir: &Path, name: String, data_url: String) -> Result<ImportedImage,String> {
+    if data_url.len()>40*1024 {
+        return Err("Inline MCP image exceeds 40 KiB.".into());
+    }
+    import_image_using(dir,ImageSource::Data{name,data_url},
+        |bytes|decode_with_limits(bytes,MAX_IMAGE_EDGE,32*1024*1024))
+}
+
+fn import_image_using(
+    dir: &Path, source: ImageSource,
+    decoder: impl FnOnce(&[u8])->Result<(DynamicImage,ImageFormat),String>,
+) -> Result<ImportedImage,String> {
     let (name, bytes) = match source {
         ImageSource::Path(path) => {
             let (file, _) = checked_file(&path, MAX_IMAGE_SOURCE as u64, "image")?;
@@ -188,7 +210,7 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
             (name, bytes)
         }
     };
-    let (image, format) = decode(&bytes)?;
+    let (image, format) = decoder(&bytes)?;
     let (width, height) = (image.width(), image.height());
     let png = if format == ImageFormat::Png
         && bytes.len() <= MAX_IMAGE_PNG
@@ -208,6 +230,8 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
         }
         png
     };
+    // Prepare the thumbnail before making a capture visible on disk.
+    let thumbnail = thumbnail(&image)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -216,7 +240,10 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
     }
     let id = uuid::Uuid::new_v4().to_string();
     let path = dir.join(format!("{id}.png"));
-    std::fs::write(&path, &png).map_err(|e| e.to_string())?;
+    if let Err(error) = std::fs::write(&path,&png) {
+        let _=std::fs::remove_file(&path);
+        return Err(error.to_string());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -227,7 +254,7 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
         name,
         width,
         height,
-        thumbnail: thumbnail(&image)?,
+        thumbnail,
     })
 }
 
@@ -694,6 +721,24 @@ mod tests {
         assert_eq!(format, ImageFormat::Png);
         assert!(decoded.width() <= MAX_IMAGE_EDGE, "large sources are scaled to the pipeline's edge");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mcp_inline_images_reuse_native_registry_with_smaller_decode_limits() {
+        let dir=temp_dir("mcp-images");
+        let imported=import_mcp_image(&dir,"Mockup.png".into(),format!("data:image/png;base64,{PNG}")).unwrap();
+        assert_eq!((imported.width,imported.height,imported.name.as_str()),(1,1,"Mockup.png"));
+        assert!(dir.join(format!("{}.png",imported.id)).is_file());
+        let mut jpeg=Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg,80)
+            .encode_image(&image::RgbImage::from_pixel(MAX_IMAGE_EDGE+1,1,image::Rgb([1,2,3]))).unwrap();
+        let large=format!("data:image/jpeg;base64,{}",STANDARD.encode(jpeg));
+        assert!(large.len()<40*1024);
+        assert!(import_mcp_image(&dir,"large.jpg".into(),large).is_err());
+        assert!(import_mcp_image(&dir,"bad.png".into(),"data:image/png;base64,AAAA".into()).is_err());
+        assert!(import_mcp_image(&dir,"remote.png".into(),"https://example.invalid/image.png".into()).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),1);
+        let _=std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -280,18 +280,30 @@ pub async fn steer_task(
     {
         return Ok(reply);
     }
-    refuse_switched_off_skill(&state, &session_id, &text).await?;
+    steer_native(&state, &session_id, &text, |_, _| Ok(())).await
+}
+
+/// Shared local dispatch. The caller's admission runs under the registry lock
+/// immediately before sending to the selected native agent, never a new run.
+async fn steer_native(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+    admit: impl FnOnce(&AppState, &crate::RunningAgent) -> Result<()> + Send,
+) -> Result<serde_json::Value> {
+    refuse_switched_off_skill(state, session_id, text).await?;
     let reply = {
         let agents = state.agents.lock().map_err(|e| e.to_string())?;
         let agent = agents
-            .get(&session_id)
+            .get(session_id)
             .ok_or("The agent is not running; the message stays queued.")?;
+        admit(state, agent)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = uuid::Uuid::new_v4().to_string();
         agent
             .send(RunInput::Steer {
                 id,
-                text: text.clone(),
+                text: text.to_owned(),
                 reply: tx,
             })
             .map_err(|_| "The agent has stopped.".to_string())?;
@@ -302,8 +314,27 @@ pub async fn steer_task(
         .map_err(|_| "The agent did not accept the message in time; it stays queued.".to_owned())?
         .map_err(|_| "The agent stopped before taking the message.".to_owned())??;
     // ponytail: saved on acceptance; a steer later reported `failed` stays in the transcript.
-    state.store.lock().map_err(|e| e.to_string())?.message(&session_id, "user", &text)?;
+    state.store.lock().map_err(|e| e.to_string())?.message(session_id, "user", text)?;
     Ok(reply)
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+pub(crate) async fn steer_task_from_local_mcp(
+    state: &AppState, session_id: &str, client_id: &str, run_id: &str, text: &str,
+) -> Result<serde_json::Value> {
+    let text = text.trim();
+    if text.is_empty() { return Err("invalid_arguments: write an instruction to steer with.".into()); }
+    steer_native(state, session_id, text, |state, agent| {
+        if agent.run_id != run_id || agent.stopped.load(std::sync::atomic::Ordering::SeqCst)
+            || agent.has_pending_approvals() || agent.waiting_for_input() {
+            return Err("task_not_running: the selected run has changed, stopped or requires a human decision.".into());
+        }
+        if !crate::feature_controls::get().local_mcp_enabled {
+            return Err("service_disabled: local MCP is disabled.".into());
+        }
+        let store=state.store.lock().map_err(|e|e.to_string())?;
+        crate::local_mcp::authorization::authorize_steer(&store.db,client_id,session_id,run_id)
+    }).await
 }
 
 /// A refused steer as an agent reads it. The "stays queued" wording is the composer's, whose

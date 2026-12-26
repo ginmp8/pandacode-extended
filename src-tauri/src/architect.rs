@@ -280,6 +280,9 @@ pub struct TeamSnapshot {
     pub generation: u64,
     #[serde(default)]
     pub objective: String,
+    /// Frozen first-party Token Saver guidance for this MCP-origin objective.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_saver_context: Option<String>,
     #[serde(default)]
     pub reviewed_revision: u64,
     #[serde(default)]
@@ -787,6 +790,7 @@ fn event_payload(team: &TeamSnapshot) -> TeamSnapshot {
     let mut lean = team.clone();
     lean.config.catalog = Vec::new();
     lean.objective = String::new();
+    lean.mcp_saver_context = None;
     lean.pending_turn = None;
     if let Some(setup) = &mut lean.pending_setup {
         setup.config.catalog = Vec::new();
@@ -947,8 +951,13 @@ pub(crate) fn prompt(
     let full = briefing::needs_full(previous.as_ref(), fingerprint, resumed);
     let seen = previous.as_ref().map_or(0, |b| b.message_id);
     let (coordination, seen) = coordination::context(store, &team, &actor, seen, full)?;
-    let head = if full { rules } else { reminder };
+    let mut head = if full { rules } else { reminder };
+    // Every native launch must get the captured guidance, including later
+    // coordinator review turns. Avoid duplicating a block already in the turn.
     let original = if full { original.to_string() } else { objective_excerpt(&team, sid, original) };
+    if let Some(context) = team.mcp_saver_context.as_ref().filter(|context| !original.contains(context.as_str())) {
+        head.push_str(context);
+    }
     let text = [head, coordination, original]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -1084,6 +1093,7 @@ pub(super) fn new_team(session_id: String, config: TeamConfig) -> TeamSnapshot {
         updated_at: storage::now(),
         generation: 0,
         objective: String::new(),
+        mcp_saver_context: None,
         reviewed_revision: 0,
         dispatch_revision: 0,
         pending_turn: None,
@@ -1401,6 +1411,16 @@ pub async fn architect_set_council(
     wake(app);
     Ok(Some(team))
 }
+#[cfg(all(not(test), target_os = "windows"))]
+pub(crate) async fn architect_set_council_mcp(
+    app: tauri::AppHandle, state: State<'_, AppState>, session_id: String,
+    council: Option<CouncilConfig>, client_id: &str,
+) -> Result<Option<TeamSnapshot>> {
+    let team = council::set_inner(&state, &session_id, council, Some(client_id))?;
+    emit(&app, &team);
+    wake(app);
+    Ok(Some(team))
+}
 /// Accepts this cycle's Council scores: the lead may finish now, and Council stays on.
 #[tauri::command]
 pub async fn architect_council_accept(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<TeamSnapshot> {
@@ -1468,12 +1488,62 @@ pub(super) fn configure_state(
     architect: Option<profiles::ModelSelection>,
     profile_id: Option<&str>,
 ) -> Result<Option<TeamSnapshot>> {
+    configure_state_inner(state, session_id, config, architect, profile_id, None)
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(crate) async fn architect_configure_mcp(
+    app: tauri::AppHandle, state: State<'_, AppState>, session_id: String,
+    config: Option<TeamConfig>, architect: Option<profiles::ModelSelection>, client_id: &str,
+) -> Result<Option<TeamSnapshot>> {
+    let changed = configure_state_inner(&state, &session_id, config, architect, None, Some(client_id))?;
+    if let Some(team) = &changed { emit(&app, team); wake(app.clone()); }
+    else { let _ = app.emit("architect-event", json!({"sessionId":session_id,"removed":true})); }
+    let _ = app.emit("sessions-changed", json!({}));
+    Ok(changed)
+}
+
+#[cfg(not(test))]
+fn authorize_mcp_setup(store: &Store, session_id: &str, client_id: &str) -> Result<()> {
+    let task = crate::local_mcp::receipts::authorize_project_task(store, client_id, session_id, "configureTasks", false)?;
+    crate::local_mcp::receipts::authorize(store, client_id, "teams", Some(&task.project_id), false)?;
+    let (draft, history): (bool, bool) = store.db.query_row(
+        "SELECT draft,EXISTS(SELECT 1 FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
+        [session_id], |row| Ok((row.get(0)?, row.get(1)?))
+    ).map_err(|e| e.to_string())?;
+    if task.archived || task.task_stage != "pending" || task.status != "idle" || draft || history || task.resume_id.is_some() {
+        return Err("task_not_pending: MCP Team configuration requires a fresh pending task.".into());
+    }
+    Ok(())
+}
+
+fn configure_state_inner(
+    state: &AppState,
+    session_id: &str,
+    mut config: Option<TeamConfig>,
+    architect: Option<profiles::ModelSelection>,
+    profile_id: Option<&str>,
+    mcp_client: Option<&str>,
+) -> Result<Option<TeamSnapshot>> {
+    if mcp_client.is_some() {
+        if let Some(config) = &mut config {
+            config.max_parallel = if config.max_parallel == 0 { 4 } else { config.max_parallel.min(8) };
+            config.max_assignments = if config.max_assignments == 0 { 64 } else { config.max_assignments.min(64) };
+            config.max_parallel = config.max_parallel.min(config.max_assignments);
+            if config.workers.len() > 8 { return Err("invalid_arguments: MCP teams allow at most eight worker profiles.".into()); }
+        }
+    }
     if let Some(c) = &config {
         c.validate()?;
     }
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_mirror(&store, session_id)?;
+    #[cfg(not(test))]
+    if let Some(client_id) = mcp_client { authorize_mcp_setup(&store, session_id, client_id)?; }
+    if mcp_client.is_some() && agents.contains_key(session_id) {
+        return Err("task_not_pending: the task already has an active agent.".into());
+    }
     if parent_of(&store, session_id)?.is_some() {
         return Err("This worker is managed by its architect. Use the team controls.".into());
     }
@@ -1531,7 +1601,7 @@ pub(super) fn configure_state(
             crate::context_recovery::queue(&store, session_id)?;
             store.db.execute("UPDATE sessions SET resume_id=NULL,goal_state=NULL,context_used_tokens=NULL,context_window=NULL WHERE id=?1",[session_id]).map_err(|e|e.to_string())?;
         }
-        profiles::remember(&store, None, None)?;
+        if mcp_client.is_none() { profiles::remember(&store, None, None)?; }
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok(None);
     };
@@ -1543,6 +1613,13 @@ pub(super) fn configure_state(
         config: config.clone(),
     };
     setup.validate()?;
+    if mcp_client.is_some() {
+        crate::local_mcp::authorization::validate_mcp_provider_mode(&selection.provider, &session.mode)?;
+        for worker in &config.workers {
+            crate::local_mcp::authorization::validate_full_access_provider(&worker.provider, &session.mode)?;
+        }
+        validate_mcp_council(&config)?;
+    }
     // The alternate team-setup path must enforce the same roster rules as architect_set_council.
     let incoming = with_council(config.clone(), &team.config);
     bot_reviewers::allow_roster_change(&team, &incoming.council)?;
@@ -1587,9 +1664,36 @@ pub(super) fn configure_state(
         }
     }
     save(&store, &mut team)?;
-    profiles::remember(&store, Some(setup), profile_id)?;
+    if mcp_client.is_none() { profiles::remember(&store, Some(setup), profile_id)?; }
     transaction.commit().map_err(|e| e.to_string())?;
     Ok(Some(team))
+}
+
+// An MCP action may use ordinary native Council review, but cannot act on a
+// task-local authorization for privileged reviewer or post-approval effects.
+fn validate_mcp_council(config: &TeamConfig) -> Result<()> {
+    if config.council.as_ref().is_some_and(|council| council.review_permissions.is_some() || council.post_acceptance_issue.is_some()) {
+        return Err("permission_denied: MCP Team profiles cannot grant privileged Council actions.".into());
+    }
+    Ok(())
+}
+
+/// The persisted setup may have been changed through the native UI between
+/// pairing and admission. A paired client never promotes those Council grants.
+fn validate_mcp_team_snapshot_mode(team: &TeamSnapshot, mode: &str) -> Result<()> {
+    use crate::local_mcp::authorization::{validate_full_access_provider,validate_mcp_provider_mode};
+    validate_mcp_council(&team.config)?;
+    for worker in &team.config.workers {
+        validate_full_access_provider(&worker.provider, mode)?;
+    }
+    if let Some(setup) = &team.pending_setup {
+        validate_mcp_council(&setup.config)?;
+        validate_mcp_provider_mode(&setup.architect.provider, mode)?;
+        for worker in &setup.config.workers {
+            validate_full_access_provider(&worker.provider, mode)?;
+        }
+    }
+    Ok(())
 }
 
 /// A setup that names no Council keeps the team's: changing the team's kind or picking a named team
@@ -1714,6 +1818,8 @@ pub(crate) fn start_state(
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_mirror(&store, session_id)?;
+    #[cfg(any(target_os = "windows", test))]
+    crate::local_mcp::turn_claim::validate_current(&store.db, session_id)?;
     if let Some(project) = expected_project {
         if store.session(session_id)?.project_id != project {
             return Err("Task moved to a different project. Read its details again.".into());
@@ -1734,15 +1840,30 @@ pub(crate) fn start_state(
     if team.workers.iter().any(|w| stoppable(&w.status)) {
         return Err("Resume or stop the pending team before starting another request.".into());
     }
+    #[cfg(any(target_os = "windows", test))]
+    let mcp_saver_context = crate::local_mcp::turn_claim::saver_context_for(session_id);
+    #[cfg(not(any(target_os = "windows", test)))]
+    let mcp_saver_context: Option<String> = None;
+    if mcp_saver_context.is_some() {
+        validate_mcp_team_snapshot_mode(&team, &store.session(session_id)?.mode)?;
+    }
     // A stopped team's parked workers belong to the old objective.
     for worker in team.workers.iter_mut().filter(|w| w.status == "parked") {
         worker.status = "stopped".into();
     }
     apply_pending_setup(&store, &mut team)?;
+    if mcp_saver_context.is_some() {
+        validate_mcp_team_snapshot_mode(&team, &store.session(session_id)?.mode)?;
+        #[cfg(any(target_os = "windows", test))]
+        crate::local_mcp::turn_claim::validate_current(&store.db, session_id)?;
+    }
     team.status = "running".into();
     team.round = 1;
     team.generation += 1;
     team.objective = text.to_owned();
+    // Reset on a new native UI objective; resume/replacement retains this
+    // objective's captured guidance without consulting the webview again.
+    team.mcp_saver_context = mcp_saver_context;
     // "Keep going" after a stop continues an unfinished Council cycle and its rounds.
     refresh_council(&store, &mut team);
     if council::new_cycle(&team) {
@@ -1872,51 +1993,7 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
                     }
                 }
             }
-            "resume" => {
-                if active(&team.status)
-                    || agents.contains_key(session_id)
-                    || team
-                        .workers
-                        .iter()
-                        .any(|w| agents.contains_key(&w.session_id))
-                {
-                    return Err(AGENTS_STOPPING.into());
-                }
-                // Checked before anything is requeued: no run could start under a settled parent.
-                let parent = store.session(session_id)?;
-                if parent.archived || parent.task_stage == "completed" {
-                    return Err(SETTLED_PARENT.into());
-                }
-                apply_pending_setup(&store, &mut team)?;
-                team.generation += 1;
-                team.status = "running".into();
-                team.error = None;
-                team.pending_turn = None;
-                team.continued_revision = None;
-                team.stalled_wakes = 0;
-                team.last_wake_at = 0;
-                team.lead_failure = None;
-                keep_objective_note(&store, &team)?;
-                for worker in &mut team.workers {
-                    // A pause, stop or restart is not a failed attempt: only failures use one up.
-                    if !worker.abandoned && worker.status == "stopped" {
-                        worker.status = "queued".into();
-                        worker.error = None;
-                        worker.reported = false;
-                    } else if !worker.abandoned && worker.status == "failed" {
-                        worker.status = "queued".into();
-                        worker.attempt += 1;
-                        worker.error = None;
-                        worker.reported = false;
-                    }
-                }
-                // A reserved review may never have reached the CLI before interruption.
-                // Explicit recovery resends bounded summaries; normal review turns send deltas.
-                team.reviewed_revision = 0;
-                team.reviewed_coordination_revision = 0;
-                // Review is also scheduled when a team was interrupted before dispatch.
-                team.dispatch_revision += 1;
-            }
+            "resume" => resume_team_locked(&store, &agents, &mut team, false)?,
             _ => return Err("Unknown team action.".into()),
         }
         save(&store, &mut team)?;
@@ -1924,6 +2001,123 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
     };
     Ok(team)
 }
+/// The same native recovery transition is used by the UI and paired clients.
+/// The MCP caller owns an enclosing receipt transaction, so pending setup is
+/// applied without opening a nested transaction.
+fn resume_team_locked(
+    store: &Store,
+    agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    team: &mut TeamSnapshot,
+    in_transaction: bool,
+) -> Result<()> {
+    if active(&team.status)
+        || agents.contains_key(&team.session_id)
+        || team
+            .workers
+            .iter()
+            .any(|w| agents.contains_key(&w.session_id))
+    {
+        return Err(AGENTS_STOPPING.into());
+    }
+    // Checked before anything is requeued: no run could start under a settled parent.
+    let parent = store.session(&team.session_id)?;
+    if parent.archived || parent.task_stage == "completed" {
+        return Err(SETTLED_PARENT.into());
+    }
+    if in_transaction {
+        if let Some(setup) = team.pending_setup.clone() {
+            apply_setup(store, team, &setup)?;
+        }
+    } else {
+        apply_pending_setup(store, team)?;
+    }
+    team.generation += 1;
+    team.status = "running".into();
+    team.error = None;
+    team.pending_turn = None;
+    team.continued_revision = None;
+    team.stalled_wakes = 0;
+    team.last_wake_at = 0;
+    team.lead_failure = None;
+    keep_objective_note(store, team)?;
+    for worker in &mut team.workers {
+        // A pause, stop or restart is not a failed attempt: only failures use one up.
+        if !worker.abandoned && worker.status == "stopped" {
+            worker.status = "queued".into();
+            worker.error = None;
+            worker.reported = false;
+        } else if !worker.abandoned && worker.status == "failed" {
+            worker.status = "queued".into();
+            worker.attempt += 1;
+            worker.error = None;
+            worker.reported = false;
+        }
+    }
+    // A reserved review may never have reached the CLI before interruption.
+    // Explicit recovery resends bounded summaries; normal review turns send deltas.
+    team.reviewed_revision = 0;
+    team.reviewed_coordination_revision = 0;
+    // Review is also scheduled when a team was interrupted before dispatch.
+    team.dispatch_revision += 1;
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resume_mcp_team_state(
+    state: &AppState, task_id: &str, generation: u64, revision: u64,
+    request: &McpWorkerRequest<'_>,
+) -> Result<(Value, Option<TeamSnapshot>)> {
+    use crate::local_mcp::receipt_store::{self, ReceiptClaim};
+    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    crate::local_mcp::authorization::authorize_resume_team(&store.db, request.client_id, task_id)?;
+    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    match receipt_store::claim_in(&transaction, request.client_id, "resume_task_team", request.receipt_key, request.payload_hash)? {
+        ReceiptClaim::Replay(result) => return Ok((result, None)),
+        ReceiptClaim::Conflict => return Err("idempotency_conflict: this Team recovery key has a different payload.".into()),
+        ReceiptClaim::Pending => return Err("receipt_pending: this Team recovery already has an unresolved receipt.".into()),
+        ReceiptClaim::New => {}
+    }
+    let mut team = load(&store, task_id)?.ok_or("task_not_pending: no native Team is configured.")?;
+    if team.generation != generation || team.revision != revision {
+        return Err("configuration_changed: the Team generation or snapshot revision changed; list_task_workers again.".into());
+    }
+    if !can_resume(&team.status) || team.superagent_review.is_some() || team.objective.trim().is_empty() {
+        return Err("task_not_pending: only an existing paused, failed or interrupted native Team objective can be resumed.".into());
+    }
+    validate_mcp_team_snapshot_mode(&team, &store.session(task_id)?.mode)?;
+    #[cfg(not(test))]
+    crate::local_mcp::receipts::guard_workspace_admission(&store, task_id, &agents.keys().cloned().collect::<Vec<_>>())?;
+    resume_team_locked(&store, &agents, &mut team, true)?;
+    validate_mcp_team_snapshot_mode(&team, &store.session(task_id)?.mode)?;
+    // A pending native Team setup can change the lead provider. Recheck the
+    // same current paired authority and mode after applying it, before commit.
+    crate::local_mcp::authorization::authorize_resume_team(&store.db, request.client_id, task_id)?;
+    save(&store, &mut team)?;
+    let result = json!({"taskId":task_id,"generation":team.generation,"snapshotRevision":team.revision,
+        "status":"resume_accepted","launchEvidence":false});
+    receipt_store::complete_in(&transaction, request.client_id, "resume_task_team", request.receipt_key, &result)?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok((result, Some(team)))
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(crate) fn mcp_resume_team(
+    app: &tauri::AppHandle, task_id: &str, generation: u64, revision: u64,
+    client_id: &str, receipt_key: &str, payload_hash: &str,
+) -> Result<Value> {
+    if !crate::feature_controls::get().local_mcp_enabled {
+        return Err("service_disabled: local MCP was switched off before Team recovery.".into());
+    }
+    let request = McpWorkerRequest { client_id, receipt_key, payload_hash };
+    let (result, changed) = resume_mcp_team_state(&app.state::<AppState>(), task_id, generation, revision, &request)?;
+    if let Some(team) = changed {
+        emit(app, &team);
+        wake(app.clone());
+    }
+    Ok(result)
+}
+
 #[tauri::command]
 pub async fn architect_worker_messages(
     state: State<'_, AppState>,
@@ -2222,13 +2416,16 @@ fn settle_children(
     agents: &std::collections::HashMap<String, crate::RunningAgent>,
     reason: &str,
 ) {
+    settle_children_with(team, parent, reason, |sid| {
+        if let Some(agent) = agents.get(sid) { let _ = agent.send(RunInput::Stop); }
+    });
+}
+fn settle_children_with(team: &mut TeamSnapshot, parent: &str, reason: &str, mut stop: impl FnMut(&str)) {
     let now = storage::now();
     for child in team.workers.iter_mut().filter(|w| child_of(w, parent)) {
         council::note_stopped(child);
         if stoppable(&child.status) {
-            if let Some(agent) = agents.get(&child.session_id) {
-                let _ = agent.send(RunInput::Stop);
-            }
+            stop(&child.session_id);
             child.status = "stopped".into();
         } else if child.status == "completed" || child.abandoned {
             continue;
@@ -2252,6 +2449,26 @@ fn queue_reason(team: &TeamSnapshot, worker: &Worker) -> Option<String> {
     }
     team.workers.iter().find(|w| w.id != worker.id && holds(&w.status) && conflicts(worker, w))
         .map(|w| format!("Waiting for {} to finish editing shared files", w.name))
+}
+// The native scheduler and assignment admission enforce bounded MCP teams,
+// including older tasks created before explicit per-task setup was supported.
+fn mcp_team_limits(store: &Store, team: &TeamSnapshot) -> Result<Option<(usize, usize)>> {
+    let owned: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_mcp_tasks WHERE session_id=?1)",
+        [&team.session_id], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    Ok(owned.then(|| {
+        let total = if team.config.max_assignments == 0 { 64 } else { team.config.max_assignments.min(64) };
+        let parallel = if team.config.max_parallel == 0 { 4 } else { team.config.max_parallel.min(8) };
+        (parallel.min(total), total)
+    }))
+}
+fn check_mcp_assignment_budget(store: &Store, team: &TeamSnapshot) -> Result<()> {
+    if let Some((_, limit)) = mcp_team_limits(store, team)? {
+        let used: usize = team.workers.iter().map(|worker| worker.keys.len().max(1)).sum();
+        if used >= limit { return Err("assignment_limit: the MCP task's assignment budget is exhausted.".into()); }
+    }
+    Ok(())
 }
 /// Whether `owner` (a direct worker's ID; `None` for the architect, who sees every worker)
 /// manages this worker.
@@ -2389,6 +2606,7 @@ fn dispatch(
         routes,
         library.as_ref(),
         true,
+        None,
     )?;
     if let Some(team) = changed {
         emit(app, &team);
@@ -2417,8 +2635,29 @@ fn dispatch_state_routed(
     stopped: &AtomicBool,
     routes: &routing::AutoRoutes,
 ) -> Result<(Value, Option<TeamSnapshot>)> {
-    dispatch_as(state, sid, generation, None, name, args, stopped, routes, None, false)
+    dispatch_as(state, sid, generation, None, name, args, stopped, routes, None, false, None)
 }
+struct McpWorkerRequest<'a> {
+    client_id: &'a str,
+    receipt_key: &'a str,
+    payload_hash: &'a str,
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mcp_worker_action(app: &tauri::AppHandle, task_id: &str, generation: u64,
+    client_id: &str, receipt_key: &str, payload_hash: &str, cancel: bool, args: Value) -> Result<Value> {
+    let name = if cancel { "pandacode_cancel_worker" } else { "pandacode_dispatch_workers" };
+    let request = McpWorkerRequest { client_id, receipt_key, payload_hash };
+    let (result, changed) = dispatch_as(&app.state::<AppState>(), task_id, generation, None, name,
+        args, &AtomicBool::new(false), &routing::AutoRoutes::default(), None, true, Some(&request))?;
+    if let Some(team) = changed {
+        emit(app, &team);
+        wake(app.clone());
+    }
+    Ok(result)
+}
+
 /// `routes` holds Panda Router's picks for this dispatch's `profileId: "auto"` assignments,
 /// computed before the team state was locked. `caller` is a direct worker's ID and run attempt
 /// when it manages its own sub-workers; `None` is the architect.
@@ -2434,10 +2673,31 @@ fn dispatch_as(
     routes: &routing::AutoRoutes,
     library: Option<&crate::skills::Library>,
     check_reviewer_executables: bool,
+    mcp: Option<&McpWorkerRequest<'_>>,
 ) -> Result<(Value, Option<TeamSnapshot>)> {
     crate::agent_tools::drop_nulls(&mut args);
     let agents = state.agents.lock().map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    // Receipt replay precedes generation/state checks, but never current authority checks.
+    // The new receipt, worker reservation and Team snapshot commit together.
+    use crate::local_mcp::receipt_store::{self, ReceiptClaim};
+    let mcp_operation = match (mcp.is_some(), name) {
+        (true, "pandacode_dispatch_workers") => Some("add_task_worker"),
+        (true, "pandacode_cancel_worker") => Some("cancel_task_worker"),
+        (true, _) => return Err("unsupported_tool: invalid external worker operation.".into()),
+        (false, _) => None,
+    };
+    let mcp_transaction = if let (Some(request), Some(operation)) = (mcp, mcp_operation) {
+        crate::local_mcp::authorization::authorize_team_action(&store.db, request.client_id, sid, operation=="cancel_task_worker")?;
+        let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        match receipt_store::claim_in(&tx,request.client_id,operation,request.receipt_key,request.payload_hash)? {
+            ReceiptClaim::Replay(result) => return Ok((result,None)),
+            ReceiptClaim::Conflict => return Err("idempotency_conflict: worker receipt key has a different payload.".into()),
+            ReceiptClaim::Pending => return Err("receipt_pending: the worker operation has an unresolved receipt.".into()),
+            ReceiptClaim::New => {}
+        }
+        Some(tx)
+    } else { None };
     let mut team = load(&store, sid)?.ok_or("Team unavailable.")?;
     if stopped.load(Ordering::SeqCst) || !active(&team.status) || team.generation != generation {
         return Err("Team is no longer active.".into());
@@ -2481,10 +2741,10 @@ fn dispatch_as(
     let mut changed = false;
     // Council seats a new round overtook, stopped only once this call's changes are saved.
     let mut overtaken = Vec::new();
-    let transaction = store
-        .db
-        .unchecked_transaction()
-        .map_err(|e| e.to_string())?;
+    let transaction = match mcp_transaction {
+        Some(transaction) => transaction,
+        None => store.db.unchecked_transaction().map_err(|e| e.to_string())?,
+    };
     let result = match name {
         "pandacode_dispatch_workers" => {
             #[derive(Deserialize)]
@@ -2517,6 +2777,7 @@ fn dispatch_as(
                     ids.push(id);
                     continue;
                 }
+                check_mcp_assignment_budget(&store, &team)?;
                 // Old requests canonicalized omitted scopes to the whole checkout.
                 // Preserve their retries, while requiring an explicit scope for new work.
                 if !has_files {
@@ -2585,6 +2846,9 @@ fn dispatch_as(
                 // ZCode has no worker-management tool bridge. It can return a
                 // Council score, which needs no Architect host callbacks.
                 validate_worker_role(&profile.provider, seat.is_some())?;
+                if mcp.is_some() {
+                    crate::local_mcp::authorization::validate_full_access_provider(&profile.provider, &parent.mode)?;
+                }
                 let profile = &profile;
                 let session = store.create_session(
                     &parent.project_id,
@@ -2760,6 +3024,7 @@ fn dispatch_as(
             if let Some(id) = request_duplicate(&store, sid, &request_key(&follow.key), "followup", &request)? {
                 json!({"workerId":id,"duplicate":true})
             } else {
+                check_mcp_assignment_budget(&store, &team)?;
                 let worker = team
                     .workers
                     .iter_mut()
@@ -2816,8 +3081,12 @@ fn dispatch_as(
                 .find(|w| w.id == cancel.worker_id && owned(w, owner))
                 .ok_or("Worker does not belong to this team.")?;
             council::refuse_unseat(worker)?;
-            if let Some(agent) = agents.get(&worker.session_id) {
-                let _ = agent.send(RunInput::Stop);
+            if mcp.is_some() && !stoppable(&worker.status) {
+                return Err("task_not_running: this worker is no longer queued or running.".into());
+            }
+            let live = agents.contains_key(&worker.session_id);
+            if live {
+                overtaken.push(worker.session_id.clone());
             }
             council::note_stopped(worker);
             worker.status = "stopped".into();
@@ -2826,9 +3095,14 @@ fn dispatch_as(
             worker.updated_at = storage::now();
             worker.result_revision = team.dispatch_revision + 1;
             let id = worker.id.clone();
-            settle_children(&mut team, &id, &agents, "Cancelled with its parent worker.");
+            let mut descendant_live = false;
+            settle_children_with(&mut team, &id, "Cancelled with its parent worker.", |sid| {
+                descendant_live |= agents.contains_key(sid);
+                overtaken.push(sid.to_owned());
+            });
             changed = true;
-            json!({"workerId":id,"status":"stopped","abandoned":true})
+            let status = if mcp.is_none() { "stopped" } else if live || descendant_live { "cancelling" } else { "cancelled" };
+            json!({"workerId":id,"status":status,"abandoned":true})
         }
         "pandacode_finish_team" => {
             #[derive(Deserialize)]
@@ -2862,6 +3136,9 @@ fn dispatch_as(
     if changed {
         team.dispatch_revision += 1;
         save(&store, &mut team)?;
+    }
+    if let (Some(request), Some(operation)) = (mcp, mcp_operation) {
+        receipt_store::complete_in(&transaction,request.client_id,operation,request.receipt_key,&result)?;
     }
     transaction.commit().map_err(|e| e.to_string())?;
     for sid in overtaken {
@@ -3192,7 +3469,8 @@ fn team_action<'a>(
         .iter()
         .filter(|w| active(&w.status) || agents.contains_key(&w.session_id))
         .count();
-    if team.config.max_parallel == 0 || running < team.config.max_parallel {
+    let parallel = mcp_team_limits(store, &team)?.map_or(team.config.max_parallel, |limits| limits.0);
+    if parallel == 0 || running < parallel {
         if let Some(index) = (0..team.workers.len()).find(|i| {
             (eligible(&team, *i) || resumable(&team, *i))
                 && !teams.iter().any(|other| {

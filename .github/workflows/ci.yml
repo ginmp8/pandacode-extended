@@ -186,6 +186,10 @@ jobs:
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
             npx playwright test tests/customize-skills.spec.ts tests/skills-library.spec.ts --workers=1
+      - name: Exercise Local MCP feature keyboard focus
+        run: |
+          PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
+            npx playwright test tests/local-mcp-feature-focus.spec.ts --workers=1
       - name: Publish Customize UI review screenshots
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -220,8 +224,10 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - name: Run portable local MCP contract
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test local_mcp_contract
       - if: ${{ !cancelled() }}
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --features mcp-adapter --all-targets -- -D warnings
 
   customize-windows:
     name: Customize Skills native contract (Windows)
@@ -324,4 +330,4 @@ jobs:
       # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
       - run: npm ci
       - run: npm run build
-      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --features mcp-adapter --all-targets -- -D warnings

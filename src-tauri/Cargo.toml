@@ -4,11 +4,22 @@ version = "0.3.108"
 description = "A lightweight native workspace for coding agents"
 authors = ["PandaCode contributors"]
 edition = "2021"
+default-run = "pandacode"
 
 [lib]
 name = "pandacode_lib"
 # Desktop only links the rlib; add "staticlib", "cdylib" back for mobile targets.
 crate-type = ["rlib"]
+
+[features]
+default = []
+# Windows packaging stages this binary as externalBin, so keep Cargo's app-bin discovery from also bundling it.
+mcp-adapter = []
+
+[[bin]]
+name = "pandacode-mcp"
+path = "src/bin/pandacode-mcp.rs"
+required-features = ["mcp-adapter"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -88,7 +99,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 [target.'cfg(target_os = "windows")'.dependencies]
 dunce = "1"
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Devices_Enumeration", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Security"] }
+windows = { version = "0.62", features = ["Devices_Enumeration", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Security", "Win32_Security_Authorization"] }
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

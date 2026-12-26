@@ -1,10 +1,10 @@
 // CI startup check only: survival is not proof of rendering or feature behavior.
 // Never launch a developer's installed app or run against a self-hosted runner.
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rmdir, chmod, readFile, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rmdir, chmod, readFile, stat, lstat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { root, targetConfig } from './common.mjs';
+import { root, targetConfig, digest, releaseDirectory } from './common.mjs';
 
 export function assertHostedRunner(env, target, platform = process.platform) {
   if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || !env.RUNNER_TEMP || !isAbsolute(env.RUNNER_TEMP)) {
@@ -136,6 +136,45 @@ export async function observeProcess(command, args, { env, cwd, durationMs, expe
   }
 }
 
+// The release workflow uploads the staged asset, while startup uses the bundle.
+async function verifyStagedArtifact(installer, staged, label) {
+  const bundleHash = await digest(installer);
+  const stagedHash = await digest(staged);
+  if (bundleHash !== stagedHash) throw new Error(`Staged ${label} bytes do not match the startup smoke bundle.`);
+  let sidecar;
+  try {
+    sidecar = await readFile(`${staged}.sha256`, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`Staged ${label} SHA-256 sidecar is missing.`, { cause: error });
+    throw error;
+  }
+  if (sidecar !== `${stagedHash}  ${basename(staged)}\n`) throw new Error(`Staged ${label} SHA-256 sidecar does not match the artifact.`);
+  return stagedHash;
+}
+
+export async function verifyStagedWindowsInstaller(installer, staged) {
+  return verifyStagedArtifact(installer, staged, 'Windows installer');
+}
+
+export async function verifyStagedLinuxInstaller(installer, staged) {
+  return verifyStagedArtifact(installer, staged, 'Linux AppImage');
+}
+
+// Packaging evidence only; neither executable is launched by this check.
+export async function locateWindowsInstalledApp(destination) {
+  const names = await readdir(destination);
+  const binaries = names.filter(name => name.toLowerCase() === 'pandacode.exe');
+  if (names.length > 100 || binaries.length !== 1) throw new Error('NSIS did not install the expected app executable.');
+  const companions = names.filter(name => name.toLowerCase() === 'pandacode-mcp.exe');
+  if (companions.length !== 1) throw new Error('NSIS did not install exactly one expected MCP companion (pandacode-mcp.exe).');
+  const companion = await lstat(join(destination, companions[0]));
+  if (!companion.isFile() || companion.size === 0) throw new Error('Installed MCP companion (pandacode-mcp.exe) is not a regular non-empty file.');
+  const executable = join(destination, binaries[0]);
+  const app = await lstat(executable);
+  if (!app.isFile() || app.size === 0) throw new Error('Installed PandaCode app (PandaCode.exe) is not a regular non-empty file.');
+  return executable;
+}
+
 // Both launches use one disposable user profile. The first observation
 // terminates the app like an unexpected shutdown; the second catches native
 // startup recovery failures that a first-install-only smoke would miss.
@@ -159,6 +198,13 @@ async function main() {
   const size = (await stat(installer)).size;
   console.log(`Packaged installer: ${size} bytes (${(size / 1024 / 1024).toFixed(1)} MiB; release limit 200 MiB).`);
   validatePackageSize(size);
+  if (target.startsWith('windows-')) {
+    const sha256 = await verifyStagedWindowsInstaller(installer, join(releaseDirectory(version), config.asset));
+    console.log(`Windows staged installer matches bundle and SHA-256 sidecar: ${sha256}`);
+  } else if (target.startsWith('linux-')) {
+    const sha256 = await verifyStagedLinuxInstaller(installer, join(releaseDirectory(version), config.asset));
+    console.log(`Linux staged AppImage matches bundle and SHA-256 sidecar: ${sha256}`);
+  }
   const directory = await mkdtemp(join(process.env.RUNNER_TEMP, 'pandacode-startup-'));
   const env = smokeEnvironment(process.env, directory);
   try {
@@ -171,10 +217,9 @@ async function main() {
       const destination = join(directory, 'installed');
       // WebView2 bootstrap may download its runtime on a clean runner.
       await observeProcess(installer, installArguments(destination), { env, cwd: directory, durationMs: 120_000, expectExit: true, windowsVerbatimArguments: true });
-      const names = await readdir(destination);
-      const binaries = names.filter(name => name.toLowerCase() === 'pandacode.exe');
-      if (names.length > 100 || binaries.length !== 1) throw new Error('NSIS did not install the expected app executable.');
-      await observeWindowsStartupAndRecovery(join(destination, binaries[0]), env, directory);
+      const executable = await locateWindowsInstalledApp(destination);
+      console.log('Windows packaged MCP companion present (file presence only).');
+      await observeWindowsStartupAndRecovery(executable, env, directory);
     }
     console.log(`${target}: packaged app survived startup checks (Windows includes same-profile restart; no GUI or agent behavior asserted).`);
   } finally {

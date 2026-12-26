@@ -73,6 +73,7 @@ async function mountNativeFixture(page: Page, options: {
   reviewers?: number; council?: boolean; mode?: 'approval'|'full'|'off'; enabled?: boolean;
   withTicket?: boolean; ticketState?: string; blockedHasPlan?: boolean; revoked?: boolean;
   demandPlanFailsOnce?: boolean;
+  longHistoryDisplay?: {demandObjective:string;workItemObjective:string;blockedReason:string};
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
   demandAdmission?: 'denied'|'launchFailed';
   archiveProviderUnsettled?: boolean;
@@ -123,7 +124,7 @@ async function mountNativeFixture(page: Page, options: {
     } : null;
     let ticket: {id:string;orchestrationId:string;objective:string;state:string;revision:number;evidence:null}|null =
       opts.withTicket ? {
-        id:'demand-1',orchestrationId:cfg.id,objective:'Fix the native example',
+        id:'demand-1',orchestrationId:cfg.id,objective:opts.longHistoryDisplay?.demandObjective ?? 'Fix the native example',
         state:opts.ticketState ?? 'running',revision:2,evidence:null,
       } : null;
     let councilObservation=opts.councilObservation ?? null;
@@ -285,10 +286,10 @@ async function mountNativeFixture(page: Page, options: {
         teamVersion:cfg.teamVersion,policyRevision:cfg.policyRevision,
         planSha256:'native-plan',state:'active',
         items:[{id:'item-1',key:'task-1',ordinal:0,workerBotId:'worker',
-          objective:'Implement isolated native WorkItem',dependsOn:[],
+          objective:opts.longHistoryDisplay?.workItemObjective ?? 'Implement isolated native WorkItem',dependsOn:[],
           state:ticket?.state==='blocked'?'blocked':'running',
           childTicketId:'child-1',childTicketState:'running',
-          lastReason:ticket?.state==='blocked'?'Native Worker delivery failed':null,
+          lastReason:ticket?.state==='blocked'?(opts.longHistoryDisplay?.blockedReason ?? 'Native Worker delivery failed'):null,
           requiresWrite:false,writeAuthorized:false}],
         } as never;
       }
@@ -1768,4 +1769,117 @@ test('reference UX keeps Team tile rows and native Demand actions aligned',async
     (window as unknown as {saFixtureMutations:Array<{command:string}>})
       .saFixtureMutations);
   expect(writes).toEqual([]);
+});
+
+test('Team Demand history keeps long scoped blocked evidence and passive controls within wide and narrow layouts', async ({page,baseURL})=>{
+  const origin=new URL(baseURL!).origin;
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.routeWebSocket('**/*',socket=>{
+    const url=new URL(socket.url()),local=new URL(origin);
+    if(url.hostname===local.hostname && url.port===local.port)socket.connectToServer();
+    else socket.close();
+  });
+  const longHistoryDisplay={
+    demandObjective:'SyntheticDemand'+ 'D'.repeat(200),
+    workItemObjective:'SyntheticWorkItem'+ 'W'.repeat(200),
+    blockedReason:'SyntheticBlockedReason'+ 'R'.repeat(220),
+  };
+  await page.setViewportSize({width:1600,height:900});
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,ticketState:'blocked',blockedHasPlan:true,longHistoryDisplay});
+  // Reuse the existing reference layout test's exact shipped CSS scope remap.
+  // No synthetic width, wrapping or overflow override is added.
+  await page.evaluate(async()=>{
+    const paths=['/src/superagent.css','/src/superagent-reference-ux.css'];
+    const css=await Promise.all(paths.map(async path=>{
+      const response=await fetch(path+'?direct');
+      if(!response.ok)throw Error('Cannot load direct orchestration CSS: '+path);
+      return (await response.text()).replaceAll('#superagent-workspace','#sa-v2-fixture');
+    }));
+    const style=document.createElement('style');
+    style.setAttribute('data-sa-reference-layout-test','');
+    style.textContent=css.join('\n');
+    document.head.appendChild(style);
+  });
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  const toolbar=team.locator('.sa-demand-toolbar');
+  const presentation=toolbar.getByRole('group',{name:'Team Demand presentation'});
+  await expect(team).toBeVisible();
+  await team.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  let wideRegionWidth=0;
+  for(const viewport of [{width:1600,height:900},{width:390,height:844}]){
+    await page.setViewportSize(viewport);
+    for(const layout of ['Board','List']){
+      const view= presentation.getByRole('button',{name:layout,exact:true});
+      if(await view.getAttribute('aria-pressed')!=='true')await view.click();
+      await expect(view).toHaveAttribute('aria-pressed','true');
+      const container=team.locator(layout==='Board'?'.sa-demand-board':'.sa-global-demand-list');
+      const card=container.locator('.sa-demand-card[data-sa-demand-team="team-1"]');
+      const timeline=card.getByRole('region',{name:'Demand task timeline'});
+      const workItem=timeline.locator('.sa-team-task-timeline > li');
+      await expect(container).toHaveCount(1);
+      await expect(team.locator('.sa-demand-card')).toHaveCount(1);
+      await expect(card).toBeVisible();
+      await expect(card.locator('.sa-demand-card-title')).toHaveText(longHistoryDisplay.demandObjective);
+      await expect(card.locator('.sa-demand-main .sa-native-state')).toContainText('Needs attention');
+      await expect(timeline).toBeVisible();
+      await expect(workItem).toHaveCount(1);
+      await expect(workItem).toContainText(longHistoryDisplay.workItemObjective);
+      await expect(workItem).toContainText('Blocked reason: '+longHistoryDisplay.blockedReason);
+      await expect(workItem).toHaveAttribute('data-native-tone','danger');
+      await expect(team).not.toContainText('Private demand from another Team');
+      const measured=await team.evaluate((region,mode)=>{
+        const host=region.closest<HTMLElement>('#sa-v2-fixture')!;
+        const toolbar=region.querySelector<HTMLElement>('.sa-demand-toolbar')!;
+        const container=region.querySelector<HTMLElement>(mode==='Board'?'.sa-demand-board':'.sa-global-demand-list')!;
+        const card=container.querySelector<HTMLElement>('.sa-demand-card')!;
+        const timeline=card.querySelector<HTMLElement>('.sa-team-task-detail')!;
+        const item=timeline.querySelector<HTMLElement>('.sa-team-task-timeline > li')!;
+        const title=card.querySelector<HTMLElement>('.sa-demand-card-title')!;
+        const objective=item.querySelector<HTMLElement>('strong')!;
+        const reason=Array.from(item.querySelectorAll<HTMLElement>('small')).find(element=>element.textContent?.startsWith('Blocked reason:'))!;
+        const width=(element:Element)=>Math.round(element.getBoundingClientRect().width);
+        const overflow=(element:Element)=>element.scrollWidth-element.clientWidth;
+        return {
+          viewport:window.innerWidth,fixtureWidth:width(host),regionWidth:width(region),
+          toolbarWidth:width(toolbar),containerWidth:width(container),cardWidth:width(card),
+          timelineWidth:width(timeline),itemWidth:width(item),
+          titleWidth:width(title),objectiveWidth:width(objective),reasonWidth:width(reason),
+          fixtureOverflow:overflow(host),regionOverflow:overflow(region),toolbarOverflow:overflow(toolbar),
+          containerOverflow:overflow(container),cardOverflow:overflow(card),timelineOverflow:overflow(timeline),
+          itemOverflow:overflow(item),titleOverflow:overflow(title),
+          objectiveOverflow:overflow(objective),reasonOverflow:overflow(reason),
+        };
+      },layout);
+      console.log('UX18 inert Team history layout:',JSON.stringify({layout,...measured}));
+      expect(measured.viewport).toBe(viewport.width);
+      expect(measured.fixtureWidth).toBeLessThanOrEqual(viewport.width+2);
+      expect(measured.regionWidth).toBeLessThanOrEqual(measured.fixtureWidth+2);
+      if(viewport.width===1600)wideRegionWidth=Math.max(wideRegionWidth,measured.regionWidth);
+      else expect(wideRegionWidth-measured.regionWidth).toBeGreaterThan(300);
+      for(const [name,delta] of Object.entries(measured).filter(([name])=>name.endsWith('Overflow'))){
+        expect(delta,`${layout} ${viewport.width}px ${name}`).toBeLessThanOrEqual(2);
+      }
+      // Long content may scroll vertically. Only measure each passive affordance
+      // after deliberately scrolling it into view, against the actual panel bounds.
+      for(const control of [
+        team.getByRole('button',{name:'Refresh Team Tasks',exact:true}),
+        presentation.getByRole('button',{name:'Board',exact:true}),
+        presentation.getByRole('button',{name:'List',exact:true}),
+        card.getByRole('button',{name:'Tasks (Hide)',exact:true}),
+        timeline.getByRole('button',{name:'Open full Demand timeline',exact:true}),
+      ]){
+        await control.scrollIntoViewIfNeeded();
+        await expect(control).toBeVisible();
+        const box=(await control.boundingBox())!;
+        const regionBox=(await team.boundingBox())!;
+        console.log('UX18 passive bounds:',JSON.stringify({layout,viewport:viewport.width,
+          control:await control.innerText(),left:box.x,right:box.x+box.width,regionLeft:regionBox.x,regionRight:regionBox.x+regionBox.width}));
+        expect(box.x).toBeGreaterThanOrEqual(Math.max(0,regionBox.x)-2);
+        expect(box.x+box.width).toBeLessThanOrEqual(Math.min(viewport.width,regionBox.x+regionBox.width)+2);
+      }
+    }
+  }
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
 });

@@ -169,6 +169,75 @@ test('usage rollup deduplicates native attempts and preserves unknown values and
   assert.equal(conflicting.inputTokens.status, 'unknown', 'conflicting duplicate data must not be arbitrarily chosen');
 });
 
+test('usage rollup preserves the least certain synthetic estimate provenance', () => {
+  const measured = value => ({ status: 'measured', value });
+  const row = (id, inputTokens) => ({
+    id, rootCycleId: 'fixture-cycle', childCycleId: null, attemptId: id, scope: 'root',
+    elapsedMs: measured(1), inputTokens, outputTokens: measured(0), requestCount: measured(1), costEstimate: null,
+  });
+  const first = row('fixture-measured', measured(2));
+  const provider = row('fixture-provider', { status: 'provider_estimated', value: 3 });
+  const calculated = row('fixture-calculated', { status: 'calculated_estimated', value: 4 });
+  assert.deepEqual(summarizeCouncilUsage([first, provider]).inputTokens, { status: 'provider_estimated', value: 5 });
+  const total = summarizeCouncilUsage([first, provider, calculated]);
+  assert.deepEqual(total.inputTokens, { status: 'calculated_estimated', value: 9 });
+  assert.deepEqual(total.outputTokens, measured(0));
+  assert.deepEqual(total.requestCount, measured(3));
+});
+
+test('usage rollup rejects unsafe aggregate arithmetic without poisoning independent measured fields', () => {
+  const measured = value => ({ status: 'measured', value });
+  const row = (id, tokens) => ({
+    id, rootCycleId: 'fixture-cycle', childCycleId: null, attemptId: id, scope: 'root',
+    elapsedMs: measured(7), inputTokens: measured(tokens), outputTokens: measured(3),
+    requestCount: measured(1), costEstimate: null,
+  });
+  const totals = summarizeCouncilUsage([row('fixture-max', Number.MAX_SAFE_INTEGER), row('fixture-one', 1)]);
+  assert.deepEqual(totals.inputTokens, { status: 'unknown' });
+  assert.deepEqual(totals.reviewerElapsedMs, measured(14));
+  assert.deepEqual(totals.outputTokens, measured(6));
+  assert.deepEqual(totals.requestCount, measured(2));
+});
+
+test('usage rollup treats invalid individual numeric fields as unknown and preserves measured zero', () => {
+  const measured = value => ({ status: 'measured', value });
+  const row = {
+    id: 'fixture-zero', rootCycleId: 'fixture-cycle', childCycleId: null, attemptId: 'fixture-zero', scope: 'root',
+    elapsedMs: measured(0), inputTokens: measured(0), outputTokens: measured(0), requestCount: measured(0), costEstimate: null,
+  };
+  const metrics = [
+    ['elapsedMs', 'reviewerElapsedMs'], ['inputTokens', 'inputTokens'],
+    ['outputTokens', 'outputTokens'], ['requestCount', 'requestCount'],
+  ];
+  for (const [, result] of metrics) assert.deepEqual(summarizeCouncilUsage([row])[result], measured(0));
+  for (const invalid of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    for (const [field, result] of metrics) {
+      const totals = summarizeCouncilUsage([{ ...row, [field]: measured(invalid) }]);
+      assert.deepEqual(totals[result], { status: 'unknown' }, `${field}: ${invalid}`);
+      for (const [, independent] of metrics) {
+        if (independent !== result) assert.deepEqual(totals[independent], measured(0));
+      }
+    }
+  }
+});
+
+test('usage rollup rejects overflowing same-currency synthetic cost but retains valid provenance', () => {
+  const measured = value => ({ status: 'measured', value });
+  const row = (id, amountMicros, pricingVersion, calculatedAtMs) => ({
+    id, rootCycleId: 'fixture-cycle', childCycleId: null, attemptId: id, scope: 'root',
+    elapsedMs: measured(1), inputTokens: measured(2), outputTokens: measured(0), requestCount: measured(1),
+    costEstimate: { amountMicros, currency: 'USD', pricingSource: 'Fixture estimate', pricingVersion, calculatedAtMs },
+  });
+  const totals = summarizeCouncilUsage([
+    row('fixture-cost-max', Number.MAX_SAFE_INTEGER, 'v1', 300),
+    row('fixture-cost-one', 1, 'v2', 301),
+  ]);
+  assert.deepEqual(totals.estimatedCostMicros, { status: 'unknown' });
+  assert.equal(totals.currency, 'USD');
+  assert.deepEqual(totals.pricingProvenance, ['Fixture estimate v1 @ 300', 'Fixture estimate v2 @ 301']);
+  assert.deepEqual(totals.inputTokens, measured(4));
+});
+
 test('snapshot updates require the active session, non-older cycle, and non-older revision', () => {
   const current = { sessionId: 'session', revision: 8, councilSince: 200 };
   assert.equal(councilCycleId(current), 'session:200');

@@ -1978,6 +1978,119 @@ test('Team Demand history keeps long scoped blocked evidence and passive control
   expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
 });
 
+test('Team Demand blocked badges and reason retain meaning and WCAG contrast in light and dark themes',async({page,baseURL})=>{
+  const origin=new URL(baseURL!).origin;
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.routeWebSocket('**/*',socket=>{
+    const url=new URL(socket.url()),local=new URL(origin);
+    if(url.hostname===local.hostname && url.port===local.port)socket.connectToServer();
+    else socket.close();
+  });
+  const blockedReason='Synthetic blocked reason: waiting for native recovery.';
+  await page.goto('/?bots=sample');
+  await expect(page.locator('#boot-prompt')).toHaveCount(0);
+  await expect(page.locator('#prompt')).toBeVisible();
+  const host=await mountNativeFixture(page,{withTicket:true,ticketState:'blocked',blockedHasPlan:true,
+    longHistoryDisplay:{demandObjective:'Blocked Demand contrast fixture',workItemObjective:'Blocked WorkItem contrast fixture',blockedReason}});
+  await page.evaluate(async()=>{
+    const paths=['/src/superagent.css','/src/superagent-reference-ux.css'];
+    const css=await Promise.all(paths.map(async path=>{
+      const response=await fetch(path+'?direct');
+      if(!response.ok)throw Error('Cannot load direct orchestration CSS: '+path);
+      return(await response.text()).replaceAll('#superagent-workspace','#sa-v2-fixture');
+    }));
+    const style=document.createElement('style');
+    style.setAttribute('data-sa-reference-layout-test','');style.textContent=css.join('\n');
+    document.head.appendChild(style);
+  });
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await team.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  const demand=team.locator('.sa-demand-card[data-sa-demand-team="team-1"]');
+  const timeline=demand.getByRole('region',{name:'Demand task timeline'});
+  const workItem=timeline.locator('.sa-team-task-timeline > li');
+  const badges=[
+    {locator:demand.locator('.sa-demand-main > .sa-native-state'),label:'Needs attention',tone:'danger'},
+    {locator:workItem.locator('.sa-native-state'),label:'Needs attention',tone:'danger'},
+  ];
+  await expect(demand.locator('.sa-demand-card-title')).toHaveText('Blocked Demand contrast fixture');
+  await expect(workItem.locator('strong')).toHaveText('task-1 · Blocked WorkItem contrast fixture');
+  await expect(workItem).toHaveAttribute('data-native-tone','danger');
+  await expect(workItem.locator('small').filter({hasText:'Blocked reason:'})).toHaveText('Blocked reason: '+blockedReason);
+  for(const badge of badges){
+    await expect(badge.locator).toHaveText(badge.label);
+    await expect(badge.locator).toHaveAttribute('data-native-tone',badge.tone);
+  }
+  const contrast=async(element:Locator)=>element.evaluate(node=>{
+    const rgb=(value:string)=>{
+      const match=value.match(/rgba?\(([^)]+)\)/);
+      const srgb=value.match(/^color\(srgb\s+([^)]*)\)$/);
+      const parts=(match?.[1]??srgb?.[1]??'').split(/[\s,/]+/).filter(Boolean).map(Number);
+      if(parts.length<3 || !parts.every(Number.isFinite))throw Error('Unsupported computed color: '+value);
+      const scale=srgb?255:1;
+      return {r:parts[0]*scale,g:parts[1]*scale,b:parts[2]*scale,a:parts[3]??1};
+    };
+    const composite=(front:{r:number;b:number;g:number;a:number},back:{r:number;b:number;g:number;a:number})=>{
+      const a=front.a+back.a*(1-front.a);
+      return a===0?{r:0,g:0,b:0,a:0}:{r:(front.r*front.a+back.r*back.a*(1-front.a))/a,
+        g:(front.g*front.a+back.g*back.a*(1-front.a))/a,b:(front.b*front.a+back.b*back.a*(1-front.a))/a,a};
+    };
+    const foreground=rgb(getComputedStyle(node).color);
+    if(!foreground)throw Error('Could not read rendered text color');
+    let background={r:0,g:0,b:0,a:0};
+    for(let current:Element|null=node;current;current=current.parentElement){
+      const computed=getComputedStyle(current);
+      if(computed.backgroundImage!=='none')throw Error('Unsupported image background: '+computed.backgroundImage);
+      const layer=rgb(computed.backgroundColor);
+      background=composite(background,layer);
+      if(background.a>=.999)break;
+    }
+    if(background.a<.999)background=composite(background,{r:255,g:255,b:255,a:1});
+    const luminance=(c:{r:number;g:number;b:number})=>{
+      const channel=(n:number)=>{const x=n/255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4};
+      return .2126*channel(c.r)+.7152*channel(c.g)+.0722*channel(c.b);
+    };
+    for(let current:Element|null=node;current;current=current.parentElement){
+      if(Number(getComputedStyle(current).opacity)!==1)throw Error('Unsupported ancestor opacity');
+    }
+    const text=luminance(composite(foreground,background)),surface=luminance(background);
+    const ratio=(Math.max(text,surface)+.05)/(Math.min(text,surface)+.05);
+    const style=getComputedStyle(node),size=parseFloat(style.fontSize),weight=parseInt(style.fontWeight,10)||400;
+    const largeText=size>=24||(size>=18.66&&weight>=700);
+    return {ratio,size,weight,largeText,disabled:node.matches(':disabled'),opacity:Number(style.opacity),
+      foreground:style.color,background:{r:Math.round(background.r),g:Math.round(background.g),b:Math.round(background.b)}};
+  });
+  const presentation=team.getByRole('group',{name:'Team Demand presentation'});
+  for(const theme of ['light','dark'] as const){
+    await page.evaluate(async mode=>{
+      document.documentElement.dataset.theme=mode;
+      const {palette}=await import('/src/palette.ts');palette.refresh();
+    },theme);
+    await expect(page.locator('html')).toHaveAttribute('data-theme',theme);
+    for(const layout of ['Board','List']){
+      const view=presentation.getByRole('button',{name:layout,exact:true});
+      if(await view.getAttribute('aria-pressed')!=='true')await view.click();
+      await expect(view).toHaveAttribute('aria-pressed','true');
+      const container=team.locator(layout==='Board'?'.sa-demand-board':'.sa-global-demand-list');
+      await expect(container.locator('.sa-demand-card[data-sa-demand-team="team-1"]')).toBeVisible();
+      await expect(timeline).toBeVisible();
+      for(const badge of badges){
+        await expect(badge.locator).toHaveText(badge.label);
+        await expect(badge.locator).toHaveAttribute('data-native-tone',badge.tone);
+        const measured=await contrast(badge.locator);
+        expect(measured,`${theme} ${layout} ${badge.label} badge`).toMatchObject({largeText:false,disabled:false,opacity:1});
+        expect(measured.ratio,`${theme} ${layout} ${badge.label} badge foreground ${measured.foreground} on ${JSON.stringify(measured.background)}`).toBeGreaterThanOrEqual(4.5);
+      }
+      const reason=workItem.locator('small').filter({hasText:'Blocked reason:'});
+      const measured=await contrast(reason);
+      expect(measured,`${theme} ${layout} blocked reason`).toMatchObject({largeText:false,disabled:false,opacity:1});
+      expect(measured.ratio,`${theme} ${layout} blocked reason foreground ${measured.foreground} on ${JSON.stringify(measured.background)}`).toBeGreaterThanOrEqual(4.5);
+      await expect(reason).toBeVisible();
+    }
+  }
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
 test('Team Demand Board and List stay usable at real 200% desktop tab zoom',async({baseURL})=>{
   const origin=new URL(baseURL!).origin;
   const extensionDir=await mkdtemp(join(tmpdir(),'pandacode-ux18-zoom-extension-'));

@@ -45,6 +45,9 @@
   color:var(--ds-danger);border-color:color-mix(in srgb,var(--ds-danger) 36%,var(--ds-border));
   background:color-mix(in srgb,var(--ds-danger) 10%,var(--ds-card));
 }
+html[data-theme="dark"] #superagent-workspace .sa-team-demands .sa-demand-board .sa-native-state[data-native-tone="danger"]{
+  color:color-mix(in srgb,var(--ds-danger) 65%,var(--text));
+}
 #superagent-workspace .sa-teams-panel .sa-list.sa-ux-team-grid{
   display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:stretch;
 }

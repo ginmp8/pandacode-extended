@@ -12414,6 +12414,163 @@ fn m4_s2_active_on_trigger_preliminary_ticks_do_not_require_child_ownership() {
     assert!(!verified_council_pass(&store, &root));
 }
 
+#[test]
+fn m4_s2_paused_on_trigger_preliminaries_resume_queued_for_scheduler_reservation() {
+    use council::{
+        CouncilStrategy as Strategy, NestedEscalation as Escalation,
+        NestedEscalationPhase as Phase, SelectedReviewerMode as Mode,
+    };
+    let (state, root_id) = state_fixture();
+    install_two_phase_team(
+        &state,
+        &root_id,
+        0,
+        &[("nested-a", Mode::Nested), ("nested-b", Mode::Nested)],
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let mut root = load(&store, &root_id).unwrap().unwrap();
+        root.config.workers.push(WorkerProfile {
+            id: "priced-nano".into(),
+            name: "Locally priced reviewer".into(),
+            provider: "codex".into(),
+            model: "gpt-5-nano".into(),
+            reasoning_effort: None,
+        });
+        let composition = root
+            .config
+            .council
+            .as_mut()
+            .unwrap()
+            .composition
+            .as_mut()
+            .unwrap();
+        composition.strategy = Strategy::Escalated;
+        for reviewer in &mut composition.selected {
+            reviewer.nested.as_mut().unwrap().escalation = Escalation::OnTrigger;
+        }
+        composition.validate().unwrap();
+        save(&store, &mut root).unwrap();
+    }
+    let ids = dispatch_council_round(
+        &state,
+        &root_id,
+        vec![
+            council_review_assignment(
+                "m4-s2-resume-a",
+                Some("priced-nano"),
+                Some("nested-a"),
+                "security",
+            ),
+            council_review_assignment(
+                "m4-s2-resume-b",
+                Some("priced-nano"),
+                Some("nested-b"),
+                "quality",
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ids.len(), 2);
+    mark_council_round_waiting(&state, &root_id, 1);
+    assert!(state.agents.lock().unwrap().is_empty());
+
+    let (original_seats, decisions, session_count) = {
+        let store = state.store.lock().unwrap();
+        let root = load(&store, &root_id).unwrap().unwrap();
+        assert_eq!(root.workers.len(), 2);
+        assert_eq!(
+            root.workers.iter().map(|worker| worker.id.clone()).collect::<Vec<_>>(),
+            ids
+        );
+        let original_seats = root
+            .workers
+            .iter()
+            .map(|worker| {
+                let seat = worker.council.as_ref().unwrap();
+                (
+                    worker.id.clone(),
+                    worker.session_id.clone(),
+                    worker.attempt,
+                    seat.round,
+                    seat.lens.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let decisions = root
+            .workers
+            .iter()
+            .map(|worker| {
+                let decision = latest_nested_decision(&store, &root, worker).unwrap().unwrap();
+                assert_eq!(decision.phase, Phase::Preliminary);
+                assert!(!decision.finalized && decision.child_session_id.is_none());
+                assert!(decision.trigger.is_none() && decision.preliminary_score.is_none());
+                assert!(load(&store, &worker.session_id).unwrap().is_none());
+                assert!(load_council_child_link(&store, &worker.session_id).unwrap().is_none());
+                decision
+            })
+            .collect::<Vec<_>>();
+        let sessions = store
+            .db
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        (original_seats, decisions, sessions)
+    };
+
+    assert_eq!(control_state(&state, &root_id, "pause").unwrap().status, "paused");
+    let resumed = control_state(&state, &root_id, "resume").unwrap();
+    assert_eq!(resumed.status, "running");
+    assert_eq!(resumed.workers.len(), original_seats.len());
+    {
+        let store = state.store.lock().unwrap();
+        for ((worker, original), decision) in resumed
+            .workers
+            .iter()
+            .zip(&original_seats)
+            .zip(&decisions)
+        {
+            assert_eq!(
+                worker.status, "queued",
+                "direct OnTrigger reviewers must relaunch"
+            );
+            assert_eq!(
+                (&worker.id, &worker.session_id, worker.attempt),
+                (&original.0, &original.1, original.2)
+            );
+            let seat = worker.council.as_ref().unwrap();
+            assert_eq!((seat.round, &seat.lens), (original.3, &original.4));
+            assert!(worker.error.is_none() && seat.score.is_none());
+            assert_eq!(
+                latest_nested_decision(&store, &resumed, worker).unwrap().as_ref(),
+                Some(decision)
+            );
+            assert!(load(&store, &worker.session_id).unwrap().is_none());
+            assert!(load_council_child_link(&store, &worker.session_id).unwrap().is_none());
+        }
+        assert_eq!(
+            session_count,
+            store
+                .db
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        );
+        assert!(!verified_council_pass(&store, &resumed));
+    }
+
+    let readiness = WaveReadiness::new(&resumed);
+    assert!(resumed.workers.iter().all(|worker| readiness.ready(worker)));
+    let first = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    let second = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert_eq!(
+        [first.sid, second.sid],
+        [original_seats[0].1.clone(), original_seats[1].1.clone()]
+    );
+    assert!(
+        state.agents.lock().unwrap().is_empty(),
+        "scheduler reservations do not launch providers"
+    );
+}
+
 // Pinned native security and mixed child-failure regressions from PR #152.
 #[test]
 fn native_nested_child_failure_propagates_beside_a_passing_required_child() {

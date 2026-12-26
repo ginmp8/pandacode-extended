@@ -76,6 +76,7 @@ import { palette, SKY_SCENE } from './palette';
 import { contextSummary, fallbackModel, parseContextUsage } from './model-catalog';
 import { openCodeChoices, type OpenCodeModels } from './preview-opencode';
 import { SECTIONS } from './settings-sections';
+import { createProjectSnapshotRefresh } from './project-snapshot-refresh';
 import { MODE_TONES, approvalMode, approvalModes, toned, type ApprovalMode } from './approval-modes';
 import { syncTrayState } from './tray-motion';
 import { renderTaskBoard, renderTaskDetails, taskStage } from './task-board';
@@ -7593,10 +7594,12 @@ async function boot(): Promise<void> {
     }
     await call<void>('local_mcp_ui_reply', { requestId: event.requestId, response });
   })()));
-  await (subscribe as (name: string, callback: () => void) => Promise<() => void>)('local-mcp-projects-changed', () => run((async () => {
-    state.projects = await call<Project[]>('list_projects');
-    await reloadSessions();
-  })()));
+  const refreshLocalMcpProjects = createProjectSnapshotRefresh(
+    () => call<Project[]>('list_projects'),
+    projects => { state.projects = projects; },
+    reloadSessions,
+  );
+  await (subscribe as (name: string, callback: () => void) => Promise<() => void>)('local-mcp-projects-changed', () => run(refreshLocalMcpProjects()));
   await subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => run(mirrorMessages(event)));
   // An agent booted or asked to show a simulator: bring the panel forward.
   // An agent started or asked to show a VM: bring the panel forward.

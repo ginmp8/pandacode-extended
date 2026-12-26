@@ -11099,11 +11099,13 @@ function botsOptions(providers: Provider[]): import('./bots').BotsOptions {
   };
 }
 let superagentShown = false;
+let superagentNavigationEpoch = 0;
 let superagentReturnFocus: HTMLElement | null = null;
 let superagentMount: { refresh(): Promise<void> } | undefined;
 function closeSuperagent(restoreFocus = true): void {
   if (!superagentShown) return;
   superagentShown = false;
+  superagentNavigationEpoch++;
   $('#superagent-workspace').hidden = true;
   $('.workspace').classList.remove('superagent-open');
   const previous = superagentReturnFocus;
@@ -11126,6 +11128,7 @@ async function showSuperagent(): Promise<void> {
   superagentReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const workspace = $('#superagent-workspace');
   superagentShown = true;
+  superagentNavigationEpoch++;
   workspace.hidden = false;
   $('.workspace').classList.add('superagent-open');
   const host = workspace.querySelector<HTMLElement>('#superagent-host')!;
@@ -11136,30 +11139,16 @@ async function showSuperagent(): Promise<void> {
     host.dataset.chatNavigationBound = 'true';
     host.addEventListener('superagent-open-bot-chat', event => {
       const detail = (event as CustomEvent<{sessionId?:string;botId?:string;isCurrent?:()=>boolean;rememberReturn?:()=>void}>).detail;
-      if (!detail?.sessionId || !detail.botId) return;
-      if (detail.isCurrent) {
-        const isCurrent=detail.isCurrent;
-        void run(navigateMemberChat(detail.botId,detail.sessionId,()=>superagentShown && isCurrent(),{
+      if (!detail?.sessionId || !detail.botId || typeof detail.isCurrent !== 'function') return;
+      const isCurrent=detail.isCurrent, shownEpoch=superagentNavigationEpoch;
+      void run(navigateMemberChat(detail.botId,detail.sessionId,
+        ()=>superagentShown && shownEpoch===superagentNavigationEpoch && isCurrent(),{
           loadThreads: async botId => (await call<import('./bots').BotDetail>('bot_detail',{botId})).threads,
           reloadSessions: ()=>reloadSessions(),
           sessionExists: id=>Boolean(taskOf(id)) && !deletedSessions.has(id),
           closeWorkspace: ()=>{detail.rememberReturn?.();closeSuperagent(false);},
           selectSession: id=>selectSession(id,true),
         }));
-        return;
-      }
-      void run((async () => {
-        const bot = await call<import('./bots').BotDetail>('bot_detail',{
-          botId:detail.botId,
-        });
-        if (!bot.threads.some(thread => thread.channelId === 'superagent' &&
-            thread.sessionId === detail.sessionId)) {
-          throw new Error('The native bot conversation is no longer available.');
-        }
-        closeSuperagent(false);
-        await reloadSessions();
-        await selectSession(detail.sessionId!,true);
-      })());
     });
   }
   try {

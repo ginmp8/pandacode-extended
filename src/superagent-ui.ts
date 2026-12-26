@@ -4,6 +4,7 @@ import './superagent-multiselect.css';
 import { escape, icon } from './dom';
 import { botAvatarHtml } from './bot-avatars';
 import { GuidedTeamBuilder } from './superagent-team-builder';
+import { createMemberChatEpoch } from './superagent-member-chat-navigation';
 import { renderCapabilityFit, type CapabilityFitResult } from './superagent-capability-fit';
 import {
   renderBotMultiSelect, filterBotMultiSelect,
@@ -300,7 +301,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let workspaceView: 'teams' | 'team' | 'runs' | 'new-demand' | 'run' | 'review' = 'teams';
   let teamPanel: 'overview' | 'demands' | 'members' | 'execution' | 'sources' | 'portable' = 'overview';
   let memberInspectBotId = '';
-  let memberChatOpenRequest=0;
+  const memberChatEpoch=createMemberChatEpoch();
   let memberHistoryReturn: {teamId:string;botId:string;policyRevision:number;assignmentId:string;
     cursor?:Pick<MemberHistoryEntry,'id'|'createdAt'>} | null=null;
   let memberHistory: {teamId:string; botId:string; policyRevision:number;
@@ -419,6 +420,15 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     }
   }
   const current = () => presets.find(item => item.id === selected);
+  const memberChatContext = ():string => JSON.stringify([
+    selected,workspaceView,teamPanel,memberInspectBotId,inspectedTicket,inspectedAssignmentId,
+    current()?.policyRevision??null,ticketDetails?.ticket.revision??null,
+    workPlan?.ticketId??null,workPlan?.ticketRevision??null,
+  ]);
+  const beginMemberChatNavigation = ():()=>boolean => {
+    const token=memberChatEpoch.begin(memberChatContext());
+    return ()=>memberChatEpoch.isCurrent(token,memberChatContext());
+  };
   const currentMember = (cfg:Config) => {
     const members=[cfg.coordinatorBotId,...(cfg.workerBotIds?.length?cfg.workerBotIds:[cfg.workerBotId]),...(cfg.reviewerBotIds??[])];
     return members.includes(memberInspectBotId)?memberInspectBotId:cfg.coordinatorBotId;
@@ -514,6 +524,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       '</pre></details></section>';
   }
   function render(): void {
+    memberChatEpoch.observe(memberChatContext());
     if (!host.isConnected) return;
     const focusedControl = captureFocusedControl();
     const multiselectState = captureBotMultiSelectState(host);
@@ -2309,33 +2320,53 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       return;
     }
     if (target.dataset.saOpenAssignmentChat) {
+      const teamId=selected, ticketId=inspectedTicket;
       const assignment = ticketDetails?.assignments.find(item =>
         item.sessionId === target.dataset.saOpenAssignmentChat &&
         item.id === inspectedAssignmentId);
-      if (!assignment || ticketDetails?.ticket.id !== inspectedTicket) return;
+      if (!assignment || ticketDetails?.ticket.id !== ticketId ||
+          ticketDetails.ticket.orchestrationId !== teamId) return;
+      const requestCurrent=beginMemberChatNavigation();
+      const isCurrent=()=>requestCurrent() && selected===teamId &&
+        inspectedTicket===ticketId && inspectedAssignmentId===assignment.id &&
+        ticketDetails?.ticket.id===ticketId && ticketDetails.ticket.orchestrationId===teamId &&
+        ticketDetails.assignments.some(item=>item.id===assignment.id &&
+          item.botId===assignment.botId && item.sessionId===assignment.sessionId);
       host.dispatchEvent(new CustomEvent('superagent-open-bot-chat',{
-        detail:{sessionId:assignment.sessionId, botId:assignment.botId},
+        detail:{sessionId:assignment.sessionId, botId:assignment.botId,isCurrent},
       }));
       return;
     }
     if (target.dataset.saOpenWorkitemChat) {
       const childId = target.dataset.saOpenWorkitemChat;
-      const item = workPlan?.ticketId === inspectedTicket &&
-        workPlan.items.find(entry => entry.childTicketId === childId);
-      if (!item || !childId) return;
+      const teamId=selected, parentTicketId=inspectedTicket, plan=workPlan;
+      const item = plan?.ticketId === parentTicketId &&
+        plan.items.find(entry => entry.childTicketId === childId);
+      if (!item || !childId || !plan) return;
+      const requestCurrent=beginMemberChatNavigation();
+      const isCurrent=()=>requestCurrent() && selected===teamId &&
+        inspectedTicket===parentTicketId && workPlan===plan &&
+        plan.items.some(entry=>entry.id===item.id && entry.childTicketId===childId &&
+          entry.workerBotId===item.workerBotId);
       void work(async () => {
-        const snapshot = await call<TicketDetails>('superagent_snapshot',{
-          ticketId:childId, limit:10,
-        });
-        if (snapshot.ticket.id !== childId || !workPlan?.items.some(entry =>
-          entry.childTicketId === childId && entry.workerBotId === item.workerBotId)) {
+        let snapshot:TicketDetails;
+        try {
+          snapshot = await call<TicketDetails>('superagent_snapshot',{
+            ticketId:childId, limit:10,
+          });
+        } catch (cause) {
+          if (!isCurrent()) return;
+          throw cause;
+        }
+        if (!isCurrent()) return;
+        if (snapshot.ticket.id !== childId || snapshot.ticket.orchestrationId !== teamId) {
           throw new Error('Native WorkItem identity changed; reload its plan.');
         }
         const assignment = snapshot.assignments.find(entry =>
           entry.botId === item.workerBotId && Boolean(entry.sessionId));
         if (!assignment) throw new Error('This WorkItem has no native bot conversation yet.');
         host.dispatchEvent(new CustomEvent('superagent-open-bot-chat',{
-          detail:{sessionId:assignment.sessionId, botId:assignment.botId},
+          detail:{sessionId:assignment.sessionId, botId:assignment.botId,isCurrent},
         }));
       });
       return;
@@ -2559,10 +2590,10 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       if (!cfg || !memberHistoryIsVisible() || busy || loading) return;
       const row=currentMemberHistory(cfg)?.rows.find(entry=>entry.id===target.dataset.saMemberChat);
       if (!row) return;
-      const request=++memberChatOpenRequest, page=currentMemberHistory(cfg);
+      const requestCurrent=beginMemberChatNavigation(), page=currentMemberHistory(cfg);
       const isCurrent=()=>{
         const live=current();
-        return request===memberChatOpenRequest && memberHistoryIsVisible() && live?.id===cfg.id &&
+        return requestCurrent() && memberHistoryIsVisible() && live?.id===cfg.id &&
           currentMemberHistory(live)===page && Boolean(page?.rows.some(entry=>entry===row));
       };
       const rememberReturn=()=>{

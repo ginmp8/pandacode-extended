@@ -471,6 +471,28 @@ test('Team member history opens exact attempts and pages beyond the recent Ticke
   expect(await page.evaluate(()=> (window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
 });
 
+test('leaving and returning to Team overview invalidates the original member chat request',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,memberHistory:true});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  const first=history.locator('[data-sa-member-chat="history-00"]');
+  await first.click();
+  const current=()=>page.evaluate(()=>
+    (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents
+      .map(event=>event.isCurrent()));
+  expect(await current()).toEqual([true]);
+  await host.locator('[data-sa-team-tab="execution"]').click();
+  expect(await current()).toEqual([false]);
+  await host.locator('[data-sa-team-tab="overview"]').click();
+  await expect(first).toBeVisible();
+  expect(await current()).toEqual([false]);
+  await first.click();
+  expect(await current()).toEqual([false,true]);
+});
+
 test('Team member history refuses a native page from another Team',async({page})=>{
   await page.goto('/?bots=sample');
   const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,memberHistory:true,memberHistoryCrossTeam:true});
@@ -738,8 +760,12 @@ test('native run inspector opens the exact assigned bot conversation',async({pag
   await host.locator('[data-sa-inspect-assignment="attempt-1"]').click();
   await host.getByRole('button',{name:'Open Worker chat'}).click();
   const events=await page.evaluate(()=>
-    (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents);
-  expect(events).toEqual([{sessionId:'worker-session-1',botId:'worker'}]);
+    (window as unknown as {saFixtureEvents:Array<{sessionId:string;botId:string;isCurrent:()=>boolean}>}).saFixtureEvents
+      .map(({sessionId,botId,isCurrent})=>({sessionId,botId,current:isCurrent()})));
+  expect(events).toEqual([{sessionId:'worker-session-1',botId:'worker',current:true}]);
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents[0].isCurrent())).toBe(false);
 });
 
 test('a native child WorkItem opens its own bot session, not a separate SuperAgent chat',async({page})=>{
@@ -752,8 +778,12 @@ test('a native child WorkItem opens its own bot session, not a separate SuperAge
   await expect.poll(async()=>page.evaluate(()=>
     (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents.length)).toBe(1);
   const events=await page.evaluate(()=>
-    (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents);
-  expect(events).toEqual([{sessionId:'child-session-1',botId:'worker'}]);
+    (window as unknown as {saFixtureEvents:Array<{sessionId:string;botId:string;isCurrent:()=>boolean}>}).saFixtureEvents
+      .map(({sessionId,botId,isCurrent})=>({sessionId,botId,current:isCurrent()})));
+  expect(events).toEqual([{sessionId:'child-session-1',botId:'worker',current:true}]);
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents[0].isCurrent())).toBe(false);
 });
 
 test('review inbox shows pending Council as pending, not as accepted evidence',async({page})=>{

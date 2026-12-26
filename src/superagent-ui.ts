@@ -305,6 +305,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   const memberChatEpoch=createMemberChatEpoch();
   let memberHistoryReturn: {teamId:string;botId:string;policyRevision:number;assignmentId:string;
     cursor?:Pick<MemberHistoryEntry,'id'|'createdAt'>} | null=null;
+  let runChatReturn: {teamId:string;ticketId:string;assignmentId:string;botId:string;sessionId:string} | null=null;
   let memberHistory: {teamId:string; botId:string; policyRevision:number;
     rows:MemberHistoryEntry[]; hasMore:boolean} | null = null;
   let preview: Preview | null = null, inspected: unknown = null;
@@ -1928,11 +1929,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     restoreBotMultiSelectState(host, multiselectState);
     restoreFocusedControl(focusedControl);
   }
-  async function refreshTicketDetails(): Promise<void> {
+  async function refreshTicketDetails(): Promise<TicketDetails | null> {
     const id = inspectedTicket;
     if (!id || !tickets.some(ticket => ticket.id === id)) {
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
-      inspectedAssignmentId = ''; return;
+      inspectedAssignmentId = ''; return null;
     }
     // Use existing native read endpoints, not model-generated summaries. A
     // revision change refreshes the snapshot before a later human decision.
@@ -1977,13 +1978,18 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       // Keep the ticket row and its grant/history pinned to one native revision.
       const index = tickets.findIndex(ticket => ticket.id === id);
       if (index >= 0) tickets[index] = snapshot.ticket;
+      return snapshot;
     }
+    return null;
   }
   async function reload(): Promise<void> {
     loading = true;
     const returning=memberHistoryReturn;
     memberHistoryReturn=null;
+    const returningRun=runChatReturn;
+    runChatReturn=null;
     let returnFocusId='';
+    let returnRunSessionId='';
     // Mutations invalidate the cross-Team index. Never show stale global
     // status as if the native Tickets had already been re-read.
     allDemands = []; allDemandsLoaded = false; allDemandsHasMore = false;
@@ -2029,7 +2035,15 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         }
         tickets = [historical.ticket, ...tickets];
       }
-      await refreshTicketDetails();
+      const freshRunDetails=await refreshTicketDetails();
+      if (returningRun && workspaceView==='run' && selected===returningRun.teamId &&
+          inspectedTicket===returningRun.ticketId && freshRunDetails?.ticket.id===returningRun.ticketId &&
+          freshRunDetails.ticket.orchestrationId===returningRun.teamId &&
+          freshRunDetails.assignments.some(item=>item.id===returningRun.assignmentId &&
+            item.botId===returningRun.botId && item.sessionId===returningRun.sessionId)) {
+        inspectedAssignmentId=returningRun.assignmentId;
+        returnRunSessionId=returningRun.sessionId;
+      }
       if (roleRoster && selected) {
         roleRoster = await call<TeamRoster>('superagent_roster',{orchestrationId:selected});
         workerOrder = [...roleRoster.workerBotIds];
@@ -2089,6 +2103,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         if (returnFocusId) {
           const button=host.querySelector<HTMLButtonElement>('[data-sa-member-chat="'+CSS.escape(returnFocusId)+'"]') ??
             host.querySelector<HTMLButtonElement>('[data-sa-load-member-history]');
+          if (button) { button.focus({preventScroll:false}); host.dataset.memberHistoryRestored='true'; }
+        }
+        if (returnRunSessionId) {
+          const button=host.querySelector<HTMLButtonElement>(
+            '[data-sa-open-assignment-chat="'+CSS.escape(returnRunSessionId)+'"]');
           if (button) { button.focus({preventScroll:false}); host.dataset.memberHistoryRestored='true'; }
         }
       }
@@ -2338,8 +2357,13 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         ticketDetails?.ticket.id===ticketId && ticketDetails.ticket.orchestrationId===teamId &&
         ticketDetails.assignments.some(item=>item.id===assignment.id &&
           item.botId===assignment.botId && item.sessionId===assignment.sessionId);
+      const rememberReturn=()=>{
+        if (!isCurrent() || workspaceView!=='run') return;
+        runChatReturn={teamId,ticketId,assignmentId:assignment.id,
+          botId:assignment.botId,sessionId:assignment.sessionId};
+      };
       host.dispatchEvent(new CustomEvent('superagent-open-bot-chat',{
-        detail:{sessionId:assignment.sessionId, botId:assignment.botId,isCurrent},
+        detail:{sessionId:assignment.sessionId, botId:assignment.botId,isCurrent,rememberReturn},
       }));
       return;
     }
@@ -3235,11 +3259,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       workWriteItemKey = ''; workWritePaths = '';
       const id = target.dataset.saInspectTicket;
       if (inspectedTicket === id) {
-        if (workspaceView === 'run') void work(refreshTicketDetails);
+        if (workspaceView === 'run') void work(async()=>{ await refreshTicketDetails(); });
         else { inspectedTicket = ''; ticketDetails = null; inspectedAssignmentId = ''; render(); }
       } else {
         inspectedTicket = id; ticketDetails = null; inspectedAssignmentId = '';
-        void work(refreshTicketDetails);
+        void work(async()=>{ await refreshTicketDetails(); });
       }
       return;
     }

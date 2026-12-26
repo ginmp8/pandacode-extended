@@ -77,6 +77,7 @@ async function mountNativeFixture(page: Page, options: {
   demandAdmission?: 'denied'|'launchFailed';
   archiveProviderUnsettled?: boolean;
   memberHistory?: boolean; memberHistoryCrossTeam?: boolean;
+  omitRunAssignmentOnRefresh?: boolean;
 }={}) {
   await page.evaluate(async opts => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -119,6 +120,9 @@ async function mountNativeFixture(page: Page, options: {
       } : null;
     const mutations:Array<{command:string;args:Record<string,unknown>}>=[];
     const reads:Array<{command:string;args:Record<string,unknown>}>=[];
+    let omitRunAssignmentOnRefresh=false;
+    (window as unknown as {saFixtureOmitRunAssignment:()=>void})
+      .saFixtureOmitRunAssignment=()=>{omitRunAssignmentOnRefresh=true;};
     let demandPlanFailuresRemaining=opts.demandPlanFailsOnce ? 1 : 0;
     const demandQueries:Array<Record<string,unknown>>=[];
     (window as unknown as {saFixtureDemandQueries:typeof demandQueries})
@@ -153,10 +157,10 @@ async function mountNativeFixture(page: Page, options: {
         mandate:{actor:'local-user',authorizationId:'fixture',policyRevision:cfg.policyRevision,
           projectId:'project-1',expiresAt:Date.now()+100000,revoked:opts.revoked===true,
           allowedTools:[],allowedSideEffects:false},
-        assignments:[{id:isChild?'child-attempt':'attempt-1',botId:'worker',
+        assignments:omitRunAssignmentOnRefresh ? [] : [{id:isChild?'child-attempt':'attempt-1',botId:'worker',
           sessionId:isChild?'child-session-1':'worker-session-1',
           state:'running',attempt:1,createdAt:Date.now(),updatedAt:Date.now()}],
-        attemptInsights:[{assignmentId:isChild?'child-attempt':'attempt-1',
+        attemptInsights:omitRunAssignmentOnRefresh ? [] : [{assignmentId:isChild?'child-attempt':'attempt-1',
           currentAssignment:true,hasResult:false,mandateRevoked:false,
           runBudgetExpired:false,remainingRunBudgetMs:20_000}],
         activity:[],teamSnapshot:null,finalizationGate:'not_pending',
@@ -783,6 +787,104 @@ test('native run inspector opens the exact assigned bot conversation',async({pag
   await host.getByRole('button',{name:'Teams',exact:true}).click();
   expect(await page.evaluate(()=>
     (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents[0].isCurrent())).toBe(false);
+});
+
+test('returning from a native run worker chat restores the exact fresh attempt and focus',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const opener=host.locator('[data-sa-inspect-assignment="attempt-1"]');
+  await opener.click();
+  const inspector=host.getByRole('region',{name:'Native assignment inspector'});
+  const chat=inspector.getByRole('button',{name:'Open Worker chat'});
+  await chat.click();
+  expect(await page.evaluate(()=>typeof (window as unknown as {
+    saFixtureEvents:Array<{rememberReturn?:()=>void}>;
+  }).saFixtureEvents.at(-1)?.rememberReturn)).toBe('function');
+  await page.evaluate(async()=>{
+    const fixture=window as unknown as {
+      saFixtureEvents:Array<{rememberReturn?:()=>void}>;saFixtureRefresh:()=>Promise<void>;
+    };
+    fixture.saFixtureEvents.at(-1)?.rememberReturn?.();
+    const host=document.querySelector<HTMLElement>('#sa-v2-fixture')!;
+    host.hidden=true;
+    host.hidden=false;
+    await fixture.saFixtureRefresh();
+  });
+  await expect(host.getByRole('region',{name:'Selected native Demand'}))
+    .toContainText('Fix the native example');
+  await expect(host.locator('[data-sa-inspect-assignment="attempt-1"]')).toHaveAttribute('aria-expanded','true');
+  await expect(host.getByRole('region',{name:'Native assignment inspector'})).toBeVisible();
+  await expect(host.getByRole('region',{name:'Native assignment inspector'})
+    .getByRole('button',{name:'Open Worker chat'})).toBeFocused();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureMutations:Array<unknown>}).saFixtureMutations)).toEqual([]);
+});
+
+test('native run chat return ignores a stale callback after leaving the Run',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  await host.locator('[data-sa-inspect-assignment="attempt-1"]').click();
+  await host.getByRole('region',{name:'Native assignment inspector'})
+    .getByRole('button',{name:'Open Worker chat'}).click();
+  expect(await page.evaluate(()=>typeof (window as unknown as {
+    saFixtureEvents:Array<{rememberReturn?:()=>void}>;
+  }).saFixtureEvents.at(-1)?.rememberReturn)).toBe('function');
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  await page.evaluate(async()=>{
+    const fixture=window as unknown as {
+      saFixtureEvents:Array<{rememberReturn?:()=>void;isCurrent:()=>boolean}>;
+      saFixtureRefresh:()=>Promise<void>;
+    };
+    const event=fixture.saFixtureEvents.at(-1);
+    if (typeof event?.rememberReturn!=='function' || event.isCurrent())
+      throw Error('Expected a stale run chat return callback');
+    event.rememberReturn();
+    await fixture.saFixtureRefresh();
+  });
+  await expect(host.getByRole('region',{name:'Selected native Demand'}))
+    .toContainText('Fix the native example');
+  await expect(host.locator('[data-sa-inspect-assignment="attempt-1"]')).toHaveAttribute('aria-expanded','false');
+  await expect(host.getByRole('region',{name:'Native assignment inspector'})).toHaveCount(0);
+  expect(await page.evaluate(()=>(document.querySelector<HTMLElement>('#sa-v2-fixture')?.dataset.memberHistoryRestored)))
+    .toBeUndefined();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureMutations:Array<unknown>}).saFixtureMutations)).toEqual([]);
+});
+
+test('native run chat return does not restore an assignment missing from the fresh snapshot',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  await host.locator('[data-sa-inspect-assignment="attempt-1"]').click();
+  await host.getByRole('region',{name:'Native assignment inspector'})
+    .getByRole('button',{name:'Open Worker chat'}).click();
+  await page.evaluate(async()=>{
+    const fixture=window as unknown as {
+      saFixtureEvents:Array<{rememberReturn?:()=>void;isCurrent:()=>boolean}>;
+      saFixtureOmitRunAssignment:()=>void;saFixtureRefresh:()=>Promise<void>;
+    };
+    const event=fixture.saFixtureEvents.at(-1);
+    if (typeof event?.rememberReturn!=='function' || !event.isCurrent())
+      throw Error('Expected a current run chat return callback');
+    event.rememberReturn();
+    fixture.saFixtureOmitRunAssignment();
+    await fixture.saFixtureRefresh();
+  });
+  await expect(host.getByRole('region',{name:'Selected native Demand'}))
+    .toContainText('Fix the native example');
+  await expect(host.locator('[data-sa-inspect-assignment="attempt-1"]')).toHaveCount(0);
+  await expect(host.getByRole('region',{name:'Native assignment inspector'})).toHaveCount(0);
+  expect(await page.evaluate(()=>(document.querySelector<HTMLElement>('#sa-v2-fixture')?.dataset.memberHistoryRestored)))
+    .toBeUndefined();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureMutations:Array<unknown>}).saFixtureMutations)).toEqual([]);
 });
 
 test('closing a native assignment returns focus to the exact attempt trigger',async({page})=>{

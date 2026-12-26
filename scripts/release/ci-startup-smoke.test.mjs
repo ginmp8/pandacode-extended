@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
-import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, observeWindowsStartupAndRecovery, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize } from './ci-startup-smoke.mjs';
+import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, observeWindowsStartupAndRecovery, locateWindowsInstalledApp, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize } from './ci-startup-smoke.mjs';
 
 test('Linux starts Xvfb before the bus so portal services inherit the display', () => {
   assert.deepEqual(linuxStartupCommand('/tmp/build with spaces/PandaCode.AppImage'), { command: 'xvfb-run', args: ['--auto-servernum', '--server-args=-screen 0 1440x940x24', 'dbus-run-session', '--', '/tmp/build with spaces/PandaCode.AppImage'] });
@@ -97,6 +97,24 @@ test('startup observation stops a surviving fixture and bounds installer executi
   await observeProcess(process.execPath, ['-e', 'process.exit(0)'], { ...options, durationMs: 1000, expectExit: true });
   await assert.rejects(observeProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { ...options, expectExit: true }), /timeout/);
 });
+
+for (const kind of ['valid', 'missing', 'directory', 'empty']) {
+  test(`Windows installed companion package presence: ${kind}`, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'pandacode-installed-inventory-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const app = join(directory, 'PandaCode.exe');
+    const companion = join(directory, 'pandacode-mcp.exe');
+    // Inert files only: this contract checks the installed tree, not execution.
+    await writeFile(app, 'fixture app');
+    if (kind === 'directory') await mkdir(companion);
+    else if (kind === 'empty') await writeFile(companion, '');
+    else if (kind === 'valid') await writeFile(companion, 'fixture companion');
+    if (kind === 'valid') assert.equal(await locateWindowsInstalledApp(directory), app);
+    else await assert.rejects(locateWindowsInstalledApp(directory), kind === 'missing'
+      ? /NSIS did not install exactly one expected MCP companion/
+      : /Installed MCP companion .* is not a regular non-empty file/);
+  });
+}
 
 test('Windows installer smoke probes first launch and recovery with the same isolated profile', async () => {
   const env = { APPDATA: 'isolated-app-data' };

@@ -3623,7 +3623,7 @@ async fn github_repo_issues(repo: String) -> Result<Vec<github_hub::HubIssue>> {
     blocking(move || github_hub::issues(&repo)).await
 }
 #[tauri::command]
-async fn github_repo_runs(repo: String) -> Result<Vec<github_hub::HubRun>> {
+async fn github_repo_runs(repo: String) -> Result<github_hub::HubRunSnapshot> {
     blocking(move || github_hub::runs(&repo)).await
 }
 #[tauri::command]

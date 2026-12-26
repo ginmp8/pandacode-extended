@@ -238,8 +238,8 @@ test('Actions show each run’s event, pull request, attempts and duration, filt
   await expect(run(9087).locator('.gh-event')).toHaveText('Pull request');
   await expect(run(9050).locator('.gh-event')).toHaveText('Push');
   await expect(run(9087).locator('.gh-run-pull')).toHaveText('#124');
-  // A fork's run has no pull request link from GitHub; its head branch finds it.
-  await expect(run(9118).locator('.gh-run-pull')).toHaveText('#127');
+  // A fork's branch can make a run relevant, but does not prove the PR or head.
+  await expect(run(9118).locator('.gh-run-pull')).toHaveCount(0);
   await expect(run(9087).locator('.gh-attempt')).toHaveText('×2');
   await expect(run(9105).locator('.gh-duration')).toHaveText('4m 30s');
 
@@ -342,4 +342,138 @@ test('a run GitHub couldn’t start reads “Didn’t start”, and Fix looks at
   await expectSideThread(page);
   await expect(page.locator('#transcript .user-message').last()).toContainText('startup failure');
   await expect(page.locator('#navigation .task-item.selected')).toContainText('Fix .github/workflows/nightly.yml workflow file');
+});
+
+test('Actions keeps PR-head evidence, retry identity and stale snapshots separate', async ({ page }) => {
+  await page.route('**/actions-evidence-fixture', route => route.fulfill({
+    contentType: 'text/html', body: '<main aria-label="Actions evidence fixture"></main>',
+  }));
+  await page.goto('/actions-evidence-fixture');
+  await page.evaluate(async () => {
+    const modulePath = '/src/github-hub.ts';
+    const { mountGithubHub } = await import(modulePath);
+    const repo = 'example/synthetic', oldHead = 'a'.repeat(40), head = 'b'.repeat(40), tested = 'c'.repeat(40);
+    const stamp = new Date().toISOString();
+    const pr = { number: 175, repo, headOid: head, headRepoId: 'R_fixture', mergeTestOid: tested, head: 'topic', title: 'Synthetic PR', state: 'open' };
+    const run = (id: number, workflowId: number, state: string, sourceHeadSha: string | null, more = {}) => ({
+      id, workflow: 'CI', workflowId, repo, headRepoId: 'R_fixture', state, branch: 'topic', event: 'pull_request',
+      title: 'Synthetic evidence', url: '/synthetic/run/' + id, attempt: 1, attemptVerified: true, pulls: [],
+      createdAt: stamp, startedAt: stamp, updatedAt: stamp, testedSha: sourceHeadSha ?? tested,
+      associations: sourceHeadSha ? [{ repo, pull: 175, sourceHeadSha }] : [], ...more,
+    });
+    const push = run(25, 9, 'passed', null, { event: 'push', branch: 'main' });
+    const olderGreen = run(10, 7, 'passed', oldHead);
+    const queued = run(11, 7, 'queued', head, { attempt: 2 });
+    const unverified = run(12, 8, 'passed', null, { testedSha: head });
+    const otherWorkflow = run(13, 8, 'in_progress', head);
+    const previousCurrent = run(9, 7, 'passed', head);
+    const replacedAttempt = run(11, 7, 'passed', head);
+    const foreign = run(14, 7, 'passed', null, { repo: 'different/fork' });
+    const retargeted = run(15, 7, 'passed', head, { testedSha: oldHead });
+    const wrongMerge = run(16, 7, 'passed', head, { testedSha: 'd'.repeat(40) });
+    const mergeRef = run(20, 10, 'queued', head, { testedSha: tested });
+    const targetRef = run(21, 10, 'passed', head, { testedSha: tested, event: 'pull_request_target' });
+    const directTarget = run(22, 10, 'passed', head, { event: 'pull_request_target' });
+    const identity1 = run(23, 11, 'passed', head);
+    const identity2 = run(23, 12, 'queued', oldHead, { attempt: 2, headRepoId: 'R_conflicting', event: 'push' });
+    const rawHint = run(24, 11, 'passed', null, { pulls: [175], associations: [] });
+    const wrongHeadRepo = run(17, 7, 'passed', head, { headRepoId: 'R_other' });
+    const missingHeadRepo = run(18, 7, 'passed', head, { headRepoId: null });
+    const unknownAttempt = run(19, 7, 'passed', head, { attemptVerified: false });
+    let snapshot: unknown = { items: [olderGreen, queued, unverified, otherWorkflow, previousCurrent, replacedAttempt, foreign, retargeted, wrongMerge, mergeRef, targetRef, wrongHeadRepo, missingHeadRepo, unknownAttempt, directTarget, identity1, identity2, rawHint], complete: true };
+    let fail = false;
+    let late: ((value: unknown) => void) | undefined;
+    let blockOnce = false;
+    Object.defineProperty(window, 'actionsEvidenceFixture', { value: {
+      resolveLate: () => late?.({ items: [], complete: true }),
+      set: (mode: 'prior' | 'incomplete' | 'legacy' | 'failure' | 'late' | 'ambiguous') => {
+        fail = mode === 'failure';
+        if (mode === 'late') blockOnce = true;
+        if (mode === 'prior') snapshot = { items: [olderGreen, push], complete: true };
+        if (mode === 'ambiguous') snapshot = { items: [retargeted, wrongMerge, wrongHeadRepo], complete: true };
+        if (mode === 'incomplete') snapshot = { items: [previousCurrent], complete: false };
+        if (mode === 'legacy') snapshot = [];
+      },
+    } });
+    mountGithubHub(document.querySelector('main'), {
+      call: async (command: string) => {
+        if (command === 'github_repos') return [{ nameWithOwner: repo, url: '/synthetic', pushedAt: stamp, defaultBranch: 'main' }];
+        if (command === 'github_repo_pulls') return [pr];
+        if (command === 'github_repo_runs') {
+          if (blockOnce) { blockOnce = false; return new Promise(resolve => { late = resolve; }); }
+          if (fail) throw new Error('synthetic refresh failure');
+          return snapshot;
+        }
+        if (command === 'github_project_repos' || command === 'github_repo_issues') return [];
+        throw new Error('Unexpected fixture command: ' + command);
+      },
+      projects: () => [], sessions: () => [],
+    });
+  });
+  const fixture = page.getByRole('main', { name: 'Actions evidence fixture' });
+  const run = (id: number) => fixture.locator(`[data-gh-run="${id}"]`);
+  const relation = (id: number) => run(id).locator('[data-gh-run-relation]');
+  const mode = async (next: 'prior' | 'incomplete' | 'legacy' | 'failure' | 'late' | 'ambiguous') => {
+    await page.evaluate(value => {
+      const w = window as Window & { actionsEvidenceFixture: { set(mode: typeof value): void } };
+      w.actionsEvidenceFixture.set(value);
+    }, next);
+    await fixture.getByRole('button', { name: 'Refresh', exact: true }).click();
+  };
+  await fixture.getByRole('tab', { name: /Actions/ }).click();
+  await fixture.getByRole('combobox', { name: 'Filter runs by pull request' }).selectOption('175');
+  await expect(relation(11)).toHaveAttribute('data-gh-run-relation', 'current');
+  await expect(run(11).locator('.gh-status')).toHaveText('Queued');
+  await expect(run(11).locator('[title^="Reported workflow run SHA"]')).toHaveAttribute('title', 'Reported workflow run SHA: ' + 'b'.repeat(40));
+  await expect(relation(10)).toHaveAttribute('data-gh-run-relation', 'earlier');
+  await expect(relation(12)).toHaveAttribute('data-gh-run-relation', 'unknown');
+  await expect(run(14)).toHaveCount(0);
+  for (const id of [15, 16, 17, 18, 19, 21, 22, 23, 24]) await expect(relation(id)).toHaveAttribute('data-gh-run-relation', 'unknown');
+  await expect(run(24).locator('.gh-run-pull')).toHaveCount(0);
+  await expect(run(24).getByRole('button', { name: 'Open', exact: true })).toBeVisible();
+  await expect(relation(20)).toHaveAttribute('data-gh-run-relation', 'current');
+  await expect(run(20).locator('[title^="Reported workflow run SHA"]')).toHaveAttribute('title', 'Reported workflow run SHA: ' + 'c'.repeat(40));
+  await fixture.getByRole('checkbox', { name: 'Latest per pull request' }).check();
+  await expect(run(13)).toBeVisible(); // Same workflow name but a different workflow ID.
+  await expect(run(9)).toHaveCount(0);
+  await fixture.getByText('Earlier runs (1)', { exact: true }).click();
+  await expect(fixture.getByRole('button', { name: 'Open run 9: CI' })).toBeVisible();
+  await mode('failure');
+  await expect(fixture.getByText('Refresh failed. Latest run status is unverified.')).toBeVisible();
+  await expect(relation(11)).toHaveAttribute('data-gh-run-relation', 'stale');
+  await expect(run(11).locator('.gh-status')).toHaveText('Last known: Queued');
+  await expect(fixture.getByText(/^Last successful run refresh:/)).toBeVisible();
+  await mode('prior');
+  await expect(fixture.getByText('No run yet for this PR head.')).toBeVisible();
+  await expect(relation(10)).toHaveAttribute('data-gh-run-relation', 'earlier');
+  await fixture.getByRole('searchbox', { name: 'Search this tab' }).fill('does not exist');
+  await expect(fixture.getByText('No run yet for this PR head.')).toHaveCount(0);
+  await fixture.getByRole('searchbox', { name: 'Search this tab' }).clear();
+  const event = fixture.getByRole('combobox', { name: 'Filter runs by event' });
+  await event.selectOption('push');
+  await expect(fixture.getByText('No run yet for this PR head.')).toHaveCount(0);
+  await event.selectOption('');
+  await mode('ambiguous');
+  await expect(relation(15)).toHaveAttribute('data-gh-run-relation', 'unknown');
+  await expect(fixture.getByText('No run yet for this PR head.')).toHaveCount(0);
+  await mode('prior');
+  await expect(fixture.getByText('No run yet for this PR head.')).toBeVisible();
+  await mode('late');
+  await expect(fixture.getByText('No run yet for this PR head.')).toHaveCount(0);
+  await expect(fixture.getByText('Refreshing; showing the last successful run data.')).toBeVisible();
+  await mode('incomplete');
+  await expect(fixture.getByText('Partial run snapshot. Latest run status is unverified.')).toBeVisible();
+  await expect(relation(9)).toHaveAttribute('data-gh-run-relation', 'stale');
+  await expect(run(9).locator('.gh-status')).toHaveText('Last known: Passed');
+  await expect(run(9).locator('.gh-status')).not.toHaveAttribute('data-status', 'passed');
+  await expect(fixture.getByText('Current-head run status unverified.')).toBeVisible();
+  await page.evaluate(async () => {
+    const w = window as Window & { actionsEvidenceFixture: { resolveLate(): void } };
+    w.actionsEvidenceFixture.resolveLate();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  await expect(fixture.getByText('No run yet for this PR head.')).toHaveCount(0);
+  await mode('legacy');
+  await expect(fixture.getByText('Current-head run status unverified.')).toBeVisible();
+  await expect(fixture.getByText('No run yet for this PR head.')).toHaveCount(0);
 });

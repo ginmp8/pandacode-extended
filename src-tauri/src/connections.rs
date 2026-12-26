@@ -23,8 +23,9 @@ const MAX_NAME: usize = 60;
 // ponytail: assignments of deleted tasks stay until the cap trims them; prune
 // on task deletion if this ever matters.
 const MAX_TASKS: usize = 5000;
+// Named connections configure CLI harnesses; Local Models has its own host settings.
 const PROVIDERS: &[&str] = &[
-    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes",
+    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -249,7 +250,7 @@ pub async fn connection_new_account(provider: String) -> Result<NewAccount> {
 /// The folder variable each harness reads for its own config and login.
 fn config_dir_var(provider: &str) -> Option<&'static str> {
     match provider {
-        "claude" | "glm" | "mimo" => Some("CLAUDE_CONFIG_DIR"),
+        "claude" | "glm" | "mimo" | "alibaba" => Some("CLAUDE_CONFIG_DIR"),
         "codex" => Some("CODEX_HOME"),
         "pi" => Some("PI_CODING_AGENT_DIR"),
         "opencode" => Some("OPENCODE_CONFIG_DIR"),
@@ -358,6 +359,28 @@ fn validate_dir(dir: Option<String>, provider: &str) -> Result<Option<String>> {
     Ok(Some(dir))
 }
 
+const KEYLESS_COMMANDCODE: &str =
+    "Only one Command Code account can use the default command-code login. Give this account its own Command Code API key.";
+
+fn owns_commandcode_key(env: &BTreeMap<String, String>, secret_env: &[String]) -> bool {
+    let name = crate::provider_settings::COMMANDCODE_KEY.env;
+    env.get(name).is_some_and(|value| !value.trim().is_empty()) || secret_env.iter().any(|key| key == name)
+}
+
+fn keyless_commandcode_conflict(
+    connections: &[Connection],
+    provider: &str,
+    env: &BTreeMap<String, String>,
+    secret_env: &[String],
+    editing: Option<&str>,
+) -> bool {
+    provider == "commandcode"
+        && !owns_commandcode_key(env, secret_env)
+        && connections.iter().any(|c| {
+            c.provider == "commandcode" && Some(c.id.as_str()) != editing && !owns_commandcode_key(&c.env, &c.secret_env)
+        })
+}
+
 /// Checks everything except secret values, which go straight to the secure store.
 /// Returns the stored connection and the secrets to save (name, value).
 fn validated(input: Input, existing: Option<&Connection>) -> Result<(Connection, Vec<(String, String)>)> {
@@ -399,10 +422,16 @@ fn validated(input: Input, existing: Option<&Connection>) -> Result<(Connection,
         if var.secret && config_dir_var(&input.provider) == Some(var.name.as_str()) {
             return Err(format!("{} is a folder, not a secret. Set it as the config folder instead.", var.name));
         }
-        if var.secret {
-            match value {
+        // A Command Code API key is always a secret, whatever the form sent. A key an older build
+        // saved in plain text moves to the secure store when the connection is next saved.
+        let forced = var.name == crate::provider_settings::COMMANDCODE_KEY.env;
+        if var.secret || forced {
+            let legacy = existing.and_then(|c| c.env.get(&var.name)).filter(|v| !v.trim().is_empty()).cloned();
+            match value.or(legacy) {
                 Some(value) => secrets.push((var.name.clone(), value)),
                 None if existing.is_some_and(|c| c.secret_env.contains(&var.name)) => {}
+                // An empty plain field is no key at all.
+                None if !var.secret => continue,
                 None => return Err(format!("Enter a value for {}.", var.name)),
             }
             secret_env.push(var.name);
@@ -440,6 +469,10 @@ pub async fn connection_save(connection: Input) -> Result<Snapshot> {
         };
         let previous = index.map(|i| runtime.data.connections[i].clone());
         let (saved, secrets) = validated(connection, previous.as_ref())?;
+        let editing = index.map(|_| saved.id.as_str());
+        if keyless_commandcode_conflict(&runtime.data.connections, &saved.provider, &saved.env, &saved.secret_env, editing) {
+            return Err(KEYLESS_COMMANDCODE.into());
+        }
         for (name, value) in &secrets {
             crate::secret_store::set(SERVICE, &secret_account(&saved.id, name), value)?;
         }
@@ -462,7 +495,7 @@ pub async fn connection_delete(state: tauri::State<'_, crate::AppState>, id: Str
     // The running-agent check and the save happen under the agents lock (agents → connections,
     // the order `connection_assign` uses), so no task can start on this connection in between.
     let (snapshot, affected, removed) = {
-        let agents = state.agents.lock().map_err(|e| e.to_string())?;
+        let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?;
         let mut runtime = runtime()?;
         let affected: Vec<String> = runtime.data.tasks.iter().filter(|(_, c)| **c == id).map(|(task, _)| task.clone()).collect();
         if affected.iter().any(|task| agents.contains_key(task)) {
@@ -499,7 +532,7 @@ pub async fn connection_assign(
     session_id: String,
     connection_id: Option<String>,
 ) -> Result<Snapshot> {
-    if state.agents.lock().map_err(|e| e.to_string())?.contains_key(&session_id) {
+    if crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&session_id) {
         return Err("Stop the agent before changing its connection.".into());
     }
     if session_id.is_empty() || session_id.len() > 128 {
@@ -635,6 +668,78 @@ mod tests {
     }
 
     #[test]
+    fn a_commandcode_api_key_is_always_stored_as_a_secret() {
+        let key = |value: Option<&str>, secret: bool| vec![EnvInput { name: "COMMAND_CODE_API_KEY".into(), value: value.map(Into::into), secret }];
+        // Sent as a plain variable, it still goes to the secure store.
+        let (saved, secrets) = validated(Input { env: key(Some("fixture-key"), false), ..input("commandcode") }, None).unwrap();
+        assert_eq!(secrets, [("COMMAND_CODE_API_KEY".to_string(), "fixture-key".to_string())]);
+        assert!(saved.env.is_empty() && saved.secret_env == ["COMMAND_CODE_API_KEY"]);
+        assert!(!serde_json::to_string(&saved).unwrap().contains("fixture-key"));
+        // An empty plain field is no key, not an error.
+        let (saved, secrets) = validated(Input { env: key(Some(""), false), ..input("commandcode") }, None).unwrap();
+        assert!(secrets.is_empty() && saved.env.is_empty() && saved.secret_env.is_empty());
+        // A legacy connection with the key in plain text migrates on its next save, retyped or not.
+        let legacy = Connection {
+            env: BTreeMap::from([("COMMAND_CODE_API_KEY".into(), "legacy-key".into())]),
+            ..keyless("c1", "commandcode")
+        };
+        for env in [key(None, true), key(None, false)] {
+            let (edited, secrets) = validated(Input { id: Some("c1".into()), env, ..input("commandcode") }, Some(&legacy)).unwrap();
+            assert_eq!(secrets, [("COMMAND_CODE_API_KEY".to_string(), "legacy-key".to_string())]);
+            assert!(edited.env.is_empty() && edited.secret_env == ["COMMAND_CODE_API_KEY"]);
+            assert!(!serde_json::to_string(&edited).unwrap().contains("legacy-key"));
+        }
+        let (_, secrets) = validated(Input { id: Some("c1".into()), env: key(Some("new-key"), true), ..input("commandcode") }, Some(&legacy)).unwrap();
+        assert_eq!(secrets, [("COMMAND_CODE_API_KEY".to_string(), "new-key".to_string())], "a retyped key wins");
+    }
+
+    fn keyless(id: &str, provider: &str) -> Connection {
+        Connection { id: id.into(), provider: provider.into(), name: "Account".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn one_keyless_commandcode_connection_is_allowed() {
+        let (saved, _) = validated(input("commandcode"), None).unwrap();
+        assert!(saved.env.is_empty() && saved.secret_env.is_empty());
+        assert!(!keyless_commandcode_conflict(&[], &saved.provider, &saved.env, &saved.secret_env, None));
+    }
+
+    #[test]
+    fn a_second_keyless_commandcode_connection_is_refused() {
+        let existing = [keyless("c1", "commandcode")];
+        let (saved, _) = validated(input("commandcode"), None).unwrap();
+        assert!(keyless_commandcode_conflict(&existing, &saved.provider, &saved.env, &saved.secret_env, None));
+        assert_eq!(
+            KEYLESS_COMMANDCODE,
+            "Only one Command Code account can use the default command-code login. Give this account its own Command Code API key."
+        );
+    }
+
+    #[test]
+    fn a_commandcode_connection_with_its_own_key_is_allowed() {
+        let existing = [keyless("c1", "commandcode")];
+        let env = BTreeMap::from([("COMMAND_CODE_API_KEY".into(), "fixture-key".into())]);
+        assert!(!keyless_commandcode_conflict(&existing, "commandcode", &env, &[], None));
+        let secret = vec!["COMMAND_CODE_API_KEY".to_string()];
+        assert!(!keyless_commandcode_conflict(&existing, "commandcode", &BTreeMap::new(), &secret, None));
+        let blank = BTreeMap::from([("COMMAND_CODE_API_KEY".into(), "  ".into())]);
+        assert!(keyless_commandcode_conflict(&existing, "commandcode", &blank, &[], None), "a blank value does not own a key");
+    }
+
+    #[test]
+    fn editing_the_keyless_commandcode_connection_does_not_conflict_with_itself() {
+        let existing = [keyless("c1", "commandcode")];
+        assert!(!keyless_commandcode_conflict(&existing, "commandcode", &BTreeMap::new(), &[], Some("c1")));
+        assert!(keyless_commandcode_conflict(&existing, "commandcode", &BTreeMap::new(), &[], Some("other")));
+    }
+
+    #[test]
+    fn a_keyless_connection_for_another_provider_is_not_refused() {
+        let existing = [keyless("c1", "commandcode")];
+        assert!(!keyless_commandcode_conflict(&existing, "claude", &BTreeMap::new(), &[], None));
+    }
+
+    #[test]
     fn launch_applies_args_env_secrets_and_config_dir_and_redacts() {
         let connection = Connection {
             id: "c1".into(),
@@ -718,7 +823,7 @@ mod tests {
         assert_eq!(warm_key(&task.id, "claude"), "work#1");
         assert_eq!(warm_key(&other.id, "claude"), "", "a warm agent never crosses connections");
 
-        let config = crate::providers::RunConfig {
+        let config = crate::providers::RunConfig { auto_retry: false, install_lock: None, 
             session_id: task.id.clone(),
             provider: "claude".into(),
             model: "default".into(),
@@ -726,6 +831,7 @@ mod tests {
             mode: "full".into(),
             reviewer_boundary: false,
             reviewer_policy: None,
+            native_reviewer_host: None,
             cwd: dir.clone(),
             resume_id: None,
             prompt: "hello".into(),
@@ -734,6 +840,7 @@ mod tests {
             goal: None,
             codex_settings: None,
             images: Vec::new(),
+            no_fresh_resume_fallback: false,
         };
         let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink: crate::providers::Sink = std::sync::Arc::new(move |_| {

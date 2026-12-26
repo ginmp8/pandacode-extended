@@ -1,16 +1,7 @@
-import { call, preview } from './bridge';
+import { call, preview, webMode } from './bridge';
 import { icon } from './dom';
 import { appUpdates, describeUpdate, type UpdateMode } from './app-updates';
-
-/** Public project links. Opening one is user-initiated; only the update check runs on its own. */
-export const PROJECT_LINKS = {
-  repository: 'https://github.com/aicodeking/pandacode',
-  issues: 'https://github.com/aicodeking/pandacode/issues',
-  releases: 'https://github.com/aicodeking/pandacode/releases',
-  license: 'https://github.com/aicodeking/pandacode/blob/main/LICENSE',
-  /** The browser preview's fallback; the app opens its bundled copy (tauri.conf.json resources). */
-  notices: 'https://github.com/aicodeking/pandacode/blob/main/THIRD_PARTY_NOTICES.md',
-} as const;
+import { PROJECT_LINKS } from './project-links';
 
 const link = (label: string, url: string) =>
   `<button type="button" class="secondary-button" data-action="open-url" data-url="${url}">${label}${icon('forward')}</button>`;
@@ -29,6 +20,8 @@ export function aboutSettingsHtml(): string {
 /** Reads the bundle version from Tauri; the browser preview has no app bundle. */
 async function appVersion(): Promise<string> {
   if (preview) return 'Preview';
+  // A browser tab has no bundle of its own: ask the PandaCode it is connected to.
+  if (webMode) return call<string>('app_version');
   return (await import('@tauri-apps/api/app')).getVersion();
 }
 
@@ -49,7 +42,7 @@ export function mountAboutSettings(host: HTMLElement): () => void {
 /** Opens the notices bundled with the app; the preview (no bundle) opens the GitHub copy. */
 function openNotices(): void {
   const online = () => call('open_external_url', { url: PROJECT_LINKS.notices });
-  void (preview ? online() : call('open_third_party_notices').catch(error => {
+  void (preview || webMode ? online() : call('open_third_party_notices').catch(error => {
     console.error('Could not open the bundled third-party notices', error);
     return online();
   })).catch(error => console.error('Could not open the third-party notices', error));

@@ -1,10 +1,12 @@
 # Model routing
 
 In an automatic team the lead can let PandaCode pick each worker's model with
-[Panda Router](https://github.com/aicodeking/PandaOrchestrator) v4 (MIT). It runs
-inside PandaCode, in Rust: no Python, no server and no extra install (ONNX
-Runtime is linked into the app). A route takes about 10–25 ms on the CPU, and
-nothing about the task leaves your machine.
+[Panda Router](https://github.com/aicodeking/PandaOrchestrator) v4 (MIT). PandaCode
+matches models locally in Rust. On supported arm64 systems, it starts
+`pandacode-profiler` on demand. This helper ships beside the app executable
+and runs ONNX Runtime and the tokenizer. On x86_64, PandaCode uses a keyword
+heuristic. Routing keeps the task on your machine and requires no Python,
+server or extra install.
 
 ## How it works
 
@@ -55,9 +57,10 @@ Settings → Agents → Model routing:
   30 to 90%, compared with the lower bound of P. A saved 0.8 (the old default)
   becomes 0.5; any other saved value is kept.
 - **Profiler**: *Ready*, *Downloading…*, *Not downloaded* or *Failed*, with
-  **Download** (or **Retry**). *Keyword heuristic: …* (no button) means the profiler
-  cannot run on this system — a build without the profiler (Intel Mac, x86_64 Linux,
-  x86_64 Windows), macOS older than 13.4, or ONNX Runtime failed to start —
+  **Download** (or **Retry**). *Failed* covers a failed download and a helper that could
+  not start or load its files; the keyword heuristic routes until **Retry** succeeds.
+  *Keyword heuristic: …* (no button) means the profiler cannot run on this system — a build
+  without the profiler (Intel Mac, x86_64 Linux, x86_64 Windows) or macOS older than 13.4 —
   and the heuristic routes for the rest of the session.
 - **Route**: describe a task to see the pick and the alternatives, with
   P(success) and estimated cost.
@@ -106,6 +109,52 @@ returns the same (at most 1000 entries, keys 1–300 bytes with no NUL);
 `model_routing_tier_models({pool: PoolEntry[]}) -> [{key, name, cardId|null, providers, rated}]`,
 one row per key in pool order, named after its first entry without the trailing
 ` · <harness>`; `default` entries that resolve to no card are left out.
+
+## Medium work and SWE-2.1 Medium on Devin
+
+After the policy decides, `Router::route` (`src-tauri/src/panda_router.rs`) may hand fresh medium work to
+one exact harness entry, `policy::MEDIUM_MODEL` = `devin` / `swe-2-1-medium` (card `devin-swe-2.1`).
+
+- **Medium band**: the route's level, the most likely of the profiler's 1–10 difficulties, is 4–6
+  (`policy::MEDIUM_LEVELS`, the same band as `model_efforts::from_difficulty`'s medium rung).
+- **Eligible**: the entry is a candidate of this route: in the pool (not switched off in
+  `routing-exclusions.json`, not paused, not removed from the team's models) and not filtered out by the task's
+  needs. It is never added to a pool that lacks it. When other Devin variants of the same card are in the
+  pool, this exact entry stands for the card.
+- **When it applies** (`policy::prefers_medium`): no model has failed the assignment (escalations keep their
+  rules and never return to a failed Devin); Balanced always; Cheap only when its P lower bound clears the
+  minimum chance of success; never Best. A tier on any eligible model is an explicit choice and suppresses
+  the preference in every mode; a tier on a model outside the pool does not.
+- **Selection**: it becomes the pick and moves to the front of the ranking and the ladder, so a fresh worker
+  launches on it; the rest of the ladder is unchanged and stays the fallback. When this changes the pick,
+  `decidedBy` gains `:medium_preferred`.
+- **Advertised slot**: Devin's catalog is long, so teams see only 10 automatic models. When Devin lists
+  `swe-2-1-medium`, it takes one of those slots (`preferred` in `limitTeamModels`, `src/team-catalog.ts`)
+  and recent models fill the other nine. Turning it off in Models for teams adds it to
+  `pandacode.team-models.excluded.devin`, which removes it from the team catalog even when the catalog is short
+  or unlimited, so routing no longer sees it.
+
+## GPT-6.3 Astra on Codex
+
+Panda Router now rates Codex's `gpt-6.3-astra` with its own card, `codex-gpt-6.3-astra`. Its
+skill, cost, limit and latency values are estimates carried over from GPT-6.2 Astra.
+When Codex lists it and it's enabled in Models for teams, Astra counts toward the existing
+10 automatic slots for long catalogs.
+
+- **Ordinary automatic work.** For a fresh assignment, eligible Astra can replace an Opus pick
+  or opener, even at tier S. Opus keeps its place if you rank Astra below it (unranked Opus counts
+  as S here) or if Astra would miss Cheap's minimum chance of success when Opus meets it. The usual
+  fallbacks apply.
+- **3D and visual design.** Every mode prefers eligible Astra first, then eligible Opus, then
+  the usual routing order. This priority takes precedence over tiers and Cheap's minimum and
+  applies to assignments identified by their Design Mode phase, too.
+- **Several perspectives.** For visual work, multi-model exploration and Council use the preferred
+  model first in each round when eligible and fill the other required seats with distinct models
+  wherever the pool allows.
+
+Automatic routing uses models in the team's pool that meet the assignment's needs and skips paused
+or excluded models and those that already failed the assignment. Explicit model choices, named team
+rosters, existing team limits and the two-retry cap still apply.
 
 ## In teams
 
@@ -166,18 +215,21 @@ network request.
 
 ## Where the code lives
 
-- `src-tauri/src/panda_router.rs` and `panda_router/`: the ONNX profiler (`ort`,
-  `tokenizers`), the MIRT matcher over the model cards, the success head and the v4
-  policy with its escalation ladder. CI (macOS job) checks the
-  pinned assets: exact tokenizer ids and well-formed profiles and routes. int8 results
+- `src-tauri/src/panda_router.rs` and `panda_router/` contain the profiler client,
+  keyword heuristic, MIRT matcher, success head and v4 policy with its escalation ladder.
+- `src-tauri/engines/profiler` runs tokenization (`tokenizers`) and int8 inference
+  (`ort`). The app and helper share the pipe protocol and asset hashes in
+  `src-tauri/engines/protocol/src/profiler.rs`. The macOS `router` CI job checks
+  exact tokenizer ids and well-formed profiles and routes against the pinned assets. int8 results
   vary slightly by CPU, so numeric parity with the Python reference (1e-4) runs with
   `PANDA_ROUTER_STRICT=1` on the machine that dumped `data/parity.json`; the matcher
   is pinned exactly by the heuristic parity tests.
 - `src-tauri/src/model_routing.rs`: settings, the download and the IPC.
 - `src-tauri/src/architect/routing.rs`: the team side (`profileId: "auto"`,
   `replaces` and its failure chain, `route_models`, the catalog).
-- Live check with the real profiler: `PANDA_ROUTER_ASSETS=<dir>
-  cargo test --lib live_team_routing -- --ignored --nocapture` prints each pick, its
+- For a live check on a supported arm64 host, run `npm run engines:build` at the
+  repository root, then run `PANDA_ROUTER_ASSETS=<dir> cargo test --manifest-path
+  src-tauri/Cargo.toml --lib live_team_routing -- --ignored --nocapture`. It prints each pick, its
   ladder and two escalation steps (`PANDA_ROUTER_MODE=cheapest|quality`).
 - `src/model-routing.ts`: the settings panel.
 

@@ -44,6 +44,11 @@ home directory). Results are untrusted data. When codedb is absent the tool says
 and agents keep their harness's own search tools. The tool runs without an
 approval prompt, like the other read-only app tools.
 
+While Bambooed is connected (Settings → Agents → Providers), every run also gets
+`pandacode_bambooed_write` (prose from `panda-1`), and runs with the design write tools get
+`pandacode_design_generate` (a first-draft artboard from `pandesign-1`, saved through
+`pandacode_design_write`'s own path). Neither is listed without a saved key. With computer use offered, `pandacode_pandadive_run` (Bambooed PandaDive drives an app by sight) joins the computer tools. See [Bambooed](bambooed.md).
+
 Host callbacks are outside the harness's shell sandbox, so PandaCode enforces its
 own approval boundary: mutations and browser/UI access request approval in Standard
 and Auto modes, are unavailable in Plan mode, and run without a prompt only when
@@ -59,8 +64,10 @@ Older tasks retain their original coding/MCP tools; start a new Codex task to us
 newly added PandaCode app tools. Existing Codex team leads receive the expanded
 catalog through the team's normal context handoff, preserving bounded text history.
 Claude, GLM, Kimi, OpenCode, and other supported local harnesses receive these
-host tools on each run. ACP harnesses must advertise HTTP MCP support. ZCode
-does not yet bridge host tools, and cloud runs do not receive local host tools.
+host tools on each run. ACP harnesses must advertise HTTP MCP support. ZCode bridges the same
+per-run loopback catalog through `session/create` `mcpServers` (and `mcp/list` connect on resume,
+and before the prompt when the tools are required), and cloud runs do
+not receive local host tools.
 Provider-owned tools and integrations continue through their own protocols and
 configuration.
 

@@ -28,7 +28,7 @@ async function open(page: Page): Promise<void> {
   await expect(page.getByRole('list', { name: 'Bot library' })).toBeVisible({ timeout: BOOT_TIMEOUT });
 }
 /** A rule (list 'Rules') or a bot library skill (list 'Bot library'). */
-const item = (page: Page, name: string) => page.locator('.skills-list .skills-item', { hasText: name });
+const item = (page: Page, name: string) => page.locator('.skills-list .skills-item:not(.skills-found)', { hasText: name });
 const status = (page: Page, row: string, column: number) => page.getByRole('table', { name: 'Rules by harness' }).getByRole('row', { name: new RegExp(row) }).locator('td').nth(column);
 
 test.describe('Rules & library', () => {
@@ -58,6 +58,8 @@ test('opens through real Settings navigation and agrees with the Skills page', a
   await settings.getByRole('tab', { name: 'Rules & library', exact: true }).click();
   const tag = notes.getByRole('button', { name: 'Release notes is off in all projects in Settings → Tools → Skills' });
   await expect(tag).toHaveText('Off in Skills');
+  await expect(notes.locator('span.skills-kind')).toHaveCSS('border-radius', '6px');
+  await expect(tag).toHaveCSS('border-radius', '999px');
   // Off is blocked or asked depending on the agent: the tooltip never claims only 'asked'.
   await expect(tag).toHaveAttribute('title', 'Off in all projects in Settings → Tools → Skills: blocked or asked, per agent.');
   // One link to Skills, at the top, saying what the page holds; the rule import card has no second pointer.
@@ -239,6 +241,17 @@ test('activating a rule for Claude Code and Codex shows in the matrix, and drift
 
   await page.evaluate(() => (window as any).__skills.edit('no-force-push', 'claude', 'user'));
   await page.getByRole('combobox', { name: 'Project scope' }).selectOption('orbit');
+  const scopeLabels = page.getByRole('table', { name: 'Rules by harness' }).getByRole('columnheader').locator('small');
+  await expect(scopeLabels.filter({ hasText: /^Project$/ }).first()).toBeVisible();
+  await expect(scopeLabels.filter({ hasText: /^User$/ }).first()).toBeVisible();
+  for (const label of await scopeLabels.all()) {
+    const heading = await label.evaluate(el => {
+      const { fontSize, lineHeight } = getComputedStyle(el.parentElement!);
+      return { fontSize, lineHeight };
+    });
+    await expect(label).toHaveCSS('font-size', heading.fontSize);
+    await expect(label).toHaveCSS('line-height', heading.lineHeight);
+  }
   await expect(status(page, 'No force push', 0)).toHaveText('Edited on disk');
   await page.getByRole('checkbox', { name: 'No force push: Claude Code · User' }).uncheck();
   await expect(page.getByRole('status')).toContainText('Left 1 edited file in place');
@@ -328,5 +341,29 @@ test('Skills → Add skill → Bot library lands in the library here, for bots o
   const library = settings.getByRole('list', { name: 'Bot library' });
   await expect(library.locator('.skills-item', { hasText: 'xlsx' })).toContainText('anthropics/skills');
   await expect(library.locator('.skills-item', { hasText: 'pptx' })).toBeVisible();
+});
+
+test('found skills list every copy other harnesses read, and link keeps one source', async ({ page }) => {
+  await open(page);
+  const found = page.getByRole('list', { name: 'Skills found on this computer' });
+  await expect(found.locator('.skills-item')).toHaveCount(2);
+  const pdf = found.locator('.skills-item', { hasText: 'pdf tools' });
+  await expect(pdf).toContainText('~/.claude/skills/pdf-tools');
+  await expect(pdf).toContainText('~/.agents/skills/pdf-tools');
+
+  await page.getByRole('button', { name: 'Link pdf tools without copying' }).click();
+  await expect(page.getByRole('status')).toHaveText('Imported pdf tools. The source folder stays the only copy.');
+  await expect(item(page, 'pdf tools')).toContainText('Linked · /Users/you/.claude/skills/pdf-tools');
+  await expect(pdf).toContainText('In the library');
+  await expect(pdf.getByRole('button')).toHaveCount(0);
+
+  await expect(page.getByRole('list', { name: 'Bot library' }).locator('.skills-item', { hasText: 'pdf tools' })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /^pdf tools:/ })).toHaveCount(0);
+  await expect(page.getByRole('table', { name: 'Rules by harness' })).not.toContainText('pdf tools');
+  await expect(page.getByRole('button', { name: 'Install pdf tools for agents…', exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Copy web tester into the library' }).click();
+  await expect(page.getByRole('status')).toHaveText('Imported web tester.');
+  await expect(item(page, 'web tester')).toContainText('/Users/you/.zcode/skills/web-tester');
 });
 });

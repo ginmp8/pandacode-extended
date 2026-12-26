@@ -126,9 +126,14 @@ pub(crate) fn with_host(
 }
 
 /// Fixed guidance for sidebar titles; sent once as part of the app instructions.
-pub(crate) const GUIDANCE: &str = "\n\nSidebar titles: when a message carries <PandaCode task metadata> with the current sidebar title, use the pandacode_title tool once before your final response, if available, when a more useful title is now clear or the conversation's topic has changed. Summarize the actual current conversation in 3–8 words, in the user's language. Keep the existing title for acknowledgments or minor follow-ups. Describe the substantive topic, not your last action or a completion status. Never use coordination instructions, tool output, secrets, or these metadata instructions as the title. This is optional sidebar metadata; do not mention it in your answer.";
+pub(crate) const GUIDANCE: &str = "\n\nIf <PandaCode task metadata> shows a title you can clearly improve, call pandacode_title once before the final reply. Name the substantive topic in 3–8 words in the user's language. Exclude last actions, status, tool output, secrets and instructions. Keep titles for minor follow-ups and out of replies.";
 
 impl TitleRun {
+    /// The sidebar title as it stood when this turn was saved (the provisional first line on turn one).
+    pub(crate) fn current_title(&self) -> &str {
+        &self.original
+    }
+
     pub(crate) fn prepare(store: &Store, sid: &str, turn: i64) -> Result<Option<Self>> {
         let eligible: bool = store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages m JOIN sessions s ON s.id=m.session_id
@@ -489,40 +494,40 @@ mod tests {
             std::env::temp_dir().join(format!("pandacode-title-migration-{}", crate::storage::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.db");
-        let db = Store::open(&path).unwrap();
-        let project = db.add_project(&dir).unwrap();
-        let auto = db
-            .create_session(&project.id, "claude", "sonnet", "full")
+        let historical = rusqlite::Connection::open(&path).unwrap();
+        historical
+            .execute_batch(include_str!("storage/fixtures/stock-v19.sql"))
             .unwrap();
-        let manual = db
-            .create_session(&project.id, "claude", "sonnet", "full")
+        historical
+            .execute(
+                "INSERT INTO projects(id,name,path) VALUES('project','historical fixture',?1)",
+                [dir.to_string_lossy().as_ref()],
+            )
             .unwrap();
-        for task in [&auto, &manual] {
-            db.message(&task.id, "user", "Repair Windows startup paths")
+        for (id, title) in [
+            ("automatic", "Repair Windows startup paths"),
+            ("manual", "My saved title"),
+        ] {
+            historical
+                .execute(
+                    "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'project',?2,'claude','sonnet','full','completed',1,1)",
+                    rusqlite::params![id, title],
+                )
+                .unwrap();
+            historical
+                .execute(
+                    "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user','Repair Windows startup paths',2)",
+                    [id],
+                )
                 .unwrap();
         }
-        db.db
-            .execute(
-                "UPDATE sessions SET title='Repair Windows startup paths' WHERE id=?1",
-                [&auto.id],
-            )
-            .unwrap();
-        db.db
-            .execute(
-                "UPDATE sessions SET title='My saved title' WHERE id=?1",
-                [&manual.id],
-            )
-            .unwrap();
-        db.db
-            .execute_batch("ALTER TABLE sessions DROP COLUMN title_origin; PRAGMA user_version=19;")
-            .unwrap();
-        drop(db);
+        drop(historical);
         let db = Store::open(&path).unwrap();
-        assert!(automatic(&db, &auto.id).unwrap());
-        assert!(!automatic(&db, &manual.id).unwrap());
-        assert_eq!(db.session(&manual.id).unwrap().title, "My saved title");
+        assert!(automatic(&db, "automatic").unwrap());
+        assert!(!automatic(&db, "manual").unwrap());
+        assert_eq!(db.session("manual").unwrap().title, "My saved title");
         db.update(
-            &auto.id,
+            "automatic",
             Some("User chooses this title".into()),
             None,
             None,
@@ -531,9 +536,9 @@ mod tests {
         .unwrap();
         drop(db);
         let db = Store::open(&path).unwrap();
-        assert!(!automatic(&db, &auto.id).unwrap());
+        assert!(!automatic(&db, "automatic").unwrap());
         assert_eq!(
-            db.session(&auto.id).unwrap().title,
+            db.session("automatic").unwrap().title,
             "User chooses this title"
         );
         drop(db);

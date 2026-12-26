@@ -127,13 +127,24 @@ unarchived, completed (Settled) one.
 | list_projects | {} | Project[] |
 | add_project | {path} | Project |
 | remove_project | {projectId} | void |
+| rename_project | {projectId, name} | Project; sets the in-app `displayName` (trimmed, at most 80 characters, empty clears it), never the folder `name` or `path` |
+| project_icon | {projectId} | string or null; the project's icon as a `data:` URL: the one chosen with `set_project_icon`, else the one found in the folder (`project_icon::find`) |
+| project_icon_choice | {projectId} | {kind: "auto", "image", "emoji" or "color", value?: string}; the emoji or `#rrggbb` color as value, never image bytes |
+| set_project_icon | {projectId, icon: null or {kind: "image", path?: string, data?: string} or {kind: "emoji" or "color", value: string}} | same as `project_icon_choice`; null resets to Automatic. An image (exactly one of a native `path`, read once, or a base64 `data:` URL) must be PNG, ICO or SVG by content and at most 256 KB and is stored as a copy; an emoji must be one glyph of at most 32 bytes; a color must be `#rrggbb` |
 | list_sessions | {} | Session[] (metadata, maximum 500) |
+| sessions_missing | {ids: string[]} (at most 2000, each at most 128 characters) | string[]: the asked ids with no task row at all (archived tasks, draft sessions and architect workers have one), in the order given; errors past either limit. Main webview only; boot uses it to drop drafts of threads deleted while the app was closed (see [crash recovery](crash-recovery.md#what-a-launch-restores)) |
 | get_task | {sessionId} | Session (full task description) |
+| bootstrap_state | {initialSessionId?: string, messageLimit?: number, messageMaxBytes?: number} | {projects: Project[], sessions: Session[], queues: QueuedMessage[], activeSessionId: string or null, activeThread: OpenThreadPayload or null}: `list_projects`, `list_sessions`, `queue_list` (every task) and, for the thread the window last had open, `open_thread`, in one call before first paint. That thread is `initialSessionId` while listed, else the newest unarchived thread of a listed project; with no `initialSessionId`, none. A thread that cannot be read leaves `activeThread` null and the lists usable. A thread in a project with bots reads a full 100-row page at the default limit |
+| open_thread | {sessionId, limit?: number, maxBytes?: number} | {page: MessagePage, task: Session, architect: TeamSnapshot or null}: `get_messages`, `get_task` (description capped as in `list_sessions`) and `architect_get` in one call. The tail page defaults to 50 rows within 512 KiB; `limit` is clamped to 1–100 and `maxBytes` to 160 KiB–2 MiB. A corrupt team row returns the page with `architect` null |
+| set_visible_session | {sessionId?: string, generation?: number, secondarySessionId?: string, viewerId?: string} | void. The desktop window names the open thread and a second visible one (a tile); empty ids mean none. A `generation` not above the last one seen is ignored. Visible tasks stream at the frame-rate coalescing window, others at the longer background one; before the first report every task counts as visible. `viewerId` is accepted and ignored (web viewers report through the web server) |
+| boot_painted | {marks: [name, epochMs][]} | void. The main window drew its first usable frame: the app menu (macOS) and the menu bar item are built now, off the launch path. `marks` (first 64, names cut to 64 characters) are printed only for boot traces |
+| prewarm_claude | {sessionId, seq?: number} | number: milliseconds left on the spare, 0 when none was prepared. Starts the next turn's Claude process for an idle local task (not archived, no run or console running, not a worker, cloud or remote task) with the launch `send_message` will build, so Enter adopts it. One spare at a time, for 15 s; returns 0 when the rolling 60 s spawn budget is spent (at most 3 churned spawns and at most 10 unadopted spawns; an adopted spare or a reservation that never spawned gives its slot back). A `seq` claims a sequenced ticket; an older one than the latest request or cancel returns 0. Ids over 256 characters or a shutting-down app return 0 |
+| cancel_prewarm | {sessionId?: string, seq?: number} | void. With `seq`, a sequenced cancel (for `sessionId`, or any task) that invalidates older `prewarm_claude` tickets; without it, discards the spare of `sessionId`, or every spare when no task is given |
 | create_board_task | {projectId, provider, model, mode, title, description} | Session |
 | update_task_details | {sessionId, title, description} | Session |
 | set_task_stage | {sessionId, stage: "pending" or "review" or "completed"} | Session |
 | start_task | {sessionId} | void (returns after task spawned) |
-| configure_window_appearance | {reducedTransparency: boolean, increasedContrast: boolean, darkMode?: boolean} | {platform: "macos" or "other", material: "liquidGlass", "vibrancy" or "solid"} |
+| configure_window_appearance | {reducedTransparency: boolean, increasedContrast: boolean, darkMode?: boolean, translucent?: boolean} | {platform: "macos" or "other", material: "liquidGlass", "vibrancy" or "solid"} |
 | create_session | {projectId, provider, model, mode} | Session |
 | fork_session_at_message | {sessionId, messageId: number} | Session (new standalone task, inclusive saved history) |
 | configure_session | {sessionId, provider, model, projectId?} | Session |
@@ -218,6 +229,8 @@ failures, other platforms and browser preview retain opaque surfaces. The native
 material is reused until its type changes and released when its window closes.
 `darkMode` updates window chrome and the material's Aqua/DarkAqua appearance;
 omitting it selects the dark default. Theme changes reuse the material.
+`translucent` opts into the native glass or vibrancy (Settings → Appearance →
+Window glass); absent or false keeps the window solid, which is the default.
 
 `AgentEvent.tool` contains `{id, name, status, input, output}`. Status is `running`,
 `completed`, or `failed`; input and output are plain text. Each snapshot replaces
@@ -302,6 +315,12 @@ composer's metadata cache without creating a transcript row or modifying run
 status. Raw metadata stays native. Native catalog changes replace existing
 entries and cannot be overwritten by stale in-flight discovery.
 
+`skill_manager_add`, `skill_manager_restore`, `skill_manager_uninstall` and
+`skill_manager_undo_uninstall` forget the cached catalogs of the checkout they
+changed, or of every checkout for a user-level change, so a skill's `/` command
+is listed on the next `list_slash_commands` rather than after the five-minute
+cache. Switches need no invalidation: they are applied when a catalog is read.
+
 Maintenance commands such as compaction restore the previous board stage during
 finalization. Normal task completion still moves development work to Review.
 
@@ -370,3 +389,14 @@ notice. Worker snapshots use the worker's session ID. See
 Task-scoped Run Script discovery, execution, and preview readiness commands are
 documented in [Run and preview](run-project.md). Execution uses the existing
 managed terminal event/lifecycle contract; it never interpolates shell commands.
+
+## Crash recovery
+
+Main webview only; see [crash recovery](crash-recovery.md).
+
+- `crash_recovery_take()` returns `{ crashedAt, summary, hasReport, restarted, restartsPaused, agentsInterrupted } | null` (the stored notice's report file name is never sent): the notice for a launch that follows a crash, which `crash_guard::start` took out of `crash-guard.json` (the desktop state file; `serve` uses `crash-guard-serve.json`) during setup, after the single-instance plugin (so a duplicate instance never consumes it, and a guard still pausing before its relaunch sees it taken and starts nothing), and kept in memory; the same notice on every call until `crash_recovery_shown`, so a page that died or reloaded before showing it gets it again, and `null` after that for the rest of the run (a notice never reported shown is written back to `crash-guard.json` at a deliberate exit, for the next launch; it stays held, and if the page then shows it after all, `crash_recovery_shown` removes that copy again); `null` too when this run is not set up for a guard (the guard is off, or no relaunch target), in which case the notice was dropped at startup, and when the startup could not take it (lock not had within 2 s, or a notice that could be neither cleared nor removed). `crashedAt` is ms since the epoch; `summary` is `null` or one of a closed set of causes (`Panic`, `Crashed with <signal name>`, `Crashed with <Windows exception phrase>`; `policy::public_cause`), never panic text, and the frontend still only shows it through `plainCause`; `restarted` is true only when this launch is the guard's own relaunch for that crash (its `--crash-restart` mark matches; `Pending::confirmed`), or the notice was put back by such a launch (false when restarts were paused, the switch was off, the relaunch failed or died before taking the notice, or the user opened PandaCode meanwhile); `agentsInterrupted` is true when this launch's database recovery marked at least one non-archived task that was running when PandaCode stopped as Interrupted, or when the notice carried that from an earlier run that never showed it (a second crash or a quit before the page showed the notice; `Pending.agentsInterrupted`); the frontend treats it as optional: when present it alone decides, and only when it is absent does a task heuristic (a non-archived task Interrupted within a day before the crash) decide.
+- `crash_recovery_shown()` returns nothing: the page reports that the crash notice is on screen, and `crash_recovery_take` answers `null` for the rest of the run (`crash_report_reveal` still knows the notice's report); the guard is told `shown`, and `interrupted` stops being sent, so stopped agents are never claimed by a later crash. The frontend calls it once, right after the notice is shown; a failure is logged.
+- `crash_restart_enabled()` returns `boolean`: the switch as saved in `crash-restart.json` right now (another process on the same data directory, such as a desktop app beside a `serve` host, may have changed it), or, when that file is missing or cannot be read, the value this process loaded at startup or last set (on by default). Settings reads its switch from this call, and the crash notice asks it when the guard did not restart.
+- `set_crash_restart_enabled({ enabled })` saves `crash-restart.json` and sends `arm`/`disarm` to the guard (a dropped line is resent with the next resync; with no guard in this run the saved value applies from the next launch). Rejects with "Could not save the setting: …" when the file cannot be written.
+- `crash_report_reveal()` (the notice's Show crash report, which leaves the notice showing, and Settings' Show latest crash report) shows in the file manager the report of the notice this run took (its `report` file name, kept natively) while that file exists and is not dated more than a day ahead, otherwise the newest panic or crash report in `crash-reports/` (never a webview report); rejects with "There is no crash report on this computer." when there is none, also when the report was pruned before the file manager could show it. The path never reaches the webview.
+- Event `app-quitting` (no payload), sent to the main webview by `on_run_event` on the first `ExitRequested` of a deliberate exit (Quit from the app menu, Cmd+Q, the menu bar item or a quitting window close, an update restart, the window dialog's Restart PandaCode), before shutdown and without waiting for the page, or at `RunEvent::Exit` when no such shutdown began (on macOS the Dock's Quit and logout, which skip `ExitRequested`; the page may not handle it by then): the page clears its restoring mark and window-death note (`leavePage` in `src/launch-restore.ts`; drafts need nothing, since each change is already written), since WKWebView may not fire `pagehide` on Cmd+Q.

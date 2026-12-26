@@ -1,4 +1,6 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
+import { PREVIEW_FIXTURE_TIMEOUT_MS, withPreviewBootDiagnostics } from './preview-boot-diagnostics';
+import { computerUiArmed } from './computer-use-helpers';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -10,21 +12,56 @@ const emit = (page: Page, event: Record<string, unknown>) => page.evaluate(event
   (window as any).__queueEmit('agent-event', event);
 }, event);
 
-test.beforeEach(async ({ page }) => {
-  await page.route('**/src/preview.ts*', async route => {
-    const response = await route.fetch(), source = await response.text();
-    const marker = /switch\s*\(command\)\s*\{/;
-    expect(source).toMatch(marker);
-    const body = source.replace(marker, `(window.__queueCalls ??= []).push({ command, args: structuredClone(args) });
+// Preview boot is a fixture precondition, not part of the queue interaction budget.
+const test = base.extend<{ appearance: { theme: string; scale: number } | null; queueReady: void }>({
+  appearance: [null, { option: true }],
+  queueReady: [async ({ page, appearance }, use, testInfo) => {
+    // Exercise the macOS-only computer-use UI on hosted Linux browsers, without changing the production platform gate.
+    if (testInfo.title.includes('unattended')) await page.addInitScript(() =>
+      Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' }));
+    if (appearance) await page.addInitScript(({ theme, scale }) => {
+      localStorage.setItem('pandacode.theme', theme);
+      localStorage.setItem('pandacode.uiScale', String(scale));
+    }, appearance);
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch(), source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      const body = source.replace(marker, `(window.__queueCalls ??= []).push({ command, args: structuredClone(args) });
       if (command === 'send_message' && window.__holdAgent) { session(args.sessionId).status = 'running'; return; }
       if (command === 'steer_task' && window.__rejectSteer) throw new Error('No live run to steer.');
       if (command === 'queue_add' && window.__slowQueue) await new Promise(resolve => setTimeout(resolve, 300));
+      if (command === 'queue_take' && window.__loseQueueTake) {
+        window.__loseQueueTake = false;
+        await invoke('queue_remove', { id: args.id });
+        throw new Error('This queued message was already sent or removed.');
+      }
+      if (command === 'queue_list' && typeof window.__holdQueueList === 'string' && args.sessionId === window.__holdQueueList) {
+        window.__holdQueueList = undefined;
+        const snapshot = structuredClone(await invoke('queue_list', args));
+        return await new Promise(resolve => { window.__releaseQueueList = () => resolve(snapshot); });
+      }
+      if (command === 'get_task' && typeof window.__holdDetails === 'string' && args.sessionId === window.__holdDetails) {
+        window.__holdDetails = undefined;
+        const snapshot = structuredClone(session(args.sessionId));
+        return await new Promise(resolve => { window.__releaseDetails = () => resolve(snapshot); });
+      }
       switch (command) {`);
-    await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\n' });
-  });
-  await page.addInitScript(() => { (window as any).__holdAgent = true; });
-  await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+      await route.fulfill({ response, body: body + '\nwindow.__queueEmit = emit; window.__queueSession = session; window.__queueInvoke = invoke;\nwindow.__queueNativeTake = id => { const queue = previewQueue(); if (!queue.some(entry => entry.id === id)) throw new Error("Missing queued entry"); savePreviewQueue(queue.filter(entry => entry.id !== id)); };\n' });
+    });
+    await page.addInitScript(() => { (window as any).__holdAgent = true; });
+    // Boot reads the global queue without a sessionId; only an explicitly armed hold may intercept it.
+    await withPreviewBootDiagnostics(page, async () => {
+      await page.goto('/');
+      // Queue scenarios drive the known local preview task, not the default-selection policy.
+      // Select it through the same UI as a user and wait for its own composer to be mounted.
+      await page.locator('.task-item[data-id="session-1"]').click();
+      await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+      await expect(prompt(page)).toBeEnabled();
+    });
+    await expect.poll(async () => (await calls(page, 'queue_list')).some(c => c.args.sessionId === undefined)).toBe(true);
+    await use();
+  }, { auto: true, timeout: PREVIEW_FIXTURE_TIMEOUT_MS }],
 });
 
 async function startRun(page: Page): Promise<void> {
@@ -73,6 +110,9 @@ test('delivers the next message when a run finishes and holds after a failure or
   await expect(panel(page)).toContainText('Paused after the run failed');
   expect((await calls(page, 'send_message')).length).toBe(2);
   await page.reload();
+  // Reopen the same task: the initial selection is not part of queue persistence.
+  await page.locator('.task-item[data-id="session-1"]').click();
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
   await expect(panel(page)).toContainText('Paused after restart');
   await expect(rows(page).locator('.queue-text')).toHaveText(['Then this']);
   await panel(page).getByRole('button', { name: 'Resume' }).click();
@@ -87,6 +127,78 @@ test('queues a steer the running turn rejects', async ({ page }) => {
   await prompt(page).press('ControlOrMeta+Enter');
   await expect(page.locator('#toast')).toContainText('Queued instead');
   await expect(rows(page).locator('.queue-text')).toHaveText(['Steer attempt']);
+});
+
+for (const theme of ['light', 'dark']) for (const scale of [1, 1.6]) test.describe(`${theme}, ${scale * 100}%`, () => {
+  test.use({ appearance: { theme, scale }, viewport: { width: 1700, height: 540 }, reducedMotion: 'reduce' });
+
+  test('rejected steer stays readable and independent of the draft', async ({ page, browserName }) => {
+    const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    test.slow();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    expect(await prompt(page).evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(16 * scale, 2);
+    await startRun(page);
+    await page.evaluate(() => { (window as any).__rejectSteer = true; });
+    const rejected = 'Check the narrow layout.', draft = 'Keep the sidebar open.';
+    await prompt(page).fill(rejected);
+    await prompt(page).press('ControlOrMeta+Enter');
+    const message = rows(page).locator('.queue-text');
+    await expect(message).toHaveText([rejected]);
+    await prompt(page).fill(draft);
+
+    const form = page.locator('#composer');
+    const badge = rows(page).getByText('Not steered', { exact: true });
+    const reason = rows(page).getByText('No live run to steer.', { exact: true });
+    const actions = [`Steer now: ${rejected}`, `Send now: ${rejected}`, 'Edit queued message 1', 'Remove queued message 1'];
+    for (const width of [420, 419, 421, 360, 890, 298]) await test.step(`${width}px form`, async () => {
+      // The desktop composer has two 30px gutters outside the form.
+      await page.locator('#composer-area').evaluate((area, px) => { area.style.width = `${px + 60}px`; }, width);
+      await expect(form).toHaveCSS('width', `${width}px`);
+      await expect(message).toBeInViewport({ ratio: 1 });
+      // Text content survives ellipsis even when sibling actions squeeze the preview to a few pixels.
+      const size = await message.evaluate(el => ({
+        width: el.clientWidth, height: el.clientHeight, textWidth: el.scrollWidth, textHeight: el.scrollHeight,
+      }));
+      if (width <= 421) expect(size.width).toBeGreaterThanOrEqual(width - 60);
+      expect(size.width).toBeGreaterThanOrEqual(size.textWidth);
+      expect(size.height).toBeGreaterThanOrEqual(size.textHeight);
+      await expect(reason).toBeInViewport({ ratio: 1 });
+      await rows(page).focus();
+      await page.keyboard.press(tab);
+      await expect(badge).toBeFocused();
+      for (const name of actions) {
+        const button = rows(page).getByRole('button', { name, exact: true });
+        await page.keyboard.press(tab);
+        await expect(button).toBeFocused();
+        await expect(button).toBeInViewport({ ratio: 1 });
+        await expect(button).toBeEnabled();
+      }
+      await expect(prompt(page)).toHaveValue(draft);
+      await expect(prompt(page)).toBeInViewport({ ratio: 1 });
+      for (const name of ['Edit draft', 'Steer the running turn', 'Clear draft', 'Stop task']) {
+        const button = form.getByRole('button', { name, exact: true });
+        await expect(button).toBeInViewport({ ratio: 1 });
+        await expect(button).toBeEnabled();
+      }
+      for (const selector of ['#model-picker-trigger', '#mode-picker-trigger']) {
+        await expect(form.locator(selector)).toBeDisabled();
+      }
+    });
+
+    // From Remove, go back to Edit and discard a change to the queued text only.
+    await page.keyboard.press(`Shift+${tab}`);
+    await page.keyboard.press('Enter');
+    const editor = panel(page).getByRole('textbox', { name: 'Edit queued message' });
+    await expect(editor).toBeFocused();
+    await expect(editor).toHaveValue(rejected);
+    await editor.fill('Temporary change');
+    await expect(prompt(page)).toHaveValue(draft);
+    await panel(page).getByRole('button', { name: 'Cancel edit' }).press('Enter');
+    await expect(message).toHaveText([rejected]);
+    await expect(prompt(page)).toHaveValue(draft);
+    expect((await calls(page, 'steer_task')).map(c => c.args.text)).toEqual([rejected]);
+    expect(await calls(page, 'stop_session')).toEqual([]);
+  });
 });
 
 test('keeps every message when typing quickly while the queue is being saved', async ({ page }) => {
@@ -118,9 +230,13 @@ test('native bot queue reconciliation clears processed rows and displays launch 
   await expect(panel(page)).toContainText('Queued for delivery');
   await expect(panel(page)).not.toContainText('Sending next');
 
-  // This simulates a native bot drain: it changes SQLite, not the local UI state.
-  await page.evaluate(id => (window as any).__queueInvoke('queue_take', { id }), firstId);
+  // A native bot drain takes the entry in storage, then emits a plain queue-changed
+  // before launching and a delivery event after launch (bots/gateway.rs). Mutate storage
+  // directly so the fixture does not depend on the public queue_take command's events.
+  await page.evaluate(id => (window as any).__queueNativeTake(id), firstId);
   await expect(rows(page)).toHaveCount(2);
+  await page.evaluate(id => (window as any).__queueEmit('queue-changed', { sessionId: id }), sessionId);
+  await expect(rows(page).locator('.queue-text')).toHaveText(['4']);
   await page.evaluate(id => (window as any).__queueEmit('queue-changed', { sessionId: id, delivery: 'started' }), sessionId);
   await expect(rows(page).locator('.queue-text')).toHaveText(['4']);
 
@@ -130,6 +246,7 @@ test('native bot queue reconciliation clears processed rows and displays launch 
   await expect(panel(page)).toContainText('Paused after the run failed');
   await expect(panel(page).getByRole('button', { name: 'Resume', exact: true })).toHaveCount(0);
   await expect(page.locator('#toast')).toContainText('The bot could not start the next queued message');
+  expect(await calls(page, 'send_message')).toEqual([]);
 });
 
 test('a follow-up queued by an agent for an idle task is sent right away', async ({ page }) => {
@@ -139,6 +256,25 @@ test('a follow-up queued by an agent for an idle task is sent right away', async
     (window as any).__queueEmit('queue-changed', { sessionId: 'session-2' });
   });
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued by the architect']]);
+});
+
+test('a queued message waiting on a thread load that a switch left still goes once its details land', async ({ page }) => {
+  // session-2's details are held, so its first load is still waiting for them when a follow-up is queued for it.
+  await page.evaluate(() => { (window as any).__holdDetails = 'session-2'; });
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseDetails)).toBe('function');
+  await page.evaluate(async () => {
+    await (window as any).__queueInvoke('queue_add', { sessionId: 'session-2', text: 'Queued while loading', attachments: [] });
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-2' });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Queued while loading']);
+  // Nothing goes while the load that knows the team is pending; then the reader moves on before it lands.
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await page.locator('.task-item[data-id="session-1"]').click();
+  await expect(page.locator('.task-item[data-id="session-1"]')).toHaveAttribute('aria-current', 'page');
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await page.evaluate(() => (window as any).__releaseDetails());
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued while loading']]);
 });
 
 test('Send now delivers a held entry right away and keeps the rest held', async ({ page }) => {
@@ -177,6 +313,7 @@ test('Steer sends a queued entry into a steerable running turn', async ({ page }
   await expect(steer).toHaveText('Steer');
   await steer.click();
   await expect.poll(async () => (await calls(page, 'steer_task')).map(c => c.args.text)).toEqual(['Steer me']);
+  await expect.poll(async () => (await calls(page, 'queue_take_steered')).length).toBe(1);
   await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
   expect(await calls(page, 'stop_session')).toEqual([]);
 });
@@ -258,3 +395,110 @@ for (const [name, ime] of [['keyCode 229', { keyCode: 229 }], ['isComposing', { 
     await expect(find.locator('.thread-find-count')).toHaveText('2 of 2');
   });
 }
+
+
+test('a queue entry claimed by another client does not hold remaining messages', async ({ page }) => {
+  await startRun(page);
+  for (const text of ['Claimed elsewhere', 'Still queued']) { await prompt(page).fill(text); await prompt(page).press('Enter'); }
+  await expect(rows(page)).toHaveCount(2);
+  await page.evaluate(() => { (window as any).__loseQueueTake = true; });
+  await emit(page, { sessionId: 'session-1', kind: 'done', text: '' });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Still queued']);
+  await expect(panel(page)).not.toContainText('Paused after the run failed');
+  expect((await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature']);
+  await page.evaluate(() => (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' }));
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature', 'Still queued']);
+});
+
+
+test('a delayed native queue snapshot cannot restore a removed entry', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Keep');
+  await prompt(page).press('Enter');
+  await prompt(page).fill('Remove');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep', 'Remove']);
+  await page.evaluate(() => {
+    (window as any).__holdQueueList = 'session-1';
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseQueueList)).toBe('function');
+  await page.evaluate(async () => {
+    const invoke = (window as any).__queueInvoke;
+    const entries = await invoke('queue_list', { sessionId: 'session-1' });
+    await invoke('queue_remove', { id: entries.find((entry: any) => entry.text === 'Remove').id });
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
+  await page.evaluate(async () => {
+    (window as any).__releaseQueueList();
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Keep']);
+});
+
+test('an unattended queued entry is marked Not started here only while computer use is on', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('From a schedule');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+  // Pre-upgrade rows read as unattended: with computer use off (the preview default) that means nothing to the user.
+  const markUnattended = () => page.evaluate(() => {
+    const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+    localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
+    (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
+  });
+  await markUnattended();
+  await expect(rows(page).first()).toHaveAccessibleName('Queued message 1: From a schedule');
+  await expect(rows(page).first().getByText('Not started here')).toHaveCount(0);
+  await computerUiArmed(page);
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
+  // The composer hint follows the same state.
+  await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
+  await markUnattended();
+  await expect(rows(page).first().getByText('Not started here', { exact: true })).toBeVisible();
+  await expect(rows(page).first()).toHaveAccessibleName('Queued message 1, not started here: From a schedule');
+});
+
+test('an unattended queued entry is marked Not started here with computer use on but Accessibility missing', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('From a schedule');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+  await computerUiArmed(page);
+  // Computer tools need only the switch: a steer into such a run is refused, so the badge says so without Accessibility.
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, accessibility: false }));
+  await expect(async () => {
+    await page.evaluate(() => {
+      const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+      localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
+      (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
+    });
+    await expect(rows(page).first().getByText('Not started here', { exact: true })).toBeVisible({ timeout: 1000 });
+  }).toPass();
+  await expect(prompt(page)).not.toHaveAttribute('aria-description', /running app/);
+});
+
+test('after a refusal, an unattended entry offers no Send now and says how to send it as yours', async ({ page }) => {
+  await startRun(page);
+  await computerUiArmed(page);
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
+  await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
+  await prompt(page).fill('From a schedule');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+  await page.evaluate(() => {
+    const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+    localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
+    (window as any).__previewComputerRuns = [entries[0].sessionId];
+    (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
+  });
+  const row = rows(page).first();
+  await expect(row.getByText('Not started here', { exact: true })).toBeVisible();
+  await row.getByRole('button', { name: 'Send now: From a schedule' }).click();
+  await expect(page.locator('#toast')).toContainText('To send it now as yours, copy it into the composer.');
+  await expect(row.getByRole('button', { name: 'Send now: From a schedule' })).toHaveCount(0);
+  await expect(row.getByRole('button', { name: 'Steer now: From a schedule' })).toHaveCount(0);
+  await expect(row.locator('.queue-badge')).toHaveAccessibleDescription(/To send it now as yours, copy it into the composer\.$/);
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+});

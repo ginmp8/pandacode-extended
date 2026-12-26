@@ -37,7 +37,7 @@ pub(super) fn receipt(store:&Store,id:&str)->Result<Option<(String,String,i64)>>
 /// must match in the same transaction before any dependent item may advance.
 /// In a completed native child, every nested subagent must also have settled.
 /// Pending descendants and un-reconciled effects cannot satisfy an upstream DAG edge.
-pub(super) fn descendant_receipts_settled(db:&Connection,child_ticket_id:&str)->Result<bool> {
+pub(in crate::superagent) fn descendant_receipts_settled(db:&Connection,child_ticket_id:&str)->Result<bool> {
     db.query_row(
         "WITH RECURSIVE descendants(ticket_id) AS (
            SELECT ?1
@@ -225,7 +225,7 @@ mod tests {
                VALUES('item','root',0,'child','waiting_review',NULL,1);",
         ).unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        Store{db,path:std::path::PathBuf::from(":memory:")}
+        Store::from_test_connection(db)
     }
     #[test]
     fn native_child_completion_cannot_unlock_a_dependency_without_verdict() {

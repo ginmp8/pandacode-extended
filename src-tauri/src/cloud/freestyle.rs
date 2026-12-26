@@ -31,15 +31,17 @@ pub fn connect(key: &str, _options: &Value) -> Result<()> {
     let key = key.trim();
     let detail = block(Freestyle::new(None, key.into()).check())?;
     super::set_secret("freestyle_key", key)?;
-    let mut settings = super::settings();
-    settings.providers.insert("freestyle".into(), [("detail".to_string(), detail)].into());
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.insert("freestyle".into(), [("detail".to_string(), detail)].into());
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("freestyle_key");
-    let mut settings = super::settings();
-    settings.providers.remove("freestyle");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("freestyle");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     let key = super::secret("freestyle_key").ok_or("Connect Freestyle in Settings → Cloud first.")?;

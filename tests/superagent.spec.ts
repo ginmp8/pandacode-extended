@@ -72,7 +72,21 @@ test('Orchestrations keeps the reference page and five-step wizard layout', asyn
 async function mountNativeFixture(page: Page, options: {
   reviewers?: number; council?: boolean; mode?: 'approval'|'full'|'off'; enabled?: boolean;
   withTicket?: boolean; ticketState?: string; blockedHasPlan?: boolean; revoked?: boolean;
+  demandPlanFailsOnce?: boolean;
+  longHistoryDisplay?: {demandObjective:string;workItemObjective:string;blockedReason:string};
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
+  demandAdmission?: 'denied'|'launchFailed';
+  archiveProviderUnsettled?: boolean;
+  memberHistory?: boolean; memberHistoryCrossTeam?: boolean;
+  omitRunAssignmentOnRefresh?: boolean;
+  activityRows?: number;
+  activityFailsOnce?: boolean;
+  activityDeferFirst?: boolean;
+  councilObservation?: {
+    nativeStatus:string; nativeRound:number; nativeStale:boolean;
+    nativePassVerified:boolean; ticketArtifactBound:boolean; nativeApproved:boolean;
+    approvalReceipt?: {verdict:string;approved:boolean;cycleId:string;councilArtifactRevision:string};
+  } | null;
 }={}) {
   await page.evaluate(async opts => {
     const {mountSuperagent}=await import('/src/superagent-ui.ts');
@@ -99,6 +113,9 @@ async function mountNativeFixture(page: Page, options: {
     };
     let mode=opts.mode ?? 'approval';
     let archivedTicket=false;
+    let archiveProviderUnsettled=opts.archiveProviderUnsettled===true;
+    (window as unknown as {saFixtureSettleArchiveProvider:()=>void})
+      .saFixtureSettleArchiveProvider=()=>{archiveProviderUnsettled=false;};
     const otherCfg={...cfg,id:'team-2',name:'Other Private Team',ticketCount:1,
       blockedCount:opts.omitOtherBlockedCount ? undefined : cfg.blockedCount};
     const otherTicket=opts.withOtherTeam ? {
@@ -107,11 +124,30 @@ async function mountNativeFixture(page: Page, options: {
     } : null;
     let ticket: {id:string;orchestrationId:string;objective:string;state:string;revision:number;evidence:null}|null =
       opts.withTicket ? {
-        id:'demand-1',orchestrationId:cfg.id,objective:'Fix the native example',
+        id:'demand-1',orchestrationId:cfg.id,objective:opts.longHistoryDisplay?.demandObjective ?? 'Fix the native example',
         state:opts.ticketState ?? 'running',revision:2,evidence:null,
       } : null;
+    let councilObservation=opts.councilObservation ?? null;
+    (window as unknown as {saFixtureCouncilObservation:(value:unknown)=>void})
+      .saFixtureCouncilObservation=value=>{councilObservation=value as typeof councilObservation;};
     const mutations:Array<{command:string;args:Record<string,unknown>}>=[];
     const reads:Array<{command:string;args:Record<string,unknown>}>=[];
+    let omitRunAssignmentOnRefresh=false;
+    (window as unknown as {saFixtureOmitRunAssignment:()=>void})
+      .saFixtureOmitRunAssignment=()=>{omitRunAssignmentOnRefresh=true;};
+    let demandPlanFailuresRemaining=opts.demandPlanFailsOnce ? 1 : 0;
+    const auditRows=Array.from({length:opts.activityRows??0},(_,index)=>({
+      id:index+1,kind:'checkpoint',detail:`checkpoint-${String(index+1).padStart(3,'0')}`,
+      at:1_700_000_000_000+index,
+    })).reverse();
+    const activityReads:Array<{command:string;args:Record<string,unknown>}> = [];
+    (window as unknown as {saFixtureActivityReads:typeof activityReads}).saFixtureActivityReads=activityReads;
+    let activityFailuresRemaining=opts.activityFailsOnce ? 1 : 0;
+    let activityDeferred:((value:typeof auditRows)=>void)|null=null;
+    (window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity=()=>{
+      if (!activityDeferred || auditRows.length!==55) throw Error('Expected pending 55-row activity response');
+      activityDeferred(auditRows); activityDeferred=null;
+    };
     const demandQueries:Array<Record<string,unknown>>=[];
     (window as unknown as {saFixtureDemandQueries:typeof demandQueries})
       .saFixtureDemandQueries=demandQueries;
@@ -145,16 +181,18 @@ async function mountNativeFixture(page: Page, options: {
         mandate:{actor:'local-user',authorizationId:'fixture',policyRevision:cfg.policyRevision,
           projectId:'project-1',expiresAt:Date.now()+100000,revoked:opts.revoked===true,
           allowedTools:[],allowedSideEffects:false},
-        assignments:[{id:isChild?'child-attempt':'attempt-1',botId:'worker',
+        assignments:omitRunAssignmentOnRefresh ? [] : [{id:isChild?'child-attempt':'attempt-1',botId:'worker',
           sessionId:isChild?'child-session-1':'worker-session-1',
           state:'running',attempt:1,createdAt:Date.now(),updatedAt:Date.now()}],
-        attemptInsights:[{assignmentId:isChild?'child-attempt':'attempt-1',
+        attemptInsights:omitRunAssignmentOnRefresh ? [] : [{assignmentId:isChild?'child-attempt':'attempt-1',
           currentAssignment:true,hasResult:false,mandateRevoked:false,
           runBudgetExpired:false,remainingRunBudgetMs:20_000}],
-        activity:[],teamSnapshot:null,finalizationGate:'not_pending',
+        activity:auditRows.slice(0,50),teamSnapshot:null,
+        council:councilObservation,
+        finalizationGate:opts.councilObservation===undefined ? 'not_pending' : 'council_required',
       };
     };
-    mountSuperagent(host,async(command,args={})=>{
+    const mounted=mountSuperagent(host,async(command,args={})=>{
       if(command==='bots_list')return bots as never;
       if(command==='superagent_list')return [
         {...cfg,ticketCount:ticket?1:0,runningCount:ticket?.state==='running'?1:0},
@@ -202,18 +240,56 @@ async function mountNativeFixture(page: Page, options: {
         ['waiting_review','waiting_approval'].includes(ticket.state)
         ?[{...ticket,updatedAt:Date.now(),projectId:'project-1'}]:[]) as never;
       if(command==='superagent_source_thread_links')return [] as never;
+      if(command==='superagent_member_history'){
+        reads.push({command,args});
+        if(!opts.memberHistory) return [] as never;
+        const all=[...Array.from({length:21},(_,i)=>({
+          id:`history-${String(i).padStart(2,'0')}`,ticketId:`ticket-${i}`,orchestrationId:'team-1',
+          botId:'worker',sessionId:`session-${i}`,attempt:1,state:'finished',
+          createdAt:1000+Math.floor(i/2),updatedAt:3000+i,archived:i===0,
+        })),{id:'history-retry',ticketId:'ticket-0',orchestrationId:'team-1',botId:'worker',
+          sessionId:'session-0-retry',attempt:2,state:'finished',createdAt:2000,updatedAt:4000,archived:true},
+          {id:'other-history',ticketId:'other-team-ticket',orchestrationId:'team-2',botId:'worker',
+            sessionId:'other-team-session',attempt:1,state:'finished',createdAt:3000,updatedAt:4000,archived:false}];
+        const list=all.filter(row=>row.orchestrationId===args.orchestrationId && row.botId===args.botId)
+          .filter(row=>args.beforeCreatedAt==null || row.createdAt<Number(args.beforeCreatedAt) ||
+            (row.createdAt===args.beforeCreatedAt && row.id<String(args.beforeId)))
+          .sort((a,b)=>b.createdAt-a.createdAt || (a.id<b.id?1:-1))
+          .slice(0,Number(args.limit));
+        return (opts.memberHistoryCrossTeam ? [all.at(-1)] : list) as never;
+      }
       if(command==='superagent_snapshot')return snapshot(String(args.ticketId)) as never;
+      if(command==='superagent_activity'){
+        activityReads.push({command,args});
+        if(args.ticketId!=='demand-1')throw Error('Wrong native Ticket');
+        if(activityFailuresRemaining>0){activityFailuresRemaining--;throw Error('Temporary native activity read failure');}
+        if(opts.activityDeferFirst && activityReads.length===1)
+          return await new Promise<typeof auditRows>(resolve=>{activityDeferred=resolve;}) as never;
+        return auditRows.slice(0,Number(args.limit)) as never;
+      }
+      if(command==='superagent_graph')return {
+        ticketId:'demand-1',ticketRevision:ticket?.revision??2,truncatedAttempts:false,
+        nodes:[
+          {id:'ticket:demand-1',kind:'ticket',state:ticket?.state??'running',label:'Demand',
+            botId:null,attempt:null,active:true},
+          {id:'assignment:attempt-1',kind:'assignment',state:'running',label:'Attempt 1',
+            botId:'worker',attempt:1,active:true},
+        ],
+        edges:[{from:'ticket:demand-1',to:'assignment:attempt-1',relation:'owns_attempt'}],
+      } as never;
       if(command==='superagent_demand_plan'){
+        reads.push({command,args});
+        if(demandPlanFailuresRemaining>0){demandPlanFailuresRemaining--;throw Error('Temporary native WorkItem read failure');}
         if(ticket?.state==='blocked' && !opts.blockedHasPlan) return null as never;
         return {
         ticketId:'demand-1',ticketRevision:ticket?.revision ?? 2,
         teamVersion:cfg.teamVersion,policyRevision:cfg.policyRevision,
         planSha256:'native-plan',state:'active',
         items:[{id:'item-1',key:'task-1',ordinal:0,workerBotId:'worker',
-          objective:'Implement isolated native WorkItem',dependsOn:[],
+          objective:opts.longHistoryDisplay?.workItemObjective ?? 'Implement isolated native WorkItem',dependsOn:[],
           state:ticket?.state==='blocked'?'blocked':'running',
           childTicketId:'child-1',childTicketState:'running',
-          lastReason:ticket?.state==='blocked'?'Native Worker delivery failed':null,
+          lastReason:ticket?.state==='blocked'?(opts.longHistoryDisplay?.blockedReason ?? 'Native Worker delivery failed'):null,
           requiresWrite:false,writeAuthorized:false}],
         } as never;
       }
@@ -254,10 +330,12 @@ async function mountNativeFixture(page: Page, options: {
       }
       if(command==='superagent_start_demand'){
         if(!cfg.enabled||mode==='off')throw Error('Team is not enabled');
+        if(opts.demandAdmission==='denied')throw Error('Native admission denied before commit');
         mutations.push({command,args});
         ticket={id:'demand-1',orchestrationId:cfg.id,
-          objective:String(args.objective),state:'running',revision:2,evidence:null};
-        return ticket as never;
+          objective:String(args.objective),state:opts.demandAdmission==='launchFailed'?'blocked':'running',revision:2,evidence:null};
+        return {ticketId:ticket.id,orchestrationId:cfg.id,requestKey:args.requestKey,
+          launchState:opts.demandAdmission==='launchFailed'?'launchFailed':'dispatched'} as never;
       }
       if(command==='superagent_retry'){
         if(!ticket||ticket.state!=='blocked')throw Error('Only a blocked native Demand can retry');
@@ -285,6 +363,8 @@ async function mountNativeFixture(page: Page, options: {
         if(!ticket||ticket.revision!==args.expectedRevision ||
             !['completed','failed','stopped','interrupted','inconclusive'].includes(ticket.state))
           throw Error('Cancel Demand before deleting');
+        if(archiveProviderUnsettled)
+          throw Error('Demand provider has not settled; wait for native Stop to finish before archiving.');
         if(archivedTicket)throw Error('Demand already archived');
         mutations.push({command,args});archivedTicket=true;
         return undefined as never;
@@ -297,6 +377,7 @@ async function mountNativeFixture(page: Page, options: {
       }
       throw Error('Unexpected native command: '+command);
     });
+    (window as unknown as {saFixtureRefresh:()=>Promise<void>}).saFixtureRefresh=mounted.refresh;
   },options);
   const host=page.locator('#sa-v2-fixture');
   await expect(host).toHaveAttribute('aria-busy','false',{timeout:30_000});
@@ -401,6 +482,82 @@ test('native Team role picker preserves checked bots and saves ordered IDs only 
     .toEqual(['worker','worker2']);
   expect((calls.at(-1)?.args.input as {reviewerBotIds:string[]}).reviewerBotIds)
     .toEqual(['rev1','rev2']);
+});
+
+test('Team member history opens exact attempts and pages beyond the recent Ticket summary',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,memberHistory:true});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await expect(history).toContainText('No automatic');
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  await expect(history).toContainText('ticket-0');
+  await expect(history).not.toContainText('other-team-ticket');
+  await history.getByRole('button',{name:'Load older chats'}).click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(22);
+  await expect(history).toContainText('Archived');
+  await history.locator('[data-sa-member-chat="history-00"]').click();
+  await history.locator('[data-sa-member-chat="history-retry"]').click();
+  expect(await page.evaluate(()=> (window as unknown as {saFixtureEvents:Array<{sessionId:string;botId:string;isCurrent:()=>boolean}>}).saFixtureEvents
+    .map(({sessionId,botId,isCurrent})=>({sessionId,botId,current:isCurrent()}))))
+    .toEqual([{sessionId:'session-0',botId:'worker',current:false},{sessionId:'session-0-retry',botId:'worker',current:true}]);
+  await history.locator('[data-sa-member-chat="history-00"]').click();
+  await page.evaluate(async()=>{
+    const fixture=window as unknown as {saFixtureEvents:Array<{rememberReturn:()=>void}>;saFixtureRefresh:()=>Promise<void>};
+    fixture.saFixtureEvents.at(-1)!.rememberReturn();
+    await fixture.saFixtureRefresh();
+  });
+  await expect(history.locator('[data-sa-member-chat="history-00"]')).toBeFocused();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(1);
+  await openTeam(host,'Other Private Team');
+  expect(await page.evaluate(()=> (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents
+    .every(event=>!event.isCurrent()))).toBe(true);
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(0);
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(1);
+  await expect(history).toContainText('other-team-ticket');
+  await expect(history).not.toContainText('ticket-0');
+  expect(await page.evaluate(()=> (window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('leaving and returning to Team overview invalidates the original member chat request',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,memberHistory:true});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  // The oldest assignment is on page two; use the initial page's latest retry.
+  const first=history.locator('[data-sa-member-chat="history-retry"]');
+  await first.click();
+  const current=()=>page.evaluate(()=>
+    (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents
+      .map(event=>event.isCurrent()));
+  expect(await current()).toEqual([true]);
+  const tabs=host.getByRole('navigation',{name:'Team details'});
+  await tabs.getByRole('button',{name:'Execution and review',exact:true}).click();
+  expect(await current()).toEqual([false]);
+  await tabs.getByRole('button',{name:'Overview',exact:true}).click();
+  await expect(first).toBeVisible();
+  expect(await current()).toEqual([false]);
+  await first.click();
+  expect(await current()).toEqual([false,true]);
+});
+
+test('Team member history refuses a native page from another Team',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,memberHistory:true,memberHistoryCrossTeam:true});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(host.getByRole('alert')).toContainText('another Team or member');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(0);
+  expect(await page.evaluate(()=> (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents)).toEqual([]);
 });
 
 test('Team details expose native bot inspector and scoped Demand tasks tab',async({page})=>{
@@ -525,6 +682,38 @@ test('an enabled Team admits a Demand through the new screen and opens its nativ
   await expect(host.locator('form[data-sa-form="create"]')).toHaveCount(0);
 });
 
+test('a committed Demand with a failed Coordinator launch opens the durable Ticket',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{enabled:true,demandAdmission:'launchFailed'});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.getByRole('button',{name:'New Demand'}).click();
+  await host.getByRole('textbox',{name:'Task objective'}).fill('Inspect committed failed Demand');
+  await host.getByRole('button',{name:'Start Demand'}).click();
+  const selected=host.getByRole('region',{name:'Selected native Demand'});
+  await expect(selected).toContainText('Inspect committed failed Demand');
+  await expect(selected).toContainText('blocked');
+  await expect(host).toContainText('Demand admitted; Coordinator launch failed.');
+  const calls=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>}).saFixtureMutations);
+  expect(calls.map(call=>call.command)).toEqual(['superagent_start_demand']);
+});
+
+test('precommit Demand denial retains the objective without a phantom Ticket',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{enabled:true,demandAdmission:'denied'});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.getByRole('button',{name:'New Demand'}).click();
+  const objective=host.getByRole('textbox',{name:'Task objective'});
+  await objective.fill('Keep the denied Demand draft');
+  await host.getByRole('button',{name:'Start Demand'}).click();
+  await expect(host).toContainText('Native admission denied before commit');
+  await expect(objective).toHaveValue('Keep the denied Demand draft');
+  await expect(host.getByRole('region',{name:'Selected native Demand'})).toHaveCount(0);
+  const calls=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>}).saFixtureMutations);
+  expect(calls).toEqual([]);
+});
+
 test('Demand preflight reads native manual eligibility without granting or starting work',async({page})=>{
   await page.goto('/?bots=sample');
   const host=await mountNativeFixture(page,{enabled:true});
@@ -626,8 +815,282 @@ test('native run inspector opens the exact assigned bot conversation',async({pag
   await host.locator('[data-sa-inspect-assignment="attempt-1"]').click();
   await host.getByRole('button',{name:'Open Worker chat'}).click();
   const events=await page.evaluate(()=>
-    (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents);
-  expect(events).toEqual([{sessionId:'worker-session-1',botId:'worker'}]);
+    (window as unknown as {saFixtureEvents:Array<{sessionId:string;botId:string;isCurrent:()=>boolean}>}).saFixtureEvents
+      .map(({sessionId,botId,isCurrent})=>({sessionId,botId,current:isCurrent()})));
+  expect(events).toEqual([{sessionId:'worker-session-1',botId:'worker',current:true}]);
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents[0].isCurrent())).toBe(false);
+});
+
+test('native activity expands older audit history from the selected Ticket',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:55});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity).toContainText('checkpoint-055');
+  await expect(activity).toContainText('checkpoint-006');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-055');
+  await expect(activity).toContainText('checkpoint-055');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-001');
+  await expect(activity).toContainText('No matching native events.');
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureActivityReads:Array<unknown>}).saFixtureActivityReads
+  )).toEqual([]);
+  await activity.getByRole('button',{name:/load older|older activity/i}).click();
+  await expect(activity).toContainText('checkpoint-001');
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureActivityReads:Array<{args:Record<string,unknown>}>})
+      .saFixtureActivityReads.map(read=>read.args)
+  )).toEqual([{ticketId:'demand-1',limit:100}]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity stops at 200 and keeps display mode and filter on Run refresh',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:205});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity).toContainText('checkpoint-205');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-1');
+  await activity.getByRole('button',{name:'JSON'}).click();
+  await activity.getByRole('button',{name:'Load older events (100)'}).click();
+  await expect(activity).toContainText('checkpoint-106');
+  await activity.getByRole('button',{name:'Load older events (200)'}).click();
+  await expect(activity).toContainText('checkpoint-100');
+  await activity.locator('[data-sa-activity-filter]').fill('');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-005');
+  await expect(activity).toContainText('200 native events loaded');
+  await expect(activity.locator('[data-sa-activity-mode="json"]')).toHaveAttribute('aria-pressed','true');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-1');
+  await expect(activity.locator('[data-sa-activity-filter]')).toHaveValue('checkpoint-1');
+  await expect(activity.getByRole('button',{name:/Load older events|Retry older activity/})).toHaveCount(0);
+  await page.evaluate(async()=>(window as unknown as {saFixtureRefresh:()=>Promise<void>}).saFixtureRefresh());
+  await expect(activity.locator('.sa-audit-json')).toContainText('checkpoint-199');
+  await expect(activity.locator('.sa-audit-json')).toContainText('checkpoint-100');
+  const refreshedJson=await activity.locator('.sa-audit-json').innerText();
+  expect(refreshedJson.indexOf('checkpoint-199')).toBeLessThan(refreshedJson.indexOf('checkpoint-100'));
+  await expect(activity.locator('[data-sa-activity-mode="json"]')).toHaveAttribute('aria-pressed','true');
+  await expect(activity.locator('[data-sa-activity-filter]')).toHaveValue('checkpoint-1');
+  await expect(activity.getByRole('button',{name:'Compact'})).toBeVisible();
+  await activity.getByRole('button',{name:'Compact'}).click();
+  await page.evaluate(async()=>(window as unknown as {saFixtureRefresh:()=>Promise<void>}).saFixtureRefresh());
+  await expect(activity.locator('[data-sa-activity-mode="compact"]')).toHaveAttribute('aria-pressed','true');
+  await expect(activity.locator('[data-sa-activity-filter]')).toHaveValue('checkpoint-1');
+  await expect(activity).toContainText('checkpoint-100');
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureActivityReads:Array<{args:Record<string,unknown>}>})
+      .saFixtureActivityReads.map(read=>read.args)
+  )).toEqual([
+    {ticketId:'demand-1',limit:100},{ticketId:'demand-1',limit:200},
+    {ticketId:'demand-1',limit:200},{ticketId:'demand-1',limit:200},
+  ]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity retries a failed scoped read',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:55,activityFailsOnce:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  let activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity.getByRole('button',{name:'Load older events (100)'})).toBeVisible();
+  await activity.getByRole('button',{name:'Load older events (100)'}).click();
+  await expect(activity.getByRole('alert')).toContainText('Temporary native activity read failure');
+  await expect(activity).toContainText('50 native events loaded');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-001');
+  await expect(activity.getByRole('button',{name:'Retry loading older activity'})).toBeVisible();
+  await activity.getByRole('button',{name:'Retry loading older activity'}).click();
+  await expect(activity).toContainText('checkpoint-001');
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await activity.getByRole('button',{name:'Load older events (100)'}).click();
+  await expect(activity).toContainText('checkpoint-001');
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureActivityReads:Array<{args:Record<string,unknown>}>})
+      .saFixtureActivityReads.map(read=>read.args)
+  )).toEqual([
+    {ticketId:'demand-1',limit:100},{ticketId:'demand-1',limit:100},
+    {ticketId:'demand-1',limit:100},
+  ]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity drops a deferred response after leaving the selected Run',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:55,activityDeferFirst:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  let activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity.getByRole('button',{name:'Load older events (100)'})).toBeVisible();
+  await activity.getByRole('button',{name:'Load older events (100)'}).click();
+  await expect(activity.getByRole('status')).toContainText('latest 50 snapshot remains visible');
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity).toContainText('50 native events loaded');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-001');
+  await page.evaluate(()=>(window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity());
+  await expect(activity).toContainText('50 native events loaded');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-001');
+  await expect(activity.getByRole('status')).toHaveCount(0);
+  expect(await page.evaluate(()=>(window as unknown as {
+    saFixtureActivityReads:Array<{args:Record<string,unknown>}>
+  }).saFixtureActivityReads.map(read=>read.args))).toEqual([{ticketId:'demand-1',limit:100}]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('returning from a native run worker chat restores the exact fresh attempt and focus',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const opener=host.locator('[data-sa-inspect-assignment="attempt-1"]');
+  await opener.click();
+  const inspector=host.getByRole('region',{name:'Native assignment inspector'});
+  const chat=inspector.getByRole('button',{name:'Open Worker chat'});
+  await chat.click();
+  expect(await page.evaluate(()=>typeof (window as unknown as {
+    saFixtureEvents:Array<{rememberReturn?:()=>void}>;
+  }).saFixtureEvents.at(-1)?.rememberReturn)).toBe('function');
+  await page.evaluate(async()=>{
+    const fixture=window as unknown as {
+      saFixtureEvents:Array<{rememberReturn?:()=>void}>;saFixtureRefresh:()=>Promise<void>;
+    };
+    fixture.saFixtureEvents.at(-1)?.rememberReturn?.();
+    const host=document.querySelector<HTMLElement>('#sa-v2-fixture')!;
+    host.hidden=true;
+    host.hidden=false;
+    await fixture.saFixtureRefresh();
+  });
+  await expect(host.getByRole('region',{name:'Selected native Demand'}))
+    .toContainText('Fix the native example');
+  await expect(host.locator('[data-sa-inspect-assignment="attempt-1"]')).toHaveAttribute('aria-expanded','true');
+  await expect(host.getByRole('region',{name:'Native assignment inspector'})).toBeVisible();
+  await expect(host.getByRole('region',{name:'Native assignment inspector'})
+    .getByRole('button',{name:'Open Worker chat'})).toBeFocused();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureMutations:Array<unknown>}).saFixtureMutations)).toEqual([]);
+});
+
+test('native run chat return ignores a stale callback after leaving the Run',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  await host.locator('[data-sa-inspect-assignment="attempt-1"]').click();
+  await host.getByRole('region',{name:'Native assignment inspector'})
+    .getByRole('button',{name:'Open Worker chat'}).click();
+  expect(await page.evaluate(()=>typeof (window as unknown as {
+    saFixtureEvents:Array<{rememberReturn?:()=>void}>;
+  }).saFixtureEvents.at(-1)?.rememberReturn)).toBe('function');
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  await page.evaluate(async()=>{
+    const fixture=window as unknown as {
+      saFixtureEvents:Array<{rememberReturn?:()=>void;isCurrent:()=>boolean}>;
+      saFixtureRefresh:()=>Promise<void>;
+    };
+    const event=fixture.saFixtureEvents.at(-1);
+    if (typeof event?.rememberReturn!=='function' || event.isCurrent())
+      throw Error('Expected a stale run chat return callback');
+    event.rememberReturn();
+    await fixture.saFixtureRefresh();
+  });
+  await expect(host.getByRole('region',{name:'Selected native Demand'}))
+    .toContainText('Fix the native example');
+  await expect(host.locator('[data-sa-inspect-assignment="attempt-1"]')).toHaveAttribute('aria-expanded','false');
+  await expect(host.getByRole('region',{name:'Native assignment inspector'})).toHaveCount(0);
+  expect(await page.evaluate(()=>(document.querySelector<HTMLElement>('#sa-v2-fixture')?.dataset.memberHistoryRestored)))
+    .toBeUndefined();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureMutations:Array<unknown>}).saFixtureMutations)).toEqual([]);
+});
+
+test('native run chat return does not restore an assignment missing from the fresh snapshot',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  await host.locator('[data-sa-inspect-assignment="attempt-1"]').click();
+  await host.getByRole('region',{name:'Native assignment inspector'})
+    .getByRole('button',{name:'Open Worker chat'}).click();
+  await page.evaluate(async()=>{
+    const fixture=window as unknown as {
+      saFixtureEvents:Array<{rememberReturn?:()=>void;isCurrent:()=>boolean}>;
+      saFixtureOmitRunAssignment:()=>void;saFixtureRefresh:()=>Promise<void>;
+    };
+    const event=fixture.saFixtureEvents.at(-1);
+    if (typeof event?.rememberReturn!=='function' || !event.isCurrent())
+      throw Error('Expected a current run chat return callback');
+    event.rememberReturn();
+    fixture.saFixtureOmitRunAssignment();
+    await fixture.saFixtureRefresh();
+  });
+  await expect(host.getByRole('region',{name:'Selected native Demand'}))
+    .toContainText('Fix the native example');
+  await expect(host.locator('[data-sa-inspect-assignment="attempt-1"]')).toHaveCount(0);
+  await expect(host.getByRole('region',{name:'Native assignment inspector'})).toHaveCount(0);
+  expect(await page.evaluate(()=>(document.querySelector<HTMLElement>('#sa-v2-fixture')?.dataset.memberHistoryRestored)))
+    .toBeUndefined();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureMutations:Array<unknown>}).saFixtureMutations)).toEqual([]);
+});
+
+test('closing a native assignment returns focus to the exact attempt trigger',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const opener=host.locator('[data-sa-inspect-assignment="attempt-1"]');
+  await opener.focus();
+  await page.keyboard.press('Enter');
+  const inspector=host.getByRole('region',{name:'Native assignment inspector'});
+  await expect(inspector).toBeVisible();
+  await expect(opener).toHaveAttribute('aria-expanded','true');
+  await expect(opener).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(inspector.getByRole('button',{name:'Open Worker chat'})).toBeFocused();
+  await page.keyboard.press('Tab');
+  const close=inspector.getByRole('button',{name:'Close attempt'});
+  await expect(close).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(inspector).toHaveCount(0);
+  await expect(opener).toHaveAttribute('aria-expanded','false');
+  await expect(opener).toBeFocused();
+});
+
+test('closing a graph-opened assignment returns focus to its graph trigger',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  await host.getByRole('button',{name:'Inspect graph'}).click();
+  const opener=host.getByRole('button',{name:'Inspect graph attempt 1'});
+  await expect(opener).toBeVisible();
+  await opener.focus();
+  await page.keyboard.press('Enter');
+  const inspector=host.getByRole('region',{name:'Native assignment inspector'});
+  const attemptTrigger=host.locator('[data-sa-inspect-assignment="attempt-1"]');
+  await expect(inspector).toBeVisible();
+  await expect(attemptTrigger).toHaveAttribute('aria-expanded','true');
+  await expect(inspector).toBeFocused();
+  const close=inspector.getByRole('button',{name:'Close attempt'});
+  await close.focus();
+  await page.keyboard.press('Enter');
+  await expect(inspector).toHaveCount(0);
+  await expect(attemptTrigger).toHaveAttribute('aria-expanded','false');
+  await expect(opener).toBeFocused();
 });
 
 test('a native child WorkItem opens its own bot session, not a separate SuperAgent chat',async({page})=>{
@@ -640,8 +1103,12 @@ test('a native child WorkItem opens its own bot session, not a separate SuperAge
   await expect.poll(async()=>page.evaluate(()=>
     (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents.length)).toBe(1);
   const events=await page.evaluate(()=>
-    (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents);
-  expect(events).toEqual([{sessionId:'child-session-1',botId:'worker'}]);
+    (window as unknown as {saFixtureEvents:Array<{sessionId:string;botId:string;isCurrent:()=>boolean}>}).saFixtureEvents
+      .map(({sessionId,botId,isCurrent})=>({sessionId,botId,current:isCurrent()})));
+  expect(events).toEqual([{sessionId:'child-session-1',botId:'worker',current:true}]);
+  await host.getByRole('button',{name:'Teams',exact:true}).click();
+  expect(await page.evaluate(()=>
+    (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents[0].isCurrent())).toBe(false);
 });
 
 test('review inbox shows pending Council as pending, not as accepted evidence',async({page})=>{
@@ -651,6 +1118,67 @@ test('review inbox shows pending Council as pending, not as accepted evidence',a
   await expect(host.getByRole('region',{name:'Cross-Team native review inbox'}))
     .toContainText('Awaiting native Council (not approved)');
   await expect(host.getByRole('button',{name:'Accept evidence'})).toHaveCount(0);
+});
+
+test('Run inspector presents only the adapter-reported task-bound Council receipt',async({page})=>{
+  await page.goto('/?bots=sample');
+  const approved={nativeStatus:'passed',nativeRound:3,nativeStale:false,
+    nativePassVerified:true,ticketArtifactBound:true,nativeApproved:true,
+    approvalReceipt:{verdict:'approved',approved:true,cycleId:'synthetic-cycle-3',
+      councilArtifactRevision:'synthetic-artifact-3'}};
+  const cases=[
+    {name:'unbound passed observation',observation:{...approved,ticketArtifactBound:false,
+      nativeApproved:false,approvalReceipt:undefined},status:'passed',expected:'No current task-bound Council receipt reported'},
+    {name:'stale approval record',observation:{...approved,nativeStale:true},status:'passed',
+      expected:'No current task-bound Council receipt reported'},
+    {name:'inconsistent approval flag',observation:{...approved,nativeApproved:false},status:'passed',
+      expected:'No current task-bound Council receipt reported'},
+    {name:'inconsistent missing receipt',observation:{...approved,approvalReceipt:undefined},status:'passed',
+      expected:'No current task-bound Council receipt reported'},
+    {name:'inconsistent false-approved verdict',observation:{...approved,nativeApproved:false,
+      approvalReceipt:{...approved.approvalReceipt,approved:false}},status:'passed',
+      expected:'No current task-bound Council receipt reported'},
+    ...(['limit','fixing'] as const).map((status,index)=>({
+      name:'reported not_approved:'+status+' receipt',status,
+      observation:{...approved,nativeStatus:status,nativePassVerified:false,nativeApproved:false,
+        approvalReceipt:{...approved.approvalReceipt,verdict:'not_approved:'+status,approved:false,
+          cycleId:'synthetic-negative-cycle-'+(index+1),councilArtifactRevision:''}},
+      expected:'Adapter-reported current task-bound Council receipt: not_approved:'+status+
+        ' · Cycle synthetic-negative-cycle-'+(index+1),
+    })),
+    {name:'absent receipt',observation:{...approved,ticketArtifactBound:false,nativeApproved:false,
+      approvalReceipt:undefined},status:'passed',expected:'No current task-bound Council receipt reported'},
+  ] as const;
+  const host=await mountNativeFixture(page,{withTicket:true,ticketState:'waiting_approval',
+    councilObservation:approved});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const details=host.getByRole('region',{name:'Selected native Demand'});
+  const council=details.getByRole('note',{name:'Native Council observation'});
+  await expect(council).toContainText('Adapter-reported current task-bound Council receipt: approved');
+  await expect(council).toContainText('synthetic-cycle-3');
+  await expect(council).toContainText('synthetic-artifact-3');
+  await expect(council).toContainText('Native team status: passed · Round 3');
+  await expect(details.getByRole('button',{name:'Accept evidence'})).toBeDisabled();
+  for(const item of cases){
+    await page.evaluate(observation=>{
+      (window as unknown as {saFixtureCouncilObservation:(value:unknown)=>void})
+        .saFixtureCouncilObservation(observation);
+    },item.observation);
+    await details.getByRole('button',{name:'Refresh',exact:true}).click({timeout:1500});
+    await expect(council, item.name).toContainText(item.expected,{timeout:1500});
+    await expect(council, item.name).toContainText('Native team status: '+item.status+' · Round 3');
+    await expect(council).not.toContainText('Adapter-reported current task-bound Council receipt: approved');
+    await expect(council).not.toContainText('synthetic-cycle-3');
+    await expect(council).not.toContainText('synthetic-artifact-3');
+    if(item.name.startsWith('reported not_approved:'))
+      await expect(council).not.toContainText('Reviewed artifact');
+    await expect(details.getByRole('button',{name:'Accept evidence'})).toBeDisabled();
+  }
+  const state=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>;
+  }).saFixtureMutations);
+  expect(state).toEqual([]);
 });
 
 test('Team tasks board shows only its own native Demands and per-Demand WorkItems',async({page})=>{
@@ -677,6 +1205,104 @@ test('Team tasks board shows only its own native Demands and per-Demand WorkItem
   await expect(details).toContainText('Fix the native example');
   await details.getByRole('button',{name:'Back to Team Tasks'}).click();
   await expect(host.getByRole('region',{name:'Team Demands and Tasks'})).toBeVisible();
+});
+
+test('Team task timeline reports a failed native WorkItem read and retries it',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,demandPlanFailsOnce:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await team.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  const timeline=team.getByRole('region',{name:'Demand task timeline'});
+  await expect(timeline).not.toContainText('Loading native WorkItems…');
+  await expect(timeline).toContainText('Could not load native WorkItems.');
+  await expect(host.getByRole('alert')).toContainText('Temporary native WorkItem read failure');
+  await timeline.getByRole('button',{name:'Retry WorkItems'}).click();
+  await expect(timeline).toContainText('Implement isolated native WorkItem');
+  const reads=await page.evaluate(()=>(window as unknown as {
+    saFixtureReads:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureReads.filter(read=>read.command==='superagent_demand_plan'));
+  expect(reads).toHaveLength(2);
+  expect(reads.every(read=>read.args.ticketId==='demand-1')).toBe(true);
+  const mutations=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureMutations);
+  expect(mutations).toEqual([]);
+});
+
+test('hiding a failed Team task timeline does not retry its native WorkItem read',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,demandPlanFailsOnce:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await team.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  const timeline=team.getByRole('region',{name:'Demand task timeline'});
+  await expect(timeline).toContainText('Could not load native WorkItems.');
+  await team.getByRole('button',{name:'Tasks (Hide)'}).click();
+  await expect(timeline).toHaveCount(0);
+  const reads=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureReads:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureReads.filter(read=>read.command==='superagent_demand_plan'));
+  expect(await reads()).toHaveLength(1);
+  await team.getByRole('button',{name:'Tasks (View)'}).click();
+  await expect(timeline).toContainText('Implement isolated native WorkItem');
+  expect(await reads()).toHaveLength(2);
+  const mutations=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureMutations);
+  expect(mutations).toEqual([]);
+});
+
+test('Close evidence returns from a full Run to the global Demands board',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  const board=host.getByRole('region',{name:'All Demands across Teams'});
+  await expect(board).toBeVisible();
+  await board.locator('[data-sa-open-demand="demand-1"]').click();
+  const run=host.getByRole('region',{name:'Selected native Demand'});
+  await expect(run).toContainText('Fix the native example');
+  await run.getByRole('button',{name:'View evidence'}).click();
+  const evidence=run.getByRole('region',{name:'Ticket evidence'});
+  await expect(evidence).toBeVisible();
+  await evidence.getByRole('button',{name:'Close evidence'}).click();
+  await expect(board).toBeVisible();
+  await expect(board).toContainText('Fix the native example');
+  await expect(run).toHaveCount(0);
+  await expect(host.getByText('Open a native Demand from Demands / Runs.',{exact:true}))
+    .toHaveCount(0);
+  const mutations=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>;
+  }).saFixtureMutations);
+  expect(mutations).toEqual([]);
+});
+
+test('Close evidence returns from a full Run to Team Demands and Tasks',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const board=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await expect(board).toBeVisible();
+  await board.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  const task=board.getByRole('region',{name:'Demand task timeline'});
+  await expect(task).toBeVisible();
+  await task.getByRole('button',{name:'Open full Demand timeline'}).click();
+  const run=host.getByRole('region',{name:'Selected native Demand'});
+  await expect(run).toContainText('Fix the native example');
+  await run.getByRole('button',{name:'View evidence'}).click();
+  const evidence=run.getByRole('region',{name:'Ticket evidence'});
+  await expect(evidence).toBeVisible();
+  await evidence.getByRole('button',{name:'Close evidence'}).click();
+  await expect(board).toBeVisible();
+  await expect(board).toContainText('Fix the native example');
+  await expect(run).toHaveCount(0);
+  await expect(host.getByText('Open a native Demand from Demands / Runs.',{exact:true}))
+    .toHaveCount(0);
+  const mutations=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string}>;
+  }).saFixtureMutations);
+  expect(mutations).toEqual([]);
 });
 
 test('Delete Demand cancels an active native Ticket and archives it reversibly',async({page})=>{
@@ -712,6 +1338,40 @@ test('Delete Demand cancels an active native Ticket and archives it reversibly',
   expect(all).toEqual(['superagent_stop','superagent_archive_demand',
     'superagent_restore_demand']);
   expect(all).not.toContain('superagent_start_demand');
+});
+
+test('Delete Demand keeps a stopped Demand visible until its provider settles',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,archiveProviderUnsettled:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  const mutations=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string;args:Record<string,unknown>}>
+  }).saFixtureMutations);
+  const confirmDelete=async()=>{
+    await team.getByRole('button',{name:'Delete Demand'}).click();
+    await host.getByRole('alertdialog',{name:'Confirm orchestration action'})
+      .getByRole('button',{name:'Confirm',exact:true}).click();
+    await expect(host).toHaveAttribute('aria-busy','false');
+  };
+  await confirmDelete();
+  await expect(host.getByRole('alert')).toContainText('Demand was cancelled but not archived: Demand provider has not settled');
+  await expect(team).toContainText('Fix the native example');
+  await expect(team).toContainText('stopped');
+  expect(await mutations()).toEqual([
+    {command:'superagent_stop',args:{ticketId:'demand-1',expectedRevision:2}},
+  ]);
+  await page.evaluate(()=>(window as unknown as {saFixtureSettleArchiveProvider:()=>void})
+    .saFixtureSettleArchiveProvider());
+  // Settlement itself is not permission to retry or launch work.
+  await expect(team).toContainText('Fix the native example');
+  expect(await mutations()).toHaveLength(1);
+  await confirmDelete();
+  await expect(team).not.toContainText('Fix the native example');
+  expect(await mutations()).toEqual([
+    {command:'superagent_stop',args:{ticketId:'demand-1',expectedRevision:2}},
+    {command:'superagent_archive_demand',args:{ticketId:'demand-1',expectedRevision:3}},
+  ]);
 });
 
 test('Cancel Demand is available in its Team board, not only the global board',async({page})=>{
@@ -1109,4 +1769,117 @@ test('reference UX keeps Team tile rows and native Demand actions aligned',async
     (window as unknown as {saFixtureMutations:Array<{command:string}>})
       .saFixtureMutations);
   expect(writes).toEqual([]);
+});
+
+test('Team Demand history keeps long scoped blocked evidence and passive controls within wide and narrow layouts', async ({page,baseURL})=>{
+  const origin=new URL(baseURL!).origin;
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.routeWebSocket('**/*',socket=>{
+    const url=new URL(socket.url()),local=new URL(origin);
+    if(url.hostname===local.hostname && url.port===local.port)socket.connectToServer();
+    else socket.close();
+  });
+  const longHistoryDisplay={
+    demandObjective:'SyntheticDemand'+ 'D'.repeat(200),
+    workItemObjective:'SyntheticWorkItem'+ 'W'.repeat(200),
+    blockedReason:'SyntheticBlockedReason'+ 'R'.repeat(220),
+  };
+  await page.setViewportSize({width:1600,height:900});
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,withOtherTeam:true,ticketState:'blocked',blockedHasPlan:true,longHistoryDisplay});
+  // Reuse the existing reference layout test's exact shipped CSS scope remap.
+  // No synthetic width, wrapping or overflow override is added.
+  await page.evaluate(async()=>{
+    const paths=['/src/superagent.css','/src/superagent-reference-ux.css'];
+    const css=await Promise.all(paths.map(async path=>{
+      const response=await fetch(path+'?direct');
+      if(!response.ok)throw Error('Cannot load direct orchestration CSS: '+path);
+      return (await response.text()).replaceAll('#superagent-workspace','#sa-v2-fixture');
+    }));
+    const style=document.createElement('style');
+    style.setAttribute('data-sa-reference-layout-test','');
+    style.textContent=css.join('\n');
+    document.head.appendChild(style);
+  });
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  const toolbar=team.locator('.sa-demand-toolbar');
+  const presentation=toolbar.getByRole('group',{name:'Team Demand presentation'});
+  await expect(team).toBeVisible();
+  await team.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  let wideRegionWidth=0;
+  for(const viewport of [{width:1600,height:900},{width:390,height:844}]){
+    await page.setViewportSize(viewport);
+    for(const layout of ['Board','List']){
+      const view= presentation.getByRole('button',{name:layout,exact:true});
+      if(await view.getAttribute('aria-pressed')!=='true')await view.click();
+      await expect(view).toHaveAttribute('aria-pressed','true');
+      const container=team.locator(layout==='Board'?'.sa-demand-board':'.sa-global-demand-list');
+      const card=container.locator('.sa-demand-card[data-sa-demand-team="team-1"]');
+      const timeline=card.getByRole('region',{name:'Demand task timeline'});
+      const workItem=timeline.locator('.sa-team-task-timeline > li');
+      await expect(container).toHaveCount(1);
+      await expect(team.locator('.sa-demand-card')).toHaveCount(1);
+      await expect(card).toBeVisible();
+      await expect(card.locator('.sa-demand-card-title')).toHaveText(longHistoryDisplay.demandObjective);
+      await expect(card.locator('.sa-demand-main .sa-native-state')).toContainText('Needs attention');
+      await expect(timeline).toBeVisible();
+      await expect(workItem).toHaveCount(1);
+      await expect(workItem).toContainText(longHistoryDisplay.workItemObjective);
+      await expect(workItem).toContainText('Blocked reason: '+longHistoryDisplay.blockedReason);
+      await expect(workItem).toHaveAttribute('data-native-tone','danger');
+      await expect(team).not.toContainText('Private demand from another Team');
+      const measured=await team.evaluate((region,mode)=>{
+        const host=region.closest<HTMLElement>('#sa-v2-fixture')!;
+        const toolbar=region.querySelector<HTMLElement>('.sa-demand-toolbar')!;
+        const container=region.querySelector<HTMLElement>(mode==='Board'?'.sa-demand-board':'.sa-global-demand-list')!;
+        const card=container.querySelector<HTMLElement>('.sa-demand-card')!;
+        const timeline=card.querySelector<HTMLElement>('.sa-team-task-detail')!;
+        const item=timeline.querySelector<HTMLElement>('.sa-team-task-timeline > li')!;
+        const title=card.querySelector<HTMLElement>('.sa-demand-card-title')!;
+        const objective=item.querySelector<HTMLElement>('strong')!;
+        const reason=Array.from(item.querySelectorAll<HTMLElement>('small')).find(element=>element.textContent?.startsWith('Blocked reason:'))!;
+        const width=(element:Element)=>Math.round(element.getBoundingClientRect().width);
+        const overflow=(element:Element)=>element.scrollWidth-element.clientWidth;
+        return {
+          viewport:window.innerWidth,fixtureWidth:width(host),regionWidth:width(region),
+          toolbarWidth:width(toolbar),containerWidth:width(container),cardWidth:width(card),
+          timelineWidth:width(timeline),itemWidth:width(item),
+          titleWidth:width(title),objectiveWidth:width(objective),reasonWidth:width(reason),
+          fixtureOverflow:overflow(host),regionOverflow:overflow(region),toolbarOverflow:overflow(toolbar),
+          containerOverflow:overflow(container),cardOverflow:overflow(card),timelineOverflow:overflow(timeline),
+          itemOverflow:overflow(item),titleOverflow:overflow(title),
+          objectiveOverflow:overflow(objective),reasonOverflow:overflow(reason),
+        };
+      },layout);
+      console.log('UX18 inert Team history layout:',JSON.stringify({layout,...measured}));
+      expect(measured.viewport).toBe(viewport.width);
+      expect(measured.fixtureWidth).toBeLessThanOrEqual(viewport.width+2);
+      expect(measured.regionWidth).toBeLessThanOrEqual(measured.fixtureWidth+2);
+      if(viewport.width===1600)wideRegionWidth=Math.max(wideRegionWidth,measured.regionWidth);
+      else expect(wideRegionWidth-measured.regionWidth).toBeGreaterThan(300);
+      for(const [name,delta] of Object.entries(measured).filter(([name])=>name.endsWith('Overflow'))){
+        expect(delta,`${layout} ${viewport.width}px ${name}`).toBeLessThanOrEqual(2);
+      }
+      // Long content may scroll vertically. Only measure each passive affordance
+      // after deliberately scrolling it into view, against the actual panel bounds.
+      for(const control of [
+        team.getByRole('button',{name:'Refresh Team Tasks',exact:true}),
+        presentation.getByRole('button',{name:'Board',exact:true}),
+        presentation.getByRole('button',{name:'List',exact:true}),
+        card.getByRole('button',{name:'Tasks (Hide)',exact:true}),
+        timeline.getByRole('button',{name:'Open full Demand timeline',exact:true}),
+      ]){
+        await control.scrollIntoViewIfNeeded();
+        await expect(control).toBeVisible();
+        const box=(await control.boundingBox())!;
+        const regionBox=(await team.boundingBox())!;
+        console.log('UX18 passive bounds:',JSON.stringify({layout,viewport:viewport.width,
+          control:await control.innerText(),left:box.x,right:box.x+box.width,regionLeft:regionBox.x,regionRight:regionBox.x+regionBox.width}));
+        expect(box.x).toBeGreaterThanOrEqual(Math.max(0,regionBox.x)-2);
+        expect(box.x+box.width).toBeLessThanOrEqual(Math.min(viewport.width,regionBox.x+regionBox.width)+2);
+      }
+    }
+  }
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
 });

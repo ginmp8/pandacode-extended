@@ -402,6 +402,172 @@ fn missing_native_cycle_cannot_downgrade_opted_in_council_to_ordinary_delivery()
     assert_eq!(replies, 0);
 }
 
+fn historical_council_v47(
+    thread_only: bool,
+) -> crate::storage::historical_superagent_fixture::Fixture {
+    use sha2::{Digest, Sha256};
+    let fixture = crate::storage::historical_superagent_fixture::Fixture::new(47);
+    let db = fixture.connection();
+
+    // The fixture asserts the v47 SuperAgent identity. Its common prefix also
+    // creates Council tables: match their definitions to the same v47 writer
+    // (6643edfd204c30ab1df7152adc8ddad394ad2643, bots.rs::upgrade_schema).
+    let mut tables = db.prepare(
+        "SELECT name,sql FROM sqlite_schema WHERE type='table' AND name IN (
+          'extended_channel_council_acceptances','extended_channel_council_deliveries',
+          'extended_channel_council_followups','extended_channel_council_requests')
+         ORDER BY name",
+    ).unwrap();
+    let mut hash = Sha256::new();
+    let mut count = 0;
+    for table in tables.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap() {
+        let (name, sql) = table.unwrap();
+        let normalized = sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        hash.update(format!("{name}:{normalized}\n"));
+        count += 1;
+    }
+    assert_eq!(count, 4);
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "52b84779c63c06153d5245b9d14b833cf545f90d56156c0c446080f96a5e514c",
+    );
+    drop(tables);
+
+    // These five objects come from today's common prefix, not from the
+    // pinned v47 writer. Remove them before seeding so triggers cannot
+    // create the evidence that the migration is supposed to backfill.
+    db.execute_batch(
+        "DROP TRIGGER extended_channel_council_required_request_insert;
+         DROP TRIGGER extended_channel_council_required_link_insert;
+         DROP TRIGGER extended_channel_council_required_delivery_insert;
+         DROP TABLE extended_channel_council_required_deliveries;
+         DROP TABLE extended_channel_council_required_posts;",
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO projects(id,name,path) VALUES('project','Council fixture','/fixture');
+             INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('bot','Executor','project','codex','gpt-5','ask',1,1);
+             INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                 VALUES('council-session','project','Council','codex','gpt-5','ask','idle',1,1),
+                       ('ordinary-session','project','Ordinary','codex','gpt-5','ask','idle',1,1);
+             INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at)
+                 VALUES('channel','Migration','bot',1,1);
+             INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+                 VALUES('channel','bot',0);
+             INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+                 VALUES('council-post','channel','user','Council work','in_progress',1),
+                       ('ordinary-post','channel','user','Ordinary work','in_progress',1);
+             INSERT INTO bot_shared_channel_deliveries
+                 (id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+                 VALUES('council-delivery','channel','council-post','bot','council-session','in_progress',0,1,1),
+                       ('ordinary-delivery','channel','ordinary-post','bot','ordinary-session','in_progress',0,1,1);",
+    ).unwrap();
+    db.execute(
+        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+         VALUES('council-post',?1,'[\"bot\"]',1)",
+        [serde_json::to_string(&crate::architect::CouncilConfig::default()).unwrap()],
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO extended_channel_council_deliveries
+             (delivery_id,channel_id,source_message_id,executor_bot_id,cycle_id,objective,artifact_revision,created_at)
+         VALUES('council-delivery','channel','council-post','bot','cycle','Review','0',1);
+         INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,brief_version,updated_at)
+         VALUES('bot','desktop','desktop','ordinary-session',0,1);",
+    ).unwrap();
+    if thread_only {
+        db.execute_batch(
+            "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,brief_version,updated_at)
+             VALUES('bot','desktop','channel-council:council-delivery','council-session',0,1);
+             DELETE FROM extended_channel_council_requests WHERE message_id='council-post';
+             DELETE FROM extended_channel_council_deliveries WHERE delivery_id='council-delivery';",
+        ).unwrap();
+    }
+    assert_eq!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 47);
+    assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    drop(db);
+    fixture
+}
+
+fn assert_historical_council_markers(store: &Store, has_metadata: bool) {
+    assert_eq!(
+        store.db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+        crate::storage::SCHEMA_VERSION,
+    );
+    for (sql, expected) in [
+        ("SELECT message_id FROM extended_channel_council_required_posts ORDER BY message_id", "council-post"),
+        ("SELECT delivery_id FROM extended_channel_council_required_deliveries ORDER BY delivery_id", "council-delivery"),
+    ] {
+        let mut query = store.db.prepare(sql).unwrap();
+        let ids = query.query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(ids, [expected]);
+    }
+    for table in ["extended_channel_council_requests", "extended_channel_council_deliveries"] {
+        assert_eq!(
+            store.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap(),
+            i64::from(has_metadata),
+        );
+    }
+    for sql in [
+        "SELECT count(*) FROM extended_channel_council_acceptances",
+        "SELECT count(*) FROM extended_channel_council_followups",
+        "SELECT count(*) FROM extended_channel_council_terminal_receipts",
+        "SELECT count(*) FROM sa_effect_receipts",
+        "SELECT count(*) FROM bot_shared_channel_messages WHERE kind='reply'",
+        "SELECT count(*) FROM pragma_foreign_key_check",
+    ] {
+        assert_eq!(store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 0, "{sql}");
+    }
+    assert_eq!(channel_council_outcome(store, "ordinary-session").unwrap(), ChannelCouncilOutcome::Ordinary);
+    assert!(shared_channels::council_callback_allowed(store, "ordinary-delivery").unwrap());
+}
+
+#[test]
+fn historical_v47_backfills_council_markers_from_request_and_delivery() {
+    let fixture = historical_council_v47(false);
+    // The Council delivery has no isolated thread. Only historical metadata can mark it.
+    for _ in 0..2 {
+        let store = Store::open(&fixture.path()).unwrap();
+        assert_historical_council_markers(&store, true);
+    }
+}
+
+#[test]
+fn migrated_council_opt_in_survives_loss_of_all_optional_delivery_metadata() {
+    let fixture = historical_council_v47(true);
+    let migrated = Store::open(&fixture.path()).unwrap();
+    assert_historical_council_markers(&migrated, false);
+    // Once backfilled, the marker must stay even if the last optional link disappears.
+    migrated.db.execute("DELETE FROM bot_threads WHERE session_id='council-session'", []).unwrap();
+    drop(migrated);
+
+    let reopened = Store::open(&fixture.path()).unwrap();
+    assert_historical_council_markers(&reopened, false);
+    assert!(matches!(
+        channel_council_outcome(&reopened, "council-session").unwrap(),
+        ChannelCouncilOutcome::Denied(_),
+    ));
+    assert!(shared_channels::validate_delivery_reviewers(&reopened, "council-session", &[]).is_err());
+    assert!(shared_channels::bind_delivery_cycle(&reopened, "council-session", 1234).is_err());
+    assert!(!shared_channels::council_callback_allowed(&reopened, "council-delivery").unwrap());
+
+    shared_channels::reconcile_in_progress(&reopened).unwrap();
+    assert_eq!(shared_channels::message_status(&reopened, "council-post").unwrap(), "failed");
+    assert_historical_council_markers(&reopened, false);
+    // Deleting a real work item cleans up its marker, not the post's opt-in.
+    reopened.db.execute("DELETE FROM bot_shared_channel_deliveries WHERE id='council-delivery'", []).unwrap();
+    let error = shared_channels::provision_channel_delivery(
+        &reopened, "channel", "council-post", "bot", "Work",
+        shared_channels::ChannelDeliveryAdmission { created_at: crate::storage::now(), depth: 0 },
+        "retry",
+    ).unwrap_err();
+    assert!(error.contains("original Council opt-in is absent"));
+    assert_eq!(
+        reopened.db.query_row("SELECT count(*) FROM extended_channel_council_required_deliveries", [], |row| row.get::<_, i64>(0)).unwrap(),
+        0,
+    );
+}
+
 #[test]
 fn council_channel_callback_waits_for_approval_and_terminal_claim_is_idempotent() {
     let f = fixture();
@@ -909,6 +1075,24 @@ fn council_approval_proof_and_github_followup_have_exactly_one_durable_claim() {
         [&delivery_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     ).unwrap();
     assert_eq!(pending,("owner/repo".into(),"pending".into(),"explicit-user-action".into()));
+    let winning = shared_channels::verified_terminal_reply(&f.store,&delivery_id).unwrap().unwrap();
+    assert_eq!(winning,"Accepted finding: fix the permission boundary.");
+    let (reply_id,original_reply): (String,String) = f.store.db.query_row(
+        "SELECT r.reply_message_id,m.text FROM extended_channel_council_terminal_receipts r
+         JOIN bot_shared_channel_messages m ON m.id=r.reply_message_id WHERE r.delivery_id=?1",
+        [&delivery_id],|r| Ok((r.get(0)?,r.get(1)?)),
+    ).unwrap();
+    f.store.db.execute("UPDATE bot_shared_channel_messages SET text='Superseded' WHERE id=?1",[&reply_id]).unwrap();
+    assert!(!shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+    assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none());
+    f.store.db.execute("UPDATE bot_shared_channel_messages SET text=?2 WHERE id=?1",params![reply_id,original_reply]).unwrap();
+    assert!(shared_channels::council_callback_allowed(&f.store,&delivery_id).unwrap());
+    let original_body:String=f.store.db.query_row(
+        "SELECT body FROM extended_channel_council_followups WHERE delivery_id=?1",[&delivery_id],|r|r.get(0),
+    ).unwrap();
+    f.store.db.execute("UPDATE extended_channel_council_followups SET body='Changed' WHERE delivery_id=?1",[&delivery_id]).unwrap();
+    assert!(shared_channels::claim_post_acceptance_issue(&f.store,&delivery_id).unwrap().is_none());
+    f.store.db.execute("UPDATE extended_channel_council_followups SET body=?2 WHERE delivery_id=?1",params![delivery_id,original_body]).unwrap();
     // The durable pending flag alone must never authorize an external write.
     f.store.db.execute(
         "UPDATE extended_channel_council_followups SET repository='outside/scope' WHERE delivery_id=?1",
@@ -1010,6 +1194,26 @@ fn memories_dedupe_and_bump_the_brief_version() {
 }
 
 #[test]
+fn memory_changes_roll_back_when_activity_cannot_be_saved() {
+    let f = fixture();
+    let bot = bot(&f);
+    let db = &f.store.db;
+    let block = "CREATE TEMP TRIGGER block_memory_activity BEFORE INSERT ON main.bot_activity BEGIN SELECT RAISE(ABORT,'activity blocked'); END;";
+    db.execute_batch(block).unwrap();
+    assert!(remember(&f.store, &bot.id, "Uncommitted memory", "user").is_err());
+    assert!(memories(&f.store, &bot.id).unwrap().is_empty());
+    assert_eq!(get(&f.store, &bot.id).unwrap().memory_version, bot.memory_version);
+    db.execute_batch("DROP TRIGGER block_memory_activity;").unwrap();
+    let memory = remember(&f.store, &bot.id, "Committed memory", "user").unwrap();
+    let version = get(&f.store, &bot.id).unwrap().memory_version;
+    db.execute_batch(block).unwrap();
+    assert!(forget(&f.store, &bot.id, &memory.id).is_err());
+    assert_eq!(memories(&f.store, &bot.id).unwrap()[0].id, memory.id);
+    assert_eq!(get(&f.store, &bot.id).unwrap().memory_version, version);
+    assert!(db.is_autocommit());
+}
+
+#[test]
 fn editing_instructions_rebriefs_threads() {
     let f = fixture();
     let bot = bot(&f);
@@ -1024,6 +1228,47 @@ fn editing_instructions_rebriefs_threads() {
     let (same, created) = thread_session(&f.store, &updated, DESKTOP, DESKTOP, "Scout · You").unwrap();
     assert_eq!((same.as_str(), created), (session.as_str(), false));
     assert_eq!(owner_of(&f.store, &session).unwrap().unwrap().0.id, bot.id);
+}
+
+#[test]
+fn bot_profile_mode_waits_for_a_live_harness_console_to_close() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (session, _) = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    let task = f.store.session(&session).unwrap();
+    let root = f
+        .store
+        .workspace_root(&task.project_id, Some(&session))
+        .unwrap();
+    let live = crate::terminal::register_test_harness(&session, &task.mode, &root);
+    let mut changed = input("Scout");
+    changed.mode = "plan".into();
+    let updated = {
+        let _gate = crate::task_mode_gate::write();
+        update(&f.store, &bot.id, &changed).unwrap()
+    };
+    assert_eq!(f.store.session(&session).unwrap().mode, task.mode);
+    drop(live);
+    let _gate = crate::task_mode_gate::write();
+    thread_session(&f.store, &updated, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    assert_eq!(f.store.session(&session).unwrap().mode, "plan");
+}
+
+#[test]
+fn a_thread_stays_bound_to_a_task_with_an_unreadable_field() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (session, _) = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    f.store.db.execute("UPDATE sessions SET title=X'FF' WHERE id=?1", [&session]).unwrap();
+    // The task exists, so the thread is neither deleted nor rebound to a new conversation; the
+    // profile sync refuses it by name instead, as any operational read of the task does.
+    let error = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout · You").unwrap_err();
+    assert!(error.contains("unreadable saved fields: title"), "{error}");
+    let (bound, tasks): (String, i64) = f.store
+        .db
+        .query_row("SELECT (SELECT session_id FROM bot_threads WHERE bot_id=?1),(SELECT COUNT(*) FROM sessions)", [&bot.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((bound.as_str(), tasks), (session.as_str(), 1));
 }
 
 #[test]
@@ -1642,6 +1887,25 @@ fn delete_removes_the_bot_and_its_channels() {
 }
 
 #[test]
+fn rejected_bot_delete_preserves_its_conversation_and_channel() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (session, _) = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout").unwrap();
+    let channel = channels::add(&f.store, &bot.id, &channels::ChannelInput { kind: "web".into(), ..Default::default() }).unwrap();
+    let token = channels::web_token(&f.store, &channel.id).unwrap();
+    f.store.db.execute_batch("CREATE TEMP TRIGGER reject_bot_delete BEFORE DELETE ON main.bots BEGIN SELECT RAISE(ABORT,'delete blocked'); END;").unwrap();
+    assert!(delete(&f.store, &bot.id).is_err());
+    assert!(get(&f.store, &bot.id).is_ok());
+    assert!(f.store.session(&session).is_ok());
+    assert!(channels::get(&f.store, &channel.id).is_ok());
+    assert_eq!(channels::web_token(&f.store, &channel.id), Some(token));
+    assert!(f.store.db.is_autocommit());
+    f.store.db.execute_batch("DROP TRIGGER reject_bot_delete;").unwrap();
+    delete(&f.store, &bot.id).unwrap();
+    assert!(get(&f.store, &bot.id).is_err());
+}
+
+#[test]
 fn glob_rules_match_whole_text_and_substrings() {
     assert!(guard::matches("npm test*", "npm test -- --watch"));
     assert!(!guard::matches("npm test*", "run npm test"));
@@ -1669,14 +1933,194 @@ fn deny_beats_allow_and_dangerous_actions_always_ask() {
 }
 
 #[test]
-fn approval_replies_only_count_while_something_is_waiting() {
-    assert_eq!(gateway::parse_command("yes", true), gateway::Command::Approve(true, false));
-    assert_eq!(gateway::parse_command("Always.", true), gateway::Command::Approve(true, true));
-    assert_eq!(gateway::parse_command("no", true), gateway::Command::Approve(false, false));
+fn channel_approval_requires_the_prompt_number() {
+    assert_eq!(gateway::parse_command("yes #42", true), gateway::Command::Approve(42, true, false));
+    assert_eq!(gateway::parse_command("Always #42.", true), gateway::Command::Approve(42, true, true));
+    assert_eq!(gateway::parse_command("no #42", false), gateway::Command::Approve(42, false, false));
+    assert_eq!(gateway::parse_command("yes", true), gateway::Command::ApprovalNumberRequired);
     assert_eq!(gateway::parse_command("yes", false), gateway::Command::Message);
     assert_eq!(gateway::parse_command("/STOP", false), gateway::Command::Stop);
     assert_eq!(gateway::parse_command("/new", false), gateway::Command::NewThread);
     assert_eq!(gateway::parse_command("/help", false), gateway::Command::Help);
+}
+
+#[test]
+fn new_conversation_keeps_bot_design_policy_on_the_previous_team() {
+    let f = fixture();
+    let mut profile = input("Scout");
+    profile.mode = "full".into();
+    let bot = create(&f.store, &profile, &f.root).unwrap();
+    let (lead, _) = thread_session(&f.store, &bot, "web", "thread", "Before /new").unwrap();
+    let worker = f.store.create_session(&bot.project_id, "claude", "default", "full").unwrap();
+    f.store.db.execute(
+        "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker',?2)",
+        params![lead, worker.id],
+    ).unwrap();
+    detach_thread(&f.store, &lead).unwrap();
+    let (fresh, created) = thread_session(&f.store, &bot, "web", "thread", "After /new").unwrap();
+    assert!(created);
+    assert_ne!(fresh, lead);
+    assert!(owner_of(&f.store, &lead).unwrap().is_none());
+    for sid in [&lead, &worker.id, &fresh] {
+        assert_eq!(owner_through_team(&f.store, sid).unwrap().unwrap().id, bot.id, "bot Design policy for {sid}");
+    }
+}
+
+/// A bot over an in-memory app state, so the kill switch can be run against it.
+struct StopFixture {
+    state: AppState,
+    bot: Bot,
+    root: std::path::PathBuf,
+}
+
+impl Drop for StopFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl StopFixture {
+    fn store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.state.store.lock().unwrap()
+    }
+}
+
+fn stop_fixture() -> StopFixture {
+    let root = std::env::temp_dir().join(format!("pandacode-bots-stop-{}", crate::storage::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let bot = create(&store, &input("Scout"), &root).unwrap();
+    StopFixture {
+        state: AppState {
+            store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+            agents: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            terminals: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        },
+        bot,
+        root,
+    }
+}
+
+/// Registers a running agent for `session`, as a launch does, and returns what it is sent.
+fn running_agent(state: &AppState, session: &str) -> tokio::sync::mpsc::UnboundedReceiver<crate::providers::RunInput> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agents.lock().unwrap().insert(session.to_owned(), crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    rx
+}
+
+/// A saved team led by `lead` with one running worker, in the given team status. The lead has
+/// no agent of its own, as between architect turns while its workers run.
+fn saved_team(store: &Store, lead: &str, worker: &str, status: &str) {
+    let content = json!({
+        "sessionId": lead,
+        "config": {"workers": [{"id": "w1", "name": "Worker", "provider": "claude", "model": "default"}], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 1000},
+        "status": status,
+        "round": 1,
+        "revision": 1,
+        "workers": [{
+            "id": "worker-1", "sessionId": worker, "name": "Review the artboards", "profileId": "w1", "provider": "claude", "model": "default",
+            "status": "running", "assignment": "Review the artboards", "summary": "", "dependsOn": [], "files": [], "attempt": 1, "createdAt": 0, "updatedAt": 0
+        }],
+        "updatedAt": 0
+    });
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![lead, content.to_string()]).unwrap();
+    store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)", params![lead, worker]).unwrap();
+}
+
+#[test]
+fn stop_bot_stops_a_team_whose_lead_is_idle() {
+    let f = stop_fixture();
+    let bot = f.bot.clone();
+    let (lead, _) = thread_session(&f.store(), &bot, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    let worker = f.store().create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+    saved_team(&f.store(), &lead, &worker, "running");
+    // A resting team (its lead answered without delegating) and an idle conversation have nothing to stop.
+    let (resting, _) = thread_session(&f.store(), &bot, "web", "resting", "Resting").unwrap();
+    let resting_worker = f.store().create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+    saved_team(&f.store(), &resting, &resting_worker, "ready");
+    let (_idle, _) = thread_session(&f.store(), &bot, "web", "idle", "Idle").unwrap();
+    // Between architect turns only the worker's run is alive: the lead is in no registry.
+    let mut worker_rx = running_agent(&f.state, &worker);
+    assert!(!f.state.agents.lock().unwrap().contains_key(&lead));
+    assert_eq!(gateway::stop_targets(&f.state, &bot.id).unwrap(), vec![lead.clone()]);
+    // Stopped as the desktop Stop button stops a team: the team pauses and its workers are signalled.
+    let team = crate::architect::control_state(&f.state, &lead, "stop").unwrap();
+    assert_eq!(team.status, "paused");
+    assert_eq!(team.workers[0].status, "stopped");
+    assert!(matches!(worker_rx.try_recv(), Ok(crate::providers::RunInput::Stop)), "the worker's run was not stopped");
+    // The kill switch sends every target through `stop_session`, with no agent-registry gate left.
+    let source = include_str!("gateway.rs");
+    let stop_bot = &source[source.find("pub(crate) async fn stop_bot(").unwrap()..];
+    let stop_bot = &stop_bot[..stop_bot.find("\n}\n").unwrap()];
+    assert!(stop_bot.contains("stop_targets(") && stop_bot.contains("crate::stop_session("));
+    assert!(!stop_bot.contains("contains_key"), "a target is stopped whether or not it has an agent");
+}
+
+#[test]
+fn stop_bot_and_pause_stop_a_detached_new_conversation() {
+    let f = stop_fixture();
+    let bot = f.bot.clone();
+    let (detached, _) = thread_session(&f.store(), &bot, "web", "thread", "Before /new").unwrap();
+    detach_thread(&f.store(), &detached).unwrap();
+    assert!(threads(&f.store(), &bot.id).unwrap().is_empty(), "/new freed the channel address");
+    assert_eq!(owned_sessions(&f.store(), &bot.id).unwrap(), vec![detached.clone()]);
+    // A detached conversation that is running is stopped, though no channel thread names it.
+    let mut rx = running_agent(&f.state, &detached);
+    assert_eq!(gateway::stop_targets(&f.state, &bot.id).unwrap(), vec![detached.clone()]);
+    f.state.agents.lock().unwrap()[&detached].send(crate::providers::RunInput::Stop).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(crate::providers::RunInput::Stop)));
+    // So is one that leads a working team without an agent of its own.
+    let (lead, _) = thread_session(&f.store(), &bot, "web", "thread", "After /new").unwrap();
+    detach_thread(&f.store(), &lead).unwrap();
+    let worker = f.store().create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+    saved_team(&f.store(), &lead, &worker, "running");
+    assert_eq!(gateway::stop_targets(&f.state, &bot.id).unwrap(), vec![detached.clone(), lead.clone()]);
+    // An idle detached conversation is left alone.
+    f.state.agents.lock().unwrap().remove(&detached);
+    assert_eq!(gateway::stop_targets(&f.state, &bot.id).unwrap(), vec![lead.clone()]);
+    // Pause is the kill switch and then the flag.
+    let source = include_str!("../bots.rs");
+    let pause = &source[source.find("pub async fn bot_set_paused(").unwrap()..];
+    let pause = &pause[..pause.find("pub async fn bot_reset(").unwrap()];
+    assert!(pause.find("gateway::stop_bot(").unwrap() < pause.find(" set_paused(").unwrap());
+    set_paused(&f.store(), &bot.id, true).unwrap();
+    assert!(get(&f.store(), &bot.id).unwrap().paused);
+}
+
+#[test]
+fn reset_and_delete_remove_detached_new_conversations() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (detached, _) = thread_session(&f.store, &bot, "web", "thread", "Before /new").unwrap();
+    detach_thread(&f.store, &detached).unwrap();
+    let rows = |store: &Store| store.db.query_row("SELECT COUNT(*) FROM bot_detached_threads WHERE bot_id=?1", [&bot.id], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(rows(&f.store), 1);
+    reset(&f.store, &bot.id).unwrap();
+    assert_eq!(rows(&f.store), 0, "reset removes the detached rows with their conversations");
+    assert!(f.store.session(&detached).is_err());
+    assert!(owned_sessions(&f.store, &bot.id).unwrap().is_empty());
+    // Nothing cascades from `bots` to the detached rows by bot: delete removes them with the bot.
+    let (detached, _) = thread_session(&f.store, &bot, "web", "thread", "Before /new again").unwrap();
+    detach_thread(&f.store, &detached).unwrap();
+    assert_eq!(rows(&f.store), 1);
+    delete(&f.store, &bot.id).unwrap();
+    assert_eq!(f.store.db.query_row("SELECT COUNT(*) FROM bot_detached_threads", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert!(f.store.session(&detached).is_err());
+}
+
+#[test]
+fn profile_changes_reach_detached_new_conversations() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (detached, _) = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    detach_thread(&f.store, &detached).unwrap();
+    let mut changed = input("Scout");
+    changed.provider = "codex".into();
+    changed.model = "gpt-5".into();
+    update(&f.store, &bot.id, &changed).unwrap();
+    let current = f.store.session(&detached).unwrap();
+    assert_eq!((current.provider.as_str(), current.model.as_str()), ("codex", "gpt-5"));
 }
 
 #[test]
@@ -1893,13 +2337,114 @@ fn whatsapp_gets_a_shown_verify_token_and_settings_are_validated() {
     assert!(channel.config["verifyToken"].as_str().unwrap().starts_with("pandacode-"));
     assert_eq!(channel.secrets, vec!["access_token".to_owned(), "signing_secret".to_owned()]);
     let configured = channels::configure(&f.store, &channel.id, &json!({"publicUrl": "https://quiet-river.trycloudflare.com/"})).unwrap();
-    assert_eq!(configured.config["publicUrl"], "https://quiet-river.trycloudflare.com");
+    assert!(configured.config.get("publicUrl").is_none());
+    let legacy = json!({"publicUrl": " https://quiet-river.trycloudflare.com/ "});
+    let urls = channels::public_urls(&legacy);
+    assert_eq!(urls.len(), 1);
+    assert_eq!(urls[0].kind, "custom");
+    assert!(urls[0].default);
+    assert_eq!(urls[0].url, "https://quiet-river.trycloudflare.com");
+    assert_eq!(channels::public_urls(&configured.config), urls);
     assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrl": "http://insecure.example"})).is_err());
     assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrl": "https://user:pw@example.com"})).is_err());
+    for url in ["https://example.com?token=1", "https://example.com/chat/", "https://example.com#fragment"] {
+        assert_eq!(channels::configure(&f.store, &channel.id, &json!({"publicUrl": url})).unwrap_err(), "Use the https:// address your tunnel or Tailscale shows, without a path or query.");
+    }
     assert!(channels::configure(&f.store, &channel.id, &json!({"remote": true})).is_err(), "remote access is a web chat setting");
     let web = channels::add(&f.store, &bot.id, &channels::ChannelInput { kind: "web".into(), ..Default::default() }).unwrap();
     assert_eq!(channels::configure(&f.store, &web.id, &json!({"remote": true})).unwrap().config["remote"], true);
     assert!(channels::configure(&f.store, &web.id, &json!({"secret_names": "[]"})).is_err());
+}
+
+#[test]
+fn summaries_do_not_treat_fresh_delegation_as_the_desktop_thread() {
+    let f = fixture();
+    let source = bot(&f);
+    let target = create(&f.store, &input("Partner"), &f.root).unwrap();
+    let (delegated, thread) = shared_channels::bot_message_target(&f.store, &source, &target, "first", true).unwrap();
+    assert_eq!(thread, "delegation:first");
+    let desktop = || summaries(&f.store).unwrap().into_iter().find(|summary| summary.bot.id == target.id).unwrap().desktop_session;
+    assert_eq!(desktop(), None);
+    let (ordinary, thread) = shared_channels::bot_message_target(&f.store, &source, &target, "second", false).unwrap();
+    assert_eq!(thread, DESKTOP);
+    assert_ne!(ordinary, delegated);
+    assert_eq!(desktop().as_deref(), Some(ordinary.as_str()));
+}
+
+#[test]
+fn more_than_one_external_address_can_be_saved_with_one_default() {
+    let f = fixture();
+    let bot = bot(&f);
+    let channel = channels::add(&f.store, &bot.id, &channels::ChannelInput { kind: "web".into(), ..Default::default() }).unwrap();
+    let entries = json!([
+        {"id": "tail", "kind": "tailscale", "label": "Private", "url": " https://bot.example.ts.net/ ", "default": true},
+        {"id": "cloud", "kind": "cloudflared", "label": "Public", "url": "https://quiet-river.trycloudflare.com", "default": false}
+    ]);
+    let saved = channels::configure(&f.store, &channel.id, &json!({"publicUrls": entries})).unwrap();
+    let mut expected = entries.clone();
+    expected[0]["url"] = json!("https://bot.example.ts.net");
+    assert_eq!(saved.config["publicUrls"], expected);
+    assert_eq!(serde_json::to_value(channels::public_urls(&saved.config)).unwrap(), expected);
+    assert_eq!(channels::default_public_url(&saved.config).unwrap().id, "tail");
+    for host in ["127.0.0.1", "127.0.0.1:47321", "localhost", "LOCALHOST.:80", "::1", "[::1]", "[::1]:47321", "bot.example.ts.net", "BOT.EXAMPLE.TS.NET.:443", "quiet-river.trycloudflare.com:443"] {
+        assert!(channels::web::host_allowed(&saved.config, host), "{host}");
+    }
+    for host in ["unknown.example", "bot.example.ts.net.evil.example", "", "localhost.evil.example"] {
+        assert!(!channels::web::host_allowed(&saved.config, host), "{host}");
+    }
+    let no_default = json!([{"url": "https://one.example"}, {"url": "https://two.example"}]);
+    let saved = channels::configure(&f.store, &channel.id, &json!({"publicUrls": no_default})).unwrap();
+    assert_eq!(saved.config["publicUrls"][0], json!({"id": "one.example", "kind": "custom", "label": "one.example", "url": "https://one.example", "default": true}));
+    assert_eq!(saved.config["publicUrls"][1]["default"], false);
+    let mut two_defaults = entries.clone();
+    two_defaults[1]["default"] = json!(true);
+    assert_eq!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": two_defaults})).unwrap_err(), "Only one address can be the default.");
+    for second in ["https://one.example/", "https://ONE.example:8443", "https://one.example."] {
+        assert_eq!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": [{"url": "https://one.example"}, {"url": second}]})).unwrap_err(), "That address is already saved.");
+    }
+    for url in ["", "http://example.com", "https://user:pw@example.com", "https://example.com?x=1", "https://example.com/path/", "https://example.com/path/..", "https://example.com#fragment"] {
+        assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": [{"url": url}]})).is_err(), "{url}");
+    }
+    for invalid in [json!({}), json!([null]), json!([{"url": "https://one.example", "kind": "other"}]), json!([{"url": "https://one.example", "default": "true"}]), json!([{"url": "https://one.example", "id": "x".repeat(65)}]), json!([{"url": "https://one.example", "id": "same"}, {"url": "https://two.example", "id": "same"}]), json!(vec![json!({"url": "https://one.example"}); 11])] {
+        assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": invalid})).is_err());
+    }
+    let longest = "L".repeat(120);
+    let saved = channels::configure(&f.store, &channel.id, &json!({"publicUrls": [{"url": "https://one.example", "label": longest}]})).unwrap();
+    assert_eq!(channels::public_urls(&saved.config)[0].label, longest);
+    assert_eq!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": [{"url": "https://one.example", "label": "L".repeat(121)}]})).unwrap_err(), "Keep each label to at most 120 characters.");
+    assert_eq!(channels::public_urls(&json!({"publicUrls": [{"url": "https://one.example", "label": "é".repeat(500)}]}))[0].label.chars().count(), 120, "a stored label is read back capped");
+    let malformed = json!({"publicUrls": [null, {"url": "http://bad.example"}, {"url": "https://one.example"}, {"url": "https://one.example/"}, {"url": "https://two.example", "default": true}]});
+    assert_eq!(channels::public_urls(&malformed).len(), 2);
+    assert_eq!(channels::default_public_url(&malformed).unwrap().id, "two.example");
+    assert_eq!(channels::default_public_url(&json!({"publicUrls": no_default})).unwrap().id, "one.example");
+    assert_eq!(channels::public_urls(&json!({"publicUrls": [null], "publicUrl": "https://legacy.example/"}))[0].kind, "custom");
+    assert!(channels::default_public_url(&json!({})).is_none());
+    let replaced = channels::configure(&f.store, &channel.id, &json!({"publicUrl": "https://replacement.example"})).unwrap();
+    assert_eq!(channels::public_urls(&replaced.config).len(), 1);
+    assert!(replaced.config.get("publicUrl").is_none());
+    let cleared = channels::configure(&f.store, &channel.id, &json!({"publicUrls": []})).unwrap();
+    assert!(channels::public_urls(&cleared.config).is_empty());
+}
+
+#[test]
+fn tunnel_candidates_use_the_real_port_and_only_the_tools_present() {
+    // Nothing installed: no step at all, so the guide says to install one.
+    assert!(channels::tunnel_candidates(47321, false, false).is_empty());
+    // Only Tailscale: one stable candidate whose command carries the actual port.
+    let tailscale = channels::tunnel_candidates(47321, true, false);
+    assert_eq!(tailscale.len(), 1);
+    assert_eq!(tailscale[0].id, "tailscale");
+    assert!(tailscale[0].stable, "a serve name survives a restart");
+    assert_eq!(tailscale[0].command, "tailscale serve --bg 47321");
+    // The fallback port reaches the command, since a tunnel to 47321 would forward to nothing.
+    assert_eq!(channels::tunnel_candidates(50999, true, false)[0].command, "tailscale serve --bg 50999");
+    assert_eq!(channels::tunnel_candidates(50999, false, true)[0].command, "cloudflared tunnel --url http://127.0.0.1:50999");
+    // A quick tunnel's address changes every start, which the guide warns about.
+    let cloudflared = channels::tunnel_candidates(47321, false, true);
+    assert!(!cloudflared[0].stable);
+    // Both installed: both offered, Tailscale first as the stable one.
+    let both = channels::tunnel_candidates(47321, true, true);
+    assert_eq!(both.iter().map(|c| c.id).collect::<Vec<_>>(), vec!["tailscale", "cloudflared"]);
 }
 
 #[test]
@@ -1988,7 +2533,7 @@ fn upgrade_adds_profile_columns_to_older_bot_tables() {
         db.query_row("SELECT notify,show_plan,backup_models,while_working FROM bots", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
     assert!(notify && !plan);
     assert_eq!((backups.as_str(), working.as_str()), ("[]", "queue"));
-    for table in ["bot_shared_channels", "bot_shared_channel_members", "bot_shared_channel_messages", "bot_shared_channel_deliveries", "bot_messages"] {
+    for table in ["bot_detached_threads", "bot_shared_channels", "bot_shared_channel_members", "bot_shared_channel_messages", "bot_shared_channel_deliveries", "bot_messages"] {
         let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0)).unwrap();
         assert!(exists, "upgrade creates {table}");
     }
@@ -2018,6 +2563,32 @@ fn shared_channel_persists_members_and_archive_state() {
     let detail = shared_channels::detail(&f.store, &channel.id, shared_channels::HISTORY_PAGE).unwrap();
     assert!(detail.channel.archived);
     assert_eq!(detail.channel.member_ids, [writer.id]);
+}
+
+#[test]
+fn channel_creation_is_atomic_and_listing_preserves_member_order() {
+    let f = fixture();
+    let scout = bot(&f);
+    let writer = create(&f.store, &input("Writer"), &f.root).unwrap();
+    let members = vec![writer.id.clone(), scout.id.clone()];
+    f.store.db.execute_batch("CREATE TEMP TRIGGER reject_second_member BEFORE INSERT ON main.bot_shared_channel_members WHEN NEW.position=1 BEGIN SELECT RAISE(ABORT,'member blocked'); END;").unwrap();
+    assert!(shared_channels::create(&f.store, "rejected", &members).is_err());
+    assert!(shared_channels::list(&f.store).unwrap().is_empty());
+    let remaining: i64 = f.store.db.query_row("SELECT COUNT(*) FROM bot_shared_channel_members", [], |r| r.get(0)).unwrap();
+    assert_eq!(remaining, 0);
+    f.store.db.execute_batch("DROP TRIGGER reject_second_member;").unwrap();
+    let first = shared_channels::create(&f.store, "Zulu", &members).unwrap();
+    let second = shared_channels::create(&f.store, "alpha", std::slice::from_ref(&scout.id)).unwrap();
+    let listed = shared_channels::list(&f.store).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, second.id);
+    assert_eq!(listed[1].id, first.id);
+    assert_eq!(listed[1].member_ids, members);
+    assert_eq!(listed[1].lead_bot_id.as_deref(), Some(writer.id.as_str()));
+    shared_channels::set_archived(&f.store, &second.id, true).unwrap();
+    let listed = shared_channels::list(&f.store).unwrap();
+    assert_eq!(listed[0].id, first.id);
+    assert!(listed[1].archived);
 }
 
 #[test]
@@ -2184,4 +2755,855 @@ fn project_tasks_get_their_own_bot_brief_and_skill_union() {
     // A bot's own conversation is never relinked to another bot.
     let (thread, _) = thread_session(&f.store, &writer, DESKTOP, DESKTOP, "x").unwrap();
     assert!(assign_task(&f.store, &thread, Some(&reviewer.id)).is_err());
+}
+
+// Current native Shared Channel Council callback and privacy regression fixtures
+// reconciled from PR #152 without changing source branches.
+fn council_request(
+    store: &Store,
+    channel_id: &str,
+    sender: &Bot,
+    sender_session: &str,
+    recipients: &[Bot],
+    objective: &str,
+) -> (String, i64) {
+    let message_id = crate::storage::id();
+    let created_at = crate::storage::now();
+    let recipient_ids = recipients
+        .iter()
+        .map(|bot| bot.id.clone())
+        .collect::<Vec<_>>();
+    store.db.execute(
+        "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,author_bot_id,text,status,created_at)
+         VALUES(?1,?2,'user',?3,?4,'in_progress',?5)",
+        params![message_id,channel_id,sender.id,objective,created_at],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+         VALUES(?1,?2,?3,?4)",
+        params![message_id,serde_json::to_string(&crate::architect::CouncilConfig::default()).unwrap(),
+            serde_json::to_string(&recipient_ids).unwrap(),created_at],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO extended_bot_channel_actions(message_id,kind,origin_bot_id,origin_session_id,
+         origin_channel_id,origin_external_id,recipients,parent_request_id,depth,route,idempotency_key,created_at)
+         VALUES(?1,'assignment',?2,?3,'desktop','desktop',?4,NULL,0,?5,?6,?7)",
+        params![message_id,sender.id,sender_session,serde_json::to_string(&recipient_ids).unwrap(),
+            json!([sender.id.clone()]).to_string(),format!("council-test:{message_id}"),created_at],
+    ).unwrap();
+    (message_id, created_at)
+}
+
+fn council_delivery(
+    store: &Store,
+    channel_id: &str,
+    message_id: &str,
+    recipient: &Bot,
+    objective: &str,
+    final_reply: &str,
+    created_at: i64,
+) -> (String, String) {
+    let delivery_id = crate::storage::id();
+    shared_channels::provision_channel_delivery(
+        store,
+        channel_id,
+        message_id,
+        &recipient.id,
+        objective,
+        shared_channels::ChannelDeliveryAdmission {
+            created_at,
+            depth: 1,
+        },
+        &delivery_id,
+    )
+    .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+            [&delivery_id],
+        )
+        .unwrap();
+    let session_id: String = store
+        .db
+        .query_row(
+            "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+            [&delivery_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let now = crate::storage::now();
+    store
+        .db
+        .execute(
+            "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user',?2,?3)",
+            params![session_id, objective, now],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant',?2,?3)",
+            params![session_id, final_reply, now + 1],
+        )
+        .unwrap();
+    (delivery_id, session_id)
+}
+
+fn set_council_root(
+    store: &Store,
+    delivery_id: &str,
+    session_id: &str,
+    root_status: &str,
+    verdict: Option<&str>,
+    council_since: i64,
+    (accepted, completed_child): (bool, bool),
+) {
+    let mut team = crate::architect::load(store, session_id).unwrap().unwrap();
+    team.status = root_status.into();
+    team.council_since = council_since;
+    team.council_accepted = accepted.then_some(council_since);
+    team.dispatch_revision = 7;
+    team.changed_at = council_since + 46;
+    team.council_status = verdict.map(|state| crate::architect::CouncilStatus {
+        state: state.into(),
+        round: 1,
+        lowest: Some(8.0),
+        target: 9.0,
+        stale: false,
+        notice: None,
+    });
+    if completed_child {
+        let child: crate::architect::Worker = serde_json::from_value(json!({
+            "id":"completed-child","sessionId":"completed-child-session","name":"Reviewer",
+            "profileId":"auto","provider":"codex","model":"gpt-5","reasoningEffort":null,
+            "status":"completed","assignment":"Review the work","summary":"Child review complete",
+            "error":null,"dependsOn":[],"files":[],"attempt":1,"createdAt":council_since,
+            "updatedAt":council_since+1,
+            "council":{"round":1,"lens":"security","score":10.0,"startedAt":council_since,
+                "closedBySelection":false}
+        }))
+        .unwrap();
+        team.workers.push(child);
+    }
+    store
+        .db
+        .execute(
+            "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+            params![session_id, serde_json::to_string(&team).unwrap()],
+        )
+        .unwrap();
+    shared_channels::bind_delivery_cycle(store, session_id, council_since).unwrap();
+    if accepted {
+        let cycle: String = store
+            .db
+            .query_row(
+                "SELECT cycle_id FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+                [delivery_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        store.db.execute(
+            "INSERT INTO extended_channel_council_acceptances
+             (delivery_id,cycle_id,council_since,dispatch_revision,changed_at,actor,reason,accepted_at)
+             VALUES(?1,?2,?3,7,?4,'local_user','Reviewed and accepted',?5)",
+            params![delivery_id,cycle,council_since,council_since+46,crate::storage::now()],
+        ).unwrap();
+    }
+}
+
+#[test]
+fn council_delivery_callbacks_require_the_matching_root_and_survive_replay_and_restart_once() {
+    let f = fixture();
+    let db_path = f.root.join("council-callback-boundary.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    upgrade(&store.db).unwrap();
+    let first_bot = create(&store, &input("First recipient"), &f.root).unwrap();
+    let second_bot = create(&store, &input("Second recipient"), &f.root).unwrap();
+    let channel = shared_channels::create(
+        &store, "callback-boundary", &[first_bot.id.clone(), second_bot.id.clone()],
+    ).unwrap();
+    let council = crate::architect::CouncilConfig::default();
+
+    let mut deliveries = Vec::new();
+    for (bot, objective) in [(&first_bot, "Review first response"), (&second_bot, "Review second response")] {
+        let message_id = crate::storage::id();
+        let delivery_id = crate::storage::id();
+        let created_at = crate::storage::now();
+        store.db.execute(
+            "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+             VALUES(?1,?2,'user',?3,'in_progress',?4)",
+            params![message_id,channel.id,objective,created_at],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+             VALUES(?1,?2,?3,?4)",
+            params![message_id,serde_json::to_string(&council).unwrap(),
+                serde_json::to_string(&vec![bot.id.clone()]).unwrap(),created_at],
+        ).unwrap();
+        shared_channels::provision_channel_delivery(
+            &store, &channel.id, &message_id, &bot.id, objective,
+            shared_channels::ChannelDeliveryAdmission { created_at, depth: 0 }, &delivery_id,
+        ).unwrap();
+        let session_id: String = store.db.query_row(
+            "SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+            [&delivery_id], |row| row.get(0),
+        ).unwrap();
+        store.db.execute(
+            "UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id=?1",
+            [&delivery_id],
+        ).unwrap();
+        deliveries.push((delivery_id, message_id, session_id, bot.id.clone()));
+    }
+    assert_ne!(deliveries[0].2, deliveries[1].2,
+        "each recipient gets a separate Council root and response transcript");
+    let cycles: Vec<String> = {
+        let mut query = store.db.prepare(
+            "SELECT cycle_id FROM extended_channel_council_deliveries
+             WHERE delivery_id IN (?1,?2) ORDER BY delivery_id",
+        ).unwrap();
+        query.query_map(params![deliveries[0].0,deliveries[1].0], |row| row.get(0))
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert_ne!(cycles[0], cycles[1], "recipient deliveries never share a native review cycle");
+
+    // A completed reviewer child is not a terminal result for the channel's root assignment.
+    let (first_delivery, first_message, first_session, first_recipient) = &deliveries[0];
+    let mut first_root = crate::architect::load(&store, first_session).unwrap().unwrap();
+    first_root.status = "running".into();
+    first_root.council_since = 1234;
+    let completed_child: crate::architect::Worker = serde_json::from_value(json!({
+        "id":"completed-child","sessionId":"child-session","name":"Reviewer",
+        "profileId":"auto","provider":"codex","model":"gpt-5","reasoningEffort":null,
+        "status":"completed","assignment":"Review the work","summary":"Child review complete",
+        "error":null,"dependsOn":[],"files":[],"attempt":1,"createdAt":1235,"updatedAt":1236,
+        "council":{"round":1,"lens":"security","score":10.0,"startedAt":1235,"closedBySelection":false}
+    })).unwrap();
+    first_root.workers.push(completed_child);
+    store.db.execute(
+        "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![first_session,serde_json::to_string(&first_root).unwrap()],
+    ).unwrap();
+    shared_channels::bind_delivery_cycle(&store, first_session, first_root.council_since).unwrap();
+    store.db.execute(
+        "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant','Child-only response',?2)",
+        params![first_session,crate::storage::now()],
+    ).unwrap();
+    assert_eq!(channel_council_outcome(&store, first_session).unwrap(), ChannelCouncilOutcome::Waiting);
+    assert_eq!(shared_channels::settle_channel_delivery(
+        &store, first_session, (first_delivery,&channel.id,first_message,first_recipient),
+        true, &shared_channels::latest_reply(&store,first_session).unwrap(),
+    ).unwrap(), None, "a child completion must emit no channel callback");
+
+    // The same delivery's nonpassing root terminal fails closed, even though its child scored 10.
+    first_root.status = "completed".into();
+    first_root.council_status = Some(crate::architect::CouncilStatus {
+        state:"fixing".into(), round:1, lowest:Some(8.0), target:9.0, stale:false, notice:None,
+    });
+    store.db.execute(
+        "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![first_session,serde_json::to_string(&first_root).unwrap()],
+    ).unwrap();
+    assert!(matches!(channel_council_outcome(&store, first_session).unwrap(), ChannelCouncilOutcome::Denied(_)));
+    assert_eq!(shared_channels::settle_channel_delivery(
+        &store, first_session, (first_delivery,&channel.id,first_message,first_recipient),
+        true, &shared_channels::latest_reply(&store,first_session).unwrap(),
+    ).unwrap(), Some(false), "a nonpassing root terminal must not emit a success callback");
+    assert!(!shared_channels::council_callback_allowed(&store, first_delivery).unwrap());
+
+    // A terminal provider turn at the Council limit is still not a root approval.
+    let (second_delivery, second_message, second_session, second_recipient) = &deliveries[1];
+    let mut second_root = crate::architect::load(&store, second_session).unwrap().unwrap();
+    second_root.status = "completed".into();
+    second_root.council_since = 2234;
+    second_root.council_status = Some(crate::architect::CouncilStatus {
+        state:"limit".into(), round:1, lowest:Some(8.0), target:9.0, stale:false, notice:None,
+    });
+    store.db.execute(
+        "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![second_session,serde_json::to_string(&second_root).unwrap()],
+    ).unwrap();
+    shared_channels::bind_delivery_cycle(&store, second_session, second_root.council_since).unwrap();
+    store.db.execute(
+        "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant','Intermediate turn response',?2)",
+        params![second_session,crate::storage::now()],
+    ).unwrap();
+    assert_eq!(channel_council_outcome(&store, second_session).unwrap(), ChannelCouncilOutcome::Waiting);
+    assert_eq!(shared_channels::settle_channel_delivery(
+        &store, second_session, (second_delivery,&channel.id,second_message,second_recipient),
+        true, &shared_channels::latest_reply(&store,second_session).unwrap(),
+    ).unwrap(), None, "a completed turn at the Council limit must emit no callback");
+
+    // Only this delivery's matching, explicitly accepted root terminal can publish a reply.
+    second_root.council_accepted = Some(2234);
+    second_root.changed_at = 2280;
+    second_root.dispatch_revision = 7;
+    second_root.council_status = Some(crate::architect::CouncilStatus {
+        state:"accepted".into(), round:1, lowest:Some(8.0), target:9.0, stale:false, notice:None,
+    });
+    store.db.execute(
+        "UPDATE architect_teams SET content=?2 WHERE session_id=?1",
+        params![second_session,serde_json::to_string(&second_root).unwrap()],
+    ).unwrap();
+    let cycle: String = store.db.query_row(
+        "SELECT cycle_id FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+        [second_delivery], |row| row.get(0),
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO extended_channel_council_acceptances
+         (delivery_id,cycle_id,council_since,dispatch_revision,changed_at,actor,reason,accepted_at)
+         VALUES(?1,?2,2234,7,2280,'local_user','Accepted this delivery',?3)",
+        params![second_delivery,cycle,crate::storage::now()],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'user','Continue the accepted review',?2)",
+        params![second_session,crate::storage::now()],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant','Approved second response',?2)",
+        params![second_session,crate::storage::now()],
+    ).unwrap();
+    assert_eq!(channel_council_outcome(&store, second_session).unwrap(), ChannelCouncilOutcome::Approved);
+    assert_eq!(shared_channels::settle_channel_delivery(
+        &store, second_session, (second_delivery,&channel.id,first_message,second_recipient),
+        true, "A different post cannot settle this delivery.",
+    ).unwrap(), None);
+    let origin_session = thread_session(&store,&first_bot,DESKTOP,DESKTOP,"Origin").unwrap().0;
+    store.db.execute(
+        "INSERT INTO extended_bot_channel_actions(message_id,kind,origin_bot_id,origin_session_id,origin_channel_id,
+         origin_external_id,recipients,depth,route,idempotency_key,created_at)
+         VALUES(?1,'assignment',?2,?3,'desktop','desktop',?4,0,?5,'native-council-callback',?6)",
+        params![second_message,first_bot.id,origin_session,json!([second_recipient]).to_string(),
+            json!([first_bot.id]).to_string(),crate::storage::now()],
+    ).unwrap();
+    let callback = shared_channels::settle_channel_delivery(
+        &store, second_session, (second_delivery,&channel.id,second_message,second_recipient),
+        true, &shared_channels::latest_reply(&store,second_session).unwrap(),
+    ).unwrap();
+    assert_eq!(callback, Some(true));
+    assert_eq!(shared_channels::settle_channel_delivery(
+        &store, second_session, (second_delivery,&channel.id,second_message,second_recipient),
+        true, "Replayed response must not publish",
+    ).unwrap(), None, "a terminal delivery can be claimed only once");
+
+    let text = collaboration::claim_callback_text_for_test(&store,second_delivery,"Approved second response")
+        .unwrap().expect("the native approved delivery claims its own callback");
+    assert!(collaboration::claim_callback_text_for_test(&store,second_delivery,"Replay")
+        .unwrap().is_none());
+    crate::message_queue::add(&store,&origin_session,&text,&json!([])).unwrap();
+    store.db.execute(
+        "UPDATE extended_bot_channel_results SET state='failed' WHERE delivery_id=?1",
+        [second_delivery],
+    ).unwrap();
+
+    drop(store);
+    let reopened = Store::open(&db_path).unwrap();
+    upgrade(&reopened.db).unwrap();
+    for _ in 0..2 { shared_channels::reconcile_in_progress(&reopened).unwrap(); }
+    assert!(collaboration::claim_callback_text_for_test(&reopened,second_delivery,"Replay")
+        .unwrap().is_none(),"restart must not re-admit the already queued callback");
+    assert_eq!(crate::message_queue::list(&reopened,Some(&origin_session)).unwrap().len(),1);
+
+    let replies: Vec<(String,String)> = {
+        let mut query = reopened.db.prepare(
+            "SELECT author_bot_id,text FROM bot_shared_channel_messages
+             WHERE channel_id=?1 AND kind='reply' ORDER BY created_at,id",
+        ).unwrap();
+        query.query_map([&channel.id], |row| Ok((row.get(0)?,row.get(1)?)))
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert_eq!(replies, vec![(second_recipient.clone(),"Approved second response".into())],
+        "restart/replay preserves exactly the approved recipient's response");
+    let statuses: Vec<String> = {
+        let mut query = reopened.db.prepare(
+            "SELECT status FROM bot_shared_channel_deliveries WHERE id IN (?1,?2) ORDER BY id",
+        ).unwrap();
+        query.query_map(params![first_delivery,second_delivery], |row| row.get(0))
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert_eq!(statuses.iter().filter(|status| status.as_str()=="completed").count(),1);
+    assert_eq!(statuses.iter().filter(|status| status.as_str()=="failed").count(),1);
+    reopened.db.execute("DELETE FROM extended_channel_council_requests WHERE message_id=?1",
+        [second_message]).unwrap();
+    reopened.db.execute("DELETE FROM extended_channel_council_deliveries WHERE delivery_id=?1",
+        [second_delivery]).unwrap();
+    reopened.db.execute("DELETE FROM bot_threads WHERE session_id=?1",
+        [second_session]).unwrap();
+    assert!(!shared_channels::council_callback_allowed(&reopened, second_delivery).unwrap(),
+        "a completed row must not reclassify as Council-off after metadata loss");
+}
+
+#[test]
+fn channel_council_fanout_and_repeat_messages_keep_cycles_transcripts_and_approval_scoped() {
+    let f = fixture();
+    upgrade(&f.store.db).unwrap();
+    let parent = bot(&f);
+    let first = create(&f.store, &input("First recipient"), &f.root).unwrap();
+    let second = create(&f.store, &input("Second recipient"), &f.root).unwrap();
+    let channel = shared_channels::create(
+        &f.store,
+        "council-scope",
+        &[parent.id.clone(), first.id.clone(), second.id.clone()],
+    )
+    .unwrap();
+    let parent_session = thread_session(&f.store, &parent, DESKTOP, DESKTOP, "Scout · You")
+        .unwrap()
+        .0;
+
+    let fanout_recipients = [first.clone(), second.clone()];
+    let (fanout_message, fanout_at) = council_request(
+        &f.store,
+        &channel.id,
+        &parent,
+        &parent_session,
+        &fanout_recipients,
+        "Fan out to both reviewers",
+    );
+    let (fanout_first, fanout_first_session) = council_delivery(
+        &f.store,
+        &channel.id,
+        &fanout_message,
+        &first,
+        "Fan out to both reviewers",
+        "First reviewer final response",
+        fanout_at,
+    );
+    let (fanout_second, fanout_second_session) = council_delivery(
+        &f.store,
+        &channel.id,
+        &fanout_message,
+        &second,
+        "Fan out to both reviewers",
+        "Second reviewer private response",
+        fanout_at,
+    );
+    let (same_bot_message_one, one_at) = council_request(
+        &f.store,
+        &channel.id,
+        &parent,
+        &parent_session,
+        std::slice::from_ref(&first),
+        "First request to same bot",
+    );
+    let (same_bot_one, same_bot_one_session) = council_delivery(
+        &f.store,
+        &channel.id,
+        &same_bot_message_one,
+        &first,
+        "First request to same bot",
+        "First request final response",
+        one_at,
+    );
+    let (same_bot_message_two, two_at) = council_request(
+        &f.store,
+        &channel.id,
+        &parent,
+        &parent_session,
+        std::slice::from_ref(&first),
+        "Second request to same bot",
+    );
+    let (same_bot_two, same_bot_two_session) = council_delivery(
+        &f.store,
+        &channel.id,
+        &same_bot_message_two,
+        &first,
+        "Second request to same bot",
+        "Second request private response",
+        two_at,
+    );
+
+    let base = crate::storage::now() + 2000;
+    set_council_root(
+        &f.store,
+        &fanout_first,
+        &fanout_first_session,
+        "completed",
+        Some("accepted"),
+        base,
+        (true, false),
+    );
+    set_council_root(
+        &f.store,
+        &fanout_second,
+        &fanout_second_session,
+        "completed",
+        Some("accepted"),
+        base + 100,
+        (false, false),
+    );
+    set_council_root(
+        &f.store,
+        &same_bot_one,
+        &same_bot_one_session,
+        "completed",
+        Some("accepted"),
+        base + 200,
+        (true, false),
+    );
+    set_council_root(
+        &f.store,
+        &same_bot_two,
+        &same_bot_two_session,
+        "completed",
+        Some("accepted"),
+        base + 300,
+        (false, false),
+    );
+
+    let cycles: Vec<String> = {
+        let mut query = f
+            .store
+            .db
+            .prepare(
+                "SELECT cycle_id FROM extended_channel_council_deliveries
+             WHERE delivery_id IN (?1,?2,?3,?4) ORDER BY delivery_id",
+            )
+            .unwrap();
+        query
+            .query_map(
+                params![fanout_first, fanout_second, same_bot_one, same_bot_two],
+                |row| row.get(0),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(
+        cycles
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        4,
+        "fanout recipients and separate messages to one bot each keep their own Council cycle"
+    );
+    assert_ne!(fanout_first_session, fanout_second_session);
+    assert_ne!(same_bot_one_session, same_bot_two_session);
+    assert_ne!(same_bot_message_one, same_bot_message_two);
+    assert_eq!(
+        channel_council_outcome(&f.store, &fanout_first_session).unwrap(),
+        ChannelCouncilOutcome::Approved
+    );
+    assert_eq!(
+        channel_council_outcome(&f.store, &same_bot_one_session).unwrap(),
+        ChannelCouncilOutcome::Approved
+    );
+    assert_eq!(
+        channel_council_outcome(&f.store, &fanout_second_session).unwrap(),
+        ChannelCouncilOutcome::Waiting,
+        "one fanout recipient cannot borrow its sibling's approval"
+    );
+    assert_eq!(
+        channel_council_outcome(&f.store, &same_bot_two_session).unwrap(),
+        ChannelCouncilOutcome::Waiting,
+        "a later message to the same bot cannot borrow an earlier approval"
+    );
+
+    let expected_transcripts = [
+        (
+            &fanout_first_session,
+            "Fan out to both reviewers",
+            "First reviewer final response",
+        ),
+        (
+            &fanout_second_session,
+            "Fan out to both reviewers",
+            "Second reviewer private response",
+        ),
+        (
+            &same_bot_one_session,
+            "First request to same bot",
+            "First request final response",
+        ),
+        (
+            &same_bot_two_session,
+            "Second request to same bot",
+            "Second request private response",
+        ),
+    ];
+    for (session_id, objective, reply) in expected_transcripts {
+        let transcript: Vec<(String, String)> = {
+            let mut query = f
+                .store
+                .db
+                .prepare("SELECT role,content FROM messages WHERE session_id=?1 ORDER BY id")
+                .unwrap();
+            query
+                .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            transcript,
+            vec![
+                ("user".into(), objective.into()),
+                ("assistant".into(), reply.into())
+            ],
+            "each delivery reads only its own private prompt and final response"
+        );
+    }
+
+    for (delivery_id, message_id, recipient, session_id) in [
+        (
+            &fanout_first,
+            &fanout_message,
+            &first,
+            &fanout_first_session,
+        ),
+        (
+            &same_bot_one,
+            &same_bot_message_one,
+            &first,
+            &same_bot_one_session,
+        ),
+    ] {
+        assert_eq!(
+            shared_channels::settle_channel_delivery(
+                &f.store,
+                session_id,
+                (delivery_id, &channel.id, message_id, &recipient.id),
+                true,
+                &shared_channels::latest_reply(&f.store, session_id).unwrap(),
+            )
+            .unwrap(),
+            Some(true)
+        );
+    }
+    for (delivery_id, message_id, recipient, session_id) in [
+        (
+            &fanout_second,
+            &fanout_message,
+            &second,
+            &fanout_second_session,
+        ),
+        (
+            &same_bot_two,
+            &same_bot_message_two,
+            &first,
+            &same_bot_two_session,
+        ),
+    ] {
+        assert_eq!(
+            shared_channels::settle_channel_delivery(
+                &f.store,
+                session_id,
+                (delivery_id, &channel.id, message_id, &recipient.id),
+                true,
+                &shared_channels::latest_reply(&f.store, session_id).unwrap(),
+            )
+            .unwrap(),
+            None,
+            "an unrelated persisted approval cannot settle this delivery"
+        );
+    }
+    assert!(shared_channels::council_callback_allowed(&f.store, &fanout_first).unwrap());
+    assert!(shared_channels::council_callback_allowed(&f.store, &same_bot_one).unwrap());
+    assert!(!shared_channels::council_callback_allowed(&f.store, &fanout_second).unwrap());
+    assert!(!shared_channels::council_callback_allowed(&f.store, &same_bot_two).unwrap());
+    let approvals: Vec<String> =
+        {
+            let mut query = f.store.db.prepare(
+            "SELECT delivery_id FROM extended_channel_council_acceptances ORDER BY delivery_id",
+        ).unwrap();
+            query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+    let mut expected_approvals = vec![fanout_first.clone(), same_bot_one.clone()];
+    expected_approvals.sort();
+    assert_eq!(
+        approvals, expected_approvals,
+        "human approval proof remains delivery-scoped"
+    );
+    let replies: Vec<(String, String)> = {
+        let mut query = f
+            .store
+            .db
+            .prepare(
+                "SELECT author_bot_id,text FROM bot_shared_channel_messages
+             WHERE channel_id=?1 AND kind='reply' ORDER BY text",
+            )
+            .unwrap();
+        query
+            .query_map([&channel.id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(
+        replies,
+        vec![
+            (first.id.clone(), "First request final response".into()),
+            (first.id.clone(), "First reviewer final response".into()),
+        ],
+        "only each approved delivery's own final response reaches channel history"
+    );
+    assert!(!replies
+        .iter()
+        .any(|(_, text)| text.contains("private response")));
+}
+
+/// A Full-access bot's team worker asking for a Design write, with a running worker the
+/// channel answer must reach. Returns the bot, its lead conversation, the worker task, the
+/// app state holding the worker's run, and that run's approval list and input.
+fn worker_request(f: &Fixture, channel: &str) -> (Bot, String, String, crate::AppState, PendingRun) {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut profile = input("Scout");
+    profile.mode = "full".into();
+    let bot = create(&store, &profile, &f.root).unwrap();
+    let (lead, _) = thread_session(&store, &bot, channel, "chat-1", "Scout · Ana").unwrap();
+    let worker = store.create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+    store.db.execute(
+        "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker',?2)",
+        params![lead, worker],
+    ).unwrap();
+    let state = crate::AppState {
+        store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+        agents: Default::default(),
+        terminals: Default::default(),
+        shutdown: Default::default(),
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let run = PendingRun { worker: worker.clone(), run_id: agent.run_id.clone(), approvals: agent.approvals.clone(), rx };
+    crate::run_requests::lock_agents(&state.agents).unwrap().insert(worker.clone(), agent);
+    (bot, lead, worker, state, run)
+}
+
+struct PendingRun {
+    worker: String,
+    run_id: String,
+    approvals: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<crate::providers::RunInput>,
+}
+
+impl PendingRun {
+    /// Registers the harness request `id` as waiting on this run, as the event sink does.
+    fn waiting(&self, id: &str) -> String {
+        let scoped = format!("{}:{id}", self.run_id);
+        self.approvals.lock().unwrap().insert(scoped.clone());
+        scoped
+    }
+
+    /// Sends a decision to this run the way `answer` does once the request is claimed.
+    fn answer(&self, state: &crate::AppState, request_id: &str, approved: bool) {
+        let agents = crate::run_requests::lock_agents(&state.agents).unwrap();
+        agents.get(&self.worker).unwrap().respond_approval(&state.store, &self.worker, request_id.to_owned(), approved).unwrap();
+    }
+}
+
+/// What `approval_requested` does with a request, without the app handle it needs to send.
+fn offered(state: &crate::AppState, worker: &str, lead: &str, request_id: &str, text: &str) -> gateway::Routed {
+    let routed = {
+        let store = state.store.lock().unwrap();
+        gateway::route_approval(&store, worker, request_id, text, false, true).unwrap()
+    };
+    if let gateway::Routed::Asked(offered) = &routed {
+        assert!(gateway::register_channel_approval(state, lead, offered.approval.clone()), "the worker's live request is published to the lead's channel");
+    }
+    routed
+}
+
+fn claim(state: &crate::AppState, bot: &Bot, lead: &str, number: i64, approved: bool) -> Result<gateway::ClaimedAnswer> {
+    let store = state.store.lock().unwrap();
+    gateway::claim_answer(&store, bot, lead, number, approved)
+}
+
+fn waiting(lead: &str) -> Vec<i64> {
+    gateway::waiting_approvals(lead).into_iter().map(|approval| approval.number).collect()
+}
+
+#[test]
+fn a_team_workers_design_write_is_offered_to_the_owning_bots_channel_and_answered_there() {
+    let f = fixture();
+    let (bot, lead, worker, state, mut run) = worker_request(&f, "telegram");
+    let live = run.waiting("7");
+    assert!(owner_of(&state.store.lock().unwrap(), &worker).unwrap().is_none(), "the worker is not a bot thread itself");
+
+    let gateway::Routed::Asked(offered) = offered(&state, &worker, &lead, &live, "Allow pandacode_design_write?") else { panic!("a Design write needs a person") };
+    let gateway::Offered { bot: owner, thread, number, approval } = *offered;
+    assert_eq!(owner.id, bot.id);
+    let thread = thread.unwrap();
+    assert_eq!((thread.channel_id.as_str(), thread.external_id.as_str(), thread.session_id.as_str()), ("telegram", "chat-1", lead.as_str()), "the prompt goes to the bot's conversation");
+    let number = number.unwrap();
+    assert_eq!(approval, gateway::PendingApproval { number, request_id: live.clone(), text: "Allow pandacode_design_write?".into(), design_approval_required: true, session_id: worker.clone() });
+    let prompt = gateway::approval_prompt(number, &approval.text, true);
+    assert!(prompt.starts_with(&format!("Approval #{number} needed: Allow pandacode_design_write?")) && prompt.contains(&format!("yes #{number} or no #{number}")), "{prompt}");
+    // The channel's reply needs the number, and the request waits in the lead's list.
+    assert_eq!(gateway::parse_command("yes", true), gateway::Command::ApprovalNumberRequired);
+    let gateway::Command::Approve(answered, true, false) = gateway::parse_command(&format!("yes #{number}"), true) else { panic!("numbered reply") };
+    assert_eq!(answered, number);
+
+    let claimed = claim(&state, &bot, &lead, number, true).unwrap();
+    assert_eq!(claimed.session_id, worker, "the answer goes to the worker's request");
+    assert_eq!(claimed.request_id, live);
+    run.answer(&state, &claimed.request_id, true);
+    assert!(matches!(run.rx.try_recv(), Ok(crate::providers::RunInput::Approval { request_id, approved: true }) if request_id == "7"), "the worker's harness gets the approval");
+    assert!(!run.approvals.lock().unwrap().contains(&live));
+    assert!(waiting(&lead).is_empty(), "answered requests leave the lead's list");
+    assert_eq!(claim(&state, &bot, &lead, number, true).unwrap_err(), "That request was already handled.");
+    let store = state.store.lock().unwrap();
+    let asked = &activity(&store, &bot.id, None, 10).unwrap()[0];
+    assert_eq!(asked.summary, "Asked: Allow pandacode_design_write?");
+    assert_eq!(asked.detail["sessionId"], worker);
+}
+
+#[test]
+fn a_guard_deny_rule_refuses_a_team_workers_request() {
+    let f = fixture();
+    let (bot, lead, worker, state, mut run) = worker_request(&f, "web");
+    let live = run.waiting("3");
+    guard::add_rule(&state.store.lock().unwrap(), &bot.id, "*design_write*", "deny").unwrap();
+
+    assert_eq!(offered(&state, &worker, &lead, &live, "Allow pandacode_design_write?"), gateway::Routed::Answered { approved: false });
+    assert!(waiting(&lead).is_empty(), "a refused request is never offered");
+    assert_eq!(claim(&state, &bot, &lead, 1, true).unwrap_err(), "That request was already handled.");
+    assert!(run.rx.try_recv().is_err(), "the refusal is sent by `answer`, on the worker's task, not from here");
+    let decided = activity(&state.store.lock().unwrap(), &bot.id, None, 10).unwrap();
+    assert_eq!(decided[0].summary, "Denied by rule: Allow pandacode_design_write?", "{decided:?}");
+    assert_eq!(decided[0].detail["sessionId"], worker);
+    assert!(decided.iter().all(|entry| !entry.summary.starts_with("Asked")), "a refused request is never asked");
+}
+
+#[test]
+fn a_wrong_number_does_not_answer_a_team_workers_request() {
+    let f = fixture();
+    let (bot, lead, worker, state, mut run) = worker_request(&f, "telegram");
+    let live = run.waiting("5");
+    let gateway::Routed::Asked(offered) = offered(&state, &worker, &lead, &live, "Allow pandacode_design_write?") else { panic!("a Design write needs a person") };
+    let number = offered.number.unwrap();
+
+    for wrong in [number - 1, number + 1] {
+        let gateway::Command::Approve(answered, true, false) = gateway::parse_command(&format!("yes #{wrong}"), true) else { panic!("numbered reply") };
+        assert_eq!(claim(&state, &bot, &lead, answered, true).unwrap_err(), "That request was already handled.");
+    }
+    assert!(run.rx.try_recv().is_err(), "nothing reached the worker");
+    assert!(run.approvals.lock().unwrap().contains(&live), "the worker still waits");
+    assert_eq!(waiting(&lead), [number]);
+    // The right number still answers it.
+    let claimed = claim(&state, &bot, &lead, number, true).unwrap();
+    run.answer(&state, &claimed.request_id, true);
+    assert!(matches!(run.rx.try_recv(), Ok(crate::providers::RunInput::Approval { request_id, approved: true }) if request_id == "5"));
+    assert!(waiting(&lead).is_empty());
+}
+
+#[test]
+fn an_ordinary_bot_thread_request_is_still_routed_by_its_own_conversation() {
+    let f = fixture();
+    let (bot, lead, worker, state, _run) = worker_request(&f, "telegram");
+    let gateway::Routed::Asked(offered) = ({
+        let store = state.store.lock().unwrap();
+        gateway::route_approval(&store, &lead, "run:9", "Run `ls`", false, false).unwrap()
+    }) else { panic!("asks a person") };
+    let gateway::Offered { bot: owner, thread, approval, .. } = *offered;
+    assert_eq!(owner.id, bot.id);
+    assert_eq!(thread.as_ref().unwrap().session_id, lead);
+    assert_eq!(approval.session_id, lead, "the conversation's own request names itself");
+    assert_ne!(approval.session_id, worker);
+    let store = state.store.lock().unwrap();
+    assert!(conversation_through_team(&store, "not-a-bot-task").unwrap().is_none());
+    assert_eq!(owner_through_team(&store, &worker).unwrap().unwrap().id, bot.id, "a worker still resolves to its bot");
+    assert_eq!(conversation_through_team(&store, &worker).unwrap().unwrap().thread.unwrap().session_id, lead);
 }

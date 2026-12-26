@@ -4,6 +4,7 @@ import './superagent-multiselect.css';
 import { escape, icon } from './dom';
 import { botAvatarHtml } from './bot-avatars';
 import { GuidedTeamBuilder } from './superagent-team-builder';
+import { createMemberChatEpoch } from './superagent-member-chat-navigation';
 import { renderCapabilityFit, type CapabilityFitResult } from './superagent-capability-fit';
 import {
   renderBotMultiSelect, filterBotMultiSelect,
@@ -63,6 +64,10 @@ interface TeamSnapshot {
   workerBotIds?: unknown; reviewerBotIds?: unknown; policy?: unknown; roles?: unknown;
 }
 interface Ticket { id: string; orchestrationId: string; objective: string; state: string; revision: number; evidence: string | null }
+interface DemandAdmission {
+  ticketId: string; orchestrationId: string; requestKey: string;
+  launchState: 'dispatched'|'alreadyAdmitted'|'launchFailed'|'launchUnconfirmed';
+}
 interface WorkItemEvidence {
   id:string; key:string; ordinal:number; workerBotId:string; objective:string;
   dependsOn:string[]; state:string; childTicketId:string|null;
@@ -153,6 +158,10 @@ interface Mandate {
 }
 interface Assignment { id: string; botId: string; sessionId: string; state: string;
   attempt: number; createdAt?: number; updatedAt?: number }
+interface MemberHistoryEntry extends Assignment {
+  ticketId: string; orchestrationId: string; createdAt: number; updatedAt: number; archived: boolean;
+}
+const MEMBER_HISTORY_LIMIT = 20;
 interface EffectReceipt {
   effectKey: string; payloadSha256: string; state: 'pending' | 'uncertain' | 'applied';
   createdAt: number; updatedAt: number;
@@ -165,6 +174,24 @@ interface Activity { id: number; kind: string; detail: string; at: number }
 interface CouncilObservation {
   nativeStatus: string; nativeRound: number; nativeStale: boolean;
   nativePassVerified: boolean; ticketArtifactBound: boolean;
+  nativeApproved?: boolean;
+  approvalReceipt?: {
+    verdict:string; approved:boolean; cycleId:string; councilArtifactRevision:string;
+  } | null;
+}
+function nativeCouncilReceiptLabel(observation:CouncilObservation):string|null {
+  const receipt=observation.approvalReceipt;
+  if(!receipt || !observation.ticketArtifactBound || observation.nativeStale ||
+      observation.nativeApproved!==receipt.approved || !receipt.cycleId) return null;
+  if(receipt.approved) {
+    if(!observation.nativePassVerified || receipt.verdict!=='approved' ||
+        !receipt.councilArtifactRevision) return null;
+  } else if(!receipt.verdict.startsWith('not_approved:') || !receipt.verdict.slice('not_approved:'.length)) {
+    return null;
+  }
+  return 'Adapter-reported current task-bound Council receipt: ' + receipt.verdict +
+    ' · Cycle ' + receipt.cycleId + (receipt.councilArtifactRevision
+      ? ' · Reviewed artifact ' + receipt.councilArtifactRevision : '');
 }
 interface TicketDetails {
   ticket: Ticket; archived?: boolean; mandate: Mandate; assignments: Assignment[];
@@ -280,7 +307,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let teamDemands: DemandIndex[] = [], teamDemandsLoaded = false, teamDemandsHasMore = false;
   let teamArchived = false, globalArchived = false;
   let teamDemandLayout: 'board' | 'list' = 'board';
-  let teamPlanTicketId = '', teamPlan: DemandPlanEvidence | null = null, teamPlanLoaded = false;
+  let teamPlanTicketId = '', teamPlan: DemandPlanEvidence | null = null, teamPlanLoaded = false,
+    teamPlanFailed = false;
   let returnToTeamTasks = false;
   let demandTeamFilter = '', demandStateFilter = '', demandSearch = '', demandSearchDraft = '';
   let demandProjectFilter = '', demandProjectDraft = '';
@@ -292,6 +320,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let workspaceView: 'teams' | 'team' | 'runs' | 'new-demand' | 'run' | 'review' = 'teams';
   let teamPanel: 'overview' | 'demands' | 'members' | 'execution' | 'sources' | 'portable' = 'overview';
   let memberInspectBotId = '';
+  const memberChatEpoch=createMemberChatEpoch();
+  let memberHistoryReturn: {teamId:string;botId:string;policyRevision:number;assignmentId:string;
+    cursor?:Pick<MemberHistoryEntry,'id'|'createdAt'>} | null=null;
+  let runChatReturn: {teamId:string;ticketId:string;assignmentId:string;botId:string;sessionId:string} | null=null;
+  let memberHistory: {teamId:string; botId:string; policyRevision:number;
+    rows:MemberHistoryEntry[]; hasMore:boolean} | null = null;
   let preview: Preview | null = null, inspected: unknown = null;
   let confirm: { message: string; action: () => Promise<void> } | null = null;
   let taskKey = crypto.randomUUID();
@@ -316,8 +350,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   const guidedBuilder = new GuidedTeamBuilder();
   let rejectingTicket = '', inspectedTicket = '';
   let inspectedAssignmentId = '';
+  let assignmentReturnFocus: { id:string; graph:boolean } | null = null;
   let activityMode: 'all' | 'compact' | 'json' = 'all';
   let activityFilter = '';
+  let activityDisplay: {ticketId:string;teamId:string;limit:number;rows:Activity[]} | null = null;
+  let activityPending = false, activityError = '';
+  let activityContext = '', activityContextVersion = 0, activityRequest = 0;
   let ticketDetails: TicketDetails | null = null;
   // Bounded, opt-in native observations; never a live-presence or completion claim.
   let recentBotActivityTeamId='';
@@ -363,7 +401,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   async function refreshTeamDemands(teamId: string, archived = teamArchived): Promise<void> {
     if (selected !== teamId) return;
     teamDemands=[]; teamDemandsLoaded=false; teamDemandsHasMore=false;
-    teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false;
+    teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
     const rows=await loadTeamDemandPage(teamId,archived);
     if (selected !== teamId || teamArchived !== archived) return;
     teamDemands=rows; teamDemandsHasMore=rows.length === 100; teamDemandsLoaded=true;
@@ -406,6 +444,53 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     }
   }
   const current = () => presets.find(item => item.id === selected);
+  const memberChatContext = ():string => JSON.stringify([
+    selected,workspaceView,teamPanel,memberInspectBotId,inspectedTicket,inspectedAssignmentId,
+    current()?.policyRevision??null,ticketDetails?.ticket.revision??null,
+    workPlan?.ticketId??null,workPlan?.ticketRevision??null,
+  ]);
+  const beginMemberChatNavigation = ():()=>boolean => {
+    const token=memberChatEpoch.begin(memberChatContext());
+    return ()=>memberChatEpoch.isCurrent(token,memberChatContext());
+  };
+  const currentMember = (cfg:Config) => {
+    const members=[cfg.coordinatorBotId,...(cfg.workerBotIds?.length?cfg.workerBotIds:[cfg.workerBotId]),...(cfg.reviewerBotIds??[])];
+    return members.includes(memberInspectBotId)?memberInspectBotId:cfg.coordinatorBotId;
+  };
+  const currentMemberHistory = (cfg:Config) => memberHistory?.teamId===cfg.id &&
+    memberHistory.botId===currentMember(cfg) && memberHistory.policyRevision===cfg.policyRevision
+    ? memberHistory : null;
+  const memberHistoryIsVisible = () => workspaceView==='team' && teamPanel==='overview';
+  async function loadMemberHistory(cfg:Config, older:boolean, returnCursor?:Pick<MemberHistoryEntry,'id'|'createdAt'>):Promise<void> {
+    const teamId=cfg.id, botId=currentMember(cfg), policyRevision=cfg.policyRevision;
+    const previous=older?currentMemberHistory(cfg):null;
+    if (older && !previous?.hasMore) return;
+    const last=previous?.rows.at(-1) ?? returnCursor;
+    // A fresh request never leaves stale clickable rows behind if it fails.
+    memberHistory=null;
+    const rows=await call<MemberHistoryEntry[]>('superagent_member_history',{
+      orchestrationId:teamId,botId,limit:MEMBER_HISTORY_LIMIT,
+      ...(last?{beforeCreatedAt:last.createdAt,beforeId:last.id}:{}),
+    });
+    const live=current();
+    if (!live || live.id!==teamId || live.policyRevision!==policyRevision ||
+        currentMember(live)!==botId || !memberHistoryIsVisible()) return;
+    const validId=(id:unknown):id is string=>typeof id==='string' && id.length>0 && id.length<=128 && /^[a-zA-Z0-9_-]+$/.test(id);
+    const ids=new Set(previous?.rows.map(row=>row.id));
+    let boundary=last;
+    if (!Array.isArray(rows) || rows.length>MEMBER_HISTORY_LIMIT || rows.some(row=>{
+      if (!row || row.orchestrationId!==teamId || row.botId!==botId ||
+          !validId(row.id) || !validId(row.ticketId) || !validId(row.sessionId) ||
+          ids.has(row.id) || !Number.isSafeInteger(row.createdAt) || row.createdAt<=0 ||
+          !Number.isSafeInteger(row.updatedAt) || !Number.isSafeInteger(row.attempt) || row.attempt<1 ||
+          !['running','finished','failed','stopped','interrupted'].includes(row.state) ||
+          typeof row.archived!=='boolean' || (boundary && (row.createdAt>boundary.createdAt ||
+            (row.createdAt===boundary.createdAt && row.id>=boundary.id)))) return true;
+      ids.add(row.id); boundary=row; return false;
+    })) throw new Error('Native chat history is invalid, stale or belongs to another Team or member. Reload history.');
+    memberHistory={teamId,botId,policyRevision,rows:[...(previous?.rows??[]),...rows],hasMore:rows.length===MEMBER_HISTORY_LIMIT};
+  }
+
   const botName = (id: string) => bots.find(bot => bot.id === id)?.name ?? 'Missing bot';
   const activityTime = (timestamp?: number): string => typeof timestamp === 'number' &&
     Number.isFinite(timestamp) && timestamp > 0
@@ -463,7 +548,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       '</pre></details></section>';
   }
   function render(): void {
+    memberChatEpoch.observe(memberChatContext());
     if (!host.isConnected) return;
+    syncActivityContext();
     const focusedControl = captureFocusedControl();
     const multiselectState = captureBotMultiSelectState(host);
     // A different Ticket is a different confidentiality boundary. Native
@@ -521,12 +608,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           'aria-label="Configured team members">' +
           members.slice(0,4).map(botPortrait).join('') + '</span>' +
           nativeBadge(item.enabled?'enabled':'off') + '</div>' +
-        '<div class="sa-team-card-body"><strong>' + safe(item.name) + '</strong>' +
+        '<div class="sa-team-card-body"><strong class="sa-team-card-name">' + safe(item.name) + '</strong>' +
           '<small>Coordinator · ' + safe(botName(item.coordinatorBotId)) + '</small>' +
           '<small class="sa-role-counts" aria-label="Configured member counts">' +
           safe(roleSummary(item)) + '</small></div>' +
         '<div class="sa-team-card-foot"><span class="sa-team-card-count">' +
-          '<strong>' + count + '</strong> Demands</span>' +
+          '<strong class="sa-team-card-number">' + count + '</strong> Demands</span>' +
           '<span>' + workers + ' Workers' +
           (typeof item.runningCount==='number' ? ' · ' + item.runningCount + ' running' : '') +
           '</span></div>' +
@@ -551,7 +638,10 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     const commentStatus = issueCommentStatus && inspected &&
       issueCommentStatus.ticketId === inspected.id &&
       issueCommentStatus.ticketRevision === inspected.revision ? issueCommentStatus : null;
-    const activity = (ticketDetails?.activity ?? []).filter(entry => {
+    const nativeActivity = activityDisplay?.ticketId === inspectedTicket &&
+      activityDisplay.teamId === selected ? activityDisplay.rows : (ticketDetails?.activity ?? []);
+    const activityNextLimit = (activityDisplay?.limit ?? 50) < 100 ? 100 : 200;
+    const activity = nativeActivity.filter(entry => {
       const needle = activityFilter.trim().toLowerCase();
       return !needle || (entry.kind + ' ' + entry.detail + ' ' + entry.id).toLowerCase().includes(needle);
     });
@@ -808,8 +898,19 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           '</button>').join('') + '</nav>' +
         '<label class="sa-activity-filter">Filter native activity<input type="search" data-sa-activity-filter value="' +
         safe(activityFilter) + '" placeholder="Event type, detail or ID"></label>' +
-        '<p class="sa-activity-source">' + activity.length + ' native events in view · ' +
-        'bounded latest-50 Ticket snapshot, native audit order. No inferred status.</p>' +
+        '<p class="sa-activity-source">' + nativeActivity.length + ' native events loaded · ' +
+        activity.length + ' match filter · maximum 200, native audit order. No inferred status.</p>' +
+        (activityPending ? '<p role="status">Loading older history; the latest 50 snapshot remains visible.</p>' : '') +
+        (activityError ? '<p role="alert">' + safe(activityError) + '</p>' : '') +
+        (activityError ? '<p>The latest 50 snapshot remains visible; older history was not loaded.</p>' : '') +
+        (activityPending ? '' : activityError
+          ? '<button type="button" data-sa-activity-load="' +
+            safe(String(activityDisplay?.limit ?? 100)) + '">Retry loading older activity</button>'
+          : nativeActivity.length >= (activityDisplay?.limit ?? 50) &&
+            (activityDisplay?.limit ?? 50) < 200
+            ? '<button type="button" data-sa-activity-load="' +
+              safe(String(activityNextLimit)) + '">Load older events (' +
+              activityNextLimit + ')</button>' : '') +
         auditContent +
         '<h5>Linked GitHub threads (context references only)</h5><ul class="sa-linked-threads">' +
         (threadLinks.map(link => '<li>' + safe(link.repository) + ' / ' +
@@ -853,7 +954,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
             safe(ticketDetails.council.nativeStatus) + ' · Round ' +
             safe(ticketDetails.council.nativeRound) +
             (ticketDetails.council.nativeStale ? ' · stale' : '') +
-            '. Council evidence is authoritative only for an exact Ticket, artifact and verified native cycle; unbound or stale results cannot approve a task. Such unverified evidence cannot authorize SuperAgent completion.</p></section>'
+            '.</p><p>' + safe(nativeCouncilReceiptLabel(ticketDetails.council) ??
+              'No current task-bound Council receipt reported.') +
+            ' This adapter-reported result is display-only and separate from human Ticket approval or completion.</p></section>'
           : '') +
         (canComment
           ? '<section class="sa-effect-editor" aria-label="Explicit GitHub effect"><h5>GitHub issue comment</h5>' +
@@ -957,11 +1060,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
                 ? '<button type="button" data-sa-auto-revoke="' + safe(autoStatus.sourceId) +
                   '">Revoke Auto and stop associated native Tickets</button>'
                 : '<form data-sa-form="auto-authorization">' +
-                  '<p>Confirm the exact GitHub source, actor and finite intake limit. The chosen Worker uses native Full Access; no additional tool permissions are created.</p>' +
+                  '<p>Confirm the exact GitHub source, actor and finite intake limit. Workers use the Team’s configured native permission mode; no additional tool permissions are created.</p>' +
                   '<label>Maximum new Demands per rolling 24h' +
                   '<input name="maxDailyTasks" type="number" min="1" max="20" required value="' +
                   safe(autoDailyLimit) + '"></label>' +
-                  '<p>The source is admitted under its finite native authorization; Worker tools follow the existing Full Access mode.</p>' +
+                  '<p>The source is admitted under its finite native authorization; Worker tools follow the existing native mode, including Full Access only when selected.</p>' +
                   '<button type="submit" class="primary-button">Authorize GitHub source</button>' +
                   '</form>') +
               '</section>' : '') +
@@ -1003,7 +1106,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         ? teamPlan : null;
       const taskList=showingTasks
         ? '<div class="sa-team-task-detail" role="region" aria-label="Demand task timeline">' +
-          (!teamPlanLoaded
+          (teamPlanFailed
+            ? '<p role="status">Could not load native WorkItems.</p>' +
+              '<button type="button" data-sa-team-demand-tasks="' + safe(demand.id) +
+              '" data-sa-retry-team-plan="true">Retry WorkItems</button>'
+            : !teamPlanLoaded
             ? '<p role="status">Loading native WorkItems…</p>'
             : scopedPlan
               ? '<ol class="sa-team-task-timeline">' +
@@ -1015,7 +1122,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
                   (item.childTicketState ? ' · Native Ticket: ' + safe(item.childTicketState) : '') +
                   (item.dependsOn.length ? ' · After: ' + safe(item.dependsOn.join(', ')) : '') +
                   '</small><small>' +
-                  safe(workItemProgressHint(item,scopedPlan.items)) + '</small></li>').join('') +
+                  safe(workItemProgressHint(item,scopedPlan.items)) + '</small>' +
+                  (item.state==='blocked' && item.lastReason
+                    ? '<small>Blocked reason: ' + safe(item.lastReason) + '</small>' : '') + '</li>').join('') +
                 '</ol>'
               : '<p>No native WorkItem plan has been issued for this Demand yet.</p>') +
           '<button type="button" data-sa-open-demand="' + safe(demand.id) +
@@ -1025,7 +1134,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         safe(demand.orchestrationId) + '"><div class="sa-demand-main">' +
         '<div class="sa-demand-meta"><span>Ticket ' + safe(demand.id.slice(0,8)) +
         '</span>' + (archived?nativeBadge('off','Archived'):'') + '</div>' +
-        '<strong>' + safe(demand.objective) + '</strong>' +
+        '<strong class="sa-demand-card-title">' + safe(demand.objective) + '</strong>' +
         nativeBadge(demand.state) +
         '<small>' + safe(presets.find(item => item.id===demand.orchestrationId)?.name ??
           'Unknown Team') + ' · Revision ' + demand.revision +
@@ -1067,7 +1176,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
                (group.label==='Awaiting decision'?'warning':group.label==='Needs attention'?'danger':
                  group.label==='Finished or stopped'?'success':'info') +
                '" aria-label="' + safe(group.label) + ' Demands">' +
-              '<h4>' + safe(group.label) + ' <span class="sa-demand-count">' +
+              '<h4 class="sa-demand-column-title">' + safe(group.label) + ' <span class="sa-demand-count">' +
               entries.length + '</span></h4><ul class="sa-tickets">' +
               (entries.map(item=>demandCard(item,scope)).join('') ||
                 '<li class="sa-empty">No Demands in this state.</li>') +
@@ -1320,7 +1429,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         '<div class="sa-ux-accordion-body">' +
         (ticketDetails?.ticket.id===inspectedTicket && ticketDetails.assignments.length
           ? ticketDetails.assignments.map(item=>
-            '<div class="sa-activity-row"><div><strong>' +
+            '<div class="sa-activity-row"><div><strong class="sa-activity-row-title">' +
             safe(botName(item.botId)) + '</strong><small>Attempt ' + item.attempt +
             ' · Updated ' + safe(activityTime(item.updatedAt)) + '</small></div>' +
             nativeBadge(item.state) + '</div>').join('')
@@ -1488,6 +1597,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     const inspectedMemberId = availableMemberIds.includes(memberInspectBotId)
       ? memberInspectBotId : (chosen?.coordinatorBotId ?? '');
     const inspectedMemberBot = bots.find(bot => bot.id === inspectedMemberId);
+    const history = chosen ? currentMemberHistory(chosen) : null;
     const inspectedMemberRole = inspectedMemberId === chosen?.coordinatorBotId
       ? 'Coordinator' : memberWorkers.includes(inspectedMemberId)
         ? 'Worker' : 'Independent reviewer';
@@ -1525,11 +1635,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       'Inspect Worker activity</button><button type="button" data-sa-team-tab="demands">' +
       'Open team board</button></div></header>' +
       (recentBotActivityTeamId===chosen.id && recentBotActivityLoaded
-        ? '<div class="sa-team-activity-list"><h4>Last recorded bot assignments</h4>' +
+        ? '<div class="sa-team-activity-list"><h4 class="sa-activity-section-title">Last recorded bot assignments</h4>' +
           [chosen.coordinatorBotId,...memberWorkers,...memberReviewers].map(id=>{
             const entry=recentBotActivity.get(id);
             return '<div class="sa-activity-row">' + botPortrait(id) +
-              '<div><strong>' + safe(botName(id)) + '</strong><small>' +
+              '<div><strong class="sa-activity-row-title">' + safe(botName(id)) + '</strong><small>' +
               (entry ? 'Ticket ' + safe(entry.ticketId.slice(0,8)) +
                 ' · Attempt ' + entry.attempt + ' · ' + safe(activityTime(entry.at)) :
                 'No assignment found in the latest 8 native Tickets') +
@@ -1539,10 +1649,10 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           }).join('') + '</div>'
         : '<p>Inspect native activity to see the most recently recorded attempt for ' +
           'each configured bot. No automatic polling or execution is started.</p>') +
-      '<h4>Recent Team Demands</h4>' +
+      '<h4 class="sa-activity-section-title">Recent Team Demands</h4>' +
       (!teamDemandsLoaded ? '<p role="status">Load native Team Demands to see activity.</p>' :
         (scopedTeamDemands.slice(0,5).map(item=>
-          '<div class="sa-activity-row"><div><strong>' + safe(item.objective) +
+          '<div class="sa-activity-row"><div><strong class="sa-activity-row-title">' + safe(item.objective) +
           '</strong><small>Ticket ' + safe(item.id.slice(0,8)) + ' · ' +
           safe(activityTime(item.updatedAt)) + '</small></div>' +
           nativeBadge(item.state) +
@@ -1584,7 +1694,16 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           : 'Read-only Coordinator or reviewer role') +
         '</dd></dl>' +
         '<p>Native bot configuration is not proof of harness eligibility or completed work.</p>' +
-        '</aside></div>' +
+        '<section class="sa-member-history" aria-label="Native member chat history"><h4>Chat history</h4>' +
+        '<p>Recorded native attempts for this Team and member. No automatic polling or execution.</p>' +
+        '<button type="button" data-sa-load-member-history>' + (history?'Refresh chat history':'Load chat history') + '</button>' +
+        (history ? (history.rows.length ? '<ul class="sa-member-history-list">' + history.rows.map(row=>
+          '<li><div><strong>Ticket ' + safe(row.ticketId) + '</strong><small>Attempt ' + row.attempt +
+          ' · ' + safe(activityTime(row.createdAt)) + (row.archived?' · Archived':'') + '</small></div>' +
+          nativeBadge(row.state) + '<button type="button" data-sa-member-chat="' + safe(row.id) +
+          '">Open chat</button></li>').join('') + '</ul>' : '<p>No recorded native chats for this member in this Team.</p>') +
+          (history.hasMore?'<button type="button" data-sa-load-older-member-history>Load older chats</button>':'') : '') +
+        '</section></aside></div>' +
         '<section class="sa-pane sa-team-policy"><header><div><h3>Execution policy</h3>' +
         '<p>Native policy is rechecked before every Demand is admitted.</p></div>' +
         '<button type="button" data-sa-team-tab="execution">Configure</button></header>' +
@@ -1638,8 +1757,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           '<article class="sa-review-card"><div class="sa-review-main">' +
           '<div class="sa-demand-meta">' + nativeBadge(item.state) +
           '<span>Ticket ' + safe(item.id.slice(0,8)) + '</span></div>' +
-          '<h4>' + safe(item.objective) + '</h4>' +
-          '<p>' + (item.state==='waiting_approval'
+          '<h4 class="sa-review-card-title">' + safe(item.objective) + '</h4>' +
+          '<p class="sa-review-card-note">' + (item.state==='waiting_approval'
             ? 'Human decision required · review native evidence before accepting or rejecting.'
             : 'Awaiting native Council (not approved) · no manual Council pass.') + '</p>' +
           '<small>' +
@@ -1739,6 +1858,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       '<button type="button" data-sa-preview>Preview import</button></div>' +
       (preview ? '<p role="status">' + preview.wouldCreate.length + ' new; ' +
         preview.unchanged.length + ' unchanged. Imported presets will be disabled.</p>' +
+        '<section aria-label="Resolved import preview"><h4>Would create disabled Teams</h4>' +
+        '<ul class="sa-list" aria-label="Would create disabled Teams">' +
+        (preview.wouldCreate.map(name=>'<li>'+safe(name)+'</li>').join('') || '<li>No new Teams.</li>') +
+        '</ul><h4>Unchanged Teams</h4><ul class="sa-list" aria-label="Unchanged Teams">' +
+        (preview.unchanged.map(name=>'<li>'+safe(name)+'</li>').join('') || '<li>No unchanged Teams.</li>') +
+        '</ul></section>' +
         '<button class="primary-button" type="button" data-sa-import>Confirm import</button>' : '') +
       '</section>';
     const teamView = chosen
@@ -1850,11 +1975,14 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     restoreBotMultiSelectState(host, multiselectState);
     restoreFocusedControl(focusedControl);
   }
-  async function refreshTicketDetails(): Promise<void> {
+  async function refreshTicketDetails(): Promise<TicketDetails | null> {
+    syncActivityContext();
     const id = inspectedTicket;
+    const teamId = selected;
+    const contextVersion = activityContextVersion;
     if (!id || !tickets.some(ticket => ticket.id === id)) {
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
-      inspectedAssignmentId = ''; return;
+      inspectedAssignmentId = ''; return null;
     }
     // Use existing native read endpoints, not model-generated summaries. A
     // revision change refreshes the snapshot before a later human decision.
@@ -1899,15 +2027,69 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       // Keep the ticket row and its grant/history pinned to one native revision.
       const index = tickets.findIndex(ticket => ticket.id === id);
       if (index >= 0) tickets[index] = snapshot.ticket;
+      if (workspaceView === 'run' && selected === teamId && activityContextVersion === contextVersion &&
+          snapshot.ticket.orchestrationId === teamId) {
+        const desiredLimit = activityDisplay?.ticketId === id && activityDisplay.teamId === teamId
+          ? activityDisplay.limit : 50;
+        activityDisplay = {ticketId:id,teamId,limit:desiredLimit,rows:snapshot.activity.slice(0,50)};
+        activityPending = false; activityError = '';
+        if (desiredLimit > 50) void loadActivityHistory(desiredLimit);
+      }
+      return snapshot;
     }
+    return null;
+  }
+  function syncActivityContext(): void {
+    const next = workspaceView === 'run' && inspectedTicket ? selected + '\0' + inspectedTicket : '';
+    if (next === activityContext) return;
+    activityContext = next;
+    activityContextVersion++;
+    activityRequest++;
+    activityDisplay = null;
+    activityPending = false;
+    activityError = '';
+  }
+  async function loadActivityHistory(limit: number): Promise<void> {
+    const id = inspectedTicket, teamId = selected;
+    const ticket = ticketDetails?.ticket;
+    const version = activityContextVersion, request = ++activityRequest;
+    if (!id || workspaceView !== 'run' || !ticket || ticket.id !== id ||
+        ticket.orchestrationId !== teamId || !tickets.some(item =>
+          item.id === id && item.orchestrationId === teamId) ||
+        ![100,200].includes(limit)) return;
+    activityDisplay = {ticketId:id,teamId,limit,rows:ticketDetails!.activity.slice(0,50)};
+    activityPending = true; activityError = '';
+    render();
+    const current = () => request === activityRequest && version === activityContextVersion &&
+      workspaceView === 'run' && selected === teamId && inspectedTicket === id &&
+      ticketDetails?.ticket.id === id && ticketDetails.ticket.orchestrationId === teamId;
+    try {
+      const rows = await call<Activity[]>('superagent_activity',{ticketId:id,limit});
+      if (!current()) return;
+      if (!Array.isArray(rows) || rows.length > limit) throw new Error('Native activity returned an invalid bounded history.');
+      activityDisplay = {ticketId:id,teamId,limit,rows};
+      activityPending = false; activityError = '';
+    } catch (cause) {
+      if (!current()) return;
+      activityPending = false;
+      activityError = cause instanceof Error ? cause.message : 'Native activity could not be loaded.';
+    }
+    render();
   }
   async function reload(): Promise<void> {
     loading = true;
+    const returning=memberHistoryReturn;
+    memberHistoryReturn=null;
+    const returningRun=runChatReturn;
+    runChatReturn=null;
+    let returnFocusId='';
+    let returnRunSessionId='';
     // Mutations invalidate the cross-Team index. Never show stale global
     // status as if the native Tickets had already been re-read.
     allDemands = []; allDemandsLoaded = false; allDemandsHasMore = false;
     teamDemands = []; teamDemandsLoaded = false; teamDemandsHasMore = false;
-    teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false;
+    teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
+    memberHistory=null;
     recentBotActivityTeamId=''; recentBotActivityLoaded=false;
     recentBotActivity.clear();
     reviewQueue = []; reviewQueueLoaded = false;
@@ -1947,7 +2129,15 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         }
         tickets = [historical.ticket, ...tickets];
       }
-      await refreshTicketDetails();
+      const freshRunDetails=await refreshTicketDetails();
+      if (returningRun && workspaceView==='run' && selected===returningRun.teamId &&
+          inspectedTicket===returningRun.ticketId && freshRunDetails?.ticket.id===returningRun.ticketId &&
+          freshRunDetails.ticket.orchestrationId===returningRun.teamId &&
+          freshRunDetails.assignments.some(item=>item.id===returningRun.assignmentId &&
+            item.botId===returningRun.botId && item.sessionId===returningRun.sessionId)) {
+        inspectedAssignmentId=returningRun.assignmentId;
+        returnRunSessionId=returningRun.sessionId;
+      }
       if (roleRoster && selected) {
         roleRoster = await call<TeamRoster>('superagent_roster',{orchestrationId:selected});
         workerOrder = [...roleRoster.workerBotIds];
@@ -1992,8 +2182,30 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         autoStatus = null;
       }
       error = '';
+      const live=current();
+      if (returning && live?.id===returning.teamId && live.policyRevision===returning.policyRevision &&
+          currentMember(live)===returning.botId && memberHistoryIsVisible()) {
+        // Restore one bounded, freshly scoped native page, not cached chat data.
+        await loadMemberHistory(live,false,returning.cursor);
+        returnFocusId=returning.assignmentId;
+      }
     } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
-    finally { loading = false; if (!busy) render(); }
+    finally {
+      loading = false;
+      if (!busy) {
+        render();
+        if (returnFocusId) {
+          const button=host.querySelector<HTMLButtonElement>('[data-sa-member-chat="'+CSS.escape(returnFocusId)+'"]') ??
+            host.querySelector<HTMLButtonElement>('[data-sa-load-member-history]');
+          if (button) { button.focus({preventScroll:false}); host.dataset.memberHistoryRestored='true'; }
+        }
+        if (returnRunSessionId) {
+          const button=host.querySelector<HTMLButtonElement>(
+            '[data-sa-open-assignment-chat="'+CSS.escape(returnRunSessionId)+'"]');
+          if (button) { button.focus({preventScroll:false}); host.dataset.memberHistoryRestored='true'; }
+        }
+      }
+    }
   }
   async function work(action: () => Promise<void>): Promise<void> {
     if (busy) return;
@@ -2227,33 +2439,58 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       return;
     }
     if (target.dataset.saOpenAssignmentChat) {
+      const teamId=selected, ticketId=inspectedTicket;
       const assignment = ticketDetails?.assignments.find(item =>
         item.sessionId === target.dataset.saOpenAssignmentChat &&
         item.id === inspectedAssignmentId);
-      if (!assignment || ticketDetails?.ticket.id !== inspectedTicket) return;
+      if (!assignment || ticketDetails?.ticket.id !== ticketId ||
+          ticketDetails.ticket.orchestrationId !== teamId) return;
+      const requestCurrent=beginMemberChatNavigation();
+      const isCurrent=()=>requestCurrent() && selected===teamId &&
+        inspectedTicket===ticketId && inspectedAssignmentId===assignment.id &&
+        ticketDetails?.ticket.id===ticketId && ticketDetails.ticket.orchestrationId===teamId &&
+        ticketDetails.assignments.some(item=>item.id===assignment.id &&
+          item.botId===assignment.botId && item.sessionId===assignment.sessionId);
+      const rememberReturn=()=>{
+        if (!isCurrent() || workspaceView!=='run') return;
+        runChatReturn={teamId,ticketId,assignmentId:assignment.id,
+          botId:assignment.botId,sessionId:assignment.sessionId};
+      };
       host.dispatchEvent(new CustomEvent('superagent-open-bot-chat',{
-        detail:{sessionId:assignment.sessionId, botId:assignment.botId},
+        detail:{sessionId:assignment.sessionId, botId:assignment.botId,isCurrent,rememberReturn},
       }));
       return;
     }
     if (target.dataset.saOpenWorkitemChat) {
       const childId = target.dataset.saOpenWorkitemChat;
-      const item = workPlan?.ticketId === inspectedTicket &&
-        workPlan.items.find(entry => entry.childTicketId === childId);
-      if (!item || !childId) return;
+      const teamId=selected, parentTicketId=inspectedTicket, plan=workPlan;
+      const item = plan?.ticketId === parentTicketId &&
+        plan.items.find(entry => entry.childTicketId === childId);
+      if (!item || !childId || !plan) return;
+      const requestCurrent=beginMemberChatNavigation();
+      const isCurrent=()=>requestCurrent() && selected===teamId &&
+        inspectedTicket===parentTicketId && workPlan===plan &&
+        plan.items.some(entry=>entry.id===item.id && entry.childTicketId===childId &&
+          entry.workerBotId===item.workerBotId);
       void work(async () => {
-        const snapshot = await call<TicketDetails>('superagent_snapshot',{
-          ticketId:childId, limit:10,
-        });
-        if (snapshot.ticket.id !== childId || !workPlan?.items.some(entry =>
-          entry.childTicketId === childId && entry.workerBotId === item.workerBotId)) {
+        let snapshot:TicketDetails;
+        try {
+          snapshot = await call<TicketDetails>('superagent_snapshot',{
+            ticketId:childId, limit:10,
+          });
+        } catch (cause) {
+          if (!isCurrent()) return;
+          throw cause;
+        }
+        if (!isCurrent()) return;
+        if (snapshot.ticket.id !== childId || snapshot.ticket.orchestrationId !== teamId) {
           throw new Error('Native WorkItem identity changed; reload its plan.');
         }
         const assignment = snapshot.assignments.find(entry =>
           entry.botId === item.workerBotId && Boolean(entry.sessionId));
         if (!assignment) throw new Error('This WorkItem has no native bot conversation yet.');
         host.dispatchEvent(new CustomEvent('superagent-open-bot-chat',{
-          detail:{sessionId:assignment.sessionId, botId:assignment.botId},
+          detail:{sessionId:assignment.sessionId, botId:assignment.botId,isCurrent},
         }));
       });
       return;
@@ -2305,6 +2542,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       activityMode = mode as typeof activityMode;
       render();
       host.querySelector<HTMLButtonElement>('[data-sa-activity-mode="' + mode + '"]')?.focus({preventScroll:true});
+      return;
+    }
+    if (target.dataset.saActivityLoad) {
+      const limit = Number(target.dataset.saActivityLoad);
+      if ((limit !== 100 && limit !== 200) || activityPending) return;
+      void loadActivityHistory(limit);
       return;
     }
     if (target.dataset.saGlobalDemandLayout) {
@@ -2396,24 +2639,33 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       const demand=teamDemands.find(item=>item.id===ticketId &&
         item.orchestrationId===teamId && Boolean(item.archived)===teamArchived);
       if (!demand || workspaceView!=='team' || teamPanel!=='demands') return;
-      if (teamPlanTicketId===ticketId) {
-        teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false;render();return;
+      const retry=target.hasAttribute('data-sa-retry-team-plan');
+      if (retry && (teamPlanTicketId!==ticketId || !teamPlanFailed)) return;
+      if (!retry && teamPlanTicketId===ticketId) {
+        teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
+        render();return;
       }
-      teamPlanTicketId=ticketId; teamPlan=null; teamPlanLoaded=false;
+      teamPlanTicketId=ticketId; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
       void work(async()=>{
-        const plan=await call<DemandPlanEvidence|null>('superagent_demand_plan',{ticketId});
-        if (selected!==teamId || teamPlanTicketId!==ticketId) return;
-        if (plan?.ticketId && plan.ticketId!==ticketId) {
-          throw new Error('Native WorkItem plan belongs to another Demand.');
+        try {
+          const plan=await call<DemandPlanEvidence|null>('superagent_demand_plan',{ticketId});
+          if (selected!==teamId || teamPlanTicketId!==ticketId) return;
+          if (plan?.ticketId && plan.ticketId!==ticketId) {
+            throw new Error('Native WorkItem plan belongs to another Demand.');
+          }
+          teamPlan=plan; teamPlanLoaded=true;
+        } catch (cause) {
+          if (selected===teamId && teamPlanTicketId===ticketId) teamPlanFailed=true;
+          throw cause;
         }
-        teamPlan=plan; teamPlanLoaded=true;
       });
       return;
     }
     if (target.hasAttribute('data-sa-return-team')) {
       workspaceView = 'team'; render(); return;
     }
-    if (target.hasAttribute('data-sa-back-runs')) {
+    if (target.hasAttribute('data-sa-back-runs') ||
+        (target.hasAttribute('data-sa-close-details') && workspaceView === 'run')) {
       workspaceView = returnToTeamTasks ? 'team' : 'runs';
       if (returnToTeamTasks) teamPanel='demands';
       inspectedTicket = ''; ticketDetails = null;
@@ -2465,8 +2717,38 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       }
       return;
     }
+    if (target.hasAttribute('data-sa-load-member-history') || target.hasAttribute('data-sa-load-older-member-history')) {
+      const cfg=current();
+      if (!cfg || !memberHistoryIsVisible() || busy || loading) return;
+      const older=target.hasAttribute('data-sa-load-older-member-history');
+      void work(async()=>{await loadMemberHistory(cfg,older);});
+      return;
+    }
+    if (target.dataset.saMemberChat) {
+      const cfg=current();
+      if (!cfg || !memberHistoryIsVisible() || busy || loading) return;
+      const row=currentMemberHistory(cfg)?.rows.find(entry=>entry.id===target.dataset.saMemberChat);
+      if (!row) return;
+      const requestCurrent=beginMemberChatNavigation(), page=currentMemberHistory(cfg);
+      const isCurrent=()=>{
+        const live=current();
+        return requestCurrent() && memberHistoryIsVisible() && live?.id===cfg.id &&
+          currentMemberHistory(live)===page && Boolean(page?.rows.some(entry=>entry===row));
+      };
+      const rememberReturn=()=>{
+        if (!isCurrent() || !page) return;
+        const prior=page.rows[page.rows.indexOf(row)-1];
+        memberHistoryReturn={teamId:cfg.id,botId:row.botId,policyRevision:cfg.policyRevision,
+          assignmentId:row.id,...(prior?{cursor:{id:prior.id,createdAt:prior.createdAt}}:{})};
+      };
+      host.dispatchEvent(new CustomEvent('superagent-open-bot-chat',{
+        detail:{sessionId:row.sessionId,botId:row.botId,isCurrent,rememberReturn},
+      }));
+      return;
+    }
     if (target.dataset.saMemberInspect) {
       if (!current()) return;
+      memberHistory=null;
       memberInspectBotId = target.dataset.saMemberInspect;
       render();
       host.querySelector<HTMLButtonElement>(
@@ -2761,12 +3043,13 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         }
         return;
       }
+      memberHistory=null;
       selected = next;
       teamArchived = false; // A new Team opens its own active work, never another Team's archive.
       tickets = [];
       inspectedTicket = ''; ticketDetails = null; threadLinks = [];
       teamDemands=[]; teamDemandsLoaded=false; teamDemandsHasMore=false;
-      teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false;
+      teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
       inspectedAssignmentId = ''; roleRoster = null; effectiveTeam = null; teamStrategy = null;
       sourcesLoaded = false; sources = []; decisionSourceId = ''; decisions = [];
       sourceIntegrity = null;
@@ -2903,7 +3186,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     if (target.dataset.saAutoRevoke) {
       const sourceId = target.dataset.saAutoRevoke;
       const src = sources.find(src => src.id === sourceId);
-      if (!src || !autoStatus?.enabled || autoStatus.sourceId !== sourceId) return;
+      if (!src || !autoStatus?.grantActive || autoStatus.sourceId !== sourceId) return;
       ask('Revoke this exact read-only GitHub Auto source? All pending admissions will be blocked; existing matching native Tickets are stopped, and ordinary Observe receipts remain intact.',async () => {
         const outcome=await call<AutoSourceStatus>('superagent_auto_revoke',{
           sourceId,expectedRevision:src.policyRevision,
@@ -3026,7 +3309,18 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       render(); return;
     }
     if (target.hasAttribute('data-sa-close-assignment')) {
-      inspectedAssignmentId = ''; render(); return;
+      const returnFocus = assignmentReturnFocus;
+      inspectedAssignmentId = ''; assignmentReturnFocus = null; render();
+      if (returnFocus) {
+        const graphTrigger = returnFocus.graph ? Array.from(
+          host.querySelectorAll<HTMLButtonElement>('[data-sa-graph-inspect-assignment]'),
+        ).find(button => button.dataset.saGraphInspectAssignment === returnFocus.id) : null;
+        (graphTrigger ?? Array.from(
+          host.querySelectorAll<HTMLButtonElement>('[data-sa-inspect-assignment]'),
+        ).find(button => button.dataset.saInspectAssignment === returnFocus.id))
+          ?.focus({preventScroll:true});
+      }
+      return;
     }
     if (target.dataset.saGraphInspectAssignment) {
       const assignmentId = target.dataset.saGraphInspectAssignment;
@@ -3042,15 +3336,18 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           snapshot.ticket.id !== inspectedTicket ||
           node.botId !== assignment.botId || node.attempt !== assignment.attempt) return;
       inspectedAssignmentId = assignmentId;
+      assignmentReturnFocus = {id:assignmentId,graph:true};
       render();
       host.querySelector<HTMLElement>('.sa-assignment-inspector')?.focus({preventScroll:true});
       return;
     }
     if (target.dataset.saInspectAssignment) {
+      const assignmentId = target.dataset.saInspectAssignment;
       if (ticketDetails?.ticket.id !== inspectedTicket ||
-          !ticketDetails.assignments.some(item => item.id === target.dataset.saInspectAssignment)) return;
-      inspectedAssignmentId = inspectedAssignmentId === target.dataset.saInspectAssignment
-        ? '' : target.dataset.saInspectAssignment;
+          !ticketDetails.assignments.some(item => item.id === assignmentId)) return;
+      const opening = inspectedAssignmentId !== assignmentId;
+      inspectedAssignmentId = opening ? assignmentId : '';
+      assignmentReturnFocus = opening ? {id:assignmentId,graph:false} : null;
       render();
       return;
     }
@@ -3062,11 +3359,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       workWriteItemKey = ''; workWritePaths = '';
       const id = target.dataset.saInspectTicket;
       if (inspectedTicket === id) {
-        if (workspaceView === 'run') void work(refreshTicketDetails);
+        if (workspaceView === 'run') void work(async()=>{ await refreshTicketDetails(); });
         else { inspectedTicket = ''; ticketDetails = null; inspectedAssignmentId = ''; render(); }
       } else {
         inspectedTicket = id; ticketDetails = null; inspectedAssignmentId = '';
-        void work(refreshTicketDetails);
+        void work(async()=>{ await refreshTicketDetails(); });
       }
       return;
     }
@@ -3619,16 +3916,23 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           teamStrategy.executionMode === 'off') return;
       const key = taskKey;
       void work(async () => {
-        const admitted = await call<Ticket>('superagent_start_demand',{
+        const admitted = await call<DemandAdmission>('superagent_start_demand',{
           orchestrationId:selectedConfig.id, objective, requestKey:key,
         });
-        if (!admitted.id || admitted.orchestrationId !== selectedConfig.id)
-          throw new Error('Native Demand admission returned a mismatched Team or missing Ticket.');
+        if (!admitted.ticketId || admitted.orchestrationId !== selectedConfig.id ||
+            admitted.requestKey !== key || !['dispatched','alreadyAdmitted','launchFailed','launchUnconfirmed'].includes(admitted.launchState))
+          throw new Error('Native Demand admission returned a mismatched or invalid receipt.');
         taskKey = crypto.randomUUID(); demandObjective = '';
         demandPreflight = null;
-        inspectedTicket = admitted.id;
+        inspectedTicket = admitted.ticketId;
         workspaceView = 'run';
         await reload();
+        if (admitted.launchState === 'launchFailed')
+          feedback = 'Demand admitted; Coordinator launch failed. Inspect its durable state before retrying.';
+        else if (admitted.launchState === 'launchUnconfirmed')
+          feedback = 'Demand admitted; Coordinator launch could not be confirmed. Inspect its durable state before retrying.';
+        else if (admitted.launchState === 'alreadyAdmitted')
+          feedback = 'Demand already admitted; showing its current state.';
       });
     }
   });

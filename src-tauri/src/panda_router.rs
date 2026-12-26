@@ -1,9 +1,10 @@
-//! Panda Router: picks the model for a task, in process. A native port of PandaOrchestrator v4.3
+//! Panda Router: picks the model for a task. A native port of PandaOrchestrator v4.3
 //! (github.com/aicodeking/PandaOrchestrator @ 83e408c): an int8 ONNX task profiler (or a keyword heuristic
 //! when the model files are not installed), the learned success head, and the v4 policy with its
 //! escalation ladder. Nothing here touches the network; `model_routing` downloads the profiler and owns
 //! the process-wide router.
 
+mod astra;
 mod cards;
 mod heuristic;
 mod matcher;
@@ -31,15 +32,20 @@ pub use tiers::Tier;
 /// User tier list: card id for rated models, `<provider>/<model>` for unrated ones (`tier_key`).
 pub type Tiers = HashMap<String, Tier>;
 
-/// Whether this build carries the ONNX profiler (see `panda_onnx` in build.rs).
+/// Whether this build ships the ONNX profiler helper (see `panda_onnx` in build.rs).
 pub const ONNX_AVAILABLE: bool = cfg!(panda_onnx);
 use profile::{TaskProfile, CATEGORIES, N_DIFFICULTY};
 
-/// Model files downloaded into the router directory: (file name, sha256 hex).
-pub const ASSETS: &[(&str, &str)] = &[
-    ("model.int8.onnx", "b52d463905808efd892c91917e3010985359e259fe7a514ae083967c98fa2216"),
-    ("tokenizer.json", "ca870c678352403d107496dc78899fa666ed0f56fef63e88ae398fafe5d78c45"),
-];
+/// Model files downloaded into the router directory: (file name, sha256 hex), as the helper checks them.
+pub use pandacode_engine_protocol::profiler::ASSETS;
+pub use pandacode_engine_protocol::profiler::{ErrorKind, ErrorReply};
+#[cfg(panda_onnx)]
+pub(crate) use onnx::stop_all as stop_profilers;
+#[cfg(not(panda_onnx))]
+pub(crate) fn stop_profilers() -> bool {
+    onnx::stop_all();
+    true
+}
 pub const ASSET_BASE_URL: &str = "https://raw.githubusercontent.com/aicodeking/PandaOrchestrator/83e408c794ef1d09b6d13b6ad8734e984f552402/artifacts/panda-router-v4/";
 /// Directory (under app data) for the files in `ASSETS`; versioned so v2 files are never reused.
 pub const ASSET_DIR: &str = "panda-router/v4";
@@ -86,6 +92,8 @@ pub struct TaskContext {
     pub files_in_scope: Option<u32>,
     /// The task runs as a tool-using agent: the profiler sees it and only tool-capable models qualify.
     pub requires_tools: bool,
+    /// Visual design work (Design Mode): prefers Astra, then Opus, like a 3D or UI/UX task text.
+    pub design_work: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -115,7 +123,7 @@ pub struct Routed {
 #[serde(rename_all = "camelCase")]
 pub struct Route {
     pub pick: Option<Routed>,
-    /// Upstream `choice.decided_by`: `policy:<mode>[:relaxed|:equal_p_cheaper]`, `escalation_ladder`,
+    /// Upstream `choice.decided_by`: `policy:<mode>[:relaxed|:equal_p_cheaper][:medium_preferred]`, `escalation_ladder`,
     /// `escalation:stronger`, `escalation:strongest_left` or `none:all_filtered`.
     pub decided_by: String,
     /// Best first, at most 5.
@@ -134,6 +142,9 @@ pub struct Route {
     /// "onnx" or "heuristic".
     pub profiler: &'static str,
     pub latency_ms: f64,
+    /// The pick is the visual-work preference (eligible Astra, else Opus) for 3D or visual design.
+    #[serde(skip)]
+    pub visual_preference: bool,
 }
 
 pub struct Router {
@@ -147,6 +158,11 @@ pub fn resolve_card(provider: &str, model: &str, name: &str) -> Option<&'static 
     catalog.resolve(provider, model, name).map(|i| catalog.cards[i].id.as_str())
 }
 
+/// Whether a task text is 3D or visual design work (the Astra-then-Opus preference).
+pub fn is_visual_work(text: &str) -> bool {
+    astra::is_visual(text, false)
+}
+
 /// A model's tier-list key: its card id when rated (the same model on several harnesses shares it),
 /// else `<provider>/<model>`.
 pub fn tier_key(provider: &str, model: &str, name: &str) -> (String, Option<&'static str>) {
@@ -158,8 +174,9 @@ pub fn tier_key(provider: &str, model: &str, name: &str) -> (String, Option<&'st
 
 impl Router {
     /// Loads the ONNX profiler from `dir` (model.int8.onnx + tokenizer.json, checked against `ASSETS`).
-    pub fn load(dir: &Path) -> Result<Router, String> {
-        cards::catalog()?;
+    /// Only `ErrorKind::CorruptAsset` says those files are bad; a missing or crashed helper does not.
+    pub fn load(dir: &Path) -> Result<Router, ErrorReply> {
+        cards::catalog().map_err(ErrorReply::engine)?;
         Ok(Router { onnx: Some(OnnxProfiler::load(dir)?) })
     }
 
@@ -281,7 +298,7 @@ impl Router {
         let cards: Vec<&cards::Card> = (0..rated.entries.len()).map(|i| rated.card(i)).collect();
         let abilities: Vec<Option<f64>> = (0..rated.entries.len()).map(|i| rated.ability(i)).collect();
         let difficulty = difficulty.unwrap_or(profile.difficulty);
-        let d = matcher::decide(&matcher::Request {
+        let mut d = matcher::decide(&matcher::Request {
             profile,
             text,
             difficulty: &difficulty,
@@ -293,6 +310,31 @@ impl Router {
             mode: prefs.mode,
             min_p: prefs.min_p,
         });
+        let level = d.difficulty.iter().enumerate().fold(0, |best, (i, p)| if *p > d.difficulty[best] { i } else { best });
+        // Fresh medium work opens on the preferred model when it is an eligible candidate (`order` holds only
+        // candidates: not excluded, paused, failed or filtered out); the rest of the ladder stays the fallback.
+        // A user ranking of any eligible model is an explicit choice: every mode keeps the normal policy and ladder.
+        let has_tiers = d.order.iter().any(|&i| rated.entries[i].2.is_some());
+        let preferred = if has_tiers {
+            None
+        } else {
+            d.order.iter().copied().find(|&i| {
+                let m = rated.entries[i].0;
+                (m.provider.as_str(), m.model.as_str()) == policy::MEDIUM_MODEL
+            })
+        };
+        if let Some(i) = preferred.filter(|&i| policy::prefers_medium(prefs.mode, level as u8 + 1, failed.is_empty(), d.scored[i].p_lo, prefs.min_p)) {
+            if d.chosen != Some(i) {
+                d.decided_by = format!("{}:medium_preferred", d.decided_by);
+            }
+            d.chosen = Some(i);
+            for list in [&mut d.order, &mut d.ladder] {
+                list.retain(|&j| j != i);
+                list.insert(0, i);
+            }
+        }
+        let visual = astra::is_visual(text, ctx.design_work);
+        let visual_preference = astra::apply(&mut d, &cards, &abilities, visual, failed, prefs.mode, prefs.min_p);
         let routed = |i: usize| {
             let (m, _, tier) = &rated.entries[i];
             let s = &d.scored[i];
@@ -310,7 +352,6 @@ impl Router {
                 tier_p: s.tier_p,
             }
         };
-        let level = d.difficulty.iter().enumerate().fold(0, |best, (i, p)| if *p > d.difficulty[best] { i } else { best });
         let mut failed_models: Vec<PoolModel> = failed.iter().map(|&i| rated.entries[i].0.clone()).collect();
         failed_models.dedup();
         Route {
@@ -325,6 +366,7 @@ impl Router {
             category: CATEGORIES[profile.top_category()].to_string(),
             profiler: self.profiler_name(),
             latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+            visual_preference,
         }
     }
 }
@@ -356,7 +398,13 @@ impl<'a> Rated<'a> {
                 Some(card) => match entries.iter_mut().find(|(_, c, _)| matches!(c, Source::Catalog(c) if *c == card)) {
                     // A tier saved under `<provider>/<model>` while the model was unrated still applies once
                     // it has a card, from any of the card's pool entries; the card-id tier wins.
-                    Some((_, _, tier)) => *tier = tier.or_else(|| legacy(m)),
+                    Some((kept, _, tier)) => {
+                        *tier = tier.or_else(|| legacy(m));
+                        // The medium preference's exact entry stands for its card over sibling effort variants.
+                        if (m.provider.as_str(), m.model.as_str()) == policy::MEDIUM_MODEL {
+                            *kept = m;
+                        }
+                    }
                     None => entries.push((m, Source::Catalog(card), tiers.get(&catalog.cards[card].id).copied().or_else(|| legacy(m)))),
                 },
                 None => {

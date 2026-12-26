@@ -43,11 +43,15 @@ for every new IPC command.
 
 Never point a development build at your real data with risky changes: pass a
 different identifier, for example
-`npx tauri dev --config '{"identifier":"ai.pandacode.dev"}'`.
+`npm run tauri -- dev --config '{"identifier":"ai.pandacode.dev"}'`.
 
 To build an installer for your OS: `npm run tauri build`, or
 `npm run release:build` for the same packaging the release workflow uses (see
 [docs/releasing.md](docs/releasing.md)).
+
+To pass Cargo flags to both the app and its helpers, use
+`npm run tauri -- build -- --offline` or `npm run tauri -- build -- --frozen`.
+The first `--` ends npm options and the second ends Tauri options.
 
 ## Checks
 
@@ -58,18 +62,30 @@ npx tsc --noEmit                                     # typecheck
 npm run build                                        # typecheck + bundle; tests read dist/
 npm test                                             # Node unit tests (tests/*.test.mjs)
 npm run test:release                                 # release script tests
-cargo test --manifest-path src-tauri/Cargo.toml      # Rust tests
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+npm run test:rust                                    # build native helpers and run Rust app tests
+cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
 ```
+
+Some Rust tests start the same helpers as the desktop app. If you run
+`cargo test` directly, first run `npm run engines:build` from the repository
+root to build `pandacode-speech` and, on arm64, `pandacode-profiler`. For
+`cargo test --release`, use `npm run engines:build -- release` instead.
 
 For UI changes, also run the relevant Playwright tests in Chrome and WebKit
 (the app runs in WKWebView on macOS):
 
 ```sh
-npx playwright install chromium webkit               # once
+npx playwright install webkit                        # once
 npx playwright test tests/your-area.spec.ts
 npx playwright test -c playwright.webkit.config.ts tests/your-area.spec.ts
 ```
+
+The Chrome suite drives your installed Google Chrome rather than Playwright's
+bundled Chromium: `playwright.config.ts` sets `executablePath` to
+`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, which
+`PANDACODE_TEST_CHROME` overrides. WebKit is the only browser Playwright has to
+download. The test server is reused if one is already on the port, so in a
+second checkout set `PW_PORT=<free port>` to avoid testing another checkout.
 
 The full browser suite takes several minutes; pass file paths or `-g "title"`
 for a subset. Ordinary tests never call paid models. Live provider tests are
@@ -80,8 +96,14 @@ When a change alters how the app looks, refresh the README screenshots with
 browser preview with the sample data in `scripts/screenshots/showcase.js` and
 writes framed WebP images to `docs/screenshots/`.
 
-CI (`.github/workflows/ci.yml`) runs the typecheck, unit tests, website build,
-and `cargo test --lib`/Clippy on Linux for every pull request.
+CI (`.github/workflows/ci.yml`) runs the typecheck and bundle (`npm run build`),
+the Node unit tests, release-script tests and website build on Linux;
+`cargo test --locked --lib` and Clippy on Linux, plus the release-profile
+real-audio smoke; the Panda Router ONNX parity tests on macOS; and Clippy
+across Apple silicon, Intel Mac, Windows x64, Windows arm64 and Linux arm64.
+Extended also runs npm lockfile and RustSec audits and the mobile dependency,
+Expo compatibility, typecheck, lint and test checks. CI does not run the
+Playwright suite or build installers, so run browser tests yourself for UI changes.
 
 ## Pull requests
 
@@ -106,8 +128,12 @@ Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `ci`.
 - No telemetry, analytics or calls home. Network requests must go only to
   services the user chose, or be public, anonymous checks documented in the
   README's privacy section.
-- Never commit secrets, API keys or personal paths. Provider keys belong in the
-  OS keychain (`secret_store.rs`).
+- Never commit secrets, API keys or personal paths. Provider keys go through
+  `secret_store.rs`, which keeps them in a 0600 `secrets.json` in app data on
+  macOS (legacy Keychain entries are migrated on access) and in the OS store
+  on Linux and Windows unless `PANDACODE_SECRETS_FILE=1` is set. Do not expose
+  raw credentials to the webview or agent prompts. Keep existing Extended
+  controls and authorization for explicit cloud credential transfer.
 - Keep files small and focused, and handle errors explicitly.
 - By contributing, you agree your contributions are licensed under the
   [PandaCode License](LICENSE).

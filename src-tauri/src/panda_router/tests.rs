@@ -89,7 +89,12 @@ fn fixture() -> Fixture {
 }
 
 fn ctx(c: &FixtureContext) -> TaskContext {
-    TaskContext { repo_languages: c.repo_languages.clone(), files_in_scope: c.files_in_scope, requires_tools: c.requires_tools }
+    TaskContext {
+        repo_languages: c.repo_languages.clone(),
+        files_in_scope: c.files_in_scope,
+        requires_tools: c.requires_tools,
+        ..TaskContext::default()
+    }
 }
 
 fn card_model(id: &str) -> PoolModel {
@@ -137,8 +142,21 @@ fn check_profile(label: &str, got: &TaskProfile, want: &FixtureProfile, tol: f64
     close(&format!("{label} out_p50"), got.out_p50, want.out_p50, tol);
 }
 
+/// PandaCode's visual override (`astra::apply`), unknown upstream: a fresh 3D/visual route whose expected
+/// pick is Opus (the fixture pool has no Astra) also opens on Opus, so Opus moves to the ladder head and
+/// every other rung keeps upstream's order. Any other route keeps upstream's ladder unchanged.
+fn expected_ladder(text: &str, want: &FixtureRoute) -> Vec<String> {
+    let opus = super::astra::CURRENT_OPUS_CARD;
+    let mut ladder = want.ladder.clone();
+    if super::is_visual_work(text) && want.failed.is_none() && want.pick.as_deref() == Some(opus) {
+        ladder.retain(|id| id != opus);
+        ladder.insert(0, opus.to_string());
+    }
+    ladder
+}
+
 /// `p_tol` on top of upstream's rounding (half a unit in the last kept place).
-fn check_route(label: &str, got: &Route, want: &FixtureRoute, p_tol: f64) {
+fn check_route(label: &str, got: &Route, want: &FixtureRoute, want_ladder: &[String], p_tol: f64) {
     assert_eq!(got.pick.as_ref().map(|r| r.card_id.as_str()), want.pick.as_deref(), "{label} pick");
     assert_eq!(got.decided_by, want.decided_by, "{label} decided_by");
     assert_eq!(got.difficulty, want.difficulty, "{label} difficulty");
@@ -147,7 +165,7 @@ fn check_route(label: &str, got: &Route, want: &FixtureRoute, p_tol: f64) {
     let want_ids: Vec<&str> = want.ranking.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, want_ids, "{label} ranking");
     let ladder: Vec<&str> = got.ladder.iter().map(|r| r.card_id.as_str()).collect();
-    assert_eq!(ladder, want.ladder, "{label} ladder");
+    assert_eq!(ladder, want_ladder, "{label} ladder");
     for (i, (g, w)) in got.distribution.iter().zip(&want.distribution).enumerate() {
         close(&format!("{label} distribution[{i}]"), *g, *w, 5e-7 + p_tol);
     }
@@ -187,7 +205,7 @@ fn check_routes(router: &Router, fx: &Fixture, pick: impl Fn(&FixtureRoutes) -> 
         ];
         for (name, mode, min_p, want) in modes {
             let got = router.route(&task.text, &c, &pool, &Preferences { mode, min_p }, &[], &Tiers::new()).unwrap();
-            check_route(&format!("task {n} {name}"), &got, want, p_tol);
+            check_route(&format!("task {n} {name}"), &got, want, &expected_ladder(&task.text, want), p_tol);
         }
         // The chain both ways: `escalate` step by step, and `route` with every failure at once.
         let prefs = Preferences::default();
@@ -196,10 +214,47 @@ fn check_routes(router: &Router, fx: &Fixture, pick: impl Fn(&FixtureRoutes) -> 
         for (k, want) in routes.escalate.iter().enumerate() {
             let m = card_model(want.failed.as_deref().unwrap());
             prev = router.escalate(&task.text, &c, &pool, &prefs, &prev, std::slice::from_ref(&m), &Tiers::new()).unwrap();
-            check_route(&format!("task {n} escalate {k}"), &prev, want, p_tol);
+            check_route(&format!("task {n} escalate {k}"), &prev, want, &want.ladder, p_tol);
             failed.push(m);
             let all = router.route(&task.text, &c, &pool, &prefs, &failed, &Tiers::new()).unwrap();
-            check_route(&format!("task {n} route failed={k}"), &all, want, p_tol);
+            check_route(&format!("task {n} route failed={k}"), &all, want, &want.ladder, p_tol);
+        }
+    }
+}
+
+#[test]
+fn visual_parity_fixture_only_moves_opus_to_the_ladder_head() {
+    let fx = fixture();
+    let opus = super::astra::CURRENT_OPUS_CARD;
+    assert!(fx.pool.iter().any(|id| id == opus) && !fx.pool.iter().any(|id| id == super::astra::ASTRA_CARD));
+    let visual: Vec<usize> = (0..fx.tasks.len()).filter(|&n| super::is_visual_work(&fx.tasks[n].text)).collect();
+    assert_eq!(visual, [12], "only the Figma pricing page is visual");
+    let task = &fx.tasks[12];
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for (profiler, routes) in [("heuristic", &task.routes.heuristic), ("onnx", &task.routes.onnx)] {
+        for want in [&routes.balanced, &routes.cheapest, &routes.cheapest75, &routes.quality] {
+            assert_eq!(want.pick.as_deref(), Some(opus), "{profiler}");
+            let ladder = expected_ladder(&task.text, want);
+            // Same rungs, Opus first, the rest in upstream's order.
+            assert_eq!(ladder[0], opus);
+            assert_eq!(ladder[1..], want.ladder.iter().filter(|id| *id != opus).cloned().collect::<Vec<_>>()[..]);
+            let pinned = if profiler == "onnx" {
+                ["claude-opus-5.5", "claude-haiku-5.5", "codex-gpt-6-luna"]
+            } else {
+                ["claude-opus-5.5", "claude-haiku-5.5", "grok-4.6"]
+            };
+            assert_eq!(ladder, ids(&pinned), "{profiler}");
+        }
+        // Every escalation follows a failed Opus, which the override leaves alone: upstream's ladder stands.
+        assert_eq!(routes.escalate[0].failed.as_deref(), Some(opus));
+        for want in &routes.escalate {
+            assert_eq!(expected_ladder(&task.text, want), want.ladder, "{profiler}");
+        }
+    }
+    // Non-visual fixtures keep upstream's ladder verbatim.
+    for (n, t) in fx.tasks.iter().enumerate().filter(|(n, _)| !visual.contains(n)) {
+        for want in [&t.routes.onnx.balanced, &t.routes.onnx.quality, &t.routes.heuristic.balanced] {
+            assert_eq!(expected_ladder(&t.text, want), want.ladder, "task {n}");
         }
     }
 }
@@ -207,7 +262,7 @@ fn check_routes(router: &Router, fx: &Fixture, pick: impl Fn(&FixtureRoutes) -> 
 #[test]
 fn catalog_loads_every_card() {
     let catalog = cards::catalog().unwrap();
-    assert_eq!(catalog.cards.len(), 156);
+    assert_eq!(catalog.cards.len(), 172);
     assert!(catalog.by_id(matcher::DEFAULT_CARD).is_some());
 }
 
@@ -217,11 +272,18 @@ fn resolves_pandacode_models() {
         (("claude", "opus", "Opus"), Some("claude-opus-5.5")),
         (("claude", "sonnet", "Sonnet"), Some("claude-sonnet-5.5")),
         (("claude", "haiku", "Haiku"), Some("claude-haiku-5.5")),
-        (("claude", "fable", "Fable"), Some("claude-fable-5.1")),
+        (("claude", "fable", "Fable"), Some("claude-fable-5.2")),
+        (("claude", "claude-fable-5-2", "Fable 5.2"), Some("claude-fable-5.2")),
+        (("claude", "claude-fable-5-1", "Fable 5.1"), Some("claude-fable-5.1")),
+        (("claude", "claude-fable-5", "Fable 5"), Some("claude-fable-5")),
         (("claude", "claude-haiku-4-5-20251001", "Haiku 4.5"), Some("claude-haiku-4.5")),
         (("claude", "default", "Default · Claude Opus 5.5 · Claude Code"), Some("claude-opus-5.5")),
         (("claude", "default", "Default"), None),
         (("codex", "gpt-6-luna", "GPT-6 Luna"), Some("codex-gpt-6-luna")),
+        (("codex", "gpt-6.2-sol", "GPT-6.2 Sol"), Some("codex-gpt-6.2-sol")),
+        (("opencode", "openrouter/openai/gpt-6.2-sol", "GPT-6.2 Sol"), Some("codex-gpt-6.2-sol")),
+        (("codex", "gpt-6.2-astra", "GPT-6.2 Astra"), Some("codex-gpt-6.2-astra")),
+        (("codex", "gpt-6.3-astra", "GPT-6.3 Astra"), Some("codex-gpt-6.3-astra")),
         (("codex", "gpt-5.6-terra", "GPT-5.6 Terra"), Some("codex-gpt-5.6-terra")),
         (("codex", "gpt-5.6-luna", "GPT-5.6 Luna"), Some("codex-gpt-5.6-luna")),
         (("codex", "default", "Default · GPT-6 Luna · Codex"), Some("codex-gpt-6-luna")),
@@ -238,7 +300,17 @@ fn resolves_pandacode_models() {
         (("grok", "default", "Default"), None),
         (("muse", "muse-wonder-1.0", "Muse Wonder"), Some("muse-wonder-1.0")),
         (("muse", "muse-spark-1.3", "Muse Spark 1.3"), Some("openrouter-muse-spark-1.3")),
+        (("antigravity", "gemini-4-carbon", "Gemini 4 Carbon"), Some("gemini-4-carbon")),
+        (("antigravity", "gemini-4-carbon-high", "Gemini 4 Carbon High"), Some("gemini-4-carbon")),
+        (("antigravity", "gemini-4-hydrogen", "Gemini 4 Hydrogen"), Some("gemini-4-hydrogen")),
+        (("antigravity", "gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen Extra"), Some("gemini-4-hydrogen")),
+        (("antigravity", "gemini-4-neon", "Gemini 4 Neon"), Some("gemini-4-neon")),
+        (("antigravity", "gemini-4-neon-low", "Gemini 4 Neon Low"), Some("gemini-4-neon")),
+        (("antigravity", "gemini-4-neon-medium", "Gemini 4 Neon Medium"), Some("gemini-4-neon")),
+        (("antigravity", "gemini-4-neon-high", "Gemini 4 Neon High"), Some("gemini-4-neon")),
+        (("antigravity", "gemini-4-neon-xhigh", "Gemini 4 Neon Extra"), Some("gemini-4-neon")),
         (("kimi", "moonshot-ai/kimi-k3.1-pro-highspeed", "K3.1 Pro HS"), Some("kimi-k3.1-pro-highspeed")),
+        (("opencode", "openrouter/google/gemini-4-neon", "Gemini 4 Neon"), Some("gemini-4-neon")),
         (("opencode", "openrouter/deepseek/deepseek-v4-flash", "DeepSeek V4 Flash"), Some("openrouter-deepseek-v4-flash")),
         (("opencode", "openrouter/qwen/qwen3.8-27b", "Qwen 3.8 27B"), Some("openrouter-qwen3.8-27b")),
         (("opencode", "ollama/qwen3.8:27b", "qwen3.8:27b"), Some("ollama-qwen3.8-27b")),
@@ -291,7 +363,7 @@ fn load_rejects_wrong_checksum() {
     std::fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
     let err = Router::load(&dir).err().unwrap();
     // Builds without ONNX Runtime refuse every load before reading files.
-    assert!(err.contains("sha256") || !crate::panda_router::ONNX_AVAILABLE, "{err}");
+    assert!(err.message.contains("sha256") && err.kind == crate::panda_router::ErrorKind::CorruptAsset || !crate::panda_router::ONNX_AVAILABLE, "{err}");
     std::fs::remove_dir_all(&dir).ok();
     assert!(Router::load(&dir).is_err());
 }
@@ -301,6 +373,9 @@ fn onnx_matches_python() {
     let Some(dir) = assets() else { return };
     let router = Router::load(&dir).unwrap();
     assert!(router.is_onnx());
+    assert!(success::HEAD.covers("openrouter-gpt-6.1-sol"));
+    check_newer_models_supersede_predecessors(&router);
+    check_gemini_4_neon_prioritized_over_sol(&router);
     let onnx = router.onnx.as_ref().unwrap();
     let fx = fixture();
     for (n, task) in fx.tasks.iter().enumerate() {
@@ -316,6 +391,9 @@ fn onnx_matches_python() {
     }
     if strict() {
         check_routes(&router, &fx, |r| &r.onnx, 1e-4);
+        // A helper that dies between requests is replaced without the caller noticing.
+        crate::panda_router::stop_profilers();
+        assert_eq!(onnx.token_ids(&format_input(&fx.tasks[0].text, &ctx(&fx.tasks[0].context))).unwrap(), fx.tasks[0].ids);
         return;
     }
     let pool: Vec<PoolModel> = fx.pool.iter().map(|id| card_model(id)).collect();
@@ -357,10 +435,15 @@ fn onnx_routes_are_fast() {
 #[test]
 fn requires_tools_matches_python() {
     // Python (83e408c): format_input / HeuristicProfiler / OnnxProfiler on the same task.
-    let c = TaskContext { repo_languages: vec!["rust".into(), "typescript".into()], files_in_scope: Some(3), requires_tools: true };
+    let c = TaskContext {
+        repo_languages: vec!["rust".into(), "typescript".into()],
+        files_in_scope: Some(3),
+        requires_tools: true,
+        ..TaskContext::default()
+    };
     assert_eq!(format_input("  Fix bug ", &c), "[ctx] langs=rust,typescript files_in_scope=3 requires_tools\n[task] Fix bug");
     let text = "Fix the flaky test in queue.rs and run the suite";
-    let c = TaskContext { repo_languages: vec!["rust".into()], files_in_scope: Some(3), requires_tools: true };
+    let c = TaskContext { repo_languages: vec!["rust".into()], files_in_scope: Some(3), requires_tools: true, ..TaskContext::default() };
     close("heuristic needs_tools", heuristic::profile(text, &c).flags[profile::FLAG_NEEDS_TOOLS], 0.95, 1e-12);
     let Some(dir) = assets() else { return };
     let got = Router::load(&dir).unwrap().profile(text, &c).unwrap();
@@ -433,6 +516,156 @@ fn tiered(pairs: &[(&str, Tier)]) -> Tiers {
 fn route_mid(pool: &[PoolModel], mode: Mode, failed: &[PoolModel], tiers: &Tiers) -> Route {
     let c = TaskContext { requires_tools: true, files_in_scope: Some(3), ..TaskContext::default() };
     Router::heuristic().route(MID_TASK, &c, pool, &Preferences { mode, min_p: 0.5 }, failed, tiers).unwrap()
+}
+
+#[test]
+fn gpt_6_3_astra_has_its_own_vision_tool_card_and_never_borrows_another() {
+    let catalog = cards::catalog().unwrap();
+    let card = &catalog.cards[catalog.by_id("codex-gpt-6.3-astra").unwrap()];
+    assert_eq!((card.provider.as_str(), card.model.as_str()), ("codex", "gpt-6.3-astra"));
+    assert!(card.tools && card.vision && !card.local);
+    // Only GPT-6.3 Astra spellings reach the new card.
+    for (provider, model, name) in [
+        ("codex", "gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("opencode", "openrouter/openai/gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("codex", "default", "Default · GPT-6.3 Astra · Codex"),
+    ] {
+        assert_eq!(resolve_card(provider, model, name), Some("codex-gpt-6.3-astra"), "{provider} {model}");
+    }
+    // Older Astras, Opus, other GPT-6.3 variants and tiers never alias to it.
+    for (provider, model, want) in [
+        ("codex", "gpt-6.2-astra", Some("codex-gpt-6.2-astra")),
+        ("devin", "gpt-6-2-astra-medium", Some("codex-gpt-6.2-astra")),
+        ("devin", "gpt-6-astra-medium", Some("openrouter-gpt-6-astra")),
+        ("claude", "opus", Some("claude-opus-5.5")),
+        ("codex", "gpt-6.3-sol", None),
+        ("codex", "gpt-6.3-astra-mini", None),
+        ("codex", "gpt-6.3-astra-pro", None),
+        ("codex", "gpt-6.4-astra", None),
+    ] {
+        assert_eq!(resolve_card(provider, model, model), want, "{provider} {model}");
+    }
+}
+
+#[test]
+fn new_model_cards_are_rated_and_pickable_for_tool_tasks() {
+    for id in ["claude-fable-5.2", "codex-gpt-6.2-sol", "codex-gpt-6.2-astra", "codex-gpt-6.3-astra", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"] {
+        for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+            let route = route_mid(&[card_model(id)], mode, &[], &Tiers::new());
+            assert!(route.unrated.is_empty(), "{id} {mode:?}");
+            assert_eq!(route.ranking.len(), 1, "{id} {mode:?}");
+            let pick = route.pick.unwrap();
+            assert_eq!(pick.card_id, id, "{mode:?}");
+            assert!(pick.tier.is_none(), "{id} must have its own card");
+            assert!((0.0..=1.0).contains(&pick.p_success), "{id} {mode:?}");
+            assert_eq!(route.profiler, "heuristic");
+        }
+    }
+}
+
+fn check_newer_models_supersede_predecessors(router: &Router) {
+    let families: [(&str, &[&str]); 4] = [
+        ("codex-gpt-6.2-sol", &["openrouter-gpt-6.1-sol", "openrouter-gpt-6-sol"]),
+        ("codex-gpt-6.3-astra", &["codex-gpt-6.2-astra", "openrouter-gpt-6-astra"]),
+        ("codex-gpt-6.2-astra", &["openrouter-gpt-6-astra"]),
+        ("claude-fable-5.2", &["claude-fable-5.1", "claude-fable-5"]),
+    ];
+    let context = TaskContext { requires_tools: true, files_in_scope: Some(3), ..TaskContext::default() };
+    for (newer, predecessors) in families {
+        // Put predecessors first so pool order cannot accidentally prefer the successor.
+        let pool: Vec<_> = predecessors.iter().copied().chain([newer]).map(card_model).collect();
+        for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+            let prefs = Preferences { mode, min_p: 0.5 };
+            for tiers in [Tiers::new(), tiered(&[(predecessors[0], Tier::S)])] {
+                let route = router.route(MID_TASK, &context, &pool, &prefs, &[], &tiers).unwrap();
+                assert!(route.unrated.is_empty(), "{newer} {mode:?}");
+                assert_eq!(route.pick.as_ref().unwrap().card_id, newer, "{mode:?} {tiers:?}");
+                for row in route.pick.iter().chain(&route.ladder).chain(&route.ranking) {
+                    assert!(!predecessors.contains(&row.card_id.as_str()), "{} survived {newer} in {mode:?} {tiers:?}", row.card_id);
+                }
+                assert_eq!(route.ranking.len(), 1, "{newer} {mode:?}");
+                assert_eq!(route.ladder.len(), 1, "{newer} {mode:?}");
+            }
+            // Superseding is conditional on availability, not a retirement of the old card.
+            for predecessor in predecessors {
+                let route = router.route(MID_TASK, &context, &[card_model(predecessor)], &prefs, &[], &Tiers::new()).unwrap();
+                assert!(route.unrated.is_empty(), "{predecessor} {mode:?}");
+                assert_eq!(route.pick.as_ref().unwrap().card_id, *predecessor, "{mode:?}");
+                assert_eq!(route.ranking.len(), 1, "{predecessor} {mode:?}");
+                assert_eq!(route.ranking[0].card_id, *predecessor, "{mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn newer_models_supersede_predecessors_when_available() {
+    check_newer_models_supersede_predecessors(&Router::heuristic());
+}
+
+fn check_gemini_4_neon_prioritized_over_sol(router: &Router) {
+    let context = TaskContext { requires_tools: true, files_in_scope: Some(3), ..TaskContext::default() };
+    // Put Sol cards first so pool order cannot accidentally favor Neon.
+    let with_neon: Vec<PoolModel> = ["codex-gpt-6.2-sol", "openrouter-gpt-6.1-sol", "gemini-4-neon"]
+        .into_iter()
+        .map(card_model)
+        .collect();
+    let both_s = tiered(&[("gemini-4-neon", Tier::S), ("codex-gpt-6.2-sol", Tier::S)]);
+    for mode in [Mode::Balanced, Mode::Quality, Mode::Cheapest] {
+        let prefs = Preferences { mode, min_p: 0.5 };
+        let route = router.route(MID_TASK, &context, &with_neon, &prefs, &[], &Tiers::new()).unwrap();
+        assert!(route.unrated.is_empty(), "{mode:?}");
+        assert_eq!(route.pick.as_ref().unwrap().card_id, "gemini-4-neon", "{mode:?}");
+        if mode == Mode::Balanced {
+            assert_eq!(route.ladder.first().map(|r| r.card_id.as_str()), Some("gemini-4-neon"), "{mode:?}");
+        }
+        for row in route.pick.iter().chain(&route.ladder).chain(&route.ranking) {
+            assert_ne!(row.card_id, "openrouter-gpt-6.1-sol", "6.1 Sol survived in {mode:?}");
+        }
+
+        // Equal 70% Tier::S blending compresses Δp just under EQUAL_P_MARGIN (0.05) and lets both
+        // clear min_p = 0.5 in heuristic Cheapest, so equal_p_cheaper / Cheapest may pick cheaper
+        // Sol; Quality pick, higher p_success, and Balanced ladder[0] still stay on gemini-4-neon.
+        let tiered_route = router.route(MID_TASK, &context, &with_neon, &prefs, &[], &both_s).unwrap();
+        assert!(tiered_route.unrated.is_empty(), "{mode:?} both-S");
+        assert!(
+            find(&tiered_route.ranking, "gemini-4-neon").unwrap().p_success
+                > find(&tiered_route.ranking, "codex-gpt-6.2-sol").unwrap().p_success,
+            "{mode:?} both-S"
+        );
+        if mode == Mode::Quality {
+            assert_eq!(tiered_route.pick.as_ref().unwrap().card_id, "gemini-4-neon", "{mode:?} both-S");
+        }
+        if mode == Mode::Balanced {
+            assert_eq!(
+                tiered_route.ladder.first().map(|r| r.card_id.as_str()),
+                Some("gemini-4-neon"),
+                "{mode:?} both-S"
+            );
+        }
+        for row in tiered_route.pick.iter().chain(&tiered_route.ladder).chain(&tiered_route.ranking) {
+            assert_ne!(row.card_id, "openrouter-gpt-6.1-sol", "6.1 Sol survived in {mode:?} both-S");
+        }
+    }
+    // When Neon is absent, GPT-6.2 Sol still wins across all modes and supersedes 6.1 Sol.
+    let without_neon: Vec<PoolModel> = ["codex-gpt-6.2-sol", "openrouter-gpt-6.1-sol"]
+        .into_iter()
+        .map(card_model)
+        .collect();
+    for mode in [Mode::Balanced, Mode::Quality, Mode::Cheapest] {
+        let prefs = Preferences { mode, min_p: 0.5 };
+        let route = router.route(MID_TASK, &context, &without_neon, &prefs, &[], &Tiers::new()).unwrap();
+        assert!(route.unrated.is_empty(), "{mode:?}");
+        assert_eq!(route.pick.as_ref().unwrap().card_id, "codex-gpt-6.2-sol", "{mode:?}");
+        for row in route.pick.iter().chain(&route.ladder).chain(&route.ranking) {
+            assert_ne!(row.card_id, "openrouter-gpt-6.1-sol", "6.1 Sol survived without Neon in {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn gemini_4_neon_is_prioritized_over_sol_when_available() {
+    check_gemini_4_neon_prioritized_over_sol(&Router::heuristic());
 }
 
 const WEAK: &str = "openrouter-qwen3.8-flash";
@@ -657,4 +890,141 @@ fn legacy_provider_model_tiers_apply_to_rated_cards() {
     assert_eq!(tier_of(&tiered(&[("opencode/anthropic/claude-sonnet-5.5", Tier::B)])), Some(Tier::B));
     // The card-id tier wins over an old key.
     assert_eq!(tier_of(&tiered(&[("claude-sonnet-5.5", Tier::D), ("test/claude-sonnet-5.5", Tier::S)])), Some(Tier::D));
+}
+
+/// Heuristic difficulty 5 (two hard keywords); MID_TASK is 3, so it is not medium.
+const MEDIUM_TASK: &str = "Debug the intermittent race condition in the websocket reconnect logic, add retries with backoff and write regression tests.";
+/// Heuristic difficulty 8 with more than ten files in scope.
+const HARD_TASK: &str = "Design and implement a distributed consensus protocol with Byzantine fault tolerance across the storage engine, migrate every service to it with zero downtime, prove linearizability under network partitions and rewrite the concurrency model of the scheduler.";
+const EASY_TASK: &str = "Fix the typo in README.md: 'recieve' should be 'receive'.";
+
+fn devin_medium() -> PoolModel {
+    PoolModel { provider: "devin".into(), model: "swe-2-1-medium".into(), name: "SWE-2.1 Medium".into() }
+}
+
+fn medium_pool() -> Vec<PoolModel> {
+    ["claude-opus-5.5", "codex-gpt-6.2-sol", "claude-sonnet-5.5"].into_iter().map(card_model).chain([devin_medium()]).collect()
+}
+
+fn route_task(text: &str, pool: &[PoolModel], mode: Mode, min_p: f64, failed: &[PoolModel]) -> Route {
+    let files = if text == HARD_TASK { 12 } else { 3 };
+    let c = TaskContext { requires_tools: true, files_in_scope: Some(files), ..TaskContext::default() };
+    Router::heuristic().route(text, &c, pool, &Preferences { mode, min_p }, failed, &Tiers::new()).unwrap()
+}
+
+fn is_devin(r: &Routed) -> bool {
+    r.provider == "devin" && r.model == "swe-2-1-medium"
+}
+
+#[test]
+fn medium_preference_rules() {
+    use policy::prefers_medium;
+    for level in 4..=6 {
+        assert!(prefers_medium(Mode::Balanced, level, true, 0.1, 0.5), "Balanced needs only eligibility");
+        assert!(prefers_medium(Mode::Cheapest, level, true, 0.5, 0.5));
+        assert!(!prefers_medium(Mode::Cheapest, level, true, 0.49, 0.5), "Cheap keeps its minimum P");
+        assert!(!prefers_medium(Mode::Quality, level, true, 0.99, 0.0), "Quality keeps its choice");
+        assert!(!prefers_medium(Mode::Balanced, level, false, 0.99, 0.0), "escalations keep their rules");
+        assert!(!prefers_medium(Mode::Cheapest, level, false, 0.99, 0.0), "escalations keep their rules");
+    }
+    for level in [1, 2, 3, 7, 8, 9, 10] {
+        assert!(!prefers_medium(Mode::Balanced, level, true, 0.99, 0.0), "level {level} is not medium");
+    }
+    assert_eq!(policy::MEDIUM_MODEL, ("devin", "swe-2-1-medium"));
+    assert_eq!(resolve_card("devin", "swe-2-1-medium", ""), Some("devin-swe-2.1"));
+}
+
+#[test]
+fn the_exact_medium_entry_stands_for_its_card_over_sibling_variants() {
+    let sibling = |model: &str| PoolModel { provider: "devin".into(), model: model.into(), name: model.into() };
+    let mut pool: Vec<PoolModel> = ["swe-2-1-low", "swe-2-1", "swe-2-1-max"].into_iter().map(sibling).collect();
+    pool.extend(medium_pool());
+    for mode in [Mode::Balanced, Mode::Cheapest] {
+        let r = route_task(MEDIUM_TASK, &pool, mode, 0.0, &[]);
+        assert!(is_devin(r.pick.as_ref().unwrap()), "{mode:?}");
+        assert!(r.ranking.iter().chain(&r.ladder).all(|m| m.card_id != "devin-swe-2.1" || is_devin(m)), "{mode:?}");
+    }
+    // Without the medium entry a sibling variant keeps the card but gets no preference.
+    let siblings: Vec<PoolModel> = pool.iter().filter(|m| **m != devin_medium()).cloned().collect();
+    let r = route_task(MEDIUM_TASK, &siblings, Mode::Balanced, 0.0, &[]);
+    assert!(!r.decided_by.contains("medium_preferred"), "{}", r.decided_by);
+    assert!(r.ranking.iter().any(|m| m.card_id == "devin-swe-2.1" && m.model == "swe-2-1-low"));
+}
+
+#[test]
+fn medium_work_prefers_available_devin_and_keeps_the_fallback() {
+    let pool = medium_pool();
+    for mode in [Mode::Balanced, Mode::Cheapest] {
+        let r = route_task(MEDIUM_TASK, &pool, mode, 0.0, &[]);
+        assert!((4..=6).contains(&r.difficulty), "MEDIUM_TASK must be medium, got {}", r.difficulty);
+        assert!(r.unrated.is_empty(), "{mode:?}");
+        assert!(is_devin(r.pick.as_ref().unwrap()), "{mode:?} {}", r.decided_by);
+        assert!(is_devin(&r.ladder[0]), "{mode:?}: a fresh assignment opens on Devin");
+        assert!(is_devin(&r.ranking[0]), "{mode:?}");
+        assert!(r.ladder.len() >= 2, "{mode:?}: stronger rungs stay as the fallback");
+        assert!(r.ladder.iter().filter(|m| is_devin(m)).count() == 1, "{mode:?}");
+        assert!(r.pick.as_ref().unwrap().est_cost_usd > 0.0, "{mode:?}: no free pricing");
+        // Devin failing escalates past it, never back to it.
+        let after = route_task(MEDIUM_TASK, &pool, mode, 0.0, &[devin_medium()]);
+        assert!(after.decided_by.starts_with("escalation"), "{mode:?} {}", after.decided_by);
+        assert!(!is_devin(after.pick.as_ref().unwrap()), "{mode:?}");
+        assert!(after.ladder.iter().chain(&after.ranking).all(|m| !is_devin(m)), "{mode:?}");
+        assert!(!after.decided_by.contains("medium_preferred"));
+    }
+}
+
+#[test]
+fn medium_preference_respects_quality_thresholds_difficulty_and_availability() {
+    let pool = medium_pool();
+    let without: Vec<PoolModel> = pool.iter().filter(|m| **m != devin_medium()).cloned().collect();
+    assert_eq!(without.len(), pool.len() - 1);
+    // Quality keeps the strongest fit.
+    let q = route_task(MEDIUM_TASK, &pool, Mode::Quality, 0.0, &[]);
+    assert!(!q.decided_by.contains("medium_preferred"), "{}", q.decided_by);
+    assert!(!is_devin(q.pick.as_ref().unwrap()));
+    // Cheap keeps its contract: a minimum P Devin cannot clear leaves the policy alone, while Balanced
+    // prefers the eligible model at the default minimum.
+    let r = route_task(MEDIUM_TASK, &pool, Mode::Cheapest, 1.0, &[]);
+    assert!(!r.decided_by.contains("medium_preferred"), "{}", r.decided_by);
+    assert!(r.ladder.first().is_none_or(|m| !is_devin(m) || m.p_success_lower >= 1.0));
+    let r = route_task(MEDIUM_TASK, &pool, Mode::Balanced, Preferences::default().min_p, &[]);
+    assert!(is_devin(r.pick.as_ref().unwrap()) && is_devin(&r.ladder[0]), "{}", r.decided_by);
+    // Excluded or paused (absent from the pool): the policy decides exactly as before.
+    for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+        let r = route_task(MEDIUM_TASK, &without, mode, 0.0, &[]);
+        assert!(!r.decided_by.contains("medium_preferred"), "{mode:?}");
+        assert!(r.pick.iter().chain(&r.ladder).all(|m| !is_devin(m)));
+    }
+    // Easy and hard work keep the normal policy.
+    for text in [EASY_TASK, MID_TASK, HARD_TASK] {
+        let r = route_task(text, &pool, Mode::Balanced, 0.0, &[]);
+        assert!(!(4..=6).contains(&r.difficulty), "{text}: difficulty {}", r.difficulty);
+        assert!(!r.decided_by.contains("medium_preferred"), "{text} {}", r.decided_by);
+    }
+    // Another model's failure is an escalation: no preference.
+    let r = route_task(MEDIUM_TASK, &pool, Mode::Balanced, 0.0, &[card_model("claude-sonnet-5.5")]);
+    assert!(!r.decided_by.contains("medium_preferred"), "{}", r.decided_by);
+}
+
+#[test]
+fn an_eligible_tier_suppresses_the_medium_preference_in_cheap_and_balanced() {
+    let pool = medium_pool();
+    let c = TaskContext { requires_tools: true, files_in_scope: Some(3), ..TaskContext::default() };
+    let route = |mode: Mode, tiers: &Tiers| Router::heuristic().route(MEDIUM_TASK, &c, &pool, &Preferences { mode, min_p: 0.0 }, &[], tiers).unwrap();
+    for mode in [Mode::Balanced, Mode::Cheapest] {
+        let plain = route(mode, &Tiers::new());
+        assert!(is_devin(plain.pick.as_ref().unwrap()) && is_devin(&plain.ladder[0]), "{mode:?} {}", plain.decided_by);
+        // Ranking any eligible model, Devin's own card included, hands the decision back to the policy.
+        for key in ["claude-sonnet-5.5", "devin-swe-2.1"] {
+            let tiers = tiered(&[(key, Tier::S)]);
+            let r = route(mode, &tiers);
+            assert!(!r.decided_by.contains("medium_preferred"), "{mode:?} {key}: {}", r.decided_by);
+        }
+        let r = route(mode, &tiered(&[("claude-sonnet-5.5", Tier::S)]));
+        assert!(!is_devin(r.pick.as_ref().unwrap()), "{mode:?}: the ranked model's policy pick stands, {}", r.decided_by);
+        assert!(!is_devin(&r.ladder[0]), "{mode:?}");
+        // A tier on a model outside the pool is not eligible and changes nothing.
+        let r = route(mode, &tiered(&[("claude-haiku-5.5", Tier::S)]));
+        assert!(is_devin(r.pick.as_ref().unwrap()) && is_devin(&r.ladder[0]), "{mode:?} {}", r.decided_by);
+    }
 }

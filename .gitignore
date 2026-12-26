@@ -21,4 +21,11 @@ website/.astro/
 *.pem
 
 # Visual progress screenshots (PandaCode)
-.pandacode/progress-shots/
+.pandacode/*
+.rhapsodia/*
+temp/*
+.temp/*
+*.log
+.agents/skills/autonomous-feature-delivery/*
+/evals/results/*
+!/evals/results/.gitkeep

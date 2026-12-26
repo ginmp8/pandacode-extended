@@ -256,19 +256,21 @@ pub fn connect(key: &str, options: &Value) -> Result<()> {
     }
     block(Vultr::new(None, key.into()).verify())?;
     super::set_secret("vultr_key", key)?;
-    let mut settings = super::settings();
-    let entry = settings.providers.entry("vultr".into()).or_default();
-    if let Some(region) = region {
-        entry.insert("region".into(), region.into());
-    }
-    entry.insert("detail".into(), "API key saved".into());
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        let entry = settings.providers.entry("vultr".into()).or_default();
+        if let Some(region) = region {
+            entry.insert("region".into(), region.into());
+        }
+        entry.insert("detail".into(), "API key saved".into());
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("vultr_key");
-    let mut settings = super::settings();
-    settings.providers.remove("vultr");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("vultr");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(Vultr::connected()?))

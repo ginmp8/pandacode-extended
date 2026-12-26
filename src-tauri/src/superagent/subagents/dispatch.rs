@@ -228,7 +228,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle,epoch:crate::tray::OpenEpoch)-
         let candidate={
             let state=app.state::<AppState>();
             let _fence=super::super::effects::lock_shared_dispatch(&state.store)?;
-            let agents=state.agents.lock().map_err(|e|e.to_string())?;
+            let agents=crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?;
             let active=agents.keys().cloned().collect::<Vec<_>>();
             let mut store=state.store.lock().map_err(|e|e.to_string())?;
             if crate::tray::open_epoch() != Some(epoch) { return Ok(admitted); }
@@ -350,7 +350,7 @@ mod mandate_tests {
                 'root',0,?1,1,'project','local-user','[]',0)",
             [storage::now()+60_000],
         ).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         assert!(root_mandate_active(&store,"root").unwrap());
         assert!(!root_mandate_active(&store,"unknown").unwrap());
 

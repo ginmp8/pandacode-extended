@@ -226,21 +226,23 @@ pub fn connect(key: &str, options: &Value) -> Result<()> {
     let gpu = options["gpu"].as_str().map(str::trim).filter(|v| !v.is_empty());
     block(RunPod::new(None, key.into()).verify())?;
     super::set_secret("runpod_key", key)?;
-    let mut settings = super::settings();
-    let entry = settings.providers.entry("runpod".into()).or_default();
-    for (name, value) in [("image", image), ("gpu", gpu)] {
-        if let Some(value) = value {
-            entry.insert(name.into(), value.into());
+    super::update_settings(|settings| {
+        let entry = settings.providers.entry("runpod".into()).or_default();
+        for (name, value) in [("image", image), ("gpu", gpu)] {
+            if let Some(value) = value {
+                entry.insert(name.into(), value.into());
+            }
         }
-    }
-    entry.insert("detail".into(), "API key saved".into());
-    super::save_settings(&settings)
+        entry.insert("detail".into(), "API key saved".into());
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("runpod_key");
-    let mut settings = super::settings();
-    settings.providers.remove("runpod");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("runpod");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(RunPod::connected()?))

@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 use tauri::{Manager, State};
@@ -84,6 +85,7 @@ struct ObservedTokens {
 /// Lists the local harnesses and sanitized metadata without enabling anything.
 #[tauri::command]
 pub(crate) async fn capabilities_inventory(
+    app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
     task_id: Option<String>,
 ) -> Result<Inventory, String> {
@@ -92,7 +94,11 @@ pub(crate) async fn capabilities_inventory(
     let home = crate::agent_usage_providers::home()
         .ok_or("Could not locate the user config directory.")?;
     let cwd = workspace_for(&state, task_id.as_deref(), &home)?;
-    let providers = tauri::async_runtime::spawn_blocking(crate::providers::discover)
+    let handle = app.clone();
+    let providers = tauri::async_runtime::spawn_blocking(move || {
+        let local = handle.try_state::<std::sync::Arc<crate::local_models::LocalModelsState>>();
+        crate::providers::discover(local.as_deref().map(std::sync::Arc::as_ref))
+    })
         .await
         .map_err(|_| "Could not inspect installed harnesses.".to_string())?;
     let harnesses: Vec<_> = providers
@@ -178,14 +184,14 @@ pub(crate) async fn cache_alignment(
     } else {
         (None, None)
     };
-    let providers = tauri::async_runtime::spawn_blocking(crate::providers::discover)
-        .await
-        .map_err(|_| "Could not inspect installed harnesses.".to_string())?;
-    let usage_cache = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .and_then(|directory| read_usage_cache(&directory.join("usage-ledger-cache.json")));
+    let (providers, usage_cache) = tauri::async_runtime::spawn_blocking(move || {
+        let local = app.try_state::<std::sync::Arc<crate::local_models::LocalModelsState>>();
+        let providers = crate::providers::discover(local.as_deref().map(std::sync::Arc::as_ref));
+        let cache = app.path().app_data_dir().ok().and_then(|dir| read_usage_cache_dir(&dir));
+        (providers, cache)
+    })
+    .await
+    .map_err(|_| "Could not inspect installed harnesses.".to_string())?;
 
     let harnesses = providers
         .into_iter()
@@ -388,10 +394,18 @@ fn parse_toml_mcp(harness: &str, config: &str, key: &str, source: &str) -> Vec<C
 }
 
 fn parse_claude_settings(settings: &Value) -> Vec<CapabilityEntry> {
+    parse_settings_hooks_and_plugins("claude", "~/.claude/settings.json", settings)
+}
+
+fn parse_settings_hooks_and_plugins(
+    harness: &str,
+    source: &str,
+    settings: &Value,
+) -> Vec<CapabilityEntry> {
     let mut entries = Vec::new();
     if let Some(hooks) = settings.get("hooks").and_then(Value::as_object) {
         for event in hooks.keys() {
-            if let Some(item) = entry("claude", "hook", event, "~/.claude/settings.json", None) {
+            if let Some(item) = entry(harness, "hook", event, source, None) {
                 entries.push(item);
             }
         }
@@ -407,9 +421,7 @@ fn parse_claude_settings(settings: &Value) -> Vec<CapabilityEntry> {
                             .unwrap_or(true)
                     });
                     if enabled {
-                        if let Some(item) =
-                            entry("claude", "plugin", name, "~/.claude/settings.json", None)
-                        {
+                        if let Some(item) = entry(harness, "plugin", name, source, None) {
                             entries.push(item);
                         }
                     }
@@ -422,9 +434,7 @@ fn parse_claude_settings(settings: &Value) -> Vec<CapabilityEntry> {
                         .or_else(|| plugin.get("name").and_then(Value::as_str))
                     {
                         if plugin.get("enabled").and_then(Value::as_bool) != Some(false) {
-                            if let Some(item) =
-                                entry("claude", "plugin", name, "~/.claude/settings.json", None)
-                            {
+                            if let Some(item) = entry(harness, "plugin", name, source, None) {
                                 entries.push(item);
                             }
                         }
@@ -437,6 +447,16 @@ fn parse_claude_settings(settings: &Value) -> Vec<CapabilityEntry> {
     entries
 }
 
+fn parse_antigravity_hooks(source: &str, hooks: &Value) -> Vec<CapabilityEntry> {
+    let Some(map) = hooks.as_object() else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter(|(_, config)| config.get("enabled").and_then(Value::as_bool) != Some(false))
+        .filter_map(|(name, _)| entry("antigravity", "hook", name, source, None))
+        .collect()
+}
+
 fn scan_harness_configs(
     harness: &str,
     home: &Path,
@@ -445,7 +465,7 @@ fn scan_harness_configs(
 ) -> Vec<CapabilityEntry> {
     let mut entries = Vec::new();
     match harness {
-        "claude" | "glm" | "mimo" => {
+        "claude" | "glm" | "mimo" | "alibaba" => {
             if let Some(value) = read_json(&home.join(".claude.json")) {
                 entries.extend(parse_mcp_json(
                     harness,
@@ -592,6 +612,39 @@ fn scan_harness_configs(
                 }
             }
         }
+        "antigravity" => {
+            let mut seen_mcp = std::collections::HashSet::new();
+            for (path, source) in [
+                (
+                    home.join(".gemini/config/mcp_config.json"),
+                    "~/.gemini/config/mcp_config.json",
+                ),
+                (
+                    home.join(".gemini/antigravity/mcp_config.json"),
+                    "~/.gemini/antigravity/mcp_config.json",
+                ),
+            ] {
+                if let Some(value) = read_json(&path) {
+                    for item in parse_mcp_json(harness, source, &value, "mcpServers") {
+                        if seen_mcp.insert(item.name.clone()) {
+                            entries.push(item);
+                        }
+                    }
+                }
+            }
+            if let Some(value) = read_json(&home.join(".gemini/antigravity-cli/settings.json")) {
+                const SOURCE: &str = "~/.gemini/antigravity-cli/settings.json";
+                for item in parse_mcp_json(harness, SOURCE, &value, "mcpServers") {
+                    if seen_mcp.insert(item.name.clone()) {
+                        entries.push(item);
+                    }
+                }
+                entries.extend(parse_settings_hooks_and_plugins(harness, SOURCE, &value));
+            }
+            if let Some(value) = read_json(&home.join(".gemini/config/hooks.json")) {
+                entries.extend(parse_antigravity_hooks("~/.gemini/config/hooks.json", &value));
+            }
+        }
         _ => {}
     }
     entries.extend(scan_skill_dirs(harness, home, project, homes));
@@ -662,12 +715,71 @@ fn instruction_delivery(provider: &str) -> (&'static str, &'static str) {
     }
 }
 
+const USAGE_FILES_SQL: &str =
+    "SELECT CASE WHEN octet_length(path)<=?1 THEN path END,
+            CASE WHEN octet_length(records_z)<=?1 THEN records_z END FROM ledger_files";
+
+fn read_usage_cache_dir(dir: &Path) -> Option<Value> {
+    read_sqlite_usage_cache(dir, MAX_USAGE_CACHE_BYTES)
+}
+
+fn read_sqlite_usage_cache(dir: &Path, mut remaining: u64) -> Option<Value> {
+    // Read one committed generation without opening the ledger writer or importing logs.
+    let path = dir.join("usage-ledger-cache.sqlite3");
+    let legacy = || read_usage_cache(&dir.join("usage-ledger-cache.json"));
+    if !path.try_exists().ok()? {
+        return legacy();
+    }
+    let mut db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    db.busy_timeout(std::time::Duration::from_millis(100)).ok()?;
+    let tx = db.transaction().ok()?;
+    let Ok(mut version) = tx.prepare("SELECT value='1' FROM ledger_meta WHERE key='cache_version'") else {
+        return legacy();
+    };
+    use rusqlite::OptionalExtension;
+    if version.query_row([], |row| row.get::<_, bool>(0)).optional().ok()? != Some(true) {
+        return legacy();
+    }
+    let Ok(mut query) = tx.prepare(USAGE_FILES_SQL) else {
+        return legacy();
+    };
+    // A committed v1 cache is authoritative even if a row is damaged or over budget.
+    let mut rows = query.query([i64::try_from(remaining).ok()?]).ok()?;
+    let mut files = serde_json::Map::new();
+    let mut bytes = Vec::new();
+    while let Some(row) = rows.next().ok()? {
+        let path = row.get_ref(0).ok()?.as_str().ok()?;
+        let blob = row.get_ref(1).ok()?.as_blob().ok()?;
+        // Share one decompression budget across all files. Read one extra byte to
+        // reject oversized entries even if their prefix happens to be valid JSON.
+        remaining = remaining.checked_sub(path.len() as u64)?;
+        bytes.clear();
+        flate2::bufread::DeflateDecoder::new(blob)
+            .take(remaining + 1)
+            .read_to_end(&mut bytes).ok()?;
+        remaining = remaining.checked_sub(bytes.len() as u64)?;
+        let entry: Value = serde_json::from_slice(&bytes).ok()?;
+        entry.get("records")?.as_array()?;
+        files.insert(path.to_owned(), entry);
+    }
+    Some(Value::Object(serde_json::Map::from_iter([
+        ("version".into(), Value::from(1)),
+        ("files".into(), Value::Object(files)),
+    ])))
+}
+
 fn read_usage_cache(path: &Path) -> Option<Value> {
-    let metadata = fs::metadata(path).ok()?;
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_USAGE_CACHE_BYTES {
         return None;
     }
-    let cache: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_USAGE_CACHE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_USAGE_CACHE_BYTES {
+        return None;
+    }
+    let cache: Value = serde_json::from_slice(&bytes).ok()?;
     (cache["version"].as_u64() == Some(1)).then_some(cache)
 }
 
@@ -822,6 +934,51 @@ env = { API_KEY = "secret" }
     }
 
     #[test]
+    fn usage_cache_prefers_sqlite_and_falls_back_to_json() {
+        use std::io::Write;
+        let dir = fixture_home("ledger");
+        let path = dir.join("usage-ledger-cache.sqlite3");
+        let entry = |read| json!({"agent":"claude","records":[{"cache_read":read,"cache_write":3,"cache_write_1h":4}]});
+        fs::write(dir.join("usage-ledger-cache.json"),
+            json!({"version":1,"files":{"one":entry(5)}}).to_string()).unwrap();
+        let tokens = || cache_tokens(&read_usage_cache_dir(&dir).unwrap(), "claude", Some("one")).unwrap();
+        assert_eq!(tokens().read, 5);
+        assert!(!path.exists());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE ledger_meta(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO ledger_meta VALUES('cache_version','1');
+            CREATE TABLE ledger_files(path TEXT PRIMARY KEY, records_z BLOB);").unwrap();
+        let raw = entry(42).to_string();
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let blob = encoder.finish().unwrap();
+        db.execute("INSERT INTO ledger_files VALUES('one',?1),('two',?1)", [&blob]).unwrap();
+        let observed = tokens();
+        assert_eq!((observed.read, observed.created), (42, 7));
+        let budget = 2 * (raw.len() as u64 + 3);
+        assert!(read_sqlite_usage_cache(&dir, budget).is_some());
+        assert!(read_sqlite_usage_cache(&dir, budget - 1).is_none());
+        db.execute("UPDATE ledger_meta SET value='2'", []).unwrap();
+        assert_eq!(tokens().read, 5);
+        db.execute_batch("UPDATE ledger_meta SET value='1'; UPDATE ledger_files SET records_z=x'ff' WHERE path='two'").unwrap();
+        assert!(read_usage_cache_dir(&dir).is_none());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sqlite_usage_guards_text_bytes_before_fetching_either_column() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE ledger_files(path TEXT, records_z BLOB)").unwrap();
+        db.execute("INSERT INTO ledger_files VALUES(?1, ?1)", ["a\0界"]).unwrap();
+        let guarded = |limit: i64| db.query_row(USAGE_FILES_SQL, [limit], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+        }).unwrap();
+        assert_eq!(guarded(4), (None, None));
+        assert_eq!(guarded(5), (Some("a\0界".into()), Some("a\0界".into())));
+    }
+
+    #[test]
     fn cache_usage_is_task_scoped_and_does_not_return_log_paths() {
         let cache = json!({"version": 1, "files": {
             "/private/path/one.jsonl": {"agent": "claude", "records": [{"cache_read": 100, "cache_write": 10, "cache_write_1h": 5}]},
@@ -962,5 +1119,74 @@ env = { API_KEY = "secret" }
         assert!(entries[0].source.contains("account 1"));
         fs::remove_dir_all(home).unwrap();
         fs::remove_dir_all(account).unwrap();
+    }
+
+    #[test]
+    fn antigravity_mcp_hooks_and_settings_inventory_reads_configured_paths_without_secrets() {
+        let home = fixture_home("antigravity-home");
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::write(
+            home.join(".gemini/config/mcp_config.json"),
+            r#"{"mcpServers":{"primary-docs":{"command":"/opt/local/node","args":["SECRET"],"env":{"TOKEN":"SECRET"}},"remote-api":{"url":"https://mcp.private.test/mcp"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".gemini/antigravity/mcp_config.json"),
+            r#"{"mcpServers":{"primary-docs":{"command":"legacy-node"},"legacy-tool":{"command":"python3"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"mcpServers":{"cli-tool":{"command":"npx","args":["SECRET"]}},"hooks":{"PreToolUse":[{"command":"SECRET"}]},"enabledPlugins":{"review@local":true,"disabled@local":false}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".gemini/config/hooks.json"),
+            r#"{"lint-checker":{"PostToolUse":[{"command":"SECRET"}]},"paused-hook":{"enabled":false,"PreToolUse":[]}}"#,
+        )
+        .unwrap();
+
+        let entries = scan_harness_configs("antigravity", &home, None, &Homes::default());
+        let primary: Vec<_> = entries
+            .iter()
+            .filter(|item| item.kind == "mcp server" && item.name == "primary-docs")
+            .collect();
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].source, "~/.gemini/config/mcp_config.json");
+        assert_eq!(primary[0].command.as_deref(), Some("node"));
+        assert!(entries.iter().any(|item| {
+            item.kind == "mcp server" && item.name == "remote-api" && item.command.is_none()
+        }));
+        assert!(entries.iter().any(|item| {
+            item.kind == "mcp server"
+                && item.name == "legacy-tool"
+                && item.source == "~/.gemini/antigravity/mcp_config.json"
+        }));
+        assert!(entries.iter().any(|item| {
+            item.kind == "mcp server"
+                && item.name == "cli-tool"
+                && item.source == "~/.gemini/antigravity-cli/settings.json"
+        }));
+        assert!(entries
+            .iter()
+            .any(|item| item.kind == "hook" && item.name == "PreToolUse"));
+        assert!(entries.iter().any(|item| {
+            item.kind == "hook"
+                && item.name == "lint-checker"
+                && item.source == "~/.gemini/config/hooks.json"
+        }));
+        assert!(!entries.iter().any(|item| item.name == "paused-hook"));
+        assert!(entries
+            .iter()
+            .any(|item| item.kind == "plugin" && item.name == "review@local"));
+        assert!(!entries.iter().any(|item| item.name == "disabled@local"));
+
+        let serialized = serde_json::to_string(&entries).unwrap();
+        assert!(!serialized.contains("SECRET"));
+        assert!(!serialized.contains("mcp.private.test"));
+        assert!(!serialized.contains(home.to_str().unwrap()));
+        fs::remove_dir_all(home).unwrap();
     }
 }

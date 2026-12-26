@@ -39,15 +39,17 @@ pub fn connect(key: &str, _options: &Value) -> Result<()> {
     let key = key.trim();
     let detail = block(CodeSandbox::new(None, key.into()).check())?;
     super::set_secret("codesandbox_key", key)?;
-    let mut settings = super::settings();
-    settings.providers.insert("codesandbox".into(), [("detail".to_string(), detail)].into());
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.insert("codesandbox".into(), [("detail".to_string(), detail)].into());
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("codesandbox_key");
-    let mut settings = super::settings();
-    settings.providers.remove("codesandbox");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("codesandbox");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     let key = super::secret("codesandbox_key").ok_or("Connect CodeSandbox in Settings → Cloud first.")?;

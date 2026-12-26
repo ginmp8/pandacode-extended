@@ -350,16 +350,19 @@ pub(crate) fn host(
     app: tauri::AppHandle,
     session_id: String,
     stopped: Arc<AtomicBool>,
+    epoch: crate::tray::OpenEpoch,
 ) -> Result<Option<ToolHost>> {
     let store = app.state::<AppState>().store.clone();
-    host_with_store(store,session_id,stopped)
+    host_with_store(store,session_id,stopped,Arc::new(move || crate::tray::open_epoch() == Some(epoch)))
 }
 
 fn host_with_store(
     store: Arc<Mutex<Store>>,
     session_id: String,
     stopped: Arc<AtomicBool>,
+    still_current: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<Option<ToolHost>> {
+    if !still_current() { return Err("Native desktop closed before scoped host construction.".into()); }
     let grant = {
         let store = store.lock().map_err(|e| e.to_string())?;
         current_grant(&store,&session_id,None)?
@@ -384,9 +387,9 @@ fn host_with_store(
         }
     });
     let handler = Arc::new(move |name: String, args: Value| -> crate::providers::ToolFuture {
-        let (store,session_id,stopped) = (store.clone(),session_id.clone(),stopped.clone());
+        let (store,session_id,stopped,still_current) = (store.clone(),session_id.clone(),stopped.clone(),still_current.clone());
         Box::pin(async move {
-            if stopped.load(Ordering::SeqCst) {
+            if stopped.load(Ordering::SeqCst) || !still_current() {
                 return Err("Task has stopped; worker file writes are revoked.".into());
             }
             if name != TOOL_NAME {
@@ -405,10 +408,10 @@ fn host_with_store(
             }
             crate::blocking(move || {
                 let store = store.lock().map_err(|e| e.to_string())?;
-                if stopped.load(Ordering::SeqCst) {
+                if stopped.load(Ordering::SeqCst) || !still_current() {
                     return Err("Task has stopped; worker file writes are revoked.".into());
                 }
-                apply_write(&store,&session_id,&grant_id,&path,&content,&stopped)
+                apply_write(&store,&session_id,&grant_id,&path,&content,&stopped,still_current.as_ref())
             }).await
         })
     });
@@ -426,7 +429,9 @@ fn apply_write(
     path: &str,
     content: &str,
     stopped: &AtomicBool,
+    still_current: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Value> {
+    if stopped.load(Ordering::SeqCst) || !still_current() { return Err("Task stopped or the original desktop closed.".into()); }
     let grant = current_grant(store,session_id,Some(grant_id))?
         .ok_or("write_grant_not_current: worker has no current write grant.")?;
     if !grant.summary.allowed_paths.iter().any(|allowed| allowed == path) {
@@ -461,7 +466,7 @@ fn apply_write(
     if rechecked.summary.assignment_id != grant.summary.assignment_id
         || rechecked.summary.ticket_revision != grant.summary.ticket_revision
         || !rechecked.summary.allowed_paths.iter().any(|allowed| allowed == path)
-        || stopped.load(Ordering::SeqCst)
+        || stopped.load(Ordering::SeqCst) || !still_current()
     {
         tx.execute(
             "UPDATE sa_worker_write_receipts SET state='failed',detail='Grant changed before file effect',updated_at=?2 WHERE id=?1",
@@ -624,7 +629,7 @@ mod tests {
             };
             let host = host_with_store(
                 self.store.as_ref().expect("fixture store").clone(),
-                session_id.clone(),Arc::new(AtomicBool::new(false)),
+                session_id.clone(),Arc::new(AtomicBool::new(false)),Arc::new(|| true),
             ).unwrap().expect("current user grant creates one ToolHost");
             WriteContext { ticket,session_id,grant,host }
         }
@@ -739,20 +744,40 @@ mod tests {
                  VALUES('reviewer-extra','Future reviewer',?1,?2,'default','plan',?3,?3)",
                 params![project,provider,storage::now()],
             ).unwrap();
+            store.db.execute(
+                "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+                 VALUES('reviewer-second','Second future reviewer',?1,?2,'default','plan',?3,?3)",
+                params![project,provider,storage::now()],
+            ).unwrap();
             let current=super::super::configuration(&store,&fixture.config_a).unwrap();
             let requested=super::super::NewOrchestration{
                 name:"Write fixture A v2".into(),coordinator_bot_id:"router-a".into(),
                 worker_bot_id:"worker-a".into(),
             };
-            // Editing an enabled Team with Tickets appends a future-only version.
+            let workers=vec!["worker-a".into(),"worker-extra".into()];
+            let reviewers=vec!["reviewer-extra".into(),"reviewer-second".into()];
+            // Two distinct reviewers satisfy the roster size, but enabling
+            // mandatory Council while the Team is active is still forbidden.
+            let denied=super::super::update_configuration_roles(
+                &store,&current.id,current.policy_revision,&requested,
+                workers.clone(),reviewers.clone(),
+            ).unwrap_err();
+            assert_eq!(denied,"Disable the Team before changing its Council approval policy.");
+            assert_eq!(authority_rows(&store,&worker_ticket.id),old_authority);
+            assert_eq!(super::super::configuration(&store,&current.id).unwrap().team_version,
+                current.team_version);
+
+            // A future-only Worker edit is allowed without changing the
+            // active Team's Council policy or any existing grant.
             let updated=super::super::update_configuration_roles(
                 &store,&current.id,current.policy_revision,&requested,
-                vec!["worker-a".into(),"worker-extra".into()],vec!["reviewer-extra".into()],
+                workers.clone(),vec![],
             ).unwrap();
             assert!(updated.enabled);
             assert_eq!(updated.name,"Write fixture A v2");
             assert_eq!(updated.worker_bot_ids,vec!["worker-a","worker-extra"]);
-            assert_eq!(updated.reviewer_bot_ids,vec!["reviewer-extra"]);
+            assert!(updated.reviewer_bot_ids.is_empty());
+            assert!(!updated.council_required);
             assert_eq!(updated.team_version,current.team_version+1);
             assert_eq!(updated.policy_revision,current.policy_revision+1);
 
@@ -766,15 +791,16 @@ mod tests {
             assert_eq!(serde_json::to_value(active.summary).unwrap(),serde_json::to_value(&grant_before).unwrap());
 
             // A Ticket admitted after the edit binds the new immutable version.
-            let (future,launched)=super::super::admit(
-                &mut store,&fixture.config_a,"Future ticket","snapshot-grant-future",true,
+            let (future,launched)=super::super::admit_role_with_selected(
+                &mut store,&fixture.config_a,"Future ticket","snapshot-grant-future",
+                true,false,false,Some("worker-a"),
             ).unwrap();
             assert!(!launched);
             let future_snapshot=super::super::ticket_team_snapshot(&store,&future.id).unwrap();
             assert_eq!(future_snapshot.team_version,updated.team_version);
             assert_eq!(future_snapshot.policy.policy_revision,updated.policy_revision);
             assert_eq!(future_snapshot.worker_bot_ids,vec!["worker-a","worker-extra"]);
-            assert_eq!(future_snapshot.reviewer_bot_ids,vec!["reviewer-extra"]);
+            assert!(future_snapshot.reviewer_bot_ids.is_empty());
 
             // Disabling remains a native revocation: the immutable snapshot
             // survives and the live grant is revoked with its mandate.
@@ -785,6 +811,29 @@ mod tests {
             assert_eq!(super::super::ticket_team_snapshot(&store,&worker_ticket.id).unwrap(),old_snapshot);
             assert!(summary_for_ticket(&store,&worker_ticket.id).unwrap().revoked);
             assert!(matches!(current_grant(&store,&session_id,Some(&grant_before.id)),Err(_)|Ok(None)));
+
+            // Changing the Council policy is now permitted. The next blocked
+            // Ticket can freeze the new roster without launching any provider.
+            let required=super::super::update_configuration_roles(
+                &store,&disabled.id,disabled.policy_revision,&requested,workers,reviewers,
+            ).unwrap();
+            assert!(!required.enabled);
+            assert!(required.council_required);
+            assert_eq!(required.reviewer_bot_ids,vec!["reviewer-extra","reviewer-second"]);
+            let enabled=super::super::change_enabled(
+                &store,&required.id,required.policy_revision,true,
+            ).unwrap();
+            let (later,launched)=super::super::admit_role_with_selected(
+                &mut store,&enabled.id,"Future Council ticket","snapshot-grant-council",
+                true,false,false,Some("worker-a"),
+            ).unwrap();
+            assert!(!launched);
+            let later_snapshot=super::super::ticket_team_snapshot(&store,&later.id).unwrap();
+            assert_eq!(later_snapshot.team_version,enabled.team_version);
+            assert!(later_snapshot.policy.council_required);
+            assert_eq!(later_snapshot.reviewer_bot_ids,vec!["reviewer-extra","reviewer-second"]);
+            assert_eq!(super::super::ticket_team_snapshot(&store,&worker_ticket.id).unwrap(),old_snapshot);
+            assert!(summary_for_ticket(&store,&worker_ticket.id).unwrap().revoked);
         }
     }
 
@@ -875,7 +924,7 @@ mod tests {
         let context = fixture.issue(&fixture.config_a,"write-cancel-flag",&allowed_paths());
         let stopped = Arc::new(AtomicBool::new(false));
         let host = host_with_store(
-            fixture.store.as_ref().unwrap().clone(),context.session_id.clone(),stopped.clone(),
+            fixture.store.as_ref().unwrap().clone(),context.session_id.clone(),stopped.clone(),Arc::new(|| true),
         ).unwrap().unwrap();
         stopped.store(true,Ordering::SeqCst);
 
@@ -888,6 +937,29 @@ mod tests {
             ).unwrap();
             assert_eq!(receipts,0);
         }
+        assert_eq!(fs::read_to_string(fixture.root_a.join("src/allowed.txt")).unwrap(),"root-a before");
+    }
+
+    // The exact-file grant fixture exercises the Windows scoped writer.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn scoped_writer_cannot_borrow_a_later_desktop_after_host_construction() {
+        let fixture = Fixture::new();
+        let context = fixture.issue(&fixture.config_a,"write-desktop-epoch",&allowed_paths());
+        let current = Arc::new(AtomicBool::new(true));
+        let check = current.clone();
+        let host = host_with_store(
+            fixture.store.as_ref().unwrap().clone(), context.session_id.clone(),
+            Arc::new(AtomicBool::new(false)), Arc::new(move || check.load(Ordering::SeqCst)),
+        ).unwrap().unwrap();
+        current.store(false,Ordering::SeqCst);
+        assert!(call(&host,TOOL_NAME,&context.grant.id,"src/allowed.txt","denied").await.is_err());
+        let store = fixture.store();
+        let receipts: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_worker_write_receipts WHERE ticket_id=?1",
+            [&context.ticket.id],|r|r.get(0),
+        ).unwrap();
+        assert_eq!(receipts,0);
         assert_eq!(fs::read_to_string(fixture.root_a.join("src/allowed.txt")).unwrap(),"root-a before");
     }
 
@@ -906,9 +978,9 @@ mod tests {
         };
         let store = fixture.store.as_ref().unwrap().clone();
 
-        assert!(host_with_store(store.clone(),coordinator_session,Arc::new(AtomicBool::new(false)))
+        assert!(host_with_store(store.clone(),coordinator_session,Arc::new(AtomicBool::new(false)),Arc::new(|| true))
             .unwrap().is_none());
-        assert!(host_with_store(store,reviewer_session,Arc::new(AtomicBool::new(false)))
+        assert!(host_with_store(store,reviewer_session,Arc::new(AtomicBool::new(false)),Arc::new(|| true))
             .unwrap().is_none());
     }
 
@@ -964,7 +1036,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn changed_project_root_revokes_the_original_grant_scope() {
+    async fn changed_project_root_denies_the_original_grant_scope() {
         let fixture = Fixture::new();
         let context = fixture.issue(&fixture.config_a,"write-root-drift",&allowed_paths());
         {
@@ -973,8 +1045,17 @@ mod tests {
             store.db.execute("UPDATE projects SET path=?1 WHERE id='project-a'",[moved_root]).unwrap();
         }
         let error = call(&context.host,TOOL_NAME,&context.grant.id,"src/allowed.txt","must not retarget").await.unwrap_err();
-        assert!(error.contains("write_grant_stale"),"{error}");
+        // The frozen native assignment profile is checked before the
+        // narrower grant root, so the earlier mandate denial is authoritative.
+        assert_eq!(error,"policy_unsupported: assigned bot is paused or moved outside its mandate.");
+        assert_eq!(fs::read_to_string(fixture.root_a.join("src/allowed.txt")).unwrap(),"root-a before");
         assert_eq!(fs::read_to_string(fixture.root_c.join("src/allowed.txt")).unwrap(),"root-c before");
+        let store=fixture.store();
+        let receipts:i64=store.db.query_row(
+            "SELECT COUNT(*) FROM sa_worker_write_receipts WHERE ticket_id=?1",
+            [&context.ticket.id],|row|row.get(0),
+        ).unwrap();
+        assert_eq!(receipts,0,"root drift must deny before reserving any write effect");
     }
 
     #[cfg(windows)]

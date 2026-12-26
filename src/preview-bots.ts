@@ -134,7 +134,7 @@ function createBot(host: PreviewBotsHost, input: BotInput, projectId?: string): 
 }
 
 const params = typeof location === 'undefined' ? new URLSearchParams() : new URLSearchParams(location.search);
-let sampled = false;
+let sampleSeed: Promise<void> | undefined;
 let sampleChannelSeeded = false;
 /** Sample threads that look busy (their work is simulated by events, not a preview run), so a message waits in the queue as it would natively. */
 const sampleBusy = new Set<string>();
@@ -142,9 +142,13 @@ const sampleBusy = new Set<string>();
 export const previewBotBusy = (sessionId: string): boolean => sampleBusy.has(sessionId);
 /** `?bots=sample` starts with four bots, one in each sidebar state: waiting for approval, working,
  *  at a usage limit, and paused. `?botsDelay=ms` holds the first list, to show the loading rows. */
-async function seedSamples(host: PreviewBotsHost): Promise<void> {
-  if (sampled || params.get('bots') !== 'sample') return;
-  sampled = true;
+function seedSamples(host: PreviewBotsHost): Promise<void> {
+  if (params.get('bots') !== 'sample') return Promise.resolve();
+  // Boot lists bots and channels concurrently. Every reader must await the same
+  // seed, including reloads triggered synchronously by the seed's own events.
+  return sampleSeed ??= Promise.resolve().then(() => seedSampleData(host));
+}
+async function seedSampleData(host: PreviewBotsHost): Promise<void> {
   const base: Pick<BotInput, 'instructions' | 'goals' | 'provider' | 'model' | 'mode' | 'heartbeatMinutes'> = {
     instructions: 'Sample bot.', goals: '', provider: 'claude', model: 'sonnet', mode: 'ask', heartbeatMinutes: 0,
   };
@@ -177,6 +181,14 @@ function stopChannelWork(channel: SharedChannelDetail, botIds?: string[]): void 
   if (latest && !channel.activeBotIds.length) latest.status = 'Stopped';
 }
 
+type SharedChannelPreviewOperation = 'detail' | 'post';
+
+// Browser tests can hold a real preview operation without rewriting Vite modules.
+function waitForSharedChannelPreviewOperation(operation: SharedChannelPreviewOperation, channelId: string): Promise<void> | undefined {
+  const w = window as Window & { __previewSharedChannelGate?: (operation: SharedChannelPreviewOperation, channelId: string) => Promise<void> | undefined };
+  return w.__previewSharedChannelGate?.(operation, channelId);
+}
+
 export async function invokeBots<T>(command: string, args: Record<string, any>, host: PreviewBotsHost): Promise<T> {
   const changed = () => host.emit('bots-changed', null);
   let result: unknown = null;
@@ -189,7 +201,10 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     case 'bot_project_ids': result = [...bots.values()].map(entry => entry.bot.projectId); break;
     case 'bot_shared_channels': await seedSamples(host); result = [...sharedChannels.values()].map(({ messages: _messages, activeBotIds: _active, ...channel }) => structuredClone(channel)); break;
     case 'bot_shared_channel_detail': {
-      const channel = sharedChannels.get(String(args.channelId));
+      const channelId = String(args.channelId);
+      const pending = waitForSharedChannelPreviewOperation('detail', channelId);
+      if (pending) await pending;
+      const channel = sharedChannels.get(channelId);
       if (!channel) throw new Error('This channel no longer exists.');
       // Like the native side: the latest `limit` rows, and whether older ones exist.
       const limit = Math.max(1, Number(args.limit) || 100);
@@ -227,7 +242,10 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       channel.archived = Boolean(args.archived); channel.updatedAt = Date.now(); result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
     }
     case 'bot_shared_channel_post': {
-      const channel = sharedChannels.get(String(args.channelId));
+      const channelId = String(args.channelId);
+      const pending = waitForSharedChannelPreviewOperation('post', channelId);
+      if (pending) await pending;
+      const channel = sharedChannels.get(channelId);
       if (!channel || channel.archived) throw new Error('This channel is deleted.');
       const text = String(args.text ?? '').trim(); if (!text) throw new Error('Send some text.');
       const requested = Array.isArray(args.recipients) ? args.recipients.map(String) : [];
@@ -440,10 +458,34 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       const [, channel] = channelOf(args.channelId);
       for (const [key, value] of Object.entries(args.config ?? {})) {
         if (key === 'remote' && channel.kind === 'web') channel.config = { ...channel.config, remote: Boolean(value) };
-        else if (key === 'publicUrl' && ['web', 'whatsapp'].includes(channel.kind)) {
-          const url = String(value ?? '').trim().replace(/\/+$/, '');
-          if (url && !/^https:\/\/[^/?#@\s]+$/.test(url)) throw new Error('Use the https:// address your tunnel or Tailscale shows, without a path or query.');
-          channel.config = { ...channel.config, publicUrl: url };
+        else if (['publicUrl', 'publicUrls'].includes(key) && ['web', 'whatsapp'].includes(channel.kind)) {
+          const raw = key === 'publicUrl' ? (String(value ?? '').trim() ? [{ url: value, kind: 'custom', default: true }] : []) : value;
+          if (!Array.isArray(raw) || raw.length > 10) throw new Error('Save at most 10 external addresses.');
+          const hosts = new Set<string>(), ids = new Set<string>(); let defaults = 0;
+          const entries = raw.map(entry => {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.url !== 'string') throw new Error('Paste the full address, starting with https://');
+            const url = entry.url.trim().replace(/\/+$/, '');
+            const invalid = () => new Error('Use the https:// address your tunnel or Tailscale shows, without a path or query.');
+            if (!/^https:\/\/[^/\\?#@\s]+$/i.test(url)) throw invalid();
+            let parsed: URL; try { parsed = new URL(url); } catch { throw invalid(); }
+            if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') throw invalid();
+            const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
+            if (hosts.has(host)) throw new Error('Each external address must have a different host.');
+            hosts.add(host);
+            for (const name of ['id', 'kind', 'label']) if (entry[name] !== undefined && typeof entry[name] !== 'string') throw new Error(`${name} must be text.`);
+            const id = entry.id ?? host;
+            if (!id || [...id].length > 64 || ids.has(id)) throw new Error('Each address needs a unique ID of at most 64 characters.');
+            ids.add(id);
+            const kind = entry.kind ?? 'custom';
+            if (!['tailscale', 'cloudflared', 'ngrok', 'custom'].includes(kind)) throw new Error('Choose tailscale, cloudflared, ngrok or custom.');
+            if (entry.default !== undefined && typeof entry.default !== 'boolean') throw new Error('Default is on or off.');
+            const isDefault = entry.default === true; if (isDefault) defaults++;
+            return { id, kind, label: entry.label ?? host, url, default: isDefault };
+          });
+          if (defaults > 1) throw new Error('Choose only one default external address.');
+          if (entries.length && !defaults) entries[0].default = true;
+          channel.config = { ...channel.config, publicUrls: entries };
+          delete channel.config.publicUrl;
         } else throw new Error(`${key} cannot be changed for this channel.`);
       }
       result = channel; changed(); break;
@@ -470,6 +512,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     }
     case 'bot_web_new_link': { const [entry, channel] = channelOf(args.channelId); if (channel.kind !== 'web') throw new Error('Only web channels have a chat link.'); log(entry, 'channel', 'Created a new web chat link; old links stopped working'); changed(); result = `http://127.0.0.1:47321/chat/${channel.id}#preview-token-${crypto.randomUUID().slice(0, 8)}`; break; }
     case 'bot_web_link': { const [, channel] = channelOf(args.channelId); if (channel.kind !== 'web') throw new Error('Only web channels have a chat link.'); result = `http://127.0.0.1:47321/chat/${channel.id}#preview-token`; break; }
+    case 'bot_tunnel_candidates': { result = [{ id: 'tailscale', label: 'Tailscale', stable: true, command: 'tailscale serve --bg 47321', hint: 'It prints an address like https://your-mac.tailnet.ts.net.' }]; break; }
     case 'bot_rule_add': {
       const entry = store(args.botId); const pattern = String(args.pattern ?? '').trim().slice(0, 200);
       if (pattern.replaceAll('*', '').trim().length < 2) throw new Error('A rule needs a pattern of at least two characters.');

@@ -1,6 +1,7 @@
 //! Immutable, bounded snapshots scoped to write tools from this task.
 //! Unreported writes and ambiguous shared-file edits are never attributed by checkout status.
 use crate::{
+    memory_release::governor::{MemoryClass, GOVERNOR},
     storage::{self, Store},
     Result,
 };
@@ -14,14 +15,16 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
 
 mod host;
+mod stored;
 mod team;
-pub(crate) use host::{instruction, with_host, TOOL as TRACK_TOOL};
+pub(crate) use host::{instruction, with_host, STREAM_TRACKED_INSTRUCTION, TOOL as TRACK_TOOL};
+pub use stored::{detail, summary};
 
 #[cfg(test)]
 const FILES: usize = 6000;
@@ -73,6 +76,18 @@ pub struct TurnChangeDiff {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+/// The `error` of a turn diff whose file was hard-linked when captured: its content is never
+/// stored (a hard link carries neither a secret name nor a symlink), and `turn.diff` refuses it.
+/// The `error` of a file whose write landed before its baseline was captured (a streamed path
+/// handled late, e.g. the path key last or the app under load): listed, with no diff.
+pub(crate) const LATE_BASELINE_ERROR: &str = "This file was written before PandaCode could capture its previous content, so its diff is unavailable.";
+pub(crate) const HARD_LINKED_ERROR: &str = "This file is hard-linked elsewhere, so PandaCode didn't keep its diff.";
+impl TurnChangeDiff {
+    /// Whether the file was hard-linked at capture ([`HARD_LINKED_ERROR`]).
+    pub(crate) fn hard_linked(&self) -> bool {
+        self.error.as_deref() == Some(HARD_LINKED_ERROR)
+    }
+}
 pub struct Captured {
     pub summary: TurnChanges,
     pub details: Vec<TurnChangeDiff>,
@@ -85,6 +100,12 @@ struct Entry {
     blob: Option<PathBuf>,
     binary: bool,
     truncated: bool,
+    /// A regular file with more than one hard link: never read or stored; its metadata
+    /// digest notices a change.
+    linked: bool,
+    /// A baseline taken after the tool's own write had landed (`late_baseline`): its bytes are
+    /// the new content, so the file is listed as modified without a diff, never diffed against it.
+    late: bool,
 }
 struct Snapshot {
     directory: Option<PathBuf>,
@@ -231,7 +252,191 @@ pub struct Tracker {
     /// When this turn's latest write tool was seen (`storage::now`), 0 for none: a capture is saved
     /// as its turn ends, and this dates its changes by when they happened.
     last_write: i64,
+    own_path_times: BTreeMap<String, i64>,
+    own_path_tokens: BTreeMap<String, String>,
+    checkout_token: Option<String>,
 }
+
+struct LiveTracker {
+    session_id: String,
+    run_id: String,
+    tracker: Weak<Mutex<Tracker>>,
+}
+
+static LIVE_TRACKERS: Mutex<Vec<LiveTracker>> = Mutex::new(Vec::new());
+
+pub(crate) fn register_live_tracker(session_id: &str, run_id: &str, tracker: &Arc<Mutex<Tracker>>) {
+    let mut trackers = LIVE_TRACKERS.lock().unwrap_or_else(|e| e.into_inner());
+    trackers.retain(|entry| entry.session_id != session_id);
+    trackers.push(LiveTracker {
+        session_id: session_id.into(),
+        run_id: run_id.into(),
+        tracker: Arc::downgrade(tracker),
+    });
+}
+
+pub(crate) fn unregister_live_tracker(session_id: &str, run_id: &str) {
+    LIVE_TRACKERS.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|entry| entry.session_id != session_id || entry.run_id != run_id);
+}
+
+pub(crate) fn live_non_design_write_at(
+    session_id: &str,
+    expected_checkout_token: Option<&str>,
+    is_design_path: impl Fn(&str) -> bool,
+) -> i64 {
+    let tracker = LIVE_TRACKERS.lock().unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|entry| entry.session_id == session_id)
+        .and_then(|entry| entry.tracker.upgrade());
+    tracker
+        .and_then(|tracker| {
+            tracker
+                .lock()
+                .ok()
+                .map(|tracker| tracker.in_flight_non_design_write(expected_checkout_token, is_design_path))
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn live_design_doc_write_at(
+    session_id: &str,
+    expected_checkout_token: Option<&str>,
+) -> Option<i64> {
+    let tracker = LIVE_TRACKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|entry| entry.session_id == session_id)
+        .and_then(|entry| entry.tracker.upgrade());
+    tracker.and_then(|tracker| {
+        tracker
+            .lock()
+            .ok()
+            .and_then(|tracker| tracker.in_flight_design_doc_write(expected_checkout_token))
+    })
+}
+
+/// Latest attributed write timestamp for checkout-root `DESIGN.md` (case-insensitive)
+/// written by `session_id` OR any of its team workers (`architect_workers`) since `since`
+/// in the active checkout, checking both persisted `turn_changes` rows and live in-flight trackers.
+pub(crate) fn latest_design_doc_write_at(
+    store: &Store,
+    session_id: &str,
+    since: i64,
+    expected_checkout_token: Option<&str>,
+) -> Result<Option<i64>> {
+    let before: i64 = store
+        .db
+        .query_row(
+            "SELECT COALESCE((SELECT id FROM messages WHERE session_id=?1 AND created_at<?2 ORDER BY id DESC LIMIT 1),0)",
+            params![session_id, since],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut stmt = store
+        .db
+        .prepare(
+            "SELECT created_at, summary, \
+                    CASE WHEN json_type(summary,'$.teamSources') IS NOT NULL \
+                         THEN json_extract(summary,'$.ownPaths') ELSE json_extract(summary,'$.files') END \
+             FROM turn_changes \
+             WHERE (session_id=?2 OR session_id IN (SELECT session_id FROM architect_workers WHERE parent_session_id=?2)) \
+               AND message_id>?3 \
+               AND created_at>=?1 \
+               AND json_valid(summary) \
+               AND json_extract(summary,'$.attributed')=1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![since, session_id, before], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut newest: Option<i64> = None;
+    for row in rows {
+        let (created_at, summary, files_json) = row.map_err(|e| e.to_string())?;
+        let Ok(times) = serde_json::from_str::<WriteTimes>(&summary) else {
+            continue;
+        };
+        if let Some(expected) = expected_checkout_token {
+            if times.own_path_tokens.is_none()
+                && times.checkout_token.as_deref() != Some(expected)
+            {
+                continue;
+            }
+        }
+        let at = if let Some(path_times) = &times.own_path_times {
+            path_times
+                .iter()
+                .filter(|(path, &at)| {
+                    at >= since
+                        && crate::design::is_design_doc_path(path)
+                        && match (expected_checkout_token, &times.own_path_tokens) {
+                            (Some(expected), Some(tokens)) => {
+                                tokens.get(path.as_str()).map(String::as_str) == Some(expected)
+                            }
+                            _ => true,
+                        }
+                })
+                .map(|(_, &at)| at)
+                .max()
+        } else if let Some(files_json) = files_json {
+            let last_write = if times.last_write_at > 0 {
+                times.last_write_at
+            } else {
+                created_at
+            };
+            if last_write >= since {
+                serde_json::from_str::<Vec<serde_json::Value>>(&files_json)
+                    .ok()
+                    .and_then(|files| {
+                        files
+                            .iter()
+                            .flat_map(|file| [file["path"].as_str(), file["oldPath"].as_str()])
+                            .flatten()
+                            .filter(|path| crate::design::is_design_doc_path(path))
+                            .any(|path| match (expected_checkout_token, &times.own_path_tokens) {
+                                (Some(expected), Some(tokens)) => {
+                                    tokens.get(path).map(String::as_str) == Some(expected)
+                                }
+                                _ => true,
+                            })
+                            .then_some(last_write)
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(at) = at {
+            newest = Some(newest.map_or(at, |prev| prev.max(at)));
+        }
+    }
+    let mut worker_stmt = store
+        .db
+        .prepare("SELECT session_id FROM architect_workers WHERE parent_session_id=?1")
+        .map_err(|e| e.to_string())?;
+    let worker_sids: Vec<String> = worker_stmt
+        .query_map([session_id], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    for sid in std::iter::once(session_id).chain(worker_sids.iter().map(String::as_str)) {
+        if let Some(live) =
+            live_design_doc_write_at(sid, expected_checkout_token).filter(|&at| at >= since)
+        {
+            newest = Some(newest.map_or(live, |prev| prev.max(live)));
+        }
+    }
+    Ok(newest)
+}
+
 fn empty_snapshot() -> Snapshot {
     Snapshot {
         directory: None,
@@ -256,6 +461,12 @@ fn copy_path(target: &mut Snapshot, source: &Snapshot, path: &str) {
     target.truncated |= source.truncated;
     if target.error.is_none() {
         target.error = source.error.clone();
+    }
+}
+fn path_changed(before: &Snapshot, after: &Snapshot, path: &str) -> bool {
+    match (before.entries.get(path), after.entries.get(path)) {
+        (Some(before), Some(after)) => !entry_equal(before, after),
+        _ => !same_path(before, after, path),
     }
 }
 fn same_path(a: &Snapshot, b: &Snapshot, path: &str) -> bool {
@@ -286,11 +497,77 @@ impl Tracker {
             snapshot_bytes: 0,
             observed_paths: BTreeSet::new(),
             last_write: 0,
+            own_path_times: BTreeMap::new(),
+            own_path_tokens: BTreeMap::new(),
+            checkout_token: None,
         }
     }
+    #[cfg(test)]
     pub fn last_write(&self) -> i64 {
         self.last_write
     }
+
+    pub(crate) fn dated_boundary(&mut self) -> Option<(Captured, WriteTimes)> {
+        let own_path_tokens = std::mem::take(&mut self.own_path_tokens);
+        let checkout_token = self
+            .checkout_token
+            .take()
+            .or_else(|| crate::checkout::checkout_token(&self.root).ok());
+        let times = WriteTimes {
+            last_write_at: self.last_write,
+            own_path_times: Some(std::mem::take(&mut self.own_path_times)),
+            checkout_token,
+            own_path_tokens: (!own_path_tokens.is_empty()).then_some(own_path_tokens),
+        };
+        self.boundary().map(|capture| (capture, times))
+    }
+
+    /// The live turn has an attributed source change, so the lead can finish before persistence.
+    pub fn in_flight_non_design_write(
+        &self,
+        expected_checkout_token: Option<&str>,
+        is_design_path: impl Fn(&str) -> bool,
+    ) -> i64 {
+        let conflicts = self.lease.as_ref().map(|lease| {
+            lease.conflicts.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        // Only completed write tools populate these snapshots. `finished` contains tool IDs.
+        self.own_path_times.iter()
+            .filter(|(path, _)| {
+                !is_design_path(path)
+                    && expected_checkout_token.is_none_or(|expected| {
+                        self.own_path_tokens.get(*path).map(String::as_str) == Some(expected)
+                    })
+                    && !self.ambiguous.contains(*path)
+                    && !conflicts.as_ref().is_some_and(|paths| paths.contains(*path))
+                    && path_changed(&self.before, &self.after, path)
+            })
+            .map(|(_, at)| *at)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Latest attributed in-flight write timestamp for checkout-root `DESIGN.md` in this checkout.
+    pub fn in_flight_design_doc_write(&self, expected_checkout_token: Option<&str>) -> Option<i64> {
+        let conflicts = self.lease.as_ref().map(|lease| {
+            lease.conflicts.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        self.own_path_times
+            .iter()
+            .filter(|(path, _)| {
+                crate::design::is_design_doc_path(path)
+                    && expected_checkout_token.is_none_or(|expected| {
+                        self.own_path_tokens.get(*path).map(String::as_str) == Some(expected)
+                    })
+                    && !self.ambiguous.contains(*path)
+                    && !conflicts.as_ref().is_some_and(|paths| paths.contains(*path))
+                    && path_changed(&self.before, &self.after, path)
+            })
+            .map(|(_, at)| *at)
+            .max()
+            .filter(|&at| at > 0)
+    }
+
     pub fn started(&mut self) {
         self.dirty_since_boundary = true;
         if self.lease.is_none() {
@@ -504,6 +781,8 @@ impl Tracker {
         if paths.is_empty() {
             return;
         }
+        let written_at = storage::now();
+        let write_token = crate::checkout::checkout_token(&self.root).ok();
         let after = self.capture_paths(&paths);
         for path in &paths {
             if self.before.known.len() >= CHANGE_FILES && !self.before.known.contains(path) {
@@ -516,6 +795,21 @@ impl Tracker {
                 self.limited = true;
                 continue;
             }
+            if late_baseline(tool, &before, &after, path) {
+                // Never diff against the new bytes: keep the earliest known before, flagged.
+                if !self.before.known.contains(path) {
+                    copy_path(&mut self.before, &before, path);
+                }
+                match self.before.entries.get_mut(path) {
+                    Some(entry) => entry.late = true,
+                    // Created earlier in this turn: the late bytes cannot be attributed.
+                    None => {
+                        self.ambiguous.insert(path.clone());
+                    }
+                }
+                copy_path(&mut self.after, &after, path);
+                continue;
+            }
             if self.after.known.contains(path) && !same_path(&self.after, &before, path) {
                 // Someone changed this file between this task's tools. A net diff
                 // would incorporate those unowned bytes, so omit the file.
@@ -523,6 +817,13 @@ impl Tracker {
             }
             if !self.before.known.contains(path) {
                 copy_path(&mut self.before, &before, path);
+            }
+            if path_changed(&before, &after, path) {
+                self.own_path_times.insert(path.clone(), written_at);
+                if let Some(token) = &write_token {
+                    self.own_path_tokens.insert(path.clone(), token.clone());
+                    self.checkout_token = Some(token.clone());
+                }
             }
             copy_path(&mut self.after, &after, path);
         }
@@ -573,10 +874,29 @@ impl Tracker {
         self.observed_paths.clear();
         self.dirty_since_boundary = false;
         self.last_write = 0;
+        self.own_path_times.clear();
+        self.own_path_tokens.clear();
+        self.checkout_token = None;
         Some(changes)
     }
+    #[cfg(test)]
     pub fn finish(&mut self) -> Option<Captured> {
         self.boundary()
+    }
+}
+
+/// Whether a completed native edit's baseline was taken after its own write: the edit succeeded
+/// yet its file reads the same before and after. A successful Edit/MultiEdit always changes the
+/// file, so equal bytes mean the streamed path was handled after the CLI wrote (the path key
+/// streamed last, or the app fell behind its stream). A Write of identical content reads the
+/// same way and is listed without a diff too: that never shows a wrong before.
+fn late_baseline(tool: &crate::providers::ToolActivity, before: &Snapshot, after: &Snapshot, path: &str) -> bool {
+    if tool.status != "completed" || !matches!(tool.name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+        return false;
+    }
+    match (before.entries.get(path), after.entries.get(path)) {
+        (Some(old), Some(new)) => old.hash.is_some() && new.hash.is_some() && !old.linked && entry_equal(old, new),
+        _ => false,
     }
 }
 
@@ -730,12 +1050,23 @@ fn open_entry(root: &Path, path: &str) -> std::io::Result<(File, String)> {
         "Invalid relative path",
     ))
 }
+/// What `read_bytes` opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// A single-link regular file, whose bytes were read.
+    File,
+    /// A symlink: only its target text was read.
+    Symlink,
+    /// A regular file with another hard link, never read: the digest of its
+    /// identity and change metadata stands in for a content hash.
+    Linked([u8; 32]),
+}
 #[cfg(unix)]
 fn read_bytes(
     root: &Path,
     path: &str,
     limit: usize,
-) -> std::io::Result<(Vec<u8>, fs::Metadata, bool)> {
+) -> std::io::Result<(Vec<u8>, fs::Metadata, Opened)> {
     use std::{
         ffi::CString,
         os::fd::{AsRawFd, FromRawFd},
@@ -770,7 +1101,7 @@ fn read_bytes(
         bytes.truncate(size as usize);
         // Only the target bytes describe a symlink; no target is opened.
         let metadata = dir.metadata()?;
-        return Ok((bytes, metadata, true));
+        return Ok((bytes, metadata, Opened::Symlink));
     }
     let file = unsafe { File::from_raw_fd(fd) };
     let before = file.metadata()?;
@@ -780,12 +1111,27 @@ fn read_bytes(
             "Not a regular file",
         ));
     }
+    // Checked on the open handle before any byte is read: another name may be a
+    // file outside the checkout, so only its identity and change times are kept.
+    if before.nlink() != 1 {
+        let digest = linked_digest(&[
+            before.dev(),
+            before.ino(),
+            before.len(),
+            before.mtime() as u64,
+            before.mtime_nsec() as u64,
+            before.ctime() as u64,
+            before.ctime_nsec() as u64,
+        ]);
+        return Ok((Vec::new(), before, Opened::Linked(digest)));
+    }
     let read_limit = if before.len() > limit as u64 {
         limit.min(4096)
     } else {
         limit
     };
-    let mut bytes = Vec::with_capacity((before.len() as usize).min(read_limit));
+    let read_limit = (before.len() as usize).min(read_limit);
+    let mut bytes = Vec::with_capacity(read_limit + 1);
     (&file)
         .take(read_limit as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -798,14 +1144,14 @@ fn read_bytes(
             "File changed while its snapshot was being read",
         ));
     }
-    Ok((bytes, after, false))
+    Ok((bytes, after, Opened::File))
 }
 #[cfg(windows)]
 fn read_bytes(
     root: &Path,
     path: &str,
     limit: usize,
-) -> std::io::Result<(Vec<u8>, fs::Metadata, bool)> {
+) -> std::io::Result<(Vec<u8>, fs::Metadata, Opened)> {
     use std::os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -813,7 +1159,8 @@ fn read_bytes(
     use windows::Win32::{
         Foundation::HANDLE,
         Storage::FileSystem::{
-            GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
         },
     };
@@ -853,12 +1200,28 @@ fn read_bytes(
     if !actual.starts_with(&root) {
         return Err(invalid());
     }
+    // Windows files can have hard links too: count them on the open handle
+    // before any byte is read, and keep only identity and change metadata.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| invalid())?;
+    if info.nNumberOfLinks != 1 {
+        let digest = linked_digest(&[
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+                | u64::from(info.ftLastWriteTime.dwLowDateTime),
+        ]);
+        return Ok((Vec::new(), before, Opened::Linked(digest)));
+    }
     let read_limit = if before.len() > limit as u64 {
         limit.min(4096)
     } else {
         limit
     };
-    let mut bytes = Vec::with_capacity((before.len() as usize).min(read_limit));
+    let read_limit = (before.len() as usize).min(read_limit);
+    let mut bytes = Vec::with_capacity(read_limit + 1);
     (&file)
         .take(read_limit as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -868,14 +1231,14 @@ fn read_bytes(
             "File changed while its snapshot was being read",
         ));
     }
-    Ok((bytes, after, false))
+    Ok((bytes, after, Opened::File))
 }
 #[cfg(not(any(unix, windows)))]
 fn read_bytes(
     _root: &Path,
     _path: &str,
     _limit: usize,
-) -> std::io::Result<(Vec<u8>, fs::Metadata, bool)> {
+) -> std::io::Result<(Vec<u8>, fs::Metadata, Opened)> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Safe checkout snapshots are currently available on macOS and Linux.",
@@ -981,6 +1344,11 @@ fn scan_paths(
             "The task folder is unavailable; no file deletions were inferred.",
         );
     }
+    // Files are written to disk one at a time. Charge the largest live read
+    // including its growth sentinel and the Windows UTF-16 path scratch.
+    let Some(_buffers) = GOVERNOR.try_acquire(MemoryClass::TurnSnapshots, FILE_BYTES + 1 + 65536) else {
+        return Snapshot::unavailable("Change tracking is busy; snapshot memory is unavailable.");
+    };
     let mut result = Snapshot {
         directory: None,
         entries: BTreeMap::new(),
@@ -1020,11 +1388,16 @@ fn scan_paths(
         }
         let budget = FILE_BYTES.min(bytes_left);
         match read_bytes(root, &path, budget) {
-            Ok((bytes, metadata, symlink)) => {
-                let truncated =
-                    bytes.len() > budget || (!symlink && bytes.len() as u64 != metadata.len());
-                let blob = (!truncated).then(|| dir.join(result.entries.len().to_string()));
-                let hash = (!truncated).then(|| Sha256::digest(&bytes).into());
+            Ok((bytes, metadata, opened)) => {
+                let symlink = opened == Opened::Symlink;
+                let linked = matches!(opened, Opened::Linked(_));
+                let truncated = !linked
+                    && (bytes.len() > budget || (!symlink && bytes.len() as u64 != metadata.len()));
+                let blob = (!truncated && !linked).then(|| dir.join(result.entries.len().to_string()));
+                let hash = match opened {
+                    Opened::Linked(digest) => Some(digest),
+                    _ => (!truncated).then(|| Sha256::digest(&bytes).into()),
+                };
                 let mut entry = Entry {
                     len: if symlink {
                         bytes.len() as u64
@@ -1034,8 +1407,10 @@ fn scan_paths(
                     mode: if symlink { 0o120000 } else { 0o100644 },
                     hash,
                     blob: blob.clone(),
-                    binary: bytes.contains(&0) || std::str::from_utf8(&bytes).is_err(),
+                    binary: !linked && (bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()),
                     truncated,
+                    linked,
+                    late: false,
                 };
                 #[cfg(unix)]
                 {
@@ -1067,6 +1442,45 @@ fn scan_paths(
         }
     }
     result
+}
+/// The digest standing in for a hard-linked file's content hash: its identity and
+/// change metadata, read from the open handle, so a change is still noticed.
+#[cfg(any(unix, windows))]
+fn linked_digest(fields: &[u64]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pandacode-linked-file-metadata");
+    for field in fields {
+        hasher.update(field.to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+#[cfg(all(test, unix))]
+#[test]
+fn hard_links_are_refused_on_the_open_handle_before_any_byte_is_read() {
+    let base = std::env::temp_dir().join(format!("pandacode-links-{}", storage::id()));
+    let root = base.join("project");
+    fs::create_dir_all(&root).unwrap();
+    let secret = base.join("id_rsa");
+    fs::write(&secret, "PRIVATE KEY one\n").unwrap();
+    fs::write(root.join("plain.txt"), "plain\n").unwrap();
+    fs::hard_link(&secret, root.join("notes.txt")).unwrap();
+    let (bytes, _, opened) = read_bytes(&root, "plain.txt", FILE_BYTES).unwrap();
+    assert!(bytes == b"plain\n" && opened == Opened::File);
+    let (bytes, metadata, opened) = read_bytes(&root, "notes.txt", FILE_BYTES).unwrap();
+    let Opened::Linked(first) = opened else { panic!("a hard link must not read as a file") };
+    assert!(bytes.is_empty() && metadata.is_file() && metadata.len() == 16);
+    // Same length, new content: the metadata digest still notices it (the time is
+    // set so coarse filesystem clocks cannot make both writes look alike).
+    fs::write(&secret, "PRIVATE KEY two\n").unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1);
+    File::options().write(true).open(&secret).unwrap().set_modified(old).unwrap();
+    let (bytes, _, opened) = read_bytes(&root, "notes.txt", FILE_BYTES).unwrap();
+    assert!(bytes.is_empty() && matches!(opened, Opened::Linked(next) if next != first));
+    // Once its other name is gone the file is single-link and read normally.
+    fs::remove_file(&secret).unwrap();
+    let (bytes, _, opened) = read_bytes(&root, "notes.txt", FILE_BYTES).unwrap();
+    assert!(bytes == b"PRIVATE KEY two\n" && opened == Opened::File);
+    fs::remove_dir_all(&base).unwrap();
 }
 fn entry_equal(a: &Entry, b: &Entry) -> bool {
     a.mode == b.mode
@@ -1121,7 +1535,7 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
     }
     for (path, new) in &after.entries {
         if let Some(old) = before.entries.get(path) {
-            if !entry_equal(old, new) {
+            if old.late || !entry_equal(old, new) {
                 changes.push((path.clone(), None, "modified".into(), Some(old), Some(new)));
             }
         } else {
@@ -1182,7 +1596,9 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
     let mut left = TURN_BYTES;
     let deadline = Instant::now() + Duration::from_millis(1500);
     for (path, old_path, status, old, new) in changes {
-        let binary = old.is_some_and(|e| e.binary) || new.is_some_and(|e| e.binary);
+        let linked = old.is_some_and(|e| e.linked) || new.is_some_and(|e| e.linked);
+        let late = old.is_some_and(|e| e.late);
+        let binary = !linked && (old.is_some_and(|e| e.binary) || new.is_some_and(|e| e.binary));
         let timed_out = Instant::now() > deadline;
         let unavailable = timed_out
             || old.is_some_and(|e| e.blob.is_none())
@@ -1196,7 +1612,15 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
             error: None,
         };
         let (mut additions, mut deletions) = (None, None);
-        if binary {
+        if linked {
+            // No patch, mode lines or counts: nothing from the file reaches storage.
+            detail.truncated = true;
+            detail.error = Some(HARD_LINKED_ERROR.into());
+        } else if late {
+            // Its previous content is unknown: listed as modified, with no patch or counts.
+            detail.truncated = true;
+            detail.error = Some(LATE_BASELINE_ERROR.into());
+        } else if binary {
             detail.error = Some("Binary content changed. A text diff is unavailable.".into());
         } else if unavailable {
             detail.error = Some(
@@ -1243,7 +1667,7 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
                 }
             }
         }
-        if old.zip(new).is_some_and(|(a, b)| a.mode != b.mode) {
+        if !linked && !late && old.zip(new).is_some_and(|(a, b)| a.mode != b.mode) {
             let mode = format!(
                 "old mode {:06o}\nnew mode {:06o}\n",
                 old.unwrap().mode,
@@ -1515,138 +1939,182 @@ fn myers(a: &[&str], b: &[&str]) -> Option<Vec<Op>> {
 pub fn persist(store: &Store, sid: &str, capture: Captured) -> Result<i64> {
     persist_dated(store, sid, capture, 0)
 }
+/// A missing path map identifies legacy captures that can only be dated as a whole.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WriteTimes {
+    #[serde(default)]
+    pub(crate) last_write_at: i64,
+    #[serde(default)]
+    pub(crate) own_path_times: Option<BTreeMap<String, i64>>,
+    #[serde(default)]
+    pub(crate) checkout_token: Option<String>,
+    #[serde(default)]
+    pub(crate) own_path_tokens: Option<BTreeMap<String, String>>,
+}
+
 /// `persist`, with when the turn last wrote (`Tracker::last_write`, 0 when unknown) saved as
 /// `lastWriteAt`, which the team's Council dates the change by.
-pub fn persist_dated(store: &Store, sid: &str, mut capture: Captured, last_write: i64) -> Result<i64> {
-    let transaction = store
-        .db
-        .unchecked_transaction()
-        .map_err(|e| e.to_string())?;
-    store.session(sid)?;
-    // How many files this conversation changed itself, before its workers' changes are rolled in.
-    let own_files = capture.summary.files.len();
-    let team_sources = team::merge(store, sid, &mut capture)?;
-    let message_id:i64=store.db.query_row("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',?2) RETURNING id",params![sid,storage::now()],|r|r.get(0)).map_err(|e|e.to_string())?;
-    let mut saved_summary = serde_json::to_value(&capture.summary).map_err(|e| e.to_string())?;
-    if !team_sources.is_empty() {
-        saved_summary["teamSources"] =
-            serde_json::to_value(team_sources).map_err(|e| e.to_string())?;
-        saved_summary["ownFiles"] = own_files.into();
-    }
-    if last_write > 0 {
-        saved_summary["lastWriteAt"] = last_write.into();
-    }
-    let summary = serde_json::to_string(&saved_summary).map_err(|e| e.to_string())?;
-    let details = capture
-        .details
-        .into_iter()
-        .map(|detail| {
-            serde_json::to_string(&detail)
-                .map(|data| (detail.path, data))
-                .map_err(|e| e.to_string())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let bytes: i64 = details.iter().map(|(_, data)| data.len() as i64).sum();
-    if bytes > 8 * 1024 * 1024
-        || capture.summary.files.len() > CHANGE_FILES
-        || summary.len() > 2 * 1024 * 1024
-    {
-        return Err("Turn change snapshot exceeded its storage limit.".into());
-    }
-    store.db.execute("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes) VALUES(?1,?2,?3,?4,?5,?6)",params![capture.summary.id,sid,message_id,summary,storage::now(),bytes]).map_err(|e|e.to_string())?;
-    for (path, data) in details {
-        store
-            .db
-            .execute(
-                "INSERT INTO turn_change_files(change_id,path,detail) VALUES(?1,?2,?3)",
-                params![capture.summary.id, path, data],
-            )
+#[cfg(test)]
+pub fn persist_dated(store: &Store, sid: &str, capture: Captured, last_write: i64) -> Result<i64> {
+    persist_with_write_times(store, sid, capture, WriteTimes {
+        last_write_at: last_write,
+        own_path_times: None,
+        checkout_token: None,
+        own_path_tokens: None,
+    })
+}
+
+pub(crate) fn persist_with_write_times(
+    store: &Store,
+    sid: &str,
+    mut capture: Captured,
+    times: WriteTimes,
+) -> Result<i64> {
+    store.in_transaction_immediate(|| {
+        store.session(sid)?;
+        // Record this conversation's paths before its workers' changes are rolled in.
+        let own_paths: Vec<_> = capture.summary.files.iter().map(|file| {
+            match &file.old_path {
+                Some(old_path) => serde_json::json!({"path":file.path, "oldPath":old_path}),
+                None => serde_json::json!({"path":file.path}),
+            }
+        }).collect();
+        let own_path_times = times.own_path_times.map(|mut path_times| {
+            let paths: BTreeSet<_> = capture.summary.files.iter()
+                .flat_map(|file| std::iter::once(&file.path).chain(file.old_path.as_ref()))
+                .collect();
+            path_times.retain(|path, _| paths.contains(path));
+            path_times
+        });
+        let own_path_tokens = times.own_path_tokens.map(|mut path_tokens| {
+            let paths: BTreeSet<_> = capture.summary.files.iter()
+                .flat_map(|file| std::iter::once(&file.path).chain(file.old_path.as_ref()))
+                .collect();
+            path_tokens.retain(|path, _| paths.contains(path));
+            path_tokens
+        });
+        let team_sources = team::merge(store, sid, &mut capture)?;
+        let message_id: i64 = store.db.prepare_cached("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',?2) RETURNING id")
+            .and_then(|mut query| query.query_row(params![sid, storage::now()], |r| r.get(0)))
             .map_err(|e| e.to_string())?;
-    }
-    let mut retained: i64 = store
+        let mut saved_summary = serde_json::to_value(&capture.summary).map_err(|e| e.to_string())?;
+        if !team_sources.is_empty() {
+            saved_summary["teamSources"] =
+                serde_json::to_value(team_sources).map_err(|e| e.to_string())?;
+            saved_summary["ownFiles"] = own_paths.len().into();
+            saved_summary["ownPaths"] = own_paths.into();
+        }
+        if times.last_write_at > 0 {
+            saved_summary["lastWriteAt"] = times.last_write_at.into();
+        }
+        if let Some(path_times) = own_path_times {
+            saved_summary["ownPathTimes"] = serde_json::to_value(path_times).map_err(|e| e.to_string())?;
+        }
+        if let Some(token) = &times.checkout_token {
+            saved_summary["checkoutToken"] = serde_json::json!(token);
+        }
+        if let Some(path_tokens) = own_path_tokens.filter(|tokens| !tokens.is_empty()) {
+            saved_summary["ownPathTokens"] = serde_json::to_value(path_tokens).map_err(|e| e.to_string())?;
+        }
+        let summary = serde_json::to_string(&saved_summary).map_err(|e| e.to_string())?;
+        let details = capture
+            .details
+            .into_iter()
+            .map(|detail| {
+                serde_json::to_string(&detail)
+                    .map(|data| (detail.path, data))
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bytes: i64 = details.iter().map(|(_, data)| data.len() as i64).sum();
+        if bytes > 8 * 1024 * 1024
+            || capture.summary.files.len() > CHANGE_FILES
+            || summary.len() > 2 * 1024 * 1024
+        {
+            return Err("Turn change snapshot exceeded its storage limit.".into());
+        }
+        store.db.prepare_cached("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes) VALUES(?1,?2,?3,?4,?5,?6)")
+            .and_then(|mut query| query.execute(params![capture.summary.id, sid, message_id, summary, storage::now(), bytes]))
+            .map_err(|e| e.to_string())?;
+        {
+            let mut insert = store
+                .db
+                .prepare_cached("INSERT INTO turn_change_files(change_id,path,detail) VALUES(?1,?2,?3)")
+                .map_err(|e| e.to_string())?;
+            for (path, data) in details {
+                insert
+                    .execute(params![capture.summary.id, path, data])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        prune_retained(store)?;
+        Ok(message_id)
+    })
+}
+/// The bytes held by retained diff previews (the partial `diff_bytes>0` index alone).
+pub(crate) const RETAINED_BYTES_SQL: &str = "SELECT TOTAL(diff_bytes) FROM turn_changes WHERE diff_bytes>0 AND typeof(diff_bytes)='integer'";
+/// Retained diff previews, oldest first (the partial `diff_bytes>0` index alone).
+pub(crate) const RETAINED_ROWS_SQL: &str = "SELECT id,diff_bytes FROM turn_changes WHERE diff_bytes>0 AND typeof(diff_bytes)='integer' ORDER BY created_at,id";
+
+/// Drops the oldest diff previews (their file summaries stay) until every retained preview fits
+/// in `RETAINED_BYTES`. The total and the oldest-first walk both read the partial
+/// `diff_bytes>0` index alone.
+fn prune_retained(store: &Store) -> Result<()> {
+    let retained: f64 = store
         .db
-        .query_row(
-            "SELECT COALESCE(SUM(diff_bytes),0) FROM turn_changes WHERE diff_bytes>0",
-            [],
-            |r| r.get(0),
-        )
+        .prepare_cached(RETAINED_BYTES_SQL)
+        .and_then(|mut query| query.query_row([], |r| r.get(0)))
         .map_err(|e| e.to_string())?;
-    if retained > RETAINED_BYTES {
+    if retained <= RETAINED_BYTES as f64 {
+        return Ok(());
+    }
+    let rows = {
         let mut stmt = store
             .db
-            .prepare(
-                "SELECT id,diff_bytes FROM turn_changes WHERE diff_bytes>0 ORDER BY created_at,id",
-            )
+            .prepare_cached(RETAINED_ROWS_SQL)
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        for (id, bytes) in rows {
-            if retained <= RETAINED_BYTES {
-                break;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut readable = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if let Ok(id) = row.get::<_, String>(0) {
+                readable.push((id, row.get::<_, i64>(1).map_err(|e| e.to_string())?));
             }
-            store
-                .db
-                .execute("DELETE FROM turn_change_files WHERE change_id=?1", [&id])
-                .map_err(|e| e.to_string())?;
-            store
-                .db
-                .execute("UPDATE turn_changes SET diff_bytes=0 WHERE id=?1", [id])
-                .map_err(|e| e.to_string())?;
-            retained -= bytes;
         }
-    }
-    transaction.commit().map_err(|e| e.to_string())?;
-    Ok(message_id)
-}
-pub fn detail(store: &Store, sid: &str, id: &str, path: &str) -> Result<TurnChangeDiff> {
-    if !safe_relative(path) || uuid::Uuid::parse_str(id).is_err() {
-        return Err("Invalid turn change selection.".into());
-    }
-    let summary = summary(store, sid, id)?;
-    let file = summary
-        .files
-        .iter()
-        .find(|f| f.path == path)
-        .ok_or("This file is not in this turn's change summary.")?;
-    let stored: Option<String> = store
+        readable
+    };
+    // An unaddressable capture cannot be pruned. Its count must not evict another preview.
+    let mut retained: i128 = rows.iter().map(|(_, bytes)| i128::from(*bytes)).sum();
+    let mut delete = store
         .db
-        .query_row(
-            "SELECT detail FROM turn_change_files WHERE change_id=?1 AND path=?2",
-            params![id, path],
-            |r| r.get(0),
-        )
-        .optional()
+        .prepare_cached("DELETE FROM turn_change_files WHERE change_id=?1")
         .map_err(|e| e.to_string())?;
-    stored.map(|s|serde_json::from_str(&s).map_err(|e|e.to_string())).unwrap_or_else(||Ok(TurnChangeDiff{path:path.into(),old_path:file.old_path.clone(),patch:String::new(),binary:file.binary,truncated:true,error:Some("This older diff preview was removed to keep local storage bounded. Its file summary is still available.".into())}))
-}
-pub fn summary(store: &Store, sid: &str, id: &str) -> Result<TurnChanges> {
-    if uuid::Uuid::parse_str(id).is_err() {
-        return Err("Invalid turn change selection.".into());
-    }
-    let summary: String = store
+    let mut clear = store
         .db
-        .query_row(
-            "SELECT summary FROM turn_changes WHERE id=?1 AND session_id=?2",
-            params![id, sid],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or("This change summary does not belong to this task.")?;
-    serde_json::from_str(&summary).map_err(|e| e.to_string())
+        .prepare_cached("UPDATE turn_changes SET diff_bytes=0 WHERE id=?1")
+        .map_err(|e| e.to_string())?;
+    for (id, bytes) in rows {
+        if retained <= i128::from(RETAINED_BYTES) {
+            break;
+        }
+        delete.execute([&id]).map_err(|e| e.to_string())?;
+        clear.execute([&id]).map_err(|e| e.to_string())?;
+        retained -= i128::from(bytes);
+    }
+    Ok(())
 }
+/// Async with the store work on the blocking pool: a sync command would lock the store on the
+/// main thread. Takes only the store lock.
 #[tauri::command]
-pub fn turn_change_summary(
+pub async fn turn_change_summary(
     state: tauri::State<'_, crate::AppState>,
     session_id: String,
     change_id: String,
 ) -> Result<TurnChanges> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    summary(&store, &session_id, &change_id)
+    let store = state.store.clone();
+    crate::blocking(move || summary(&*store.lock().map_err(|e| e.to_string())?, &session_id, &change_id)).await
 }
+/// Takes only the store lock, on the blocking pool rather than an async worker.
 #[tauri::command]
 pub async fn turn_change_diff(
     state: tauri::State<'_, crate::AppState>,
@@ -1654,8 +2122,8 @@ pub async fn turn_change_diff(
     change_id: String,
     path: String,
 ) -> Result<TurnChangeDiff> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    detail(&store, &session_id, &change_id, &path)
+    let store = state.store.clone();
+    crate::blocking(move || detail(&*store.lock().map_err(|e| e.to_string())?, &session_id, &change_id, &path)).await
 }
 #[cfg(test)]
 mod tests;

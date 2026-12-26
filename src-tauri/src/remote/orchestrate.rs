@@ -41,7 +41,8 @@ const TOOL_DEADLINE: Duration = Duration::from_secs(45);
 /// How long a machine launch or message waits for the user's approval. The approval and
 /// the call together (≤ 285 s) end before the harnesses give up on the call: Claude Code
 /// drops an HTTP MCP call after 300 s without data (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`),
-/// Codex after the `tool_timeout_sec` of 360 s PandaCode configures. Codex dynamic tools
+/// Codex after the `tool_timeout_sec` PandaCode configures (300 s plus the longest timeout a
+/// served tool declares, so at least 360 s; `mcp_host::codex_config`). Codex dynamic tools
 /// have no client timeout; their approvals end with the turn.
 pub(crate) const APPROVAL_WAIT: Duration = Duration::from_secs(240);
 
@@ -59,7 +60,7 @@ fn deadline(name: &str) -> Duration {
     }
 }
 
-fn catalog() -> &'static [Value] {
+pub(crate) fn catalog() -> &'static [Value] {
     static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
     CATALOG.get_or_init(|| {
         let machine = json!({"type":"string","maxLength":200,"description":"Computer id or name from machine_list (case-insensitive)."});
@@ -644,7 +645,9 @@ pub(crate) fn reconcile(app: &tauri::AppHandle) {
     if !links::on() {
         return;
     }
-    let running = app.state::<AppState>().agents.lock().map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
+    #[cfg(debug_assertions)]
+    debug_assert!(!crate::registry_locks::registry_held(), "startup recovery called with the agents registry locked");
+    let running = crate::registry_locks::lock_agents(&app.state::<AppState>().agents).map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
     match store(app).and_then(|db| Ok((recover_wakes(&db, &running)?, threads::unreported_parents(&db)?))) {
         Ok((links, parents)) => {
             links.into_iter().for_each(|session| wake_link(app, session));
@@ -790,17 +793,16 @@ pub(super) fn recover_wakes(store: &Store, running: &std::collections::HashSet<S
         }
     }
     // An answer already unread here (its wake was refused while the task was busy, say).
+    let mut local = store.db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND remote_device IS NULL)"
+    ).map_err(|e| e.to_string())?;
     for session in links::answered_sessions() {
-        if !running.contains(&session) && !woken.contains(&session) {
-            // The unread-answer registry is process-wide. Only wake tasks owned by
-            // this store; a deleted or foreign session cannot be launched here.
-            let owned: bool = store.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
-                [&session], |row| row.get(0),
-            ).map_err(|e| e.to_string())?;
-            if owned {
-                woken.push(session);
-            }
+        // Only local tasks in this store can be woken. An answer for a deleted or
+        // mirrored task (or another store) cannot launch a local harness.
+        if !running.contains(&session) && !woken.contains(&session)
+            && local.query_row([&session], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())?
+        {
+            woken.push(session);
         }
     }
     Ok(woken)

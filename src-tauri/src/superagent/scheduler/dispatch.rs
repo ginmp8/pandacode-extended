@@ -495,7 +495,7 @@ pub(crate) async fn advance(app:&tauri::AppHandle)->Result<usize> {
         let claimed={
             let state=app.state::<AppState>();
             let _fence=superagent::effects::lock_shared_dispatch(&state.store)?;
-            let agents=state.agents.lock().map_err(|e|e.to_string())?;
+            let agents=crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?;
             let active=agents.keys().cloned().collect::<Vec<_>>();
             let mut store=state.store.lock().map_err(|e|e.to_string())?;
             if crate::tray::open_epoch() != Some(epoch) { return Ok(progressed); }
@@ -691,7 +691,7 @@ mod tests {
                ('item-expired','expired','blocked','child-expired','prior block',1),
                ('item-stale','stale','blocked','child-stale','prior block',1);"
         ).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         assert_eq!(resume_authorized_retried_children(&store,100).unwrap(),1);
         for (item,state) in [
             ("item-active","running"),
@@ -789,7 +789,7 @@ mod tests {
                 ).unwrap();
             }
         }
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         assert_eq!(resume_authorized_retried_children(&store,100).unwrap(),2);
         for (name,expected) in [
             ("manual","running"),("valid","running"),("expired","blocked"),
@@ -910,7 +910,7 @@ mod tests {
         let digest=format!("{:x}",Sha256::digest(b"native output"));
         db.execute("UPDATE sa_work_item_evidence_receipts
                     SET evidence_sha256=?1",[&digest]).unwrap();
-        let store=Store{db,path:std::path::PathBuf::from(":memory:")};
+        let store=Store::from_test_connection(db);
         let candidates=ready(&store).unwrap();
         assert_eq!(candidates.len(),1);
         assert_eq!(candidates[0].root,"root-2");

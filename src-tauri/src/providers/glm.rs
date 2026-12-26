@@ -97,20 +97,26 @@ pub(super) fn models() -> Vec<ModelInfo> {
     // the 1M-token context mode on models that support it. Keep custom IDs
     // available in the picker as the service evolves.
     [
-        ("glm-5.3", "GLM-5.3", "Current flagship."),
+        ("glm-5.3", "GLM-5.3", "Previous flagship."),
         ("glm-5.3-flash", "GLM-5.3-Flash", "Fast, low-cost tier."),
         ("glm-5.3[1m]", "GLM-5.3 · 1M context", "Flagship with the extended 1M-token context window."),
         ("glm-5.3-flash[1m]", "GLM-5.3-Flash · 1M context", "Fast tier with the extended 1M-token context window."),
+        ("glm-5.4", "GLM-5.4", "Latest flagship."),
+        ("glm-5.4[1m]", "GLM-5.4 · 1M context", "Flagship with the extended 1M-token context window."),
         ("glm-5-turbo", "GLM-5-Turbo", "Fast general-purpose model."),
     ]
     .into_iter()
     .map(|(id, name, description)| ModelInfo {
+        local: None,
+        max_output_tokens: None,
+        speed_tiers: Vec::new(),
         id: id.into(),
         name: name.into(),
         description: format!("{description} Availability depends on your plan."),
         reasoning_efforts: Vec::new(),
         default_reasoning_effort: None,
         context_window: None,
+        ..ModelInfo::default()
     })
     .collect()
 }
@@ -168,5 +174,7 @@ mod tests {
         assert_eq!(models()[0].id, DEFAULT_MODEL);
         assert!(models().iter().any(|model| model.id == "glm-5.3[1m]"));
         assert!(models().iter().any(|model| model.id == "glm-5.3-flash[1m]"));
+        assert!(models().iter().any(|model| model.id == "glm-5.4"));
+        assert!(models().iter().any(|model| model.id == "glm-5.4[1m]"));
     }
 }

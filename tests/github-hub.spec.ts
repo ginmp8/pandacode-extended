@@ -61,6 +61,12 @@ test('lists repositories and shows the chosen one’s threads, pull requests and
 });
 
 test('Solve starts a linked thread that works on the issue', async ({ page }) => {
+  // Record the title rename: the window's call must say it is attended (a tab's is forced unattended).
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    await route.fulfill({ response, body: source.replace(/switch\s*\(command\)\s*\{/, `if (command === 'update_session') (window.__updates ??= []).push(structuredClone(args));
+      switch (command) {`) });
+  });
   await openHub(page);
   await tab(page, /Issues/).click();
   await row(page, 128).hover();
@@ -69,6 +75,8 @@ test('Solve starts a linked thread that works on the issue', async ({ page }) =>
   const sent = page.locator('#transcript .user-message').last();
   await expect(sent).toContainText('Fix issue #128: Search index rebuilds on every keystroke');
   await expect(page.locator('#navigation .task-item.selected')).toContainText('Fix #128: Search index rebuilds on every keystroke');
+  const updates = await page.evaluate(() => (window as any).__updates as { attended?: boolean, title?: string }[]);
+  expect(updates.filter(update => update.title?.startsWith('Fix #128'))).toEqual([expect.objectContaining({ attended: true })]);
   // Closing the side thread leaves GitHub as it was; the issue now links to its thread.
   await side(page).getByRole('button', { name: 'Close task details', exact: true }).click();
   await expect(side(page)).toBeHidden();
@@ -79,9 +87,22 @@ test('Solve starts a linked thread that works on the issue', async ({ page }) =>
   await row(page, 128).getByRole('button', { name: 'Thread' }).click();
   await expectSideThread(page);
   await expect(page.locator('#navigation .task-item.selected')).toContainText('Fix #128');
+  // Poll: under load WebKit can briefly resolve a not-yet-styled message to NaN.
+  const message = sent.locator('.message-content');
+  await expect(message).toBeVisible();
+  await expect.poll(() => message.evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(12, 2);
+  await expect.poll(() => message.evaluate(el => parseFloat(getComputedStyle(el).lineHeight))).toBeCloseTo(19.2, 2);
+  const { fontSize, lineHeight } = await message.evaluate(el => {
+    const style = getComputedStyle(el);
+    return { fontSize: style.fontSize, lineHeight: style.lineHeight };
+  });
+  const prompt = page.locator('#prompt');
+  await expect(prompt).toHaveCSS('font-size', fontSize);
+  await expect(prompt).toHaveCSS('line-height', lineHeight);
+  await expect(prompt).toHaveCSS('min-height', '48px');
   // Chatting continues right there, and Escape closes the panel.
-  await page.locator('#prompt').fill('Also add a regression test');
-  await page.locator('#prompt').press('Enter');
+  await prompt.fill('Also add a regression test');
+  await prompt.press('Enter');
   await expect(page.locator('#transcript .user-message').last()).toContainText('Also add a regression test');
   await expect(hub(page)).toBeVisible();
 });
@@ -180,6 +201,12 @@ test('when gh fails, the view says why and how to fix it', async ({ page }) => {
   const empty = hub(page).locator('.gh-empty');
   await expect(empty).toContainText('Connect GitHub');
   await expect(empty).toContainText('brew install gh');
+  // Inline code in the empty-state copy is 0.9em of its paragraph.
+  const emptyCode = empty.locator('p code').first();
+  await expect(emptyCode).toHaveText('brew install gh');
+  const ratio = await emptyCode.evaluate(el => parseFloat(getComputedStyle(el).fontSize) / parseFloat(getComputedStyle(el.closest('p')!).fontSize));
+  expect(ratio).toBeCloseTo(0.9, 1);
+  expect(Math.abs(ratio - 0.9)).toBeLessThanOrEqual(0.02);
   await expect(empty.locator('.gh-error-detail')).toHaveText('Failed to start GitHub CLI: No such file or directory (os error 2)');
   await expect(empty.getByRole('button', { name: 'Try again' })).toBeVisible();
 });
@@ -304,9 +331,20 @@ test('a run’s jobs show their steps and summary, and a re-run lists its earlie
   await expect(steps.nth(2).locator('.gh-duration')).toHaveText('3m 30s');
   // The summary is Markdown, sanitized: no script survives.
   const summary = details.locator('.gh-job-summary');
+  await expect(summary).toHaveClass(/\bmarkdown\b/);
+  await expect(summary).toHaveAccessibleName('Summary of test (ubuntu-latest)');
+  await expect(summary).toHaveCSS('overflow-y', 'auto');
   await expect(summary.locator('strong')).toHaveText('2 failed');
   await expect(summary.locator('li')).toHaveCount(2);
+  await expect(summary.locator('li').first()).toHaveCSS('display', 'list-item');
   await expect(summary.locator('script')).toHaveCount(0);
+  // The summary is compact meta copy (12px), a step below the job title (14px subheading) above it.
+  const jobTitle = details.locator('.gh-job:has(.gh-job-summary) > .gh-job-head .gh-row-title').first();
+  await expect(jobTitle).toBeVisible();
+  const [summarySize, titleSize] = await Promise.all([summary.first(), jobTitle].map(el => el.evaluate(node => parseFloat(getComputedStyle(node).fontSize))));
+  expect(summarySize).toBeCloseTo(12, 1);
+  expect(titleSize).toBeCloseTo(14, 1);
+  expect(summarySize).toBeLessThan(titleSize);
   const attempts = details.locator('.gh-attempts');
   await expect(attempts).toContainText('Earlier attempts');
   await expect(attempts.locator('.gh-attempt-item')).toHaveCount(1);
@@ -342,4 +380,101 @@ test('a run GitHub couldn’t start reads “Didn’t start”, and Fix looks at
   await expectSideThread(page);
   await expect(page.locator('#transcript .user-message').last()).toContainText('startup failure');
   await expect(page.locator('#navigation .task-item.selected')).toContainText('Fix .github/workflows/nightly.yml workflow file');
+});
+
+for (const [action, command, edit] of [
+  ['Open in thread', 'set_task_link', 'selection'],
+  ['Solve', 'update_session', 'selection'],
+  ['Solve', 'create_session', 'selection'],
+  ['Solve', 'set_task_link', 'deletion'],
+  ['Solve', 'set_task_link', 'composition'],
+  ['Solve', 'set_task_link', 'reopened draft'],
+] as const) {
+  test(`GitHub preserves prompt edits during ${action} while ${command} is pending (${edit})`, async ({ page }) => {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch();
+      const body = (await response.text())
+        .replace(new RegExp(`case ["']${command}["']\\s*:\\s*\\{`), `$&
+          if (window.__holdHub) await new Promise(resolve => { window.__releaseHub = resolve; });`)
+        .replace(/case ["']send_message["']\s*:\s*\{/, '$& window.__hubSends = (window.__hubSends ?? 0) + 1;');
+      await route.fulfill({ response, body });
+    });
+    await openHub(page);
+    const prompt = page.locator('#prompt');
+    await tab(page, /Issues/).click();
+    if (edit === 'reopened draft') {
+      await row(page, 128).hover();
+      await row(page, 128).getByRole('button', { name: 'Open in thread' }).click();
+      await expect(prompt).toHaveValue("Let's work on issue #128: ");
+      await prompt.fill('kept text');
+      await tab(page, /Threads/).click();
+      await hub(page).locator('.gh-thread').first().click();
+      await expect(prompt).toHaveValue('');
+      await tab(page, /Issues/).click();
+    }
+    await page.evaluate(() => { (window as any).__holdHub = true; });
+    await row(page, 128).hover();
+    await row(page, 128).getByRole('button', { name: action, exact: true }).click();
+    await page.waitForFunction(() => typeof (window as any).__releaseHub === 'function');
+    const busy = page.locator('.new-task-button');
+    await expect(busy).toHaveAttribute('aria-busy', 'true');
+    await expect(prompt).toBeVisible();
+    if (edit === 'composition') {
+      await prompt.focus();
+      await prompt.dispatchEvent('compositionstart');
+    } else if (edit === 'reopened draft') {
+      await expect(prompt).toHaveValue('kept text');
+    } else {
+      await prompt.pressSequentially('abcd');
+      await expect(prompt).toHaveValue('abcd');
+      if (edit === 'deletion') {
+        await prompt.selectText();
+        await prompt.press('Backspace');
+      } else {
+        await prompt.press('ArrowLeft');
+        await prompt.press('Shift+ArrowLeft');
+      }
+    }
+    const read = () => prompt.evaluate((field: HTMLTextAreaElement) => [field.value, field.selectionStart, field.selectionEnd]);
+    const expected = await read();
+    if (edit === 'selection') expect(expected).toEqual(['abcd', 2, 3]);
+    if (edit === 'deletion' || edit === 'composition') expect(expected).toEqual(['', 0, 0]);
+    await page.evaluate(() => (window as any).__releaseHub());
+    // pressCreation stays busy through linking, titling and any automatic send.
+    await expect(busy).not.toHaveAttribute('aria-busy', 'true');
+    expect(await page.evaluate(() => (window as any).__hubSends ?? 0)).toBe(0);
+    expect(await read()).toEqual(expected);
+    await expect(prompt).toBeFocused();
+    if (edit === 'composition') await prompt.dispatchEvent('compositionend');
+  });
+}
+
+test('different Solve actions held during creation never mix links and prompts', async ({ page }) => {
+  test.setTimeout(45_000);
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    let body = await response.text();
+    body = body.replace(/case ["']create_session["']\s*:\s*\{/, '$& if (!window.__hubCreated) { window.__hubCreated = true; await new Promise(resolve => { window.__releaseHubCreation = resolve; }); }');
+    body = body.replace(/case ["']set_task_link["']\s*:\s*\{/, '$& (window.__hubLinks ??= []).push({ sessionId: args.sessionId, number: args.link?.number });');
+    body = body.replace(/case ["']send_message["']\s*:\s*\{/, '$& (window.__hubSends ??= []).push({ sessionId: args.sessionId, text: args.text });');
+    await route.fulfill({ response, body });
+  });
+  await openHub(page);
+  await tab(page, /Issues/).click();
+  await row(page, 128).hover();
+  await row(page, 128).getByRole('button', { name: 'Solve', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseHubCreation)).toBe('function');
+  await row(page, 131).hover();
+  await row(page, 131).getByRole('button', { name: 'Solve', exact: true }).click();
+  await page.evaluate(() => (window as any).__releaseHubCreation());
+  await expect.poll(() => page.evaluate(() => (window as any).__hubSends?.length ?? 0), { timeout: 15_000 }).toBe(2);
+  const { links, sends } = await page.evaluate(() => ({ links: (window as any).__hubLinks as { sessionId: string; number: number }[], sends: (window as any).__hubSends as { sessionId: string; text: string }[] }));
+  expect(new Set(sends.map(send => send.sessionId)).size).toBe(2);
+  for (const number of [128, 131]) {
+    const matching = links.filter(link => link.number === number);
+    expect(matching).toHaveLength(1);
+    const sent = sends.find(send => send.sessionId === matching[0].sessionId);
+    expect(sent?.text).toContain(`Fix issue #${number}:`);
+    expect(links.filter(link => link.sessionId === matching[0].sessionId)).toHaveLength(1);
+  }
 });

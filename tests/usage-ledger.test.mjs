@@ -72,3 +72,38 @@ test('axis ticks are round and the smoothed line never dips below the baseline',
   const ys = [...path.matchAll(/-?\d+(?:\.\d+)?,(-?\d+(?:\.\d+)?)/g)].map(match => Number(match[1]));
   assert.ok(ys.every(y => y <= 180 && y >= 20), `control points stay within the data: ${ys}`);
 });
+
+test('OpenCode cost availability distinguishes explicit zero from absent prices in each range', () => {
+  const open = {
+    ...ledger, sources: [{ provider: 'opencode', files: 1 }], sessions: [],
+    models: [{ provider: 'opencode', name: 'unreported', priced: false }, { provider: 'opencode', name: 'reported', priced: true }],
+    rows: [[hourOn(0), 0, 20, 0, 0, 0, 0, 0], [hourOn(1), 1, 10, 0, 0, 0, null, 0], [hourOn(20), 1, 10, 0, 0, 0, 0, 0]],
+  };
+  const week = summarize(open, 'week', today);
+  assert.equal(week.agents[0].hasPricedCost, false);
+  assert.equal(week.totals.unpricedTokens, 30);
+  assert.equal(week.dailyCost.at(-1).hasPricedCost, false);
+  assert.deepEqual(week.series, []);
+  const month = summarize(open, 'month', today);
+  assert.equal(month.agents[0].hasPricedCost, true);
+  assert.equal(month.agents[0].cost, 0);
+  assert.equal(month.models.find(model => model.model === 'reported').priced, true);
+});
+
+test('cost chart buckets retain per-provider price coverage without changing totals', () => {
+  const fixture = {
+    ...ledger,
+    models: [{ provider: 'opencode', name: 'one-model', priced: true }],
+    rows: [
+      [hourOn(0), 0, 10, 0, 0, 0, 0, 0],
+      [hourOn(1), 0, 25, 0, 0, 0, null, 0],
+    ],
+  };
+  const daily = summarize(fixture, 'week', today);
+  assert.deepEqual(daily.series[0].coverage.slice(-3), ['none', 'unknown', 'known']);
+  assert.deepEqual(daily.series[0].values.slice(-3), [0, 0, 0]);
+  assert.equal(daily.totals.unpricedTokens, 25);
+  const weekly = summarize(fixture, 'year', today);
+  assert.equal(weekly.series[0].coverage.at(-1), 'partial');
+  assert.equal(weekly.series[0].values.at(-1), 0);
+});

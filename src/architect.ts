@@ -1,56 +1,47 @@
 import './architect.css';
 import { renderTurnChanges, captureChangeCards, restoreChangeCards } from './turn-changes';
-import { call } from './bridge';
+import { call, getToolOutput } from './bridge';
+import { hydrateToolBody } from './transcript-host';
 import { escape, icon, markdown, morph } from './dom';
 import { providerLogo } from './provider-logos';
-import { fallbackModel } from './model-catalog';
 import { openModelPicker } from './model-picker';
 import { showPopover, hidePopover } from './popover-motion';
 import { streamMarkdown } from './streaming-markdown';
 import { captureTranscriptAnchor, preserveTranscriptPosition } from './transcript-scroll';
-import { bindFileLinkContext, refreshFileLinks, type FileLinkContext } from './file-links';
+import { bindFileLinkContext, decorateFileLinks, refreshFileLinks, type FileLinkContext } from './file-links';
 import { createAgentInput, type AgentInput } from './agent-input';
+import { cancelRequest } from './notifications';
 import { TailText } from './tail-text';
 import { decodeToolActivity, renderToolActivity } from './tool-activity';
+import { attachToolImages } from './tool-image-viewer';
 import { LEAD_RETRY, teamActive, teamHeldUntil, type TeamConfig, type TeamSnapshot, type TeamWorker, type ModelSelection, type TeamLibrary, type TeamSetup } from './architect-types';
 import { resetTime } from './usage-limit';
 import { mountTeamProfiles } from './team-profiles';
-import { infoMark } from './tooltip';
+import { dismissPinnedTip, infoMark } from './tooltip';
 import { workerQueueReason } from './worker-scheduling';
 import { Subagents } from './subagents';
+import { WorkerList, approvalLabel, effortLabel, markScrollRegions, requestHtml, workerActive, workerState, workerWord } from './architect-worker-list';
 import { TeamMessages } from './team-messages';
 import { teamSignature } from './team-progress';
-import { councilNotice, councilProgress, councilSeatIds, formatScore, seatVerdict } from './council';
+import { acceptsCouncilSnapshot, councilNotice, councilProgress, councilSeatIds } from './council';
 import { councilSummaryHtml } from './council-panel';
 import { renderCoordination } from './coordination-message';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
-import type { AgentEvent, Message, MessagePage, Provider, ProviderId, ProviderModel, Session, ToolActivity } from './types';
+import type { AgentEvent, LiveTextSnapshot, Message, MessagePage, Provider, ProviderId, ProviderModel, Session, ToolActivity } from './types';
+import { errorText } from './error-text';
+import { ACCESS_EXCEPTION, accessDismissed, dismissAccess, loadCatalogs, modelMarkup, modelName, statusNames, teamProviderIds, withCatalogs } from './architect-view-catalog';
+import { TeamHydration, fillHistoryGap, fullSetupTeam, leanGuidanceCheck, teamCut, trimHistoryWindow } from './architect-hydration';
 
 type SetupOptions = {
   task: Session; team: TeamSnapshot | null; library: TeamLibrary; providers: Provider[];
   loadModels: (provider: ProviderId) => Promise<ProviderModel[]>;
   save: (config: TeamConfig | null, architect: ModelSelection, profileId: string | null) => Promise<void>;
 };
-const statusNames: Record<string, string> = { ready: 'Ready', running: 'Working', waiting: 'Waiting', paused: 'Paused', completed: 'Ready for review', failed: 'Needs attention', interrupted: 'Interrupted', queued: 'Queued', stopped: 'Stopped', parked: 'Waiting on sub-workers' };
-// Worker rows: a status verb (with its colour tone) and a 28px glyph per state.
-const workerVerbs: Record<string, [string, string]> = { running: ['Working..', 'accent'], waiting: ['Waiting', 'accent'], queued: ['Queued', ''], parked: ['Waiting on sub-workers', 'accent'], completed: ['Done', 'success'], failed: ['Failed', 'danger'] };
-/** A parked worker has no process of its own, so it only waits on sub-workers while its team runs. Resume recovers it. */
-const workerState = (worker: TeamWorker, team: TeamSnapshot): TeamWorker['status'] | 'paused' => worker.status === 'parked' && !teamActive(team) ? 'paused' : worker.status;
-const ring = (dash: string) => `<circle cx="14" cy="14" r="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-dasharray="${dash}"/>`;
-const workerGlyphs: Record<string, string> = {
-  running: `<svg viewBox="0 0 28 28" aria-hidden="true"><g class="architect-glyph-spin">${ring('2.5 4')}</g><circle cx="14" cy="14" r="3.5" fill="currentColor"/></svg>`,
-  pending: `<svg viewBox="0 0 28 28" aria-hidden="true">${ring('2.5 4')}<g fill="currentColor"><circle cx="9.5" cy="14" r="1.6"/><circle cx="14" cy="14" r="1.6"/><circle cx="18.5" cy="14" r="1.6"/></g></svg>`,
-  completed: `<svg viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="13" fill="currentColor"/><path d="m8.5 14.5 3.6 3.5 7.4-8" fill="none" stroke="var(--panel)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-  failed: `<svg viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="13" fill="currentColor"/><path d="M14 7.5v8" stroke="var(--panel)" stroke-width="2.6" stroke-linecap="round"/><circle cx="14" cy="20" r="1.6" fill="var(--panel)"/></svg>`,
-  idle: `<svg viewBox="0 0 28 28" aria-hidden="true">${ring('2.5 4')}</svg>`,
-};
-const modelName = (selection: ModelSelection, providers: Provider[]) => providers.find(p => p.id === selection.provider)?.models.find(m => m.id === selection.model)?.name ?? fallbackModel(selection.provider, selection.model || 'default').name;
-const modelMarkup = (selection: ModelSelection, providers: Provider[]) => `<span class="provider-small ${escape(selection.provider)}">${providerLogo(selection.provider)}</span><span>${escape(modelName(selection, providers))}${selection.reasoningEffort ? `<small> · ${escape(selection.reasoningEffort)}</small>` : ''}</span>${icon('down')}`;
 
 type SetupController = (() => void) & { hasChildMenu: () => boolean };
 
 /** A lightweight, anchored editor. The task remains usable without a modal scrim. */
-export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<SetupOptions>, onClose: () => void): () => void {
+export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<SetupOptions>, onClose: () => void, findAnchor?: () => HTMLElement | undefined): () => void {
   const panel = document.createElement('section');
   panel.className = 'architect-setup-popover floating-menu';
   panel.id = `team-setup-${crypto.randomUUID()}`;
@@ -61,10 +52,19 @@ export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<Setu
   const host = panel.querySelector<HTMLElement>('#architect-setup-host')!;
   let closed = false, frame = 0, setup: SetupController | undefined;
   const expanded = anchor.getAttribute('aria-expanded'), controls = anchor.getAttribute('aria-controls');
+  function refreshAnchor(): boolean {
+    if (anchor.isConnected) return true;
+    const replacement = findAnchor?.();
+    if (!replacement?.isConnected) return false;
+    anchor = replacement;
+    anchor.setAttribute('aria-expanded', 'true');
+    anchor.setAttribute('aria-controls', panel.id);
+    return true;
+  }
   function position(): void {
     frame = 0;
     if (closed) return;
-    if (!anchor.isConnected) { close(false); return; }
+    if (!refreshAnchor()) { close(false); return; }
     const view = window.visualViewport;
     const left = (view?.offsetLeft ?? 0) + 12, top = (view?.offsetTop ?? 0) + 12;
     const width = Math.max(0, (view?.width ?? innerWidth) - 24), height = Math.max(0, (view?.height ?? innerHeight) - 24);
@@ -102,7 +102,7 @@ export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<Setu
   }
   function outside(event: PointerEvent): void {
     const target = event.target as HTMLElement;
-    if (panel.contains(target) || anchor.contains(target)) return;
+    if (panel.contains(target) || (refreshAnchor() && anchor.contains(target))) return;
     // Model and profile pickers are portalled next to this surface, not inside it.
     if (setup?.hasChildMenu() && target.closest('.floating-menu')) return;
     close(false);
@@ -128,8 +128,9 @@ export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<Setu
   window.addEventListener('scroll', schedulePosition, true);
   window.visualViewport?.addEventListener('resize', schedulePosition);
   window.visualViewport?.addEventListener('scroll', schedulePosition);
-  void load().then(options => {
-    if (closed || !anchor.isConnected) return;
+  void load().then(fullSetupTeam).then(options => {
+    if (closed) return;
+    if (!refreshAnchor()) { close(false); return; }
     setup = mountArchitectSetup(host, options); position();
     if (document.activeElement === panel) panel.querySelector<HTMLElement>('.team-library-picker:not(:disabled), .architect-model:not(:disabled), .architect-setup-heading button')?.focus({ preventScroll: true });
   }).catch(cause => {
@@ -147,15 +148,17 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   // Automatic and named agent teams have no fixed profiles to edit here; start from a fresh setup.
   const source = team?.pendingSetup?.config ?? team?.config ?? library.lastSetup?.config;
   const config: TeamConfig = structuredClone(source && !source.auto ? source : { workers: [{ id: 'worker-1', name: 'Worker 1', provider: workerProvider?.id ?? task.provider, model: '', reasoningEffort: null }], maxParallel: 0, maxRounds: 8, maxAssignments: 24, workspace: 'shared', summaryLimit: 3072 });
-  // Council belongs to the task (`architect_set_council`): a saved setup must not start new tasks with it on.
+  // Council and Design Mode belong to the task (`architect_set_council` / `architect_set_design_mode`):
+  // a saved setup must not start new tasks with either on.
   delete config.council;
+  delete config.designMode;
   const architect: ModelSelection = team?.pendingSetup ? structuredClone(team.pendingSetup.architect) : !team && library.lastSetup && !task.resumeId ? structuredClone(library.lastSetup.architect) : { provider: task.provider, model: task.model, reasoningEffort: task.reasoningEffort ?? null };
   let disposed = false, pending = false, picker: (() => void) | undefined;
   const canDisable = Boolean(team) && !teamActive(team) && !team?.workers.length && !team?.round;
   const setupHelp = 'Applies to the next architect turn. Existing workers keep their models.';
   const parallelHelp = 'Maximum simultaneous assignments. The architect dispatches independent work; overlapping writes or dependencies may wait.';
   const guidanceHelp = 'Extra instructions for the lead, added to the built-in architect rules and sent with them. Leave it empty to use the guidance from Settings → Agent teams, or the built-in rules alone when none is set.';
-  host.innerHTML = `<form class="architect-setup"><section class="architect-config-section"><div class="architect-section-label"><h3>Architect</h3><span>Plans & reviews</span></div><button class="architect-model" type="button" aria-label="Choose architect model" aria-haspopup="dialog" aria-expanded="false">${modelMarkup(architect, providers)}</button><div class="architect-guidance"><label for="team-guidance">Lead guidance</label>${infoMark(guidanceHelp, 'Lead guidance')}<span class="sr-only" id="team-guidance-help">${escape(guidanceHelp)}</span><textarea id="team-guidance" name="leadGuidance" rows="3" aria-describedby="team-guidance-help" placeholder="Extra instructions for the lead, on top of the built-in team rules.">${escape(config.leadGuidance ?? '')}</textarea><button type="button" class="secondary-button architect-guidance-reset">Reset to default</button></div></section><section class="architect-config-section"><div class="architect-section-label"><h3>Workers</h3><button type="button" class="architect-add" aria-label="Add worker profile">${icon('plus')} Add</button></div><div class="architect-profiles"></div></section><section class="architect-parallel"><div class="architect-parallel-controls"><label for="team-parallel">At once</label>${infoMark(parallelHelp, 'How parallel workers run')}<span id="team-parallel-help" class="sr-only">${parallelHelp}</span></div><div class="architect-parallel-controls"><label><input id="team-unlimited" type="checkbox" aria-label="Unlimited workers" aria-describedby="team-parallel-help" ${config.maxParallel === 0 ? 'checked' : ''}>Unlimited</label><input id="team-parallel" name="maxParallel" aria-label="Workers at once" aria-describedby="team-parallel-help" type="number" min="1" step="1" value="${config.maxParallel || 3}" ${config.maxParallel === 0 ? 'hidden' : ''} ${config.maxParallel === 0 ? 'disabled' : ''} required></div></section><p class="architect-workspace-note">Shared checkout · overlapping write scopes wait. Read-only assignments can run alongside writers. Scopes coordinate work; task permissions apply to every worker.</p>${task.resumeId && !team ? '<p class="architect-workspace-note">A fresh architect context enables delegation. Your saved conversation stays here.</p>' : ''}${team ? `<p class="architect-workspace-note">Next architect turn ${infoMark(setupHelp, 'When team changes apply')}<span class="sr-only">${setupHelp}</span></p>` : ''}<p class="architect-setup-error" role="alert" hidden></p><div class="architect-setup-footer">${canDisable ? '<button class="secondary-button architect-disable" type="button">Use a single agent</button>' : '<span>Remembered for new tasks</span>'}<button class="primary-button" type="submit">${team && !canDisable ? 'Apply setup' : 'Save setup'}</button></div></form>`;
+  host.innerHTML = `<form class="architect-setup"><section class="architect-config-section"><div class="architect-section-label"><h3>Architect</h3><span>Plans & reviews</span></div><button class="architect-model" type="button" aria-label="Choose architect model" aria-haspopup="dialog" aria-expanded="false">${modelMarkup(architect, providers)}</button><div class="architect-guidance"><label for="team-guidance">Lead guidance</label>${infoMark(guidanceHelp, 'Lead guidance')}<span class="sr-only" id="team-guidance-help">${escape(guidanceHelp)}</span><textarea id="team-guidance" name="leadGuidance" rows="3" aria-describedby="team-guidance-help" placeholder="Extra instructions for the lead, on top of the built-in team rules.">${escape(config.leadGuidance ?? '')}</textarea><button type="button" class="secondary-button architect-guidance-reset">Reset to default</button></div></section><section class="architect-config-section"><div class="architect-section-label"><h3>Workers</h3><button type="button" class="architect-add" aria-label="Add worker profile">${icon('plus')} Add</button></div><div class="architect-profiles"></div></section><section class="architect-parallel"><div class="architect-parallel-controls"><label for="team-parallel">At once</label>${infoMark(parallelHelp, 'How parallel workers run')}<span id="team-parallel-help" class="sr-only">${parallelHelp}</span></div><div class="architect-parallel-controls"><label><input id="team-unlimited" type="checkbox" aria-label="Unlimited workers" aria-describedby="team-parallel-help" ${config.maxParallel === 0 ? 'checked' : ''}>Unlimited</label><input id="team-parallel" name="maxParallel" aria-label="Workers at once" aria-describedby="team-parallel-help" type="number" min="1" step="1" value="${config.maxParallel || 3}" ${config.maxParallel === 0 ? 'hidden' : ''} ${config.maxParallel === 0 ? 'disabled' : ''} required></div></section><p class="architect-workspace-note"><span class="architect-workspace-line">Write scopes decide who edits what; overlaps wait.</span><span class="architect-workspace-line">Ordinary workers have full access; native Council reviewers stay isolated and read-only. Deploy and scheduling go back to the lead.</span></p>${task.resumeId && !team ? '<p class="architect-workspace-note">A fresh architect context enables delegation. Your saved conversation stays here.</p>' : ''}${team ? `<p class="architect-workspace-note">Next architect turn ${infoMark(setupHelp, 'When team changes apply')}<span class="sr-only">${setupHelp}</span></p>` : ''}<p class="architect-setup-error" role="alert" hidden></p><div class="architect-setup-footer">${canDisable ? '<button class="secondary-button architect-disable" type="button">Use a single agent</button>' : '<span>Remembered for new tasks</span>'}<button class="primary-button" type="submit">${team && !canDisable ? 'Apply setup' : 'Save setup'}</button></div></form>`;
   const form = host.querySelector<HTMLFormElement>('form')!;
   const guidanceField = host.querySelector<HTMLTextAreaElement>('#team-guidance')!;
   const profiles = host.querySelector<HTMLElement>('.architect-profiles')!;
@@ -172,10 +175,12 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
     config.leadGuidance = guidanceField.value.trim() || null;
     return structuredClone({ architect, config });
   }
+  const guidanceProblem = leanGuidanceCheck(team, source, config.leadGuidance);
   const savedProfiles = mountTeamProfiles(libraryHost, { library, pendingSetup: team?.pendingSetup, read: readSetup, busy: setBusy,
+    validate: setup => guidanceProblem(setup.config.leadGuidance),
     apply: setup => {
       if (!team && task.resumeId && setup.architect.provider !== task.provider) throw new Error('Use a new task to switch the architect harness.');
-      picker?.(); Object.assign(config, structuredClone(setup.config)); Object.assign(architect, structuredClone(setup.architect));
+      picker?.(); Object.assign(config, structuredClone(setup.config)); delete config.council; delete config.designMode; Object.assign(architect, structuredClone(setup.architect));
       renderProfiles(); refreshModelLabels();
       guidanceField.value = config.leadGuidance ?? '';
       parallel.value = String(config.maxParallel || 3); refreshParallel();
@@ -238,6 +243,8 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
     if (!disable && !form.reportValidity()) return;
     error.hidden = true;
     config.leadGuidance = guidanceField.value.trim() || null;
+    const problem = disable ? null : guidanceProblem(config.leadGuidance);
+    if (problem) { error.textContent = problem; error.hidden = false; return; }
     if (!disable && !unlimited.checked && (!Number.isSafeInteger(config.maxParallel) || config.maxParallel < 1)) { error.textContent = 'Choose a whole worker count or Unlimited.'; error.hidden = false; return; }
     if (!disable && config.workers.some(p => !p.name.trim())) { error.textContent = 'Give each worker profile a name.'; error.hidden = false; return; }
     const profileId = disable ? null : savedProfiles.selectedId();
@@ -251,13 +258,40 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   return Object.assign(() => { disposed = true; picker?.(); savedProfiles.dispose(); }, { hasChildMenu: () => Boolean(picker) || savedProfiles.hasMenu() });
 }
 
-// An open worker transcript keeps a bounded window of messages in memory and the DOM.
-const WINDOW_MESSAGES = 200, WINDOW_CHARS = 2_000_000;
-type WorkerLive = { body: TailText; readonly text: string; tools: Map<string, ToolActivity>; approvals: Map<string, string>; inputs: Map<string, AgentInput>; ended: boolean };
-/** A mirror's host cut text, files or rows of its reply to fit. */
-const teamCut = (team: TeamSnapshot & { truncated?: boolean; workersTruncated?: boolean }) =>
-  Boolean(team.truncated || team.workersTruncated || team.workers.some(worker => (worker as { filesTruncated?: boolean }).filesTruncated));
+type WorkerLive = {
+  body: TailText; bodyWritten: number; bodyReset: number; bodyRevision: number; readonly text: string;
+  liveMsgSeq?: number; retiredMsgSeq: number; gap?: { body: TailText; end: number };
+  tools: Map<string, ToolActivity>; approvals: Map<string, string>; inputs: Map<string, AgentInput>; ended: boolean;
+};
 
+function setWorkerBody(live: WorkerLive, text: string, end = 0): void {
+  live.body.set(text); live.bodyWritten = end; live.bodyReset++; live.bodyRevision++;
+}
+
+function retireWorkerBody(live: WorkerLive, sequence = live.liveMsgSeq): void {
+  live.retiredMsgSeq = Math.max(live.retiredMsgSeq, sequence ?? -1);
+  live.liveMsgSeq = undefined; live.gap = undefined;
+  setWorkerBody(live, '');
+}
+
+function beginWorkerMessage(live: WorkerLive, sequence: number): boolean {
+  if (sequence <= live.retiredMsgSeq || sequence < (live.liveMsgSeq ?? -1)) return false;
+  if (sequence !== live.liveMsgSeq) {
+    live.liveMsgSeq = sequence; live.gap = undefined;
+    setWorkerBody(live, '');
+  }
+  return true;
+}
+
+function joinWorkerGap(live: WorkerLive): void {
+  const gap = live.gap;
+  if (!gap) return;
+  const text = gap.body.value, start = gap.end - text.length;
+  if (start > live.bodyWritten) return;
+  live.body.append(text.slice(live.bodyWritten - start));
+  live.bodyWritten = Math.max(live.bodyWritten, gap.end);
+  live.gap = undefined;
+}
 /** The selected worker is painted per frame. Background workers keep bounded data only. */
 export class ArchitectView {
   readonly host = document.createElement('div');
@@ -265,12 +299,16 @@ export class ArchitectView {
   private taskId = '';
   private team: TeamSnapshot | null = null;
   private panel?: HTMLElement;
+  /** Detaches the worker detail's image thumbnails (`attachToolImages`) when the panel closes. */
+  private releaseImages?: () => void;
   private selected = '';
   private returnFocus: HTMLElement | undefined;
   private live = new Map<string, WorkerLive>();
-  private rows = new Map<string, HTMLButtonElement>();
+  /** The open panel's worker list (rows, tally, keyboard focus); src/architect-worker-list.ts. */
+  private list?: WorkerList;
   private paintedTools = new Map<string, ToolActivity>();
   private paintedWorker = '';
+  private paintedLive?: { output: HTMLElement; live: WorkerLive; reset: number; length: number; written: number };
   private frame = 0;
   private paintFrame = 0;
   private agentsSignal = '';
@@ -282,13 +320,17 @@ export class ArchitectView {
   /** Paging back dropped the newest messages; scrolling to the bottom reloads the latest. */
   private historyTrimmedNewer = false;
   private historyLoading = false;
+  /** The last history load's async Markdown paints: each may pin the transcript to its bottom when it lands. */
+  private historyPainted: Promise<unknown> = Promise.resolve();
   private historyRefreshQueued = false;
   private busy = false;
+  private hydration = new TeamHydration({ team: () => this.team, taskId: () => this.taskId, panel: () => this.panel,
+    remote: sessionId => Boolean(this.options.remote?.(sessionId)), show: team => { this.setTeam(team); this.paint(); } });
   private providers: Provider[] = [];
   private assistEnabled = false;
   private childAgents?: Subagents;
   private teamMessages?: TeamMessages;
-  constructor(private options: { setup: (anchor: HTMLElement) => void; loadModels: (provider: ProviderId) => Promise<ProviderModel[]>; updated: (team: TeamSnapshot) => void; report: (error: unknown) => void; onFork?: (sessionId: string, messageId: number) => Promise<void>; fileContext?: (sessionId: string) => FileLinkContext | undefined; assist?: (sessionId: string, kind: 'review' | 'route') => void; remote?: (sessionId: string) => boolean }) {
+  constructor(private options: { setup: (anchor: HTMLElement) => void; loadModels: (provider: ProviderId) => Promise<ProviderModel[]>; updated: (team: TeamSnapshot) => void; report: (error: unknown) => void; onVisibleWorkerChange?: () => void; onFork?: (sessionId: string, messageId: number) => Promise<void>; fileContext?: (sessionId: string) => FileLinkContext | undefined; assist?: (sessionId: string, kind: 'review' | 'route') => void; remote?: (sessionId: string) => boolean; leadMode?: (sessionId: string) => string | null; refetchTeam?: (sessionId: string) => void }) {
     this.host.className = 'architect-host'; this.host.hidden = true;
     this.trigger.className = 'architect-trigger'; this.trigger.type = 'button'; this.trigger.setAttribute('aria-label', 'Open workers'); this.trigger.setAttribute('aria-expanded', 'false');
     this.trigger.addEventListener('click', () => this.panel ? this.close() : this.open()); this.host.append(this.trigger);
@@ -305,51 +347,112 @@ export class ArchitectView {
     button.hidden = !this.assistEnabled || !this.options.assist || Boolean(this.options.remote?.(this.taskId));
     button.textContent = this.selected ? 'Review with Jev' : 'Suggest worker';
   }
+  private setTeam(team: TeamSnapshot | null): void {
+    const before = this.selectedWorkerSessionId();
+    this.team = team;
+    if (before !== this.selectedWorkerSessionId()) this.options.onVisibleWorkerChange?.();
+  }
+  private selectWorker(id: string): void {
+    if (id === this.selected) return;
+    this.selected = id;
+    this.options.onVisibleWorkerChange?.();
+  }
   setTask(taskId: string, team: TeamSnapshot | null, providers: Provider[]): void {
-    const same = taskId === this.taskId && team;
-    if (taskId !== this.taskId) this.close();
-    this.taskId = taskId; this.providers = providers; this.team = team;
+    const sameTask = taskId === this.taskId;
+    if (team && team.sessionId !== taskId) team = sameTask ? this.team : null;
+    if (sameTask && team && this.team && !acceptsCouncilSnapshot(team, this.team, taskId)) team = this.team;
+    const same = sameTask && team;
+    if (taskId !== this.taskId || !team) {
+      this.close(); this.hydration.reset();
+    } else {
+      team = this.hydration.prefer(team);
+    }
+    const changed = this.team !== team;
+    this.taskId = taskId; this.providers = providers; this.setTeam(team);
     // The same task repaints at most once a frame (renderComposer calls this on every render).
     if (same) this.schedulePaint(); else this.paint();
+    if (changed && this.panel) void this.hydration.hydrate();
   }
   update(team: TeamSnapshot): void {
-    if (team.sessionId === this.taskId && (!this.team || team.revision >= this.team.revision)) {
+    if (acceptsCouncilSnapshot(team, this.team, this.taskId)) {
+      team = this.hydration.prefer(team);
       const unchanged = this.team && teamSignature(this.team) === teamSignature(team);
-      this.team = team;
+      this.setTeam(team);
       // Only a new revision: nothing to repaint, though team messages may have arrived.
       if (!unchanged) this.schedulePaint(); else if (this.panel && !this.selected) this.teamMessages?.update(team);
       // A team on another computer streams no worker events here: reread the open transcript.
       if (this.selected && this.options.remote?.(team.sessionId)) void this.loadMessages();
+      else if (this.panel) void this.hydration.hydrate();
     }
     // Retain only active worker streams and unresolved requests, not completed histories.
     for (const worker of team.workers) if (!['running', 'waiting'].includes(worker.status) && worker.id !== this.selected) {
       const live = this.live.get(worker.sessionId); if (live?.ended && !live.approvals.size && !live.inputs.size) this.live.delete(worker.sessionId);
     }
   }
+  private liveFor(sessionId: string): WorkerLive {
+    let live = this.live.get(sessionId);
+    if (!live) {
+      live = { body: new TailText(), bodyWritten: 0, bodyReset: 0, bodyRevision: 0, retiredMsgSeq: -1,
+        get text() { return this.body.value; }, tools: new Map(), approvals: new Map(), inputs: new Map(), ended: false };
+      this.live.set(sessionId, live);
+    }
+    return live;
+  }
+  private receiveText(live: WorkerLive, { sessionId, text, liveMsgSeq, liveOffset }: AgentEvent): void {
+    if (liveMsgSeq !== undefined && liveOffset !== undefined) {
+      if (!beginWorkerMessage(live, liveMsgSeq)) return;
+      if (liveOffset > live.bodyWritten) {
+        // Keep the contiguous suffix off screen until a snapshot bridges the gap.
+        const gap = live.gap ?? { body: new TailText(), end: liveOffset };
+        if (liveOffset > gap.end) { gap.body.set(''); gap.end = liveOffset; }
+        const suffix = text.slice(gap.end - liveOffset);
+        gap.body.append(suffix); gap.end += suffix.length; live.gap = gap;
+        live.bodyRevision++; live.ended = false;
+        if (this.worker()?.sessionId === sessionId) void this.loadMessages();
+        return;
+      }
+      text = text.slice(live.bodyWritten - liveOffset);
+    }
+    live.body.append(text); live.bodyWritten += text.length; live.ended = false;
+    if (text) live.bodyRevision++;
+    joinWorkerGap(live);
+  }
+  private hydrateWorkerBody(sessionId: string, { liveText, liveMsgSeq, liveOffset = 0 }: LiveTextSnapshot, revisionAtRequest?: number): void {
+    if (liveText === undefined || liveMsgSeq === undefined) return;
+    const live = this.liveFor(sessionId);
+    if (live.ended && (live.bodyRevision !== revisionAtRequest || liveMsgSeq <= (live.liveMsgSeq ?? -1))) return;
+    if (!beginWorkerMessage(live, liveMsgSeq)) return;
+    live.ended = false;
+    const end = liveOffset + liveText.length;
+    if (end > live.bodyWritten) setWorkerBody(live, liveText, end);
+    joinWorkerGap(live);
+  }
   receive(event: AgentEvent): void {
     if (event.kind === 'subagent') { this.childAgents?.receive(event.sessionId, event.data); return; }
     if (event.kind === 'turn_changes') { if (this.worker()?.sessionId === event.sessionId) void this.loadMessages(); return; }
     if (!['message_start', 'text', 'tool', 'approval', 'approval_cancelled', 'input_request', 'input_cancelled', 'done', 'error'].includes(event.kind)) return;
-    let live = this.live.get(event.sessionId);
-    if (!live) { live = { body: new TailText(), get text() { return this.body.value; }, tools: new Map(), approvals: new Map(), inputs: new Map(), ended: false }; this.live.set(event.sessionId, live); }
+    const live = this.liveFor(event.sessionId);
     if (event.kind === 'message_start') {
-      live.body.set(''); live.tools.clear(); live.ended = false;
+      const sequence = event.liveMsgSeq ?? live.liveMsgSeq;
+      if (sequence === undefined || sequence >= (live.liveMsgSeq ?? -1) && sequence > live.retiredMsgSeq) {
+        retireWorkerBody(live, sequence); live.tools.clear(); live.ended = false;
+      }
       if (this.worker()?.sessionId === event.sessionId) void this.loadMessages();
     }
-    if (event.kind === 'text') { live.body.append(event.text); live.ended = false; }
+    if (event.kind === 'text') this.receiveText(live, event);
     if (event.kind === 'tool' && event.tool) { const first = !live.tools.has(event.tool.id); live.tools.set(event.tool.id, event.tool);
       if (first && this.worker()?.sessionId === event.sessionId) void this.loadMessages(); while (live.tools.size > 40) live.tools.delete(live.tools.keys().next().value!); }
     if (event.kind === 'approval' && event.requestId) live.approvals.set(event.requestId, event.text);
     if (event.kind === 'approval_cancelled' && event.requestId) live.approvals.delete(event.requestId);
     if (event.kind === 'input_request' && event.requestId && !live.inputs.has(event.requestId)) {
       const requestId = event.requestId, current = live;
-      current.inputs.set(requestId, createAgentInput(event.sessionId, requestId, event.data, () => { current.inputs.get(requestId)?.dispose(); current.inputs.delete(requestId); this.schedule(); }));
+      current.inputs.set(requestId, createAgentInput(event.sessionId, requestId, event.data, () => { cancelRequest('input', event.sessionId, requestId); current.inputs.get(requestId)?.dispose(); current.inputs.delete(requestId); this.schedule(); }));
     }
     if (event.kind === 'input_cancelled' && event.requestId) { live.inputs.get(event.requestId)?.dispose(); live.inputs.delete(event.requestId); }
     if (event.kind === 'done') {
       this.childAgents?.runEnded(event.sessionId);
       const context = this.options.fileContext?.(event.sessionId); if (context) refreshFileLinks(context);
-      live.ended = true; live.approvals.clear(); for (const input of live.inputs.values()) input.dispose(); live.inputs.clear();
+      live.ended = true; live.bodyRevision++; live.approvals.clear(); for (const input of live.inputs.values()) input.dispose(); live.inputs.clear();
       if (this.worker()?.sessionId === event.sessionId) void this.loadMessages();
       else this.live.delete(event.sessionId);
     }
@@ -358,9 +461,19 @@ export class ArchitectView {
     if (['approval', 'approval_cancelled', 'input_request', 'input_cancelled', 'done'].includes(event.kind)) this.paint();
     if (event.sessionId === this.worker()?.sessionId) this.schedule();
   }
-  /** A worker is asking for an approval or an answer the user has not given yet. */
-  needsInput(sessionId: string): boolean { const live = this.live.get(sessionId); return Boolean(live?.approvals.size || live?.inputs.size); }
+  /** A worker is waiting on the user: an unanswered question, or an approval. Current hosts auto-grant worker
+   *  approvals (turning each into `approval_cancelled`) and clear any they cannot; an older or unusual host can still
+   *  forward a pending one. */
+  needsInput(sessionId: string): boolean { const live = this.live.get(sessionId); return this.workerActive(sessionId) && Boolean(live?.approvals.size || live?.inputs.size); }
+  /** A worker approval waiting for the user. Current hosts never leave one pending (they auto-grant it, or clear it
+   *  once the worker's run is gone), but an older or unusual host can still forward one. */
+  needsApproval(sessionId: string): boolean { return this.workerActive(sessionId) && Boolean(this.live.get(sessionId)?.approvals.size); }
+  /** A request can only be the user's while its worker is still at work: never for a skipped or settled worker. */
+  private workerActive(sessionId: string): boolean { return workerActive(this.team?.workers.find(member => member.sessionId === sessionId)); }
   private worker(): TeamWorker | undefined { return this.team?.workers.find(w => w.id === this.selected); }
+  selectedWorkerSessionId(): string | null { return this.panel && this.selected ? this.worker()?.sessionId || null : null; }
+  /** The lead's approval mode changed: repaint so the full-access note follows it. */
+  modeChanged(): void { if (this.panel) this.schedulePaint(); }
   private schedulePaint(): void { this.paintFrame ||= requestAnimationFrame(() => { this.paintFrame = 0; this.paint(); }); }
   private schedule(): void { if (this.frame || !this.panel) return; this.frame = requestAnimationFrame(() => { this.frame = 0; this.paintLive(); }); }
   /** For the dock's Agents item: whether a team exists, how many workers run, and the panel. */
@@ -371,8 +484,21 @@ export class ArchitectView {
     if (!this.team || this.panel) return;
     this.childAgents?.setTask('', false);
     const panel = document.createElement('section'); panel.className = 'architect-panel'; panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', 'Workers');
-    panel.innerHTML = `<div class="architect-panel-heading"><button class="icon-button architect-back" aria-label="Back to workers" hidden>${icon('back')}</button><strong class="architect-panel-summary"></strong><small class="architect-panel-count"></small><span class="architect-panel-controls"><button class="icon-button" data-team-control="pause" aria-label="Pause team" title="Pause team">${icon('pause')}</button><button class="icon-button" data-team-control="resume" aria-label="Resume team" title="Resume team">${icon('play')}</button><button class="icon-button" data-team-control="stop" aria-label="Stop team" title="Stop team">${icon('stop')}</button><button class="icon-button architect-configure" aria-label="View team setup" title="Team setup">${icon('settings')}</button></span><button class="icon-button architect-close" aria-label="Close workers" title="Close">${icon('close')}</button></div><p class="architect-panel-error" role="status" hidden></p><div class="architect-panel-scroll"><div class="council-slot"></div><div class="architect-worker-list"></div><div class="architect-worker-detail" hidden><div class="architect-worker-meta"></div><details class="architect-assignment"><summary>Assignment & file scope</summary><p></p><small></small></details><details class="architect-worker-checkpoint" hidden><summary>Latest checkpoint <time></time></summary><dl><div><dt>Progress</dt><dd data-checkpoint="summary"></dd></div><div><dt>Next</dt><dd data-checkpoint="nextSteps"></dd></div><div class="architect-checkpoint-blocker"><dt>Blocked</dt><dd data-checkpoint="blocker"></dd></div></dl></details><div class="architect-worker-history"></div><div class="architect-worker-live"></div><div class="architect-worker-tools"></div><div class="architect-worker-approvals"></div><div class="architect-worker-inputs"></div><p class="architect-worker-empty" role="status"></p><button class="secondary-button architect-history-retry" hidden>Retry loading worker</button></div></div>`;
+    panel.innerHTML = `<div class="architect-panel-heading"><button class="icon-button architect-back" aria-label="Back to workers" hidden>${icon('back')}</button><strong class="architect-panel-summary"></strong><small class="architect-panel-count"></small><span class="architect-panel-controls"><button class="icon-button" data-team-control="pause" aria-label="Pause team" title="Pause team">${icon('pause')}</button><button class="icon-button" data-team-control="resume" aria-label="Resume team" title="Resume team">${icon('play')}</button><button class="icon-button" data-team-control="stop" aria-label="Stop team" title="Stop team">${icon('stop')}</button><button class="icon-button architect-configure" aria-label="View team setup" title="Team setup">${icon('settings')}</button></span><button class="icon-button architect-close" aria-label="Close workers" title="Close">${icon('close')}</button></div><p class="architect-panel-error" role="status" hidden></p><span class="sr-only architect-panel-live" aria-live="polite"></span><div class="architect-panel-tally" hidden><span class="architect-panel-tally-text"></span><span class="sr-only architect-panel-tally-readable"></span><span class="architect-panel-tally-measure" aria-hidden="true" inert></span><span class="architect-progress" role="progressbar" aria-label="Workers done" aria-valuemin="0"><span class="architect-progress-fill"></span></span></div><p class="architect-panel-tally-hidden" id="architect-tally-hidden" hidden></p><p class="architect-panel-access" hidden>${infoMark(ACCESS_EXCEPTION, 'Deploy and scheduling exception', false, true)}<span class="architect-panel-access-text">Workers have full access; approvals are automatic.</span><button type="button" class="icon-button architect-panel-access-dismiss" aria-label="Dismiss the full-access note" title="Dismiss">${icon('close')}</button></p><div class="architect-panel-scroll"><div class="council-slot"></div><div class="architect-worker-list" aria-label="Workers" aria-describedby="architect-workers-hint"></div><p class="architect-worker-keyhint" aria-hidden="true"><span>↑↓ move</span> · <span>→ shows details</span> · <span>← hides</span> · <span>Enter opens</span></p><span class="sr-only" id="architect-workers-hint">Up and down arrows move between workers; Home and End jump to the first and last. Right arrow shows details, left arrow hides them, Enter opens the transcript.</span><div class="architect-worker-detail" hidden><div class="architect-worker-meta"></div><details class="architect-assignment"><summary>Assignment & file scope</summary><p></p><small></small></details><details class="architect-worker-checkpoint" hidden><summary>Latest checkpoint <time></time></summary><dl><div><dt>Progress</dt><dd data-checkpoint="summary"></dd></div><div><dt>Next</dt><dd data-checkpoint="nextSteps"></dd></div><div class="architect-checkpoint-blocker"><dt>Blocked</dt><dd data-checkpoint="blocker"></dd></div></dl></details><div class="architect-worker-history"></div><div class="architect-worker-live"></div><div class="architect-worker-tools"></div><div class="architect-worker-approvals"></div><div class="architect-worker-inputs"></div><p class="architect-worker-empty" role="status"></p><button class="secondary-button architect-history-retry" hidden>Retry loading worker</button></div></div>`;
     this.panel = panel; this.host.append(panel);
+    this.options.onVisibleWorkerChange?.();
+    panel.querySelector('.architect-worker-history')!.addEventListener('toggle', event => {
+      const tool = event.target as HTMLDetailsElement;
+      if (tool.open && tool.dataset.toolMsgId) void hydrateToolBody(tool, [...this.historyMessages.values()], getToolOutput);
+    }, true);
+    // Tool rows in a worker's history name that worker's files: thumbnails are stamped with the worker shown when
+    // they render, load near the viewport and open the viewer instead of toggling the row.
+    this.releaseImages = attachToolImages(panel.querySelector<HTMLElement>('.architect-worker-detail')!, () => this.worker()?.sessionId ?? '');
+    // The transcript's sticky header covers the scroller's top: scroll padding of its height keeps a control focused
+    // there in view below it (WCAG 2.4.11).
+    const scroller = panel.querySelector<HTMLElement>('.architect-panel-scroll')!, meta = panel.querySelector<HTMLElement>('.architect-worker-meta')!;
+    const metaSize = new ResizeObserver(() => scroller.style.setProperty('--architect-meta-h', `${meta.offsetHeight}px`)); metaSize.observe(meta);
+    const releaseImages = this.releaseImages; this.releaseImages = () => { releaseImages(); metaSize.disconnect(); };
     const assist = document.createElement('button'); assist.type = 'button'; assist.className = 'architect-assist';
     assist.addEventListener('click', () => {
       const worker = this.worker(), target = worker?.sessionId ?? this.taskId;
@@ -384,12 +510,29 @@ export class ArchitectView {
     // Messages between teammates stay on the host of a team on another computer.
     if (!this.options.remote?.(this.taskId)) {
       this.teamMessages = new TeamMessages(this.team);
-      panel.querySelector('.architect-worker-list')!.after(this.teamMessages.host);
+      // After the keyboard hint, so the hint sits right under the rows.
+      panel.querySelector('.architect-worker-keyhint')!.after(this.teamMessages.host);
     }
+    this.list = new WorkerList(panel, {
+      needsInput: sessionId => this.needsInput(sessionId),
+      needsApproval: sessionId => this.needsApproval(sessionId),
+      modelName: worker => modelName(worker, this.providers),
+      openWorker: workerId => { this.selectWorker(workerId); this.paint(); this.revealApproval(); void this.hydration.hydrate(); void this.loadMessages().then(() => this.historyPainted).then(() => this.revealApproval()); },
+      refetchTeam: () => this.options.refetchTeam?.(this.taskId),
+    });
     panel.querySelector('.architect-close')!.addEventListener('click', () => this.closeAndReturn());
+    // The full-access note can be dismissed for this team (remembered for the session) to save a line.
+    panel.querySelector('.architect-panel-access-dismiss')!.addEventListener('click', () => {
+      dismissAccess(this.taskId); this.paint();
+      // Focus goes on to the worker list's Tab stop (its roving row, never a council row above it), else the list's
+      // first control, else Close.
+      const visible = (selector: string) => [...panel.querySelectorAll<HTMLElement>(selector)].find(element => element.offsetParent);
+      const next = visible('.architect-worker-list .architect-worker-row[tabindex="0"]') ?? visible('.architect-panel-scroll button');
+      (next ?? panel.querySelector<HTMLElement>('.architect-close')!).focus();
+    });
     panel.querySelector('.architect-back')!.addEventListener('click', () => {
       const from = this.selected;
-      this.selected = ''; this.historyWorker = ''; this.historyLoading = false; this.historyRefreshQueued = false; ++this.request; this.paint();
+      this.selectWorker(''); this.historyWorker = ''; this.historyLoading = false; this.historyRefreshQueued = false; ++this.request; this.paint();
       // Back where it came from: the worker's row, or its reviewer row in the Council summary.
       const id = CSS.escape(from), list = this.panel?.querySelector<HTMLElement>(`.architect-worker-row[data-worker-id="${id}"], .council-summary .council-row[data-id="${id}"]`);
       (list?.offsetParent ? list : this.panel?.querySelector<HTMLElement>('.architect-close'))?.focus({ preventScroll: true });
@@ -400,8 +543,16 @@ export class ArchitectView {
     const scroll = panel.querySelector<HTMLElement>('.architect-panel-scroll')!;
     scroll.addEventListener('scroll', () => { if (scroll.scrollTop < 72) void this.loadMessages(true); else if (this.historyTrimmedNewer && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 72) void this.loadMessages(); }, { passive: true });
     scroll.addEventListener('wheel', event => { if (event.deltaY < 0 && scroll.scrollTop < 72) void this.loadMessages(true); }, { passive: true });
-    void Promise.allSettled([...new Set(this.team.config.workers.map(worker => worker.provider))].map(this.options.loadModels)).then(() => { if (this.panel === panel) this.paint(); });
-    this.trigger.setAttribute('aria-expanded', 'true'); this.paint(); showPopover(panel, this.trigger); if (focus) panel.querySelector<HTMLButtonElement>('.architect-close')!.focus();
+    // The catalogs land on main.ts's current provider entries, which may since have been replaced by copies (a version
+    // report) that the list handed to `setTask` does not hold: fold each loaded catalog into this view's own list, so the
+    // rows name the model rather than its raw id until the next `setTask`.
+    void loadCatalogs(teamProviderIds(this.team), this.options.loadModels).then(loaded => {
+      this.providers = withCatalogs(this.providers, loaded); if (this.panel === panel) this.paint();
+    });
+    this.trigger.setAttribute('aria-expanded', 'true'); this.paint(); showPopover(panel, this.trigger);
+    void this.hydration.hydrate();
+    // The tally is fitted to the panel's width, known once it is laid out.
+    requestAnimationFrame(() => { if (this.panel === panel) this.paint(); }); if (focus) panel.querySelector<HTMLButtonElement>('.architect-close')!.focus();
   }
   /** Closes the panel and returns focus where it came from: a reviewer row opened from the thread, else the trigger. */
   private closeAndReturn(): void {
@@ -423,12 +574,15 @@ export class ArchitectView {
       await this.childAgents.showAgent(subagentId);
       return;
     }
-    this.open(); this.selected = workerId; this.paint();
+    this.open(); this.selectWorker(workerId); this.paint();
+    void this.hydration.hydrate();
     // Focus goes into the flyout, as from its own rows. Opened from the thread, its container shows a frame later.
     const back = () => this.panel?.querySelector<HTMLButtonElement>('.architect-back');
     back()?.focus();
     if (document.activeElement !== back()) requestAnimationFrame(() => { if (this.selected === workerId) back()?.focus(); });
-    await this.loadMessages();
+    this.revealApproval();
+    await this.loadMessages(); await this.historyPainted;
+    this.revealApproval();
   }
   close(): void {
     // Closed with focus inside (Escape, the close button, or the dock's own Escape, which then focuses its item): a reviewer
@@ -436,7 +590,10 @@ export class ArchitectView {
     const back = this.returnFocus, inside = Boolean(this.panel?.contains(document.activeElement));
     this.returnFocus = undefined;
     if (back?.isConnected && inside) queueMicrotask(() => { if (back.isConnected) back.focus({ preventScroll: true }); });
-    this.teamMessages?.destroy(); this.teamMessages = undefined; this.childAgents?.setTask('', false); if (this.panel) hidePopover(this.panel); this.panel = undefined; this.selected = ''; this.rows.clear(); this.paintedTools.clear(); this.paintedWorker = ''; this.historyWorker = ''; this.historyMessages.clear(); this.historyHasOlder = false; this.historyTrimmedNewer = false; this.historyLoading = false; this.historyRefreshQueued = false; this.request++; cancelAnimationFrame(this.frame); this.frame = 0; this.trigger.setAttribute('aria-expanded', 'false'); }
+    const panel = this.panel;
+    this.releaseImages?.(); this.releaseImages = undefined; this.teamMessages?.destroy(); this.teamMessages = undefined; this.childAgents?.setTask('', false); if (panel) { dismissPinnedTip(panel); hidePopover(panel); } this.panel = undefined; this.selected = ''; this.list?.dispose(); this.list = undefined; this.paintedTools.clear(); this.paintedWorker = ''; this.paintedLive = undefined; this.historyWorker = ''; this.historyMessages.clear(); this.historyHasOlder = false; this.historyTrimmedNewer = false; this.historyLoading = false; this.historyRefreshQueued = false; this.request++; cancelAnimationFrame(this.frame); this.frame = 0; this.trigger.setAttribute('aria-expanded', 'false');
+    if (panel) this.options.onVisibleWorkerChange?.();
+  }
   private async control(action: string): Promise<void> {
     if (this.busy || !this.team) return;
     this.busy = true; this.paint();
@@ -452,8 +609,8 @@ export class ArchitectView {
     if (agents !== this.agentsSignal) { this.agentsSignal = agents; dispatchEvent(new Event('pandacode:agents')); }
     if (!team) { this.close(); return; }
     const done = team.workers.filter(w => w.status === 'completed' || w.abandoned).length;
-    const asking = team.workers.some(w => this.needsInput(w.sessionId));
-    const progress = asking ? 'Needs input' : team.workers.length ? `${done}/${team.workers.length}` : 'Ready';
+    const asking = team.workers.some(w => !w.abandoned && this.needsInput(w.sessionId));
+    const progress = asking ? 'Needs you' : team.workers.length ? `${done}/${team.workers.length}` : 'Ready';
     const trigger = `${icon('team')}<span>Architect & workers</span><small>${progress}</small>${icon('chevron')}`;
     if (this.trigger.dataset.painted !== trigger) { this.trigger.innerHTML = trigger; this.trigger.dataset.painted = trigger; }
     this.trigger.dataset.status = asking ? 'waiting' : team.status;
@@ -467,7 +624,9 @@ export class ArchitectView {
     // Asking, the header says so generically: the Council card below names Council and its state.
     panel.querySelector<HTMLElement>('.architect-panel-summary')!.textContent = heldUntil ? `Usage limit, resumes at ${resetTime(heldUntil)}` : team.councilStatus?.state === 'asking' ? 'Waiting for you' : teamActive(team) ? 'Architect is working…' : statusNames[team.status];
     const count = panel.querySelector<HTMLElement>('.architect-panel-count')!;
-    count.textContent = `${team.workers.length} ${team.workers.length === 1 ? 'task' : 'tasks'}`; count.title = `Round ${team.round}`;
+    count.textContent = `${team.workers.length} ${team.workers.length === 1 ? 'worker' : 'workers'}`; count.title = `Round ${team.round}`;
+    // The list's tally already counts the workers.
+    count.hidden = Boolean(team.workers.length) && !worker;
     panel.querySelector<HTMLButtonElement>('[data-team-control=pause]')!.hidden = !teamActive(team) || remote;
     panel.querySelector<HTMLButtonElement>('[data-team-control=stop]')!.hidden = remote || (!teamActive(team) && team.status !== 'paused');
     const resumable = ['paused', 'failed', 'interrupted'].includes(team.status);
@@ -479,22 +638,56 @@ export class ArchitectView {
     // A Council refusal is written for the lead: the user reads plain words, as a notice.
     const notice = councilNotice(team);
     // The Council card shows its notice; the error line does not repeat it.
-    const notes = [heldUntil && team.error && LEAD_RETRY.test(team.error) ? '' : notice ? (team.config.council ? '' : notice) : team.error, teamCut(team) && 'Some agent details were left out to fit. Open this task on the other computer to see them.', remote && 'Messages between teammates stay on the other computer.'].filter(Boolean);
+    const notes = [heldUntil && team.error && LEAD_RETRY.test(team.error) ? '' : notice ? (team.config.council ? '' : notice) : team.error, remote && teamCut(team) && 'Some agent details were left out to fit. Open this task on the other computer to see them.', remote && 'Messages between teammates stay on the other computer.'].filter(Boolean);
     const error = panel.querySelector<HTMLElement>('.architect-panel-error')!; error.textContent = notes.join(' '); error.hidden = !notes.length;
     // Pausing or stopping is the user's own choice, and neither a quiet lead nor one retrying is a failure.
     error.classList.toggle('is-notice', !team.error || Boolean(notice) || (team.status === 'paused' && /^Team (paused|stopped)\./.test(team.error)) || /^The lead is quiet:/.test(team.error) || LEAD_RETRY.test(team.error));
     panel.querySelector<HTMLElement>('.architect-back')!.hidden = !worker;
+    // Workers run with full access and auto-approval, except under a Plan lead, which runs every worker read-only
+    // (architect.rs plan_read_only): say so quietly when the lead itself is not in Full access.
+    const leadMode = this.taskId ? this.options.leadMode?.(this.taskId) ?? null : null;
+    const access = panel.querySelector<HTMLElement>('.architect-panel-access')!;
+    // Like the tally, it belongs to the list: hidden while a worker's transcript is open. It is also hidden while an
+    // approval (forwarded by an older or unusual host) waits on the user, which it would contradict.
+    const approvalPending = team.workers.some(member => this.needsApproval(member.sessionId));
+    // The upstream full-access note describes ordinary workers, not isolated native Council reviewers.
+    const isolatedReviewers = team.workers.some(member => Boolean(member.reviewerBinding));
+    const hideAccess = !leadMode || leadMode === 'full' || !team.workers.length || Boolean(worker) || approvalPending || isolatedReviewers || accessDismissed(this.taskId);
+    if (access.hidden !== hideAccess) access.hidden = hideAccess;
+    // A Standard lead may not edit freely itself, so the note says plainly that its workers can; a Plan (read-only)
+    // lead's workers are read-only too, so the note says that instead.
+    // Worded without picker labels, which differ by harness (Codex calls Plan "Read only").
+    // One line at the default 400px panel (the tooltip adds the deploy and scheduling exception).
+    const accessLine = leadMode === 'plan' ? 'Workers run read-only, like this lead.'
+      : leadMode === 'ask' ? 'Workers have full access; only the lead needs approval.' : 'Workers have full access; approvals are automatic.';
+    const accessText = access.querySelector('.architect-panel-access-text')!.firstChild!;
+    if (accessText.textContent !== accessLine) accessText.textContent = accessLine;
     panel.querySelector<HTMLElement>('.architect-worker-list')!.hidden = Boolean(worker);
+    if (worker) { panel.querySelector<HTMLElement>('.architect-panel-tally')!.hidden = true; panel.querySelector<HTMLElement>('.architect-panel-tally-hidden')!.hidden = true; }
     const councilSlot = panel.querySelector<HTMLElement>('.council-slot')!;
     councilSlot.hidden = Boolean(worker);
     // Council's state line and reviewer rows; its actions live in the composer's strip.
-    if (!worker) morph(councilSlot, councilSummaryHtml(team));
+    if (!worker) {
+      morph(councilSlot, councilSummaryHtml(team));
+      // File-shaped evidence references are candidates only. This resolver verifies them against the
+      // task workspace, then opens them with the app's authorized file-tab flow.
+      bindFileLinkContext(councilSlot, this.options.fileContext?.(team.sessionId));
+      decorateFileLinks(councilSlot, councilSlot);
+    }
     panel.querySelector<HTMLElement>('.architect-worker-detail')!.hidden = !worker;
     if (this.teamMessages) { this.teamMessages.host.hidden = Boolean(worker); if (!worker) this.teamMessages.update(team); }
+    // Needs-you and failed changes are announced with a transcript open too.
+    if (worker) this.list?.announce(team);
     if (worker) {
       const meta = panel.querySelector<HTMLElement>('.architect-worker-meta')!;
       const queueReason = workerQueueReason(worker, team.workers, team.config.maxParallel);
-      meta.innerHTML = `${providerLogo(worker.provider)}<div class="architect-worker-copy"><strong>${escape(worker.name)}</strong><small>${escape(modelName(worker, this.providers))} · ${escape(statusNames[workerState(worker, team)])}${worker.readOnly ? ' · Read only' : ''}</small>${queueReason ? `<small class="architect-worker-queue" role="status" data-tip="${escape(queueReason)}">${escape(queueReason)}</small>` : ''}${worker.error ? `<small class="architect-worker-error" role="status">${escape(worker.error)}</small>` : ''}</div>`;
+      const facts = [modelName(worker, this.providers), worker.reasoningEffort ? `${effortLabel(worker.reasoningEffort)}${worker.note ? ' (adjusted)' : ''}` : '', workerWord(worker, workerState(worker, team), this.needsApproval(worker.sessionId), this.needsInput(worker.sessionId)).full, worker.readOnly ? 'Read only' : ''].filter(Boolean).join(' · ');
+      const head = `${providerLogo(worker.provider)}<div class="architect-worker-copy"><strong>${escape(worker.name)}</strong><small>${escape(facts)}</small><small class="architect-worker-queue" role="status"></small><small class="architect-worker-error" role="status"></small></div>`;
+      // The queue reason and error are live: their elements stay and only their text changes, so it is announced.
+      if (meta.dataset.head !== head) { meta.innerHTML = head; meta.dataset.head = head; }
+      const queue = meta.querySelector<HTMLElement>('.architect-worker-queue')!, error = meta.querySelector<HTMLElement>('.architect-worker-error')!;
+      if (queue.textContent !== (queueReason ?? '')) { queue.textContent = queueReason ?? ''; queue.dataset.tip = queueReason ?? ''; }
+      if (error.textContent !== (worker.error ?? '')) { error.textContent = worker.error ?? ''; error.title = worker.error ?? ''; }
       panel.querySelector<HTMLElement>('.architect-assignment p')!.textContent = worker.assignment;
       panel.querySelector<HTMLElement>('.architect-assignment small')!.textContent = worker.readOnly ? 'Read only · no writes' : worker.files.length ? `Write scope: ${worker.files.join(', ')}` : 'Write scope: shared checkout';
       const checkpoint = panel.querySelector<HTMLDetailsElement>('.architect-worker-checkpoint')!;
@@ -514,42 +707,56 @@ export class ArchitectView {
       panel.querySelector('.architect-panel-scroll')!.classList.remove('is-overflowing');
       this.paintLive(); return;
     }
-    const list = panel.querySelector<HTMLElement>('.architect-worker-list')!;
+    // Reviewers of the current Council cycle are rows in the Council summary above, not in the list.
     const seated = councilSeatIds(councilProgress(team));
-    if (!team.workers.length) { list.textContent = team.status === 'ready' ? 'Send a task to let the architect delegate the work.' : 'The architect is planning its first assignments.'; return; }
-    if (!this.rows.size) list.replaceChildren();
-    // Sub-workers sit indented under their parent.
-    const ordered = team.workers.filter(w => !w.parentWorker).flatMap(parent => [parent, ...team.workers.filter(w => w.parentWorker === parent.id)]).filter(w => !seated.has(w.id));
-    // The scorecard above shows these reviewers.
-    for (const id of seated) { this.rows.get(id)?.remove(); this.rows.delete(id); }
-    ordered.forEach((worker, index) => {
-      let row = this.rows.get(worker.id);
-      if (!row) { row = document.createElement('button'); row.className = 'architect-worker-row'; row.type = 'button'; row.dataset.workerId = worker.id; row.addEventListener('click', () => { this.selected = worker.id; this.paint(); this.panel?.querySelector<HTMLButtonElement>('.architect-back')?.focus(); void this.loadMessages(); }); this.rows.set(worker.id, row); if (worker.parentWorker) row.style.paddingInlineStart = '32px'; }
-      if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
-      const live = this.live.get(worker.sessionId);
-      const needsInput = Boolean(live?.approvals.size || live?.inputs.size);
-      const state = workerState(worker, team);
-      row.dataset.status = needsInput ? 'waiting' : state;
-      const queueReason = workerQueueReason(worker, team.workers, team.config.maxParallel);
-      // A scored reviewer reads its verdict against the target, never "Done" in success green below it.
-      const verdict = worker.council ? seatVerdict(team, worker as TeamWorker & { council: NonNullable<TeamWorker['council']> }) : null;
-      const below = Boolean(verdict?.text.includes('· below'));
-      const [verb, tone] = worker.abandoned ? ['Resolved', ''] : needsInput ? ['Needs input', 'accent'] : verdict ? [verdict.tone === 'at' ? 'At target' : below ? 'Below target' : 'Scored', verdict.tone === 'at' ? 'success' : verdict.tone] : workerVerbs[state] ?? [statusNames[state] ?? state, ''];
-      // A reviewer that finished below target gets no green done check beside its verdict.
-      const glyph = worker.abandoned || below ? 'idle' : needsInput || ['queued', 'waiting', 'parked'].includes(state) ? 'pending' : workerGlyphs[state] ? state : 'idle';
-      const markup = `<span class="architect-worker-glyph" data-glyph="${glyph}">${workerGlyphs[glyph]}<span class="architect-worker-logo">${providerLogo(worker.provider)}</span></span><span class="architect-worker-copy"><strong>${escape(worker.council ? worker.council.lens.trim() || worker.name : worker.name)}</strong><small${queueReason ? ` data-tip="${escape(queueReason)}"` : ''}><span class="architect-worker-state"${tone ? ` data-tone="${tone}"` : ''}>${escape(verb)}</span> ${escape(queueReason ?? (worker.council ? [`Round ${worker.council.round}`, typeof worker.council.score === 'number' ? `scored ${formatScore(worker.council.score)}` : '', worker.createdAt < (team.councilSince ?? 0) ? 'earlier council' : ''].filter(Boolean).join(' · ') : modelName(worker, this.providers)))}</small></span>${icon('chevron')}`;
-      if (row.dataset.painted !== markup) { row.innerHTML = markup; row.dataset.painted = markup; }
-    });
-    const scroll = panel.querySelector<HTMLElement>('.architect-panel-scroll')!;
-    scroll.classList.toggle('is-overflowing', scroll.scrollHeight > scroll.clientHeight + 1);
+    this.list?.paint(seated.size ? { ...team, workers: team.workers.filter(worker => !seated.has(worker.id)) } : team, false, seated.size > 0);
+  }
+  /** Brings a failed auto-approval into view in an open transcript, and focuses it. */
+  private revealApproval(): void {
+    const card = this.panel?.querySelector<HTMLElement>('.architect-worker-approvals .approval-card');
+    if (!card) return;
+    // The transcript header (name and model) is sticky, so it stays in view however far the card needs to scroll.
+    card.scrollIntoView({ block: 'nearest' });
+    // A card scrolled to the top edge would sit under the sticky header: nudge it down by the overlap.
+    const head = this.panel?.querySelector<HTMLElement>('.architect-worker-meta'), scroller = card.closest<HTMLElement>('.architect-panel-scroll');
+    const overlap = head && scroller ? head.getBoundingClientRect().bottom - card.getBoundingClientRect().top : 0;
+    if (overlap > 0) scroller!.scrollTop -= overlap;
+    card.focus({ preventScroll: true });
+  }
+  /** Answers a worker's approval from its transcript card (forwarded by an older or unusual host). */
+  private async respondApproval(sessionId: string, requestId: string, approved: boolean, host: HTMLElement): Promise<void> {
+    const buttons = host.querySelectorAll<HTMLButtonElement>('[data-approval], button');
+    // Read before disabling: a disabled button drops focus to the page.
+    const focused = host.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+    buttons.forEach(button => { button.disabled = true; });
+    try {
+      await call('respond_approval', { sessionId, requestId, approved, attended: true });
+      cancelRequest('approval', sessionId, requestId);
+      this.live.get(sessionId)?.approvals.delete(requestId);
+      // The answered request leaves; focus moves to its worker's row (or the transcript's back button), never to the page.
+      if (focused) {
+        const worker = this.team?.workers.find(worker => worker.sessionId === sessionId);
+        if (this.selected) this.panel?.querySelector<HTMLElement>('.architect-back')?.focus({ preventScroll: true });
+        else if (worker) this.list?.focusRow(worker.id);
+      }
+      host.remove(); this.paint(); this.paintLive();
+    } catch (error) {
+      // The reason is for the log; the reader gets a plain sentence.
+      console.error('Could not answer the worker approval', { sessionId, requestId, approved, error });
+      host.querySelector('small')!.textContent = 'Couldn’t send your answer. The worker may have stopped.';
+      buttons.forEach(button => { button.disabled = false; });
+      focused?.focus({ preventScroll: true });
+    }
   }
   private async loadMessages(older = false): Promise<void> {
     const worker = this.worker(), panel = this.panel; if (!worker || !panel) return;
     const history = panel.querySelector<HTMLElement>('.architect-worker-history')!, scroll = panel.querySelector<HTMLElement>('.architect-panel-scroll')!;
+    let liveOnly = false;
     if (!older && this.historyTrimmedNewer && this.historyWorker === worker.sessionId) {
       // Without forward paging, the latest window is reloaded once the reader is back at the bottom.
-      if (this.historyLoading || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 72) return;
-      this.historyWorker = '';
+      liveOnly = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 72;
+      if (liveOnly && !this.live.get(worker.sessionId)?.gap) return;
+      if (!liveOnly && !this.historyLoading) this.historyWorker = '';
     }
     if (this.historyWorker !== worker.sessionId) {
       if (older) return;
@@ -564,25 +771,32 @@ export class ArchitectView {
     const initial = this.historyMessages.size === 0, request = this.request, taskId = this.taskId;
     const current = () => this.request === request && this.panel === panel && this.worker()?.sessionId === worker.sessionId;
     const fileContext = this.options.fileContext?.(worker.sessionId);
-    const liveAtRequest = this.live.get(worker.sessionId), textAtRequest = liveAtRequest?.text;
+    const liveAtRequest = this.live.get(worker.sessionId), revisionAtRequest = liveAtRequest?.bodyRevision;
+    const applyLivePage = (page: MessagePage) => {
+      if (older) return;
+      if (page.liveText !== undefined) {
+        this.hydrateWorkerBody(worker.sessionId, page, revisionAtRequest);
+        return;
+      }
+      const live = this.live.get(worker.sessionId);
+      // An empty snapshot retires text that was already live when we asked. A newer
+      // event may have arrived after the host read the page.
+      if (!live || live !== liveAtRequest || live.bodyRevision !== revisionAtRequest) return;
+      if (live.ended) live.tools.clear();
+      if (live.ended || live.liveMsgSeq !== undefined || page.messages.some(message => message.role === 'assistant' && message.content === live.text)) retireWorkerBody(live);
+    };
     const empty = panel.querySelector<HTMLElement>('.architect-worker-empty')!, retry = panel.querySelector<HTMLButtonElement>('.architect-history-retry')!;
     if (initial) empty.textContent = 'Loading worker…';
     retry.hidden = true; this.historyLoading = true;
     let loaded = false;
     try {
       const command = this.options.remote?.(taskId) ? 'remote_worker_messages' : 'architect_worker_messages';
-      const page = await call<MessagePage>(command, { sessionId: taskId, workerId: worker.id, ...(beforeId ? { beforeId } : {}) });
+      const page = await call<MessagePage>(command, { sessionId: taskId, workerId: worker.id, ...(beforeId !== undefined ? { beforeId } : {}) });
       if (!current()) return;
-      // A completed worker can persist more than one page between refreshes.
-      // Fill that gap before merging, without discarding scrollback already read.
+      if (liveOnly) { applyLivePage(page); this.paintLive(); return; }
       const newest = this.historyMessages.size ? Math.max(...this.historyMessages.keys()) : undefined;
-      let first = page.messages[0]?.id;
-      while (!older && newest !== undefined && first !== undefined && first > newest && page.hasOlder) {
-        const gap = await call<MessagePage>(command, { sessionId: taskId, workerId: worker.id, beforeId: first });
-        if (!current()) return;
-        if (!gap.messages.length || gap.messages[0].id >= first) break;
-        page.messages = [...gap.messages, ...page.messages]; page.hasOlder = gap.hasOlder; first = page.messages[0].id;
-      }
+      if (!older && !await fillHistoryGap(command, { sessionId: taskId, workerId: worker.id }, page, newest, current)) return;
+      const first = page.messages[0]?.id;
       const previousFirst = this.historyMessages.size ? Math.min(...this.historyMessages.keys()) : undefined;
       const incoming = older ? page.messages.filter(message => message.id < beforeId!) : page.messages;
       for (const message of incoming) this.historyMessages.set(message.id, message);
@@ -592,7 +806,7 @@ export class ArchitectView {
       const restore = older ? captureTranscriptAnchor(scroll) : preserveTranscriptPosition(scroll);
       const changeViews = captureChangeCards(history);
       const openedTools = new Set([...history.querySelectorAll<HTMLDetailsElement>('details[data-tool-key][open]')].map(tool => tool.dataset.toolKey!));
-      const fragment = document.createDocumentFragment();
+      const fragment = document.createDocumentFragment(), paints: Promise<void>[] = [];
       const existing = new Map([...history.querySelectorAll<HTMLElement>(':scope > [data-message-id]')].map(article => [Number(article.dataset.messageId), article]));
       let pendingChanges: import('./types').TurnChanges | null | undefined;
       const appendChanges = (changes: import('./types').TurnChanges) => {
@@ -602,7 +816,8 @@ export class ArchitectView {
       for (const message of [...this.historyMessages.values()].sort((a, b) => a.id - b.id)) {
         if (message.role === 'user' || message.role === 'coordination') { if (pendingChanges) appendChanges(pendingChanges); pendingChanges = message.turnChanges; }
         const previous = existing.get(message.id), painted = previous && this.historyPaints.get(previous);
-        if (previous && painted?.content === message.content && painted.role === message.role) {
+        if (previous && painted?.content === message.content && painted.role === message.role
+          && (painted === message || message.role !== 'tool' || !message.content.includes('"outputDeferred":true'))) {
           fragment.append(previous);
           if (message.role === 'changes') { if (message.turnChanges) appendChanges(message.turnChanges); pendingChanges = undefined; }
           continue;
@@ -614,8 +829,11 @@ export class ArchitectView {
         else if (message.role === 'tool') { const tool = decodeToolActivity(message.content); if (tool) {
             const current = this.live.get(worker.sessionId);
             if (tool.status !== 'running' && current?.tools.get(tool.id)?.status === 'running') current.tools.set(tool.id, tool);
-            article.dataset.savedToolId = tool.id; article.innerHTML = renderToolActivity(tool, 'tool:' + tool.id); } else article.textContent = message.content; }
-        else { const label = document.createElement('small'); label.textContent = message.role === 'assistant' ? worker.name : message.role === 'user' ? 'Assignment' : 'Activity'; const body = document.createElement('div'); article.append(label, body); bindFileLinkContext(body, fileContext); void markdown(body, message.content, scroll);
+            article.dataset.savedToolId = tool.id; article.innerHTML = renderToolActivity(tool, 'tool:' + tool.id, undefined, String(message.id)); } else article.textContent = message.content; }
+        else {
+          const label = document.createElement('small'); label.textContent = message.role === 'assistant' ? worker.name : message.role === 'user' ? 'Assignment' : 'Activity';
+          const body = document.createElement('div'); body.className = 'markdown';
+          article.append(label, body); bindFileLinkContext(body, fileContext); paints.push(markdown(body, message.content, scroll));
           if (message.role === 'user' || message.role === 'assistant') {
             article.insertAdjacentHTML('beforeend', messageActionsHtml(worker.sessionId, message.id, Boolean(this.options.onFork) && message.id > 0 && !this.options.remote?.(taskId)));
           }
@@ -624,14 +842,11 @@ export class ArchitectView {
       }
       if (pendingChanges) appendChanges(pendingChanges);
       history.replaceChildren(fragment);
+      this.historyPainted = Promise.allSettled(paints);
       restoreChangeCards(history, changeViews);
       history.querySelectorAll<HTMLDetailsElement>('details[data-tool-key]').forEach(tool => { tool.open = openedTools.has(tool.dataset.toolKey!); });
+      applyLivePage(page);
       const live = this.live.get(worker.sessionId);
-      // An earlier page is only history: it must never clear newer live output.
-      if (!older && live && live === liveAtRequest && live.text === textAtRequest) {
-        if (live.ended) { live.body.set(''); live.tools.clear(); }
-        else if (page.messages.some(message => message.role === 'assistant' && message.content === live.text)) live.body.set('');
-      }
       empty.textContent = !this.historyMessages.size && !live?.text ? worker.error || worker.summary || (worker.status === 'queued' ? '' : 'Waiting for the worker’s first response.') : '';
       this.paintLive();
       if (initial) scroll.scrollTop = scroll.scrollHeight; else restore();
@@ -647,20 +862,20 @@ export class ArchitectView {
   }
   /** Drops the newest messages after paging back, else the oldest, until the window fits. */
   private trimHistory(older: boolean): void {
-    const ids = [...this.historyMessages.keys()].sort((a, b) => a - b);
-    let chars = 0; for (const message of this.historyMessages.values()) chars += message.content.length;
-    while (ids.length > 1 && (ids.length > WINDOW_MESSAGES || chars > WINDOW_CHARS)) {
-      const id = older ? ids.pop()! : ids.shift()!;
-      chars -= this.historyMessages.get(id)!.content.length; this.historyMessages.delete(id);
-      if (older) this.historyTrimmedNewer = true; else this.historyHasOlder = true;
-    }
+    if (!trimHistoryWindow(this.historyMessages, older)) return;
+    if (older) this.historyTrimmedNewer = true; else this.historyHasOlder = true;
   }
   private paintLive(): void {
     const worker = this.worker(), panel = this.panel; if (!worker || !panel) return;
     const live = this.live.get(worker.sessionId);
     const output = panel.querySelector<HTMLElement>('.architect-worker-live')!;
     bindFileLinkContext(output, this.options.fileContext?.(worker.sessionId));
-    streamMarkdown(output, live?.text ?? '', panel.querySelector<HTMLElement>('.architect-panel-scroll')!);
+    const text = live?.text ?? '', painted = this.paintedLive;
+    const append = Boolean(live && painted && painted.output === output && painted.live === live
+      && painted.reset === live.bodyReset
+      && text.length - painted.length === live.bodyWritten - painted.written);
+    streamMarkdown(output, text, panel.querySelector<HTMLElement>('.architect-panel-scroll')!, { append });
+    this.paintedLive = live ? { output, live, reset: live.bodyReset, length: text.length, written: live.bodyWritten } : undefined;
     let actions = panel.querySelector<HTMLElement>('.architect-live-actions');
     if (!actions) { actions = document.createElement('div'); actions.className = 'architect-live-actions'; output.after(actions); }
     if (actions.dataset.sessionId !== worker.sessionId) { actions.innerHTML = messageActionsHtml(worker.sessionId, 'live', false); actions.dataset.sessionId = worker.sessionId; }
@@ -675,8 +890,13 @@ export class ArchitectView {
       if (saved) {
         const open = saved.querySelector<HTMLDetailsElement>('details')?.open;
         if (this.paintedTools.get(tool.id) !== tool || saved.dataset.liveVersion !== 'true') {
-          saved.innerHTML = renderToolActivity(tool, 'tool:' + tool.id); saved.dataset.liveVersion = 'true';
-          if (open) saved.querySelector<HTMLDetailsElement>('details')!.open = true;
+          saved.innerHTML = renderToolActivity(tool, 'tool:' + tool.id, undefined, saved.dataset.messageId);
+          saved.dataset.liveVersion = 'true';
+          if (open) {
+            const details = saved.querySelector<HTMLDetailsElement>('details')!;
+            details.open = true;
+            if (tool.outputDeferred) void hydrateToolBody(details, [...this.historyMessages.values()], getToolOutput);
+          }
         }
         const duplicate = [...tools.children].find(element => (element as HTMLElement).dataset.toolSlot === tool.id); duplicate?.remove();
         this.paintedTools.set(tool.id, tool); continue;
@@ -690,16 +910,18 @@ export class ArchitectView {
       this.paintedTools.set(tool.id, tool);
     }
     const approvals = panel.querySelector<HTMLElement>('.architect-worker-approvals')!;
-    for (const element of [...approvals.children]) if (!live?.approvals.has((element as HTMLElement).dataset.requestId!)) element.remove();
-    for (const [id, text] of live?.approvals ?? []) {
+    const answerable = this.needsApproval(worker.sessionId);
+    for (const element of [...approvals.children]) if (!answerable || !live?.approvals.has((element as HTMLElement).dataset.requestId!)) element.remove();
+    // Never for a skipped or settled worker.
+    for (const [id, text] of answerable ? live?.approvals ?? [] : []) {
       if ([...approvals.children].some(el => (el as HTMLElement).dataset.requestId === id)) continue;
-      const card = document.createElement('div'); card.className = 'approval-card'; card.dataset.requestId = id;
-      card.innerHTML = `<strong>Worker needs approval</strong><p>${escape(text)}</p><div><button class="secondary-button" type="button">Deny</button><button class="primary-button" type="button">Approve</button></div><small role="alert"></small>`;
-      card.querySelectorAll<HTMLButtonElement>('button').forEach((button, index) => button.addEventListener('click', async () => {
-        card.querySelectorAll('button').forEach(b => { b.disabled = true; });
-        try { await call('respond_approval', { sessionId: worker.sessionId, requestId: id, approved: index === 1 }); live?.approvals.delete(id); card.remove(); }
-        catch (error) { card.querySelector('small')!.textContent = String(error); card.querySelectorAll('button').forEach(b => { b.disabled = false; }); }
-      })); approvals.append(card);
+      // Kept for older or unusual hosts, which can still forward a pending worker approval (current
+      // hosts auto-grant or clear them); when one arrives, the decision is the user's.
+      const card = document.createElement('div'); card.className = 'approval-card architect-needs-approval'; card.dataset.requestId = id;
+      card.innerHTML = `<strong class="architect-worker-alert"><span class="architect-worker-alert-icon" data-state-tone="near">${icon('alert')}</span><span>Needs approval</span></strong><p class="architect-approval-reason">Automatic approval didn’t apply; your decision is needed.</p>${requestHtml(text)}<div><button class="secondary-button" type="button">Deny</button><button class="primary-button" type="button">Approve</button></div><small role="alert"></small>`;
+      card.tabIndex = -1; card.setAttribute('role', 'group'); card.setAttribute('aria-label', approvalLabel(worker.name, text));
+      card.querySelectorAll<HTMLButtonElement>('button').forEach((button, index) => button.addEventListener('click', () => { void this.respondApproval(worker.sessionId, id, index === 1, card); }));
+      approvals.append(card); markScrollRegions(card);
     }
     const inputs = panel.querySelector<HTMLElement>('.architect-worker-inputs')!;
     for (const element of [...inputs.children]) if (![...(live?.inputs.values() ?? [])].some(input => input.element === element)) element.remove();

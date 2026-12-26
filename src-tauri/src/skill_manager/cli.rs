@@ -145,21 +145,27 @@ pub(super) fn normalize_source(source: &str) -> Result<(String, Option<Vec<Strin
 
 pub(super) fn agent_id(harness: &str) -> Option<&'static str> {
     Some(match harness {
-        "claude" | "glm" | "mimo" => "claude-code",
+        "claude" | "glm" | "mimo" | "alibaba" => "claude-code",
         "codex" => "codex",
         "deepseek" | "muse" => "universal",
+        "vibe" => "mistral-vibe",
+        "qwen" => "qwen-code",
+        "fx" => "fx",
         "kimi" => "kimi-code-cli",
         "opencode" => "opencode",
         "antigravity" => "antigravity",
         "pi" | "omp" => "pi",
         "cline" => "cline",
         "kilo" => "kilo",
+        "goose" => "goose",
         "github-copilot" => "github-copilot",
         "commandcode" => "command-code",
         "devin" => "devin",
         "grok" => "grok",
         "hermes" => "hermes-agent",
         "zcode" => "zcode",
+        "cursor" => "cursor",
+        "local" => return None,
         _ => return None,
     })
 }
@@ -785,6 +791,10 @@ mod live_tests {
             .map(str::trim)
             .collect();
         for (id, _) in crate::providers::PROVIDERS {
+            if id == "local" {
+                assert_eq!(agent_id(id), None);
+                continue;
+            }
             let agent = agent_id(id).unwrap_or_else(|| panic!("{id} has no CLI agent"));
             assert!(valid.contains(agent), "{id} maps to unknown agent {agent}");
         }

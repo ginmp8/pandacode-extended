@@ -25,6 +25,23 @@ export function mountFeatureControls(host: HTMLElement): () => void {
     const group = document.createElement('div');
     group.className = 'settings-group';
     const items = [...CONTROLS, { id: 'directRoutes' as const, title: 'Use direct LAN / Tailscale routes', detail: 'When Connect is enabled, allow authenticated direct connections. Off uses the relay only.' }];
+    const unavailable = document.createElement('div');
+    unavailable.className = 'setting-row';
+    const unavailableText = document.createElement('div');
+    const unavailableTitle = document.createElement('strong');
+    unavailableTitle.textContent = 'PandaOS';
+    const unavailableDetail = document.createElement('small');
+    unavailableDetail.id = 'pandaos-unavailable';
+    unavailableDetail.textContent = 'Unavailable in this desktop build. Ordinary PandaCode Connect is unchanged.';
+    unavailableText.append(unavailableTitle, unavailableDetail);
+    const unavailableSwitch = document.createElement('input');
+    unavailableSwitch.type = 'checkbox';
+    unavailableSwitch.className = 'settings-switch';
+    unavailableSwitch.disabled = true;
+    unavailableSwitch.setAttribute('aria-label', 'PandaOS');
+    unavailableSwitch.setAttribute('aria-describedby', unavailableDetail.id);
+    unavailable.append(unavailableText, unavailableSwitch);
+    group.append(unavailable);
     for (const item of items) {
       const row = document.createElement('div');
       row.className = 'setting-row';

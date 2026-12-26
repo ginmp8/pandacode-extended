@@ -21,6 +21,7 @@ pub(crate) mod demand_archive;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use hmac::{Hmac, Mac};
 use std::collections::{HashMap, HashSet};
 use tauri::{Manager, State};
 
@@ -47,6 +48,224 @@ fn require_main_window(window: &tauri::WebviewWindow) -> Result<()> {
     require_main_window_label(window.label())
 }
 
+/// A ticket ID is public task history, not a caller identity. The main-window
+/// bearer capability is an HMAC scoped to its exact ticket, assignment and
+/// session, keyed by a per-ticket 244-bit random mandate seed. The seed stays
+/// native; only its stable SHA-256 display ID is serialized.
+type TaskClientMac = Hmac<Sha256>;
+
+/// Native context passed only after the exported command validates a bearer
+/// capability against the current task and worker assignment.
+pub(crate) struct TaskClientContext {
+    pub(super) ticket_id: String,
+    pub(super) assignment_id: String,
+    pub(super) session_id: String,
+    pub(super) caller_id: String,
+}
+
+fn task_client_binding(store: &Store, ticket: &Ticket) -> Result<(String, String)> {
+    if !matches!(ticket.state.as_str(), "running" | "waiting_approval" | "waiting_review") {
+        return Err("task_client_denied: task is not an active worker assignment.".into());
+    }
+    let assignment: Option<(String, String)> = store.db.query_row(
+        "SELECT a.id,a.session_id FROM sa_assignments a
+         JOIN sa_tickets t ON t.id=a.ticket_id
+         WHERE t.id=?1 AND a.bot_id=t.worker_bot_id
+           AND a.attempt=(SELECT MAX(attempt) FROM sa_assignments WHERE ticket_id=?1)
+           AND ((t.state='running' AND t.active_assignment_id=a.id AND a.state='running')
+             OR (t.state IN ('waiting_approval','waiting_review')
+                 AND a.state='finished' AND a.result=t.evidence))",
+        [&ticket.id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some((assignment_id, session_id)) = assignment else {
+        return Err("task_client_denied: no current worker assignment is bound to this ticket.".into());
+    };
+    if !assignment_thread_current(store, &session_id, &ticket.id)? {
+        return Err("task_client_denied: task worker assignment is no longer current.".into());
+    }
+    let grant = mandate(store, &ticket.id)?;
+    if grant.revoked || grant.expires_at <= storage::now() {
+        return Err("task_client_denied: task mandate is revoked or expired.".into());
+    }
+    Ok((assignment_id, session_id))
+}
+
+fn capability_digest(capability: &str) -> [u8; 32] {
+    Sha256::digest(capability.as_bytes()).into()
+}
+
+fn valid_task_client_hex(value: &str) -> bool {
+    value.len() == 64
+        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    left.iter().zip(right).fold(0u8, |diff, (a, b)| diff | (*a ^ *b)) == 0
+}
+
+fn digest_hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn new_task_client_seed() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple(),
+    )
+}
+
+fn task_client_seed(store: &Store, ticket_id: &str) -> Result<String> {
+    let seed: String = store.db.query_row(
+        "SELECT authorization_id FROM sa_mandates WHERE ticket_id=?1",
+        [ticket_id],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if !valid_task_client_hex(&seed) {
+        return Err("task_client_denied: this ticket has no private task-client seed.".into());
+    }
+    Ok(seed)
+}
+
+fn task_client_capability_for_assignment(
+    seed: &str,
+    ticket_id: &str,
+    assignment_id: &str,
+    session_id: &str,
+) -> Result<String> {
+    let material = format!(
+        "superagent-task-client-capability:v1\0{ticket_id}\0{assignment_id}\0{session_id}"
+    );
+    let mut mac = TaskClientMac::new_from_slice(seed.as_bytes())
+        .map_err(|_| "task_client_denied: task-client seed is invalid.")?;
+    mac.update(material.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Issue the deterministic bearer capability for a newly admitted worker
+/// assignment. Call only before that assignment is delivered. An idempotent
+/// request replay may recover this same value while the original assignment
+/// remains current and authorized; it cannot mint for a later assignment.
+pub(crate) fn issue_task_client_capability(
+    store: &Store,
+    ticket: &Ticket,
+) -> Result<String> {
+    let current = get_ticket(store, &ticket.id)?;
+    if current.state != "running" || current.active_assignment_id.is_none()
+        || current.active_assignment_id != ticket.active_assignment_id || current.revision != ticket.revision {
+        return Err("task_client_denied: capabilities are issued only with a new running worker assignment.".into());
+    }
+    let (assignment_id, session_id) = task_client_binding(store, &current)?;
+    let seed = task_client_seed(store, &current.id)?;
+    task_client_capability_for_assignment(&seed, &current.id, &assignment_id, &session_id)
+}
+
+/// Recover the deterministic capability only when original admission durably
+/// recorded the assignment to which the capability was issued. A blocked
+/// admission records no assignment, so an explicit retry cannot become the
+/// original dispatch even when it happens to be attempt 1.
+fn replay_task_client_capability(store: &Store, ticket: &Ticket) -> Result<Option<String>> {
+    let current = get_ticket(store, &ticket.id)?;
+    if !matches!(current.state.as_str(), "running" | "waiting_approval" | "waiting_review") {
+        return Ok(None);
+    }
+
+    let original_assignment: Option<String> = store.db.query_row(
+        "SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+        [&current.id],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    let Some(original_assignment) = original_assignment else {
+        return Ok(None);
+    };
+
+    let (assignment_id, session_id) = task_client_binding(store, &current)?;
+    if original_assignment != assignment_id {
+        return Err("task_client_denied: original task assignment changed; capability recovery denied.".into());
+    }
+
+    let seed = task_client_seed(store, &current.id)?;
+    Ok(Some(task_client_capability_for_assignment(
+        &seed, &current.id, &assignment_id, &session_id,
+    )?))
+}
+
+fn replayed_ticket_response(store: &Store, ticket: &Ticket) -> Result<Ticket> {
+    let mut current = get_ticket(store, &ticket.id)?;
+    current.task_client_capability = replay_task_client_capability(store, &current)?;
+    Ok(current)
+}
+
+/// Enforce the task-client boundary used by both exported Council commands.
+/// The submitted ticket ID and caller label are not credentials; only the
+/// separately issued, task-assignment-bound bearer value authenticates it.
+pub(crate) fn authorize_task_client_capability(
+    store: &Store,
+    ticket_id: &str,
+    capability: &str,
+) -> Result<TaskClientContext> {
+    if !valid_task_client_hex(capability) {
+        return Err("task_client_denied: invalid task-client capability.".into());
+    }
+    let ticket = get_ticket(store, ticket_id)?;
+    let (assignment_id, session_id) = task_client_binding(store, &ticket)?;
+    let seed = task_client_seed(store, ticket_id)?;
+    let expected = task_client_capability_for_assignment(
+        &seed, ticket_id, &assignment_id, &session_id,
+    )?;
+    let submitted_digest = capability_digest(capability);
+    let expected_digest = capability_digest(&expected);
+    if !constant_time_eq(&expected_digest, &submitted_digest) {
+        return Err("task_client_denied: capability belongs to another task client or assignment.".into());
+    }
+    Ok(TaskClientContext {
+        ticket_id: ticket_id.to_string(),
+        assignment_id,
+        session_id,
+        caller_id: format!("superagent-task-client:v1:{}", digest_hex(&submitted_digest)),
+    })
+}
+
+
+// The PR #163 Council task-client authority is supplemental to the official
+// native SuperAgent runtime. Do not turn a historical public mandate ID into
+// a bearer secret, and do not allow an old dispatch to mint for its successor.
+fn prepare_task_client_dispatch(state: &AppState, ticket: &Ticket) -> Result<Option<String>> {
+    let fence = effects::lock_shared_dispatch(&state.store)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let seed: String = store.db.query_row(
+        "SELECT authorization_id FROM sa_mandates WHERE ticket_id=?1",
+        [&ticket.id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !valid_task_client_hex(&seed) {
+        // Older official SuperAgent profiles did not issue task-client
+        // capabilities. Keep their native execution contract, without
+        // retroactively conferring authority to the Council client API.
+        return Ok(None);
+    }
+    match issue_task_client_capability(&store, ticket) {
+        Ok(capability) => Ok(Some(capability)),
+        Err(error) => {
+            // Only the exact unclaimed reservation may be failed here.
+            let _ = fail_launch_for_ticket_locked(&store, ticket, &error, &fence);
+            Err(error)
+        }
+    }
+}
+
+fn dispatched_task_client_response(
+    store: &Store, admitted: &Ticket, capability: Option<String>,
+) -> Result<Ticket> {
+    let mut current = get_ticket(store, &admitted.id)?;
+    if let Some(capability) = capability {
+        if authorize_task_client_capability(store, &admitted.id, &capability).is_ok() {
+            current.task_client_capability = Some(capability);
+        }
+    }
+    Ok(current)
+}
+
 /// Check active native assignments only while the desktop runtime owns providers.
 pub(crate) fn start_desktop_watchdog(app: tauri::AppHandle) {
     if crate::headless::active() { return; }
@@ -59,7 +278,7 @@ pub(crate) fn start_desktop_watchdog(app: tauri::AppHandle) {
                 break;
             }
             // Snapshot running IDs and release Agents before the dispatch fence.
-            let running_sessions = match state.agents.lock() {
+            let running_sessions = match crate::registry_locks::lock_agents(&state.agents) {
                 Ok(agents) => agents.keys().cloned().collect::<Vec<_>>(),
                 Err(error) => {
                     eprintln!("desktop: SuperAgent running session inspection failed: {error}");
@@ -132,7 +351,7 @@ fn interrupt_desktop_attempts_with_observers(
         // Match scheduler dispatch (fence -> Agents -> Store), and join an
         // older in-flight registry insertion before choosing exact handles.
         // Registrar must recheck its captured OpenEpoch under Agents.
-        let live = agents.lock().map_err(|error| error.to_string())?;
+        let live = crate::registry_locks::lock_agents(agents).map_err(|error| error.to_string())?;
         let store = shared.lock().map_err(|error| error.to_string())?;
         if !close_is_current() { return Ok(()); }
         let now = storage::now();
@@ -176,7 +395,7 @@ fn interrupt_desktop_attempts_with_observers(
     // here: the registry may have changed while waiting for the effect fence.
     // Even if another close supersedes this token now, stop exact retired
     // provider handles; the next drain cannot rediscover a retired DB row.
-    let agents = agents.lock().map_err(|error| error.to_string())?;
+    let agents = crate::registry_locks::lock_agents(agents).map_err(|error| error.to_string())?;
     for session in retired {
         if let (Some(expected), Some(run)) = (captured.get(&session), agents.get(&session)) {
             if &run.run_id == expected && !run.stopped.load(std::sync::atomic::Ordering::SeqCst) {
@@ -575,33 +794,25 @@ UPDATE sa_tickets SET state='interrupted',revision=revision+1,active_assignment_
 UPDATE sa_mandates SET revoked=1 WHERE revoked=0 AND ticket_id IN (
  SELECT id FROM sa_tickets WHERE state='interrupted'
 );
--- A `starting` request may have committed its frozen snapshot before the
--- native team/session ID was linked. Keep that one narrow transition pending
--- until the app-level Council reconciler can either bind its exact saved seats
--- or block it without replaying a reviewer dispatch.
+-- A crash may leave a frozen snapshot in `starting` before the native
+-- session link was committed. Desktop startup already holds the dispatch
+-- fence and a Store recovery transaction. Block every unfinished required
+-- review here, including that uncertain start, without replaying a reviewer
+-- or synthesizing its identity. Keep the frozen evidence for explicit recovery.
 INSERT INTO sa_audit(ticket_id,kind,detail,at)
  SELECT id,'council_interrupted','Required native review interrupted by restart; explicit recovery is required',
  CAST(strftime('%s','now') AS INTEGER)*1000
- FROM sa_tickets t WHERE state='waiting_review' AND NOT EXISTS (
-  SELECT 1 FROM sa_council_requests r WHERE r.ticket_id=t.id AND r.state='starting'
- );
+ FROM sa_tickets WHERE state='waiting_review';
 UPDATE sa_mandates SET revoked=1 WHERE revoked=0 AND ticket_id IN (
- SELECT t.id FROM sa_tickets t WHERE t.state='waiting_review' AND NOT EXISTS (
-  SELECT 1 FROM sa_council_requests r WHERE r.ticket_id=t.id AND r.state='starting'
- )
+ SELECT id FROM sa_tickets WHERE state='waiting_review'
 );
 UPDATE sa_council_requests SET state='blocked',updated_at=CAST(strftime('%s','now') AS INTEGER)*1000
- WHERE (state IN ('admitted','bound','dispatched') AND ticket_id IN (
+ WHERE state IN ('admitted','bound','starting','dispatched') AND ticket_id IN (
    SELECT id FROM sa_tickets WHERE state IN ('waiting_review','interrupted','blocked','failed','stopped','inconclusive')
-  ))
-  OR (state='starting' AND ticket_id IN (
-   SELECT id FROM sa_tickets WHERE state IN ('interrupted','blocked','failed','stopped','inconclusive')
-  ));
+ );
 UPDATE sa_tickets SET state='blocked',active_assignment_id=NULL,revision=revision+1,
  updated_at=CAST(strftime('%s','now') AS INTEGER)*1000
- WHERE state='waiting_review' AND NOT EXISTS (
-  SELECT 1 FROM sa_council_requests r WHERE r.ticket_id=sa_tickets.id AND r.state='starting'
- );
+ WHERE state='waiting_review';
 ";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1242,6 +1453,101 @@ fn load_ticket_team_snapshot(db: &Connection, ticket_id: &str) -> Result<TeamSna
     Ok(snapshot)
 }
 
+// Only the original official writer's local manual admission, not a later
+// attempt or the mutable Team projection, is evidence for a historical link.
+const HISTORICAL_ADMISSION_CANDIDATE: &str = "SELECT a.id,a.bot_id,admission.detail,m.authorization_id,t.worker_bot_id
+ FROM sa_tickets t
+ JOIN sa_assignments a ON a.ticket_id=t.id AND a.attempt=1
+ JOIN sa_audit admission ON admission.ticket_id=t.id AND admission.kind='admitted'
+ JOIN sa_mandates m ON m.ticket_id=t.id
+ WHERE t.id=?1 AND t.actor='local-user' AND t.source='manual'
+   AND m.actor=t.actor AND m.policy_revision=t.policy_revision AND m.project_id=t.project_id
+   AND typeof(t.created_at)='integer' AND t.created_at>0
+   AND a.created_at=t.created_at AND admission.at=t.created_at AND m.created_at=t.created_at
+   AND admission.detail IN ('manual readonly coordinator reserved','manual readonly worker reserved')
+   AND (SELECT count(*) FROM sa_audit WHERE ticket_id=t.id AND kind='admitted')=1
+   AND (SELECT count(*) FROM sa_assignments WHERE ticket_id=t.id AND attempt=1)=1
+   AND typeof(a.id)='text' AND length(a.id)>0
+   AND typeof(a.bot_id)='text' AND typeof(m.authorization_id)='text'
+   AND typeof(t.worker_bot_id)='text'";
+
+fn historical_admission_assignment(db: &Connection, ticket_id: &str) -> Result<Option<String>> {
+    let candidate: Option<(String, String, String, String, String)> = db.query_row(
+        HISTORICAL_ADMISSION_CANDIDATE, [ticket_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let Some((assignment, bot, detail, authorization, worker)) = candidate else {
+        return Ok(None);
+    };
+    // The official writer used a canonical UUID v4, never the private HMAC
+    // seed introduced by the other lineage. Do not infer credential authority
+    // for an unbound ticket that already contains a task-client seed.
+    let Ok(uuid) = uuid::Uuid::parse_str(&authorization) else { return Ok(None); };
+    if uuid.get_version_num() != 4 || uuid.get_variant() != uuid::Variant::RFC4122
+        || uuid.to_string() != authorization
+    {
+        return Ok(None);
+    }
+    let Ok(snapshot) = load_ticket_team_snapshot(db, ticket_id) else {
+        // A missing, corrupt or ambiguous snapshot supplies no authority.
+        return Ok(None);
+    };
+    if snapshot.provenance != TeamSnapshotProvenance::Native
+        || snapshot.snapshot_version != TEAM_SNAPSHOT_VERSION
+    {
+        return Ok(None);
+    }
+    let matches_role = match detail.as_str() {
+        "manual readonly coordinator reserved" => bot == snapshot.coordinator_bot_id,
+        "manual readonly worker reserved" => bot == worker && snapshot.worker_bot_ids.contains(&worker),
+        _ => false,
+    };
+    Ok(matches_role.then_some(assignment))
+}
+
+/// Called only under the Store's existing migration writer transaction, after
+/// the official Team snapshot migration and before the reconciled stamp.
+pub(crate) fn migrate_original_admission_bindings(db: &Connection, official_native_history: bool) -> Result<()> {
+    if db.is_autocommit() {
+        return Err("Original admission migration requires a transaction.".into());
+    }
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sa_tickets') WHERE name='original_admission_assignment_id')",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !exists {
+        db.execute_batch("ALTER TABLE sa_tickets ADD COLUMN original_admission_assignment_id TEXT;")
+            .map_err(|e| e.to_string())?;
+        if official_native_history {
+            let ticket_ids = {
+                let mut stmt = db.prepare("SELECT id FROM sa_tickets WHERE original_admission_assignment_id IS NULL ORDER BY id")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+            };
+            for ticket_id in ticket_ids {
+                if let Some(assignment_id) = historical_admission_assignment(db, &ticket_id)? {
+                    db.execute(
+                        "UPDATE sa_tickets SET original_admission_assignment_id=?2
+                         WHERE id=?1 AND original_admission_assignment_id IS NULL",
+                        params![ticket_id, assignment_id],
+                    ).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    // Existing pins and intentional NULLs (including blocked then retried
+    // tickets) are never rewritten. No mandate, grant or dispatch is changed.
+    db.execute_batch("CREATE TRIGGER IF NOT EXISTS sa_original_admission_assignment_immutable
+       BEFORE UPDATE OF original_admission_assignment_id ON sa_tickets
+       WHEN NEW.original_admission_assignment_id IS NOT OLD.original_admission_assignment_id
+       BEGIN
+         SELECT RAISE(ABORT,'SuperAgent original admission assignment is immutable');
+       END;")
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn ticket_team_snapshot(store: &Store, ticket_id: &str) -> Result<TeamSnapshot> {
     load_ticket_team_snapshot(&store.db,ticket_id)
 }
@@ -1471,6 +1777,11 @@ fn mandate(store: &Store, ticket_id: &str) -> Result<MandateSummary> {
             created_at: r.get(9)?,
         }, r.get(7)?)),
     ).map_err(|e| e.to_string())?;
+    // Historical public mandate IDs remain stable. New private HMAC seeds
+    // are never serialized in the public mandate summary.
+    if valid_task_client_hex(&grant.authorization_id) {
+        grant.authorization_id = digest_hex(&capability_digest(&grant.authorization_id));
+    }
     grant.allowed_tools = serde_json::from_str::<Vec<String>>(&tools)
         .map_err(|_| "SuperAgent mandate contains invalid tool authorization.")?;
     Ok(grant)
@@ -1490,6 +1801,9 @@ pub struct Ticket {
     pub evidence: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Returned only by the authorized admission/dispatch response, never history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_client_capability: Option<String>,
 }
 
 fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
@@ -1498,6 +1812,7 @@ fn ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         objective: row.get(3)?, actor: row.get(4)?, state: row.get(5)?,
         revision: row.get(6)?, active_assignment_id: row.get(7)?,
         evidence: row.get(8)?, created_at: row.get(9)?, updated_at: row.get(10)?,
+        task_client_capability: None,
     })
 }
 
@@ -1799,6 +2114,65 @@ fn assignments(store: &Store, ticket_id: &str, limit: i64) -> Result<Vec<Assignm
         id: row.get(0)?, ticket_id: row.get(1)?, bot_id: row.get(2)?,
         session_id: row.get(3)?, state: row.get(4)?, attempt: row.get(5)?,
         result: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+    })).map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+}
+
+/// Minimal native history projection: no objectives, result text or grants.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberHistoryEntry {
+    pub id: String,
+    pub ticket_id: String,
+    pub orchestration_id: String,
+    pub bot_id: String,
+    pub session_id: String,
+    pub state: String,
+    pub attempt: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub archived: bool,
+}
+
+fn member_history(store: &Store, orchestration_id: &str, bot_id: &str,
+    limit: i64, before_created_at: Option<i64>, before_id: Option<&str>,
+) -> Result<Vec<MemberHistoryEntry>> {
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= 128 &&
+        id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !(1..=100).contains(&limit) || !valid_id(orchestration_id) || !valid_id(bot_id) {
+        return Err("Member history requires bounded Team and member IDs and a page size of 1–100.".into());
+    }
+    if before_created_at.is_some() != before_id.is_some()
+        || before_created_at.is_some_and(|at| at <= 0)
+        || before_id.is_some_and(|id| !valid_id(id)) {
+        return Err("Member history cursor requires a positive creation timestamp and assignment ID.".into());
+    }
+    let cfg = configuration(store, orchestration_id)?;
+    if cfg.coordinator_bot_id != bot_id && !cfg.worker_bot_ids.iter().any(|id| id == bot_id)
+        && !cfg.reviewer_bot_ids.iter().any(|id| id == bot_id) {
+        return Err("The bot is not a configured member of this Team.".into());
+    }
+    if let (Some(at), Some(id)) = (before_created_at, before_id) {
+        let scoped: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sa_assignments a JOIN sa_tickets t ON t.id=a.ticket_id
+             WHERE t.orchestration_id=?1 AND a.bot_id=?2 AND a.created_at=?3 AND a.id=?4)",
+            params![orchestration_id, bot_id, at, id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !scoped { return Err("Member history cursor is stale or belongs to another Team or member.".into()); }
+    }
+    let mut stmt = store.db.prepare(
+        "SELECT a.id,a.ticket_id,t.orchestration_id,a.bot_id,a.session_id,a.state,
+                a.attempt,a.created_at,a.updated_at,archive.ticket_id IS NOT NULL
+         FROM sa_tickets t JOIN sa_assignments a ON a.ticket_id=t.id
+         LEFT JOIN sa_demand_archives archive ON archive.ticket_id=t.id
+         WHERE t.orchestration_id=?1 AND a.bot_id=?2
+           AND (?3 IS NULL OR a.created_at < ?3 OR (a.created_at=?3 AND a.id < ?4))
+         ORDER BY a.created_at DESC,a.id DESC LIMIT ?5",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![orchestration_id, bot_id, before_created_at, before_id, limit], |row| Ok(MemberHistoryEntry {
+        id: row.get(0)?, ticket_id: row.get(1)?, orchestration_id: row.get(2)?,
+        bot_id: row.get(3)?, session_id: row.get(4)?, state: row.get(5)?, attempt: row.get(6)?,
+        created_at: row.get(7)?, updated_at: row.get(8)?, archived: row.get(9)?,
     })).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
@@ -2530,17 +2904,7 @@ pub(crate) fn list_headless_tasks(database_path: &std::path::Path) -> Result<Str
 /// This adapter requires the existing schema and opens the database without
 /// create, migration, repair, or recovery behavior.
 fn open_headless_transition_store(database_path: &std::path::Path) -> Result<Store> {
-    let db = rusqlite::Connection::open_with_flags(
-        database_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    ).map_err(|e| e.to_string())?;
-    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    db.pragma_update(None, "foreign_keys", "ON").map_err(|e| e.to_string())?;
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if version != storage::SCHEMA_VERSION {
-        return Err(format!("Database schema {version} differs from expected {}; open PandaCode to migrate it.", storage::SCHEMA_VERSION));
-    }
-    Ok(Store { db, path: database_path.into() })
+    Store::open_live_transition(database_path)
 }
 
 fn headless_ticket_status(ticket: &Ticket) -> Result<String> {
@@ -3032,7 +3396,7 @@ mod ordinary_turn_checks_security_tests {
     fn task_sessions_do_not_inherit_turn_end_process_access_after_stop() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE sa_assignments (session_id TEXT NOT NULL, state TEXT NOT NULL);").unwrap();
-        let store = Store { db, path: std::path::PathBuf::from(":memory:") };
+        let store = Store::from_test_connection(db);
         assert_eq!(ordinary_turn_check_denial(&store, "regular-chat").unwrap(), None);
         store.db.execute("INSERT INTO sa_assignments(session_id,state) VALUES(?1,'running')", ["task-session"]).unwrap();
         assert!(ordinary_turn_check_denial(&store, "task-session").unwrap().is_some());
@@ -3498,17 +3862,18 @@ fn admit_role_with_selected(
 /// The only production paths to a durable admission are the original
 /// desktop epoch or deliberately blocked headless staging.
 #[derive(Clone, Copy)]
-enum AdmissionCommit {
+enum AdmissionCommit<'a> {
     Desktop(crate::tray::OpenEpoch),
+    DesktopDemand(crate::tray::OpenEpoch, &'a scheduler::ManualDemandConsent<'a>),
     HeadlessStaging,
     #[cfg(test)]
     Fixture(bool),
 }
 
-impl AdmissionCommit {
+impl AdmissionCommit<'_> {
     fn finish(self, tx: rusqlite::Transaction<'_>) -> Result<()> {
         let committed = match self {
-            Self::Desktop(epoch) => crate::tray::commit_desktop_if_current(
+            Self::Desktop(epoch) | Self::DesktopDemand(epoch, _) => crate::tray::commit_desktop_if_current(
                 || crate::tray::open_epoch() == Some(epoch), tx,
             )?,
             Self::HeadlessStaging => {
@@ -3537,6 +3902,20 @@ fn admit_desktop(
     )
 }
 
+/// Manual scheduler admission shares the ordinary native reservation, but its
+/// durable planning intent must be committed with the original Ticket.
+#[expect(clippy::too_many_arguments, reason = "Keep native epoch and exact confirmed Demand scope explicit.")]
+fn admit_manual_demand_desktop(
+    store: &mut Store, config_id: &str, objective: &str,
+    request_key: &str, busy: bool, selected_worker: &str,
+    epoch: crate::tray::OpenEpoch, consent: &scheduler::ManualDemandConsent<'_>,
+) -> Result<(Ticket, bool)> {
+    admit_role_with_grant_inner(
+        store,config_id,objective,request_key,busy,true,false,
+        Some(selected_worker),None,None,None,None,AdmissionCommit::DesktopDemand(epoch,consent),
+    )
+}
+
 /// Exact, authenticated GitHub event identity. The payload is not authority;
 /// only the current native source grant can authorize its admission.
 struct AutoIntakeLink<'a> {
@@ -3562,7 +3941,7 @@ struct SubagentAdmissionLink<'a> {
 fn admit_role_with_subagent(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, selected_worker: &str,
-    link: &SubagentAdmissionLink<'_>, boundary: AdmissionCommit,
+    link: &SubagentAdmissionLink<'_>, boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, bool)> {
     admit_role_with_grant_inner(
         store,config_id,objective,request_key,false,false,false,
@@ -3575,7 +3954,7 @@ fn admit_role_with_subagent(
 fn admit_role_with_auto_intake(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, selected_worker: &str,
-    link: &AutoIntakeLink<'_>, boundary: AdmissionCommit,
+    link: &AutoIntakeLink<'_>, boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, bool)> {
     admit_role_with_grant_inner(store,config_id,objective,request_key,
         false,true,false,Some(selected_worker),None,Some(link),None,None,boundary)
@@ -3604,7 +3983,7 @@ fn admit_role_with_grant(
 fn admit_role_with_work_item(
     store: &mut Store, config_id: &str, objective: &str,
     request_key: &str, selected_worker: &str, authorized_paths: Option<&[String]>,
-    root_ticket_id: &str, item_id: &str, boundary: AdmissionCommit,
+    root_ticket_id: &str, item_id: &str, boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, bool)> {
     let link = WorkItemAdmissionLink { root_ticket_id, item_id };
     admit_role_with_grant_inner(
@@ -3621,10 +4000,17 @@ fn admit_role_with_grant_inner(
     auto_link: Option<&AutoIntakeLink<'_>>,
     work_item_link: Option<&WorkItemAdmissionLink<'_>>,
     subagent_link: Option<&SubagentAdmissionLink<'_>>,
-    boundary: AdmissionCommit,
+    boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, bool)> {
     if matches!(boundary, AdmissionCommit::HeadlessStaging) && !headless_staging {
         return Err("Detached admission may only stage a blocked Ticket.".into());
+    }
+    if matches!(boundary, AdmissionCommit::DesktopDemand(..))
+        && (!coordinate || headless_staging || selected_worker.is_none()
+            || authorized_paths.is_some() || auto_link.is_some()
+            || work_item_link.is_some() || subagent_link.is_some())
+    {
+        return Err("Manual Demand admission requires the exact desktop Coordinator and Team.".into());
     }
     if let Some(link) = subagent_link {
         if auto_link.is_some() || work_item_link.is_some() || coordinate
@@ -3751,6 +4137,20 @@ fn admit_role_with_grant_inner(
                 return Err("Existing descendant Ticket lacks its atomic node association; manual recovery required.".into());
             }
         }
+        if let AdmissionCommit::DesktopDemand(_,consent) = boundary {
+            if !consent.replay_matches(&store.db,config_id,objective,request_key)? {
+                return Err("Demand replay lacks matching original native consent.".into());
+            }
+            let requested: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_audit
+                   WHERE ticket_id=?1 AND kind='demand_auto_plan_requested'
+                     AND detail='Local user authorized bounded read-only Team planning')",
+                [&ticket.id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !requested {
+                return Err("Request key does not identify an originally admitted manual Demand.".into());
+            }
+        }
         return Ok((ticket, false));
     }
     let config = configuration(store, config_id)?;
@@ -3829,6 +4229,17 @@ fn admit_role_with_grant_inner(
         return Err("Ticket admission rejected an unknown execution policy.".into());
     }
     team_snapshot.policy.autonomy = configured_snapshot.policy.autonomy;
+    if authorized_paths.is_some() { require_legacy_file_scope(&team_snapshot.policy.autonomy)?; }
+    if let Some(link)=work_item_link {
+        if is_full_access_autonomy(&team_snapshot.policy.autonomy) || team_snapshot.policy.autonomy=="approval" {
+            let legacy_scope:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sa_work_item_write_scopes WHERE item_id=?1)
+                  OR EXISTS(SELECT 1 FROM sa_demand_write_scopes WHERE ticket_id=?2)",
+                params![link.item_id,link.root_ticket_id],|r|r.get(0),
+            ).map_err(|e|e.to_string())?;
+            if legacy_scope {require_legacy_file_scope(&team_snapshot.policy.autonomy)?;}
+        }
+    }
     team_snapshot.policy.strategy = configured_snapshot.policy.strategy;
     team_snapshot.policy.max_concurrent_tasks = configured_snapshot.policy.max_concurrent_tasks;
     team_snapshot.policy.max_attempts_per_assignment = configured_snapshot.policy.max_attempts_per_assignment;
@@ -3849,8 +4260,8 @@ fn admit_role_with_grant_inner(
     };
     let now = storage::now();
     tx.execute(
-        "INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,project_id,worker_bot_id,policy_revision,state,active_assignment_id,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,'local-user','manual',?5,?6,?7,?8,?9,?10,?10)",
+        "INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,project_id,worker_bot_id,policy_revision,state,active_assignment_id,original_admission_assignment_id,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,'local-user','manual',?5,?6,?7,?8,?9,?9,?10,?10)",
         params![ticket_id,config.id,request_key,objective,execution_project,current_worker.id,config.policy_revision,
             if blocked { "blocked" } else { "running" }, assignment_id,now],
     ).map_err(|e| e.to_string())?;
@@ -3858,7 +4269,7 @@ fn admit_role_with_grant_inner(
     tx.execute(
         "INSERT INTO sa_mandates(ticket_id,actor,authorization_id,policy_revision,project_id,expires_at,created_at)
          VALUES(?1,'local-user',?2,?3,?4,?5,?6)",
-        params![ticket_id,storage::id(),config.policy_revision,execution_project,now + 4 * 60 * 60 * 1000,now],
+        params![ticket_id,new_task_client_seed(),config.policy_revision,execution_project,now + 4 * 60 * 60 * 1000,now],
     ).map_err(|e| e.to_string())?;
     if let (Some(assignment_id),Some(session_id)) = (&assignment_id,&session_id) {
         tx.execute(
@@ -3898,6 +4309,15 @@ fn admit_role_with_grant_inner(
              else if coordinate { "manual readonly coordinator reserved" }
              else { "manual readonly worker reserved" },now],
     ).map_err(|e| e.to_string())?;
+    if let AdmissionCommit::DesktopDemand(_,consent) = boundary {
+        consent.stage(store,&tx,&ticket_id)?;
+        tx.execute(
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at)
+             VALUES(?1,'demand_auto_plan_requested',
+               'Local user authorized bounded read-only Team planning',?2)",
+            params![ticket_id,now],
+        ).map_err(|e| e.to_string())?;
+    }
     if let Some(link)=auto_link {
         // Atomic association: a revoked/mutated grant, failed receipt or
         // injected SQLite fault rolls back the Ticket, session and Assignment.
@@ -3916,6 +4336,9 @@ fn admit_role_with_grant_inner(
                    AND grant.repository=source.repository
                    AND lower(grant.actor_filter)=lower(source.actor_filter)
                    AND grant.event_kind='issues.opened'
+                   AND grant.team_consent_sha256 IS NOT NULL
+                   AND sa_auto_intake.occurred_at>=grant.authorized_at
+                   AND sa_auto_intake.created_at>=grant.authorized_at
                    AND sa_auto_intake.repository=source.repository
                    AND lower(sa_auto_intake.event_actor)=lower(source.actor_filter))",
             params![link.source_id,link.delivery_id,ticket_id,now,link.source_revision],
@@ -3960,6 +4383,13 @@ fn admit_role_with_grant_inner(
         if changed!=1 || !subagents::lineage_active(store,&ticket_id)? {
             return Err("Descendant node changed or lost native authority during admission.".into());
         }
+    }
+    // Read the admission identity in its own transaction. A failed read must
+    // roll back a manual Demand, not conceal a committed Ticket from the UI.
+    if matches!(boundary, AdmissionCommit::DesktopDemand(..)) {
+        let admitted = get_ticket(store, &ticket_id)?;
+        boundary.finish(tx)?;
+        return Ok((admitted, !blocked));
     }
     boundary.finish(tx)?;
     Ok((get_ticket(store, &ticket_id)?, !blocked))
@@ -4102,6 +4532,33 @@ fn assignment_role_authorized(
 /// New policy versions and all public APIs use the existing native "full" mode.
 pub(crate) fn is_full_access_autonomy(mode: &str) -> bool {
     mode == "full" || mode == "full_auto"
+}
+
+/// Exact legacy file-tool consent is a separate read-only execution path.
+/// Full Access and native approval Workers keep their ordinary harness modes;
+/// never accept a scoped-file dialog and then silently grant either mode.
+fn require_legacy_file_scope(autonomy: &str) -> Result<()> {
+    if is_full_access_autonomy(autonomy) || autonomy=="approval" {
+        return Err("policy_unsupported: scoped file consent applies only to read-only Workers; use the selected native Worker mode without a separate file grant.".into());
+    }
+    Ok(())
+}
+
+/// Older reconciliations could retain a legacy grant while selecting an
+/// unrestricted native mode. Refuse to reuse that contradictory authorization.
+fn native_worker_scope_compatible(store:&Store,ticket_id:&str,autonomy:&str)->Result<()> {
+    if !is_full_access_autonomy(autonomy) && autonomy!="approval" { return Ok(()); }
+    let scoped:bool=store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sa_worker_write_grants WHERE ticket_id=?1)
+          OR EXISTS(SELECT 1 FROM sa_demand_write_scopes WHERE ticket_id=?1)
+          OR EXISTS(SELECT 1 FROM sa_work_items item
+            LEFT JOIN sa_work_item_write_scopes scope ON scope.item_id=item.id
+            LEFT JOIN sa_demand_write_scopes root ON root.ticket_id=item.ticket_id
+            WHERE item.child_ticket_id=?1 AND (scope.item_id IS NOT NULL OR root.ticket_id IS NOT NULL))",
+        [ticket_id],|r|r.get(0),
+    ).map_err(|e|e.to_string())?;
+    if scoped { return Err("policy_unsupported: the original Ticket carries explicit legacy file consent; create a new native-mode Demand instead of widening it.".into()); }
+    Ok(())
 }
 
 fn native_worker_mode<'a>(bot_mode: &'a str, execution: &str) -> Option<&'a str> {
@@ -4328,7 +4785,10 @@ pub(crate) fn read_only_policy(
             && native_worker_mode_recorded(
                 store, &scope.ticket_id, session_id, &assigned_session.mode,
             )?;
-        if native_worker { return Ok(None); }
+        if native_worker {
+            native_worker_scope_compatible(store,&scope.ticket_id,&snapshot.policy.autonomy)?;
+            return Ok(None);
+        }
         return Ok(Some(crate::architect::reviewer_security::ReviewerToolPolicy::NativeReadOnly));
     }
     // A settled or detached assignment still owns this provider session.
@@ -4607,7 +5067,7 @@ fn settle_native_delivery_failure(
         return Ok(false);
     };
     let fence = effects::lock_shared_dispatch(&state.store)?;
-    let agents = state.agents.lock().map_err(|error| error.to_string())?;
+    let agents = crate::registry_locks::lock_agents(&state.agents).map_err(|error| error.to_string())?;
     let store = state.store.lock().map_err(|error| error.to_string())?;
     if ticket.id != witness.ticket_id || ticket.revision != witness.ticket_revision
         || ticket.active_assignment_id.as_deref() != Some(witness.assignment_id.as_str())
@@ -5873,6 +6333,17 @@ pub async fn superagent_assignments(window: tauri::WebviewWindow,
 }
 
 #[tauri::command]
+pub async fn superagent_member_history(window: tauri::WebviewWindow,
+    state: State<'_, AppState>, orchestration_id: String, bot_id: String,
+    limit: Option<i64>, before_created_at: Option<i64>, before_id: Option<String>,
+) -> Result<Vec<MemberHistoryEntry>> {
+    require_main_window(&window)?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    member_history(&store, &orchestration_id, &bot_id, limit.unwrap_or(20),
+        before_created_at, before_id.as_deref())
+}
+
+#[tauri::command]
 pub async fn superagent_activity(window: tauri::WebviewWindow, 
     state: State<'_, AppState>, ticket_id: String, limit: Option<i64>,
 ) -> Result<Vec<AuditEntry>> {
@@ -5919,7 +6390,7 @@ pub async fn superagent_preflight(
     orchestration_id: String, objective: String, coordinated: bool,
 ) -> Result<ManualPreflight> {
     require_main_window(&window)?;
-    let active: Vec<String> = state.agents.lock().map_err(|e| e.to_string())?
+    let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?
         .keys().cloned().collect();
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let config = configuration(&store, &orchestration_id)?;
@@ -5952,7 +6423,7 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
     }
     let (ticket, launch, worker_id) = {
         let _fence = effects::lock_shared_dispatch(&state.store)?;
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
+        let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store=state.store.lock().map_err(|e|e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {
@@ -5965,7 +6436,11 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
         )?;
         (ticket,launch,cfg.worker_bot_id)
     };
-    if !launch { return Ok(ticket); }
+    if !launch {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        return replayed_ticket_response(&store, &ticket);
+    }
+    let capability = prepare_task_client_dispatch(&state, &ticket)?;
     let delivered=bots::gateway::deliver_superagent(
         &app,
         bots::gateway::Inbound {
@@ -5986,7 +6461,7 @@ pub async fn superagent_submit(window: tauri::WebviewWindow,
         return Err(format!("Dispatch failed; ticket {} retained for inspection: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    get_ticket(&store, &ticket.id)
+    dispatched_task_client_response(&store, &ticket, capability)
 }
 
 /// A native blocked-Ticket retry cannot bypass a parent Demand's original
@@ -6048,6 +6523,7 @@ fn retry_blocked_locked(
         return Err("SuperAgent remains disabled or globally paused.".into());
     }
     let snapshot = ticket_team_snapshot(store,ticket_id)?;
+    native_worker_scope_compatible(store,ticket_id,&snapshot.policy.autonomy)?;
     let coordinator=bots::get(store,&snapshot.coordinator_bot_id)?;
     let worker=bots::get(store,&ticket_worker(store,ticket_id)?)?;
     let worker_ordinal=snapshot.worker_bot_ids.iter().position(|id| id == &worker.id);
@@ -6157,7 +6633,7 @@ fn prepare_coordinated_worker_with_write_grant(
     busy: bool,
     expected_revision: i64,
     allowed_paths: &[String],
-    boundary: AdmissionCommit,
+    boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, String, String, String)> {
     if !crate::workspace::scoped_writes_supported() {
         return Err("policy_unsupported: this platform cannot securely pin checkout ancestors during atomic replacement; scoped worker writes are disabled.".into());
@@ -6174,7 +6650,7 @@ fn prepare_coordinated_worker_inner(
     busy: bool,
     expected_revision: Option<i64>,
     allowed_paths: Option<&[String]>,
-    boundary: AdmissionCommit,
+    boundary: AdmissionCommit<'_>,
 ) -> Result<(Ticket, String, String, String)> {
     ensure_active_assignment_session_delete_guard(&store.db)?;
 
@@ -6190,6 +6666,9 @@ fn prepare_coordinated_worker_inner(
         return Err("Orchestration or bots are paused; coordinated dispatch denied.".into());
     }
     let snapshot = ticket_team_snapshot(store,ticket_id)?;
+    if allowed_paths.is_some() { require_legacy_file_scope(&snapshot.policy.autonomy)?; }
+    native_worker_scope_compatible(store,ticket_id,&snapshot.policy.autonomy)?;
+    if !auto::ticket_authorized(store,ticket_id)? { return Err("Original GitHub Auto authority was revoked.".into()); }
     let coordinator = bots::get(store, &snapshot.coordinator_bot_id)?;
     let worker = bots::get(store, &ticket_worker(store,ticket_id)?)?;
     if coordinator.paused || worker.paused || worker.project_id != snapshot.project_id
@@ -6314,7 +6793,7 @@ pub async fn superagent_submit_coordinated(window: tauri::WebviewWindow,
     }
     let (ticket,launch,coordinator_id,capability_context) = {
         let _fence = effects::lock_shared_dispatch(&state.store)?;
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
+        let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e| e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {
@@ -6355,7 +6834,7 @@ pub async fn superagent_dispatch_worker(window: tauri::WebviewWindow,
     let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     let (ticket,thread,worker_id,plan) = {
         let _fence = effects::lock_shared_dispatch(&state.store)?;
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
+        let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e|e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {
@@ -6369,6 +6848,7 @@ pub async fn superagent_dispatch_worker(window: tauri::WebviewWindow,
             &mut store,&ticket_id,busy,None,None,AdmissionCommit::Desktop(epoch),
         )?
     };
+    let capability = prepare_task_client_dispatch(&state, &ticket)?;
     let delivered = bots::gateway::deliver_superagent(&app,bots::gateway::Inbound {
         bot_id: worker_id, channel_id: CHANNEL.into(), thread,
         sender_id: "local-user".into(), sender_name: "Manual delegated task".into(),
@@ -6383,7 +6863,7 @@ pub async fn superagent_dispatch_worker(window: tauri::WebviewWindow,
         return Err(format!("Worker dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store = state.store.lock().map_err(|e|e.to_string())?;
-    get_ticket(&store,&ticket.id)
+    dispatched_task_client_response(&store, &ticket, capability)
 }
 
 #[derive(Debug, Serialize)]
@@ -6428,12 +6908,18 @@ pub async fn superagent_dispatch_worker_with_write_grant(
     require_main_window(&window)?;
     let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     write_grants::validate_paths(&allowed_paths)?;
+    {
+        let store=state.store.lock().map_err(|e|e.to_string())?;
+        let ticket=get_ticket(&store,&ticket_id)?;
+        if ticket.revision!=expected_revision || ticket.state!="queued" { return Err("Ticket changed before file consent.".into()); }
+        require_legacy_file_scope(&ticket_team_snapshot(&store,&ticket_id)?.policy.autonomy)?;
+    }
     if !confirm_worker_write_scope(&window,&ticket_id,&allowed_paths).await {
         return Err("Worker file-write authorization was not confirmed by the local user.".into());
     }
     let (ticket,thread,worker_id,plan) = {
         let _fence = effects::lock_shared_dispatch(&state.store)?;
-        let active: Vec<String> = state.agents.lock().map_err(|e|e.to_string())?
+        let active: Vec<String> = crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?
             .keys().cloned().collect();
         let mut store = state.store.lock().map_err(|e|e.to_string())?;
         if crate::tray::open_epoch() != Some(epoch) {
@@ -6446,6 +6932,7 @@ pub async fn superagent_dispatch_worker_with_write_grant(
             &mut store,&ticket_id,busy,expected_revision,&allowed_paths,AdmissionCommit::Desktop(epoch),
         )?
     };
+    let capability = prepare_task_client_dispatch(&state, &ticket)?;
     let authorized = allowed_paths.iter().map(|path| format!("- {path}")).collect::<Vec<_>>().join("\n");
     let delivered = bots::gateway::deliver_superagent(&app,bots::gateway::Inbound {
         bot_id: worker_id,
@@ -6467,7 +6954,7 @@ pub async fn superagent_dispatch_worker_with_write_grant(
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
     Ok(WorkerWriteDispatch {
-        ticket: get_ticket(&store,&ticket.id)?,
+        ticket: dispatched_task_client_response(&store, &ticket, capability)?,
         grant: write_grants::summary_for_ticket(&store,&ticket.id)?,
     })
 }
@@ -6490,7 +6977,37 @@ fn native_retry_instructions(mode:&str)->&'static str {
 
 #[cfg(test)]
 mod retry_mode_tests {
-    use super::native_retry_instructions;
+    use super::{native_retry_instructions, native_worker_scope_compatible, require_legacy_file_scope, Store};
+    #[test]
+    fn legacy_file_grants_cannot_be_reinterpreted_as_native_worker_authority() {
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sa_worker_write_grants(ticket_id TEXT);
+            CREATE TABLE sa_demand_write_scopes(ticket_id TEXT);
+            CREATE TABLE sa_work_items(id TEXT,ticket_id TEXT,child_ticket_id TEXT);
+            CREATE TABLE sa_work_item_write_scopes(item_id TEXT);
+            INSERT INTO sa_work_items VALUES('item','parent','child');").unwrap();
+        let store=Store::from_test_connection(db);
+        assert!(require_legacy_file_scope("off").is_ok());
+        for mode in ["full","full_auto","approval"] {
+            assert!(require_legacy_file_scope(mode).is_err());
+            assert!(native_worker_scope_compatible(&store,"child",mode).is_ok(),"ordinary native mode stays available");
+        }
+        for (insert,cleanup,ticket) in [
+            ("INSERT INTO sa_worker_write_grants VALUES('child')","DELETE FROM sa_worker_write_grants","child"),
+            ("INSERT INTO sa_demand_write_scopes VALUES('parent')","DELETE FROM sa_demand_write_scopes","parent"),
+            ("INSERT INTO sa_demand_write_scopes VALUES('parent')","DELETE FROM sa_demand_write_scopes","child"),
+            ("INSERT INTO sa_work_item_write_scopes VALUES('item')","DELETE FROM sa_work_item_write_scopes","child"),
+        ] {
+            store.db.execute_batch(insert).unwrap();
+            for mode in ["full","full_auto","approval"] {
+                assert!(native_worker_scope_compatible(&store,ticket,mode).is_err());
+            }
+            assert!(native_worker_scope_compatible(&store,ticket,"off").is_ok());
+            assert!(native_worker_scope_compatible(&store,"unrelated","full").is_ok());
+            store.db.execute_batch(cleanup).unwrap();
+        }
+    }
+
     #[test]
     fn retry_prompt_preserves_native_full_and_approval_semantics() {
         assert!(native_retry_instructions("full").contains("Full Access"));
@@ -6555,10 +7072,11 @@ pub async fn superagent_retry(window: tauri::WebviewWindow,
     let epoch = crate::tray::open_epoch().ok_or("SuperAgent requires an open local workspace.")?;
     let (ticket,thread,worker_id,mode) = desktop_retry_with_lock_observer(
         &state.store, &ticket_id,
-        || Ok(state.agents.lock().map_err(|e| e.to_string())?.keys().cloned().collect()),
+        || Ok(crate::registry_locks::lock_agents(&state.agents).map_err(|e| e.to_string())?.keys().cloned().collect()),
         || {},
         || crate::tray::open_epoch() == Some(epoch),
     )?;
+    let capability = prepare_task_client_dispatch(&state, &ticket)?;
     let delivered=bots::gateway::deliver_superagent(&app,bots::gateway::Inbound {
         bot_id: worker_id,
         channel_id: CHANNEL.into(),
@@ -6575,7 +7093,7 @@ pub async fn superagent_retry(window: tauri::WebviewWindow,
         return Err(format!("Retry dispatch failed; ticket {} retained: {error}",ticket.id));
     }
     let store=state.store.lock().map_err(|e|e.to_string())?;
-    get_ticket(&store,&ticket.id)
+    dispatched_task_client_response(&store, &ticket, capability)
 }
 
 
@@ -6771,7 +7289,7 @@ pub async fn superagent_archive_demand(
     require_main_window(&window)?;
     // Native launch registers under Agents -> Store. Keep that ordering and
     // hold the registry through archive so a live handle cannot slip past it.
-    let agents=state.agents.lock().map_err(|e|e.to_string())?;
+    let agents=crate::registry_locks::lock_agents(&state.agents).map_err(|e|e.to_string())?;
     let live_sessions=agents.keys().cloned().collect::<Vec<_>>();
     let store=state.store.lock().map_err(|e|e.to_string())?;
     demand_archive::set_with_live_sessions(&store,&ticket_id,expected_revision,true,&live_sessions)
@@ -6796,6 +7314,7 @@ pub async fn superagent_revoke_worker_write_grant(
     expected_revision: i64,
 ) -> Result<write_grants::WriteGrantSummary> {
     require_main_window(&window)?;
+    let _fence=effects::lock_shared_dispatch(&state.store)?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     write_grants::revoke(&store,&ticket_id,&grant_id,expected_revision)
 }
@@ -8575,6 +9094,63 @@ mod tests {
         assert_eq!(list_all_demands_page(
             &readonly, 200, None, None, Some(&second_team.id)
         ).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn member_history_pages_preserve_exact_team_attempts_and_archive() {
+        let store = fixture();
+        let first = enabled(&store);
+        let second = create_configuration(&store, NewOrchestration {
+            name: "Other Team".into(), coordinator_bot_id: "router".into(),
+            worker_bot_id: "worker".into(),
+        }).unwrap();
+        for team in [&first, &second] {
+            for i in 0..21_i64 {
+                let ticket_id = format!("{}-ticket-{i:02}", team.id);
+                let at = 1000 + i / 2;
+                store.db.execute(
+                    "INSERT INTO sa_tickets (id,orchestration_id,request_key,objective,actor,source,
+                     project_id,worker_bot_id,policy_revision,state,created_at,updated_at)
+                     VALUES(?1,?2,?1,'PRIVATE_OBJECTIVE','local-user','manual',?3,'worker',?4,'completed',?5,?5)",
+                    params![ticket_id, team.id, team.project_id, team.policy_revision, at],
+                ).unwrap();
+                store.db.execute(
+                    "INSERT INTO sa_assignments (id,ticket_id,bot_id,session_id,state,attempt,result,created_at,updated_at)
+                     VALUES(?1,?2,'worker',?3,'finished',1,'PRIVATE_RESULT',?4,?4)",
+                    params![format!("{}-attempt-1", ticket_id), ticket_id,
+                        format!("{}-session-1", ticket_id), at],
+                ).unwrap();
+            }
+        }
+        let oldest = format!("{}-ticket-00", first.id);
+        store.db.execute(
+            "INSERT INTO sa_assignments (id,ticket_id,bot_id,session_id,state,attempt,result,created_at,updated_at)
+             VALUES(?1,?2,'worker',?3,'finished',2,'PRIVATE_RESULT',2000,2000)",
+            params![format!("{}-attempt-2", oldest), oldest, format!("{}-session-2", oldest)],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO sa_demand_archives(ticket_id,archived_at,archived_by) VALUES(?1,3000,'local-user')",
+            [&oldest],
+        ).unwrap();
+        let page = member_history(&store, &first.id, "worker", 20, None, None).unwrap();
+        assert_eq!(page.len(), 20);
+        assert_eq!(page[0].session_id, format!("{}-session-2", oldest));
+        let last = page.last().unwrap();
+        let remaining = member_history(&store, &first.id, "worker", 20, Some(last.created_at), Some(&last.id)).unwrap();
+        assert_eq!(remaining.len(), 2);
+        let ids: HashSet<_> = page.iter().chain(&remaining).map(|row| row.id.as_str()).collect();
+        assert_eq!(ids.len(), 22);
+        assert!(page.iter().chain(&remaining).all(|row| row.orchestration_id == first.id && row.bot_id == "worker"));
+        assert!(remaining.iter().any(|row| row.session_id == format!("{}-session-1", oldest) && row.archived));
+        assert!(page[0].archived);
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(!json.contains("PRIVATE_OBJECTIVE") && !json.contains("PRIVATE_RESULT"));
+        assert!(member_history(&store, &second.id, "worker", 20, Some(last.created_at), Some(&last.id)).is_err());
+        assert_eq!(member_history(&store, &second.id, "worker", 20, None, None).unwrap().len(), 20);
+        assert!(member_history(&store, &first.id, "router", 20, None, None).unwrap().is_empty());
+        assert!(member_history(&store, &first.id, "missing-member", 20, None, None).is_err());
+        assert!(member_history(&store, &first.id, "worker", 0, None, None).is_err());
+        assert!(member_history(&store, &first.id, "worker", 20, Some(last.created_at), None).is_err());
     }
 
     #[test]
@@ -11067,7 +11643,7 @@ mod tests {
         let team = crate::architect::TeamConfig {
             auto:true, roster_only:false, name:None, workers:Vec::new(), catalog:Vec::new(),
             max_parallel:0, max_rounds:0, max_assignments:0, workspace:"shared".into(),
-            summary_limit:0, lead_guidance:None, council:None,
+            summary_limit:0, lead_guidance:None, council:None, design_mode:None,
         };
         let state = crate::architect::test_app_state(store);
         let result = crate::architect::configure_state(&state,&session,Some(team.clone()),None,None);
@@ -11320,6 +11896,10 @@ mod tests {
     #[test]
     fn github_auto_admission_and_source_receipt_commit_or_roll_back_together() {
         let mut store=fixture();
+        let checkout=std::env::temp_dir().join(format!("sa-auto-consent-{}",storage::id()));
+        std::fs::create_dir_all(&checkout).unwrap();
+        store.db.execute("UPDATE projects SET path=?1 WHERE id='project'",
+            [checkout.to_string_lossy().as_ref()]).unwrap();
         let team=enabled(&store);
         let now=storage::now();
         store.db.execute(
@@ -11346,6 +11926,10 @@ mod tests {
                'issues.opened','operator',2,?1,?2)",
             params![now-1000,now+60_000],
         ).unwrap();
+        let source=events::source(&store,"auto-source").unwrap();
+        let (consent,_)=auto::consent_fingerprint(&store,&source).unwrap();
+        store.db.execute("UPDATE sa_auto_source_grants SET team_consent_sha256=?1 WHERE source_id='auto-source'",
+            [&consent]).unwrap();
         store.db.execute(
             "INSERT INTO sa_auto_intake(
                source_id,delivery_id,subject_key,event_actor,repository,
@@ -11382,6 +11966,8 @@ mod tests {
             |r|r.get(0),
         ).unwrap();
         assert_eq!(associated,ticket.id);
+        assert!(auto::ticket_authorized(&store,&ticket.id).unwrap(),
+            "current native Team consent authorizes the admitted root");
         let count:i64=store.db.query_row(
             "SELECT COUNT(*) FROM sa_audit
                WHERE ticket_id=?1 AND kind='demand_auto_plan_requested'",
@@ -11394,12 +11980,19 @@ mod tests {
         ).unwrap();
         assert_eq!(same.id,ticket.id);
         assert!(!launched,"identical replay must not dispatch another Coordinator");
+        store.db.execute("UPDATE bots SET mode='full' WHERE id='worker'",[]).unwrap();
+        assert!(!auto::ticket_authorized(&store,&ticket.id).unwrap(),
+            "changed Worker authority cannot borrow prior source consent");
+        store.db.execute("UPDATE bots SET mode='plan' WHERE id='worker'",[]).unwrap();
+        assert!(auto::ticket_authorized(&store,&ticket.id).unwrap(),
+            "unchanged original profile remains the positive control");
         store.db.execute(
             "UPDATE sa_auto_source_grants SET revoked_at=?1
              WHERE source_id='auto-source'",[storage::now()],
         ).unwrap();
         assert!(!auto::ticket_authorized(&store,&ticket.id).unwrap(),
             "revoking the source grant must fence the associated Demand");
+        std::fs::remove_dir_all(checkout).unwrap();
     }
 
     #[test]
@@ -13158,6 +13751,8 @@ mod tests {
         let coordinator_owner = bots::owner_of(&store,&coordinator_session).unwrap().unwrap().0;
         assert_eq!(coordinator_owner.id, "router");
         assert!(read_only_policy(&store,&coordinator_session).unwrap().is_some());
+        assert_eq!(crate::bots::gateway::native_approval_gate(&store,&coordinator_session).unwrap(),
+            crate::bots::gateway::NativeApprovalGate::Deny);
         assert!(prepare_coordinated_worker(&mut store,&ticket.id,false).is_err());
         assert!(on_run_finished(&store,&coordinator_session,true,"Worker should inspect tests").unwrap());
         assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"queued");
@@ -13629,47 +14224,53 @@ mod tests {
 
     #[test]
     fn v39_upgrade_replaces_ticket_only_lease_without_losing_durable_history() {
-        let mut store = fixture();
-        let config = enabled(&store);
-        let (task, _) = admit(
-            &mut store, &config.id, "Keep original objective", "lease-migration-1", false,
-        ).unwrap();
-        // Reproduce a v39 installation. The old trigger constrained only the
-        // ticket worker project and missed the coordinator's real checkout.
-        store.db.execute_batch(
-            "DROP TRIGGER IF EXISTS sa_project_lease_insert;
-             DROP TRIGGER IF EXISTS sa_project_lease_update;
-             CREATE TRIGGER sa_project_lease_insert
-             BEFORE INSERT ON sa_assignments
-             WHEN NEW.state='running' AND EXISTS(
-                SELECT 1 FROM sa_assignments a
-                JOIN sa_tickets previous ON previous.id=a.ticket_id
-                JOIN sa_tickets incoming ON incoming.id=NEW.ticket_id
-                WHERE a.state='running' AND previous.project_id=incoming.project_id
-             )
-             BEGIN SELECT RAISE(ABORT,'old lease'); END;
-             PRAGMA user_version=39;",
-        ).unwrap();
-        let path = store.path.clone();
-        drop(store);
-        let upgraded = Store::open(&path).unwrap();
-        let version: i64 = upgraded.db.pragma_query_value(
-            None, "user_version", |row| row.get(0),
-        ).unwrap();
-        assert_eq!(version, storage::SCHEMA_VERSION);
-        let trigger: String = upgraded.db.query_row(
-            "SELECT sql FROM sqlite_master
-             WHERE type='trigger' AND name='sa_project_lease_insert'",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert!(trigger.contains("previous_session.project_id"));
-        assert!(trigger.contains("incoming_session.project_id"));
-        assert_eq!(get_ticket(&upgraded, &task.id).unwrap().objective, "Keep original objective");
-        assert_eq!(get_ticket(&upgraded, &task.id).unwrap().state, "interrupted");
-        assert!(!history(&upgraded, &task.id, 10).unwrap().is_empty());
-        drop(upgraded);
-        let reopened = Store::open(&path).unwrap();
-        assert_eq!(get_ticket(&reopened, &task.id).unwrap().objective, "Keep original objective");
+        let fixture = storage::historical_superagent_fixture::Fixture::new(39);
+        let db = fixture.connection();
+        // Pinned v39 writer: manual admission and audit use one timestamp,
+        // no Council target or original-admission column existed yet.
+        db.execute_batch("INSERT INTO projects(id,name,path) VALUES('project','Disposable','/fixture');
+            INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                VALUES('session','project','Historical worker','codex','default','plan','running',2,2);
+            INSERT INTO sa_orchestrations VALUES('orch','Fixture','router','worker','project',1,2,1,1);
+            INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,project_id,
+                worker_bot_id,policy_revision,state,active_assignment_id,created_at,updated_at)
+                VALUES('ticket','orch','lease-migration-1','Keep original objective','local-user','manual',
+                    'project','worker',2,'running','assignment',2,2);
+            INSERT INTO sa_mandates(ticket_id,actor,authorization_id,policy_revision,project_id,expires_at,created_at)
+                VALUES('ticket','local-user','12345678-1234-4234-8234-123456789abc',2,'project',14400002,2);
+            INSERT INTO sa_assignments(id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+                VALUES('assignment','ticket','worker','session','running',1,2,2);
+            INSERT INTO sa_audit(ticket_id,kind,detail,at)
+                VALUES('ticket','admitted','manual readonly worker reserved',2);").unwrap();
+        assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sa_council_targets')",
+            [], |r| r.get::<_,bool>(0)).unwrap());
+        drop(db);
+        for _ in 0..2 {
+            let upgraded = Store::open(&fixture.path()).unwrap();
+            assert_eq!(upgraded.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), storage::SCHEMA_VERSION);
+            let trigger: String = upgraded.db.query_row(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='sa_project_lease_insert'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert!(trigger.contains("previous_session.project_id"));
+            assert!(trigger.contains("incoming_session.project_id"));
+            assert_eq!(get_ticket(&upgraded, "ticket").unwrap().objective, "Keep original objective");
+            assert_eq!(get_ticket(&upgraded, "ticket").unwrap().state, "interrupted");
+            assert!(!history(&upgraded, "ticket", 10).unwrap().is_empty());
+            assert_eq!(upgraded.db.query_row("SELECT state FROM sa_assignments WHERE id='assignment' AND attempt=1",
+                [], |r| r.get::<_,String>(0)).unwrap(), "interrupted");
+            assert_eq!(upgraded.db.query_row("SELECT revoked FROM sa_mandates WHERE ticket_id='ticket'",
+                [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+            assert_eq!(upgraded.db.query_row("SELECT original_admission_assignment_id FROM sa_tickets WHERE id='ticket'",
+                [], |r| r.get::<_,Option<String>>(0)).unwrap(), None);
+            for table in ["sa_council_targets", "sa_worker_write_grants", "sa_effect_grants"] {
+                assert_eq!(upgraded.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+            }
+            assert_eq!(upgraded.db.query_row("SELECT count(*) FROM sa_audit WHERE ticket_id='ticket' AND kind='restart_interrupted'",
+                [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+            assert_eq!(upgraded.db.query_row("PRAGMA integrity_check", [], |r| r.get::<_,String>(0)).unwrap(), "ok");
+            assert_eq!(upgraded.db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        }
     }
 
     #[test]
@@ -14022,4 +14623,422 @@ mod tests {
         assert!(on_run_finished(&store,&sid,true,"Stale result").unwrap());
         assert_eq!(get_ticket(&store,&ticket.id).unwrap().state,"waiting_approval");
     }
+
+    #[test]
+    fn historical_admission_selector_rejects_seed_and_ambiguous_evidence() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(&mut store, &config.id,
+            "Historical selector fixture", "historical-selector", false).unwrap();
+        assert!(launched);
+        let assignment = ticket.active_assignment_id.clone().unwrap();
+        // This is a focused predicate fixture on the real Store, not a v70
+        // migration fixture. A current private seed cannot be recovered.
+        assert_eq!(historical_admission_assignment(&store.db, &ticket.id).unwrap(), None);
+        store.db.execute("UPDATE sa_mandates SET authorization_id=?2 WHERE ticket_id=?1",
+            params![ticket.id, storage::id()]).unwrap();
+        assert_eq!(historical_admission_assignment(&store.db, &ticket.id).unwrap(), Some(assignment.clone()));
+        for sql in [
+            "UPDATE sa_audit SET detail='blocked: worker occupied' WHERE ticket_id=?1 AND kind='admitted'",
+            "UPDATE sa_audit SET at=at+1 WHERE ticket_id=?1 AND kind='admitted'",
+            "UPDATE sa_assignments SET created_at=created_at+1 WHERE ticket_id=?1",
+            "UPDATE sa_assignments SET attempt=2 WHERE ticket_id=?1",
+            "UPDATE sa_assignments SET bot_id='router' WHERE ticket_id=?1",
+            "UPDATE sa_mandates SET created_at=created_at+1 WHERE ticket_id=?1",
+            "INSERT INTO sa_audit(ticket_id,kind,detail,at) SELECT ticket_id,kind,detail,at FROM sa_audit WHERE ticket_id=?1 AND kind='admitted'",
+        ] {
+            let tx = store.db.unchecked_transaction().unwrap();
+            assert_eq!(tx.execute(sql, [&ticket.id]).unwrap(), 1, "{sql}");
+            assert_eq!(historical_admission_assignment(&tx, &ticket.id).unwrap(), None, "{sql}");
+            tx.rollback().unwrap();
+        }
+        assert_eq!(historical_admission_assignment(&store.db, &ticket.id).unwrap(), Some(assignment));
+        assert!(task_client_seed(&store, &ticket.id).is_err());
+    }
+
+    #[test]
+    fn historical_admission_selector_uses_frozen_coordinator_and_preserves_existing_pin() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit_role(&mut store, &config.id,
+            "Historical coordinator fixture", "historical-coordinator", false, true).unwrap();
+        assert!(launched);
+        let assignment = ticket.active_assignment_id.clone().unwrap();
+        stop(&store, &ticket.id).unwrap();
+        let disabled = change_enabled(&store, &config.id, config.policy_revision, false).unwrap();
+        add_worker(&store, "future-router");
+        let future = update_configuration(&store, &config.id, disabled.policy_revision, &NewOrchestration {
+            name: "Future Team".into(), coordinator_bot_id: "future-router".into(), worker_bot_id: "worker".into(),
+        }).unwrap();
+        assert_eq!(future.coordinator_bot_id, "future-router");
+        assert_eq!(ticket_team_snapshot(&store, &ticket.id).unwrap().coordinator_bot_id, "router");
+        store.db.execute("UPDATE sa_mandates SET authorization_id=?2 WHERE ticket_id=?1",
+            params![ticket.id, storage::id()]).unwrap();
+        assert_eq!(historical_admission_assignment(&store.db, &ticket.id).unwrap(), Some(assignment.clone()));
+        let tx = store.db.unchecked_transaction().unwrap();
+        migrate_original_admission_bindings(&tx, true).unwrap();
+        tx.commit().unwrap();
+        let path = store.path.clone();
+        drop(store);
+        for _ in 0..2 {
+            let reopened = Store::open(&path).unwrap();
+            let pin: String = reopened.db.query_row(
+                "SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+                [&ticket.id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(pin, assignment);
+            assert!(mandate(&reopened, &ticket.id).unwrap().revoked);
+            assert!(task_client_seed(&reopened, &ticket.id).is_err());
+            assert!(replay_task_client_capability(&reopened, &ticket).unwrap().is_none());
+            assert_eq!(assignments(&reopened, &ticket.id, 10).unwrap().len(), 1);
+            assert_eq!(reopened.db.query_row::<String,_,_>("PRAGMA integrity_check", [], |row| row.get(0)).unwrap(), "ok");
+            assert_eq!(reopened.db.query_row::<i64,_,_>("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0)).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn historical_admission_migration_pins_only_verified_native_history() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(&mut store, &config.id,
+            "Native snapshot fixture", "native-snapshot-fixture", false).unwrap();
+        assert!(launched);
+        let snapshot = ticket_team_snapshot(&store, &ticket.id).unwrap();
+        let version = load_team_version_snapshot(&store.db, &config.id, snapshot.team_version).unwrap();
+        let unknown = legacy_unknown_team_snapshot(&config.id, snapshot.team_version+1,
+            "worker", "project", config.policy_revision).unwrap();
+
+        // Exercise the real migration helper and canonical snapshot validator
+        // on the official core and Team DDL, which lack the admission column.
+        // This focused fixture is not a complete historical Store upgrade.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(TEAM_SCHEMA).unwrap();
+        db.execute_batch(write_grants::SCHEMA).unwrap();
+        db.execute_batch("ALTER TABLE sa_worker_write_grants ADD COLUMN project_root TEXT NOT NULL DEFAULT ''; ").unwrap();
+        db.execute("INSERT INTO sa_orchestrations(id,name,coordinator_bot_id,worker_bot_id,project_id,policy_revision,created_at,updated_at)
+            VALUES(?1,'Future Team','future-router','worker','project',?2,100,300)",
+            params![config.id, config.policy_revision+1]).unwrap();
+        insert_team_version(&db, &version).unwrap();
+        insert_team_version(&db, &unknown).unwrap();
+        let direct = "manual readonly worker reserved";
+        let coordinated = "manual readonly coordinator reserved";
+        let cases = [
+            ("coordinator", "router", coordinated, 1, 200, "native", true),
+            ("worker", "worker", direct, 1, 200, "native", true),
+            ("wrong-live-role", "future-router", coordinated, 1, 200, "native", false),
+            ("blocked-retry", "worker", "blocked: worker occupied", 1, 200, "native", false),
+            ("wrong-time", "worker", direct, 1, 201, "native", false),
+            ("later-attempt", "worker", direct, 2, 200, "native", false),
+            ("duplicate-audit", "worker", direct, 1, 200, "native", false),
+            ("seed", "worker", direct, 1, 200, "native", false),
+            ("legacy", "worker", direct, 1, 200, "legacy-backfill", false),
+            ("missing", "worker", direct, 1, 200, "missing", false),
+            ("corrupt", "worker", direct, 1, 200, "corrupt", false),
+        ];
+        for (id, bot, detail, attempt, assigned_at, provenance, _) in cases {
+            db.execute("INSERT INTO sa_tickets(id,orchestration_id,request_key,objective,actor,source,project_id,worker_bot_id,policy_revision,state,created_at,updated_at)
+                VALUES(?1,?2,?1,'Historical fixture','local-user','manual','project','worker',?3,'stopped',200,300)",
+                params![id,config.id,config.policy_revision]).unwrap();
+            let authorization = if id == "seed" { "a".repeat(64) } else { storage::id() };
+            db.execute("INSERT INTO sa_mandates(ticket_id,actor,authorization_id,policy_revision,project_id,expires_at,created_at,revoked)
+                VALUES(?1,'local-user',?2,?3,'project',500,200,1)",
+                params![id,authorization,config.policy_revision]).unwrap();
+            db.execute("INSERT INTO sa_assignments(id,ticket_id,bot_id,session_id,state,attempt,created_at,updated_at)
+                VALUES(?1,?2,?3,?4,'stopped',?5,?6,300)",
+                params![format!("assignment-{id}"),id,bot,format!("session-{id}"),attempt,assigned_at]).unwrap();
+            db.execute("INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'admitted',?2,200)", params![id,detail]).unwrap();
+            if id == "duplicate-audit" {
+                db.execute("INSERT INTO sa_audit(ticket_id,kind,detail,at) VALUES(?1,'admitted',?2,200)", params![id,detail]).unwrap();
+            }
+            match provenance {
+                "native" => insert_ticket_team_snapshot(&db, id, &snapshot, "native").unwrap(),
+                "legacy-backfill" => insert_ticket_team_snapshot(&db, id, &unknown, "legacy-backfill").unwrap(),
+                "corrupt" => {
+                    let (json, _) = encoded_snapshot(&snapshot).unwrap();
+                    db.execute("INSERT INTO sa_ticket_team_snapshots(ticket_id,orchestration_id,team_version,policy_revision,snapshot_json,snapshot_sha256,source_kind,created_at)
+                        VALUES(?1,?2,?3,?4,?5,?6,'native',200)",
+                        params![id,config.id,snapshot.team_version,config.policy_revision,json,"0".repeat(64)]).unwrap();
+                }
+                _ => {}
+            }
+        }
+        db.execute(r#"INSERT INTO sa_worker_write_grants(id,ticket_id,assignment_id,session_id,ticket_revision,policy_revision,project_id,actor,tool_name,allowed_paths,expires_at,revoked,created_at,revoked_at,project_root)
+            VALUES('historical-grant','worker','assignment-worker','session-worker',0,?1,'project','local-user','pandacode_superagent_write_file','["safe.txt"]',500,1,200,300,'')"#, [config.policy_revision]).unwrap();
+        let read_grant = || db.query_row(
+            "SELECT id,assignment_id,session_id,revoked,revoked_at,project_root,allowed_paths FROM sa_worker_write_grants",
+            [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?)),
+        ).unwrap();
+        let grant = read_grant();
+        let read_authorities = || {
+            let mut stmt = db.prepare("SELECT ticket_id,authorization_id,revoked FROM sa_mandates ORDER BY ticket_id").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let authorities = read_authorities();
+        for _ in 0..2 {
+            let tx = db.unchecked_transaction().unwrap();
+            migrate_original_admission_bindings(&tx, true).unwrap();
+            tx.commit().unwrap();
+            for (id, _, _, _, _, _, accepted) in cases {
+                let pin: Option<String> = db.query_row("SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+                    [id], |r| r.get(0)).unwrap();
+                assert_eq!(pin, accepted.then(|| format!("assignment-{id}")), "{id}");
+            }
+            assert_eq!(read_authorities(), authorities);
+            assert_eq!(read_grant(), grant);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_worker_write_grants",[],|r|r.get(0)).unwrap(), 1);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_worker_write_grants WHERE revoked=0",[],|r|r.get(0)).unwrap(), 0);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_worker_write_receipts",[],|r|r.get(0)).unwrap(), 0);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_assignments WHERE state='stopped'",[],|r|r.get(0)).unwrap(), cases.len() as i64);
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM sa_audit",[],|r|r.get(0)).unwrap(), cases.len() as i64+1);
+            assert_eq!(db.query_row::<String,_,_>("PRAGMA integrity_check",[],|r|r.get(0)).unwrap(), "ok");
+            assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get(0)).unwrap(), 0);
+        }
+        assert!(db.execute("UPDATE sa_tickets SET original_admission_assignment_id='forged' WHERE id='coordinator'",[]).is_err());
+        assert!(db.execute("UPDATE sa_tickets SET original_admission_assignment_id='forged' WHERE id='blocked-retry'",[]).is_err());
+    }
+
+    #[test]
+    fn task_client_capabilities_are_unpredictable_assignment_bound_and_reject_foreign_tickets() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (first, first_launched) = admit(
+            &mut store, &config.id, "First isolated task", "client-bound-first", false,
+        ).unwrap();
+        assert!(first_launched);
+        let first_capability = issue_task_client_capability(&store, &first).unwrap();
+        assert_eq!(first_capability.len(), 64);
+        assert!(valid_task_client_hex(&first_capability));
+        assert_ne!(first_capability, first.id);
+        let private_seed: String = store.db.query_row(
+            "SELECT authorization_id FROM sa_mandates WHERE ticket_id=?1",
+            [&first.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(private_seed.len(), 64);
+        assert_ne!(private_seed, first_capability);
+        assert_ne!(private_seed, mandate(&store, &first.id).unwrap().authorization_id,
+            "the public mandate summary must not reveal the HMAC seed");
+        let first_assignment_id: String = store.db.query_row(
+            "SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+            [&first.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(first_assignment_id, first.active_assignment_id.as_deref().unwrap(),
+            "initial admission records the exact assignment that receives this capability");
+        let first_client = authorize_task_client_capability(&store, &first.id, &first_capability).unwrap();
+        assert!(first_client.caller_id.starts_with("superagent-task-client:v1:"));
+        assert!(!first_client.caller_id.contains(first.id.as_str()));
+        assert!(serde_json::to_value(get_ticket(&store, &first.id).unwrap()).unwrap()
+            .get("taskClientCapability").is_none(),
+            "ticket history must not disclose the issued bearer capability");
+
+        let first_session = assignment_session(&store, &first.id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &first_session, true, "First evidence").unwrap());
+        let path = store.path.clone();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let recovered_assignment_id: String = store.db.query_row(
+            "SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+            [&first.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(recovered_assignment_id, first_assignment_id,
+            "reopening preserves the original native assignment pin");
+        assert!(store.db.execute(
+            "UPDATE sa_tickets SET original_admission_assignment_id='forged' WHERE id=?1",
+            [&first.id],
+        ).is_err(), "original admission assignment identity is immutable");
+        assert!(authorize_task_client_capability(&store, &first.id, &first_capability).is_ok(),
+            "the same assignment capability must survive restart for durable task replay");
+
+        let assignment_count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sa_assignments", [], |row| row.get(0),
+        ).unwrap();
+        let session_count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sessions", [], |row| row.get(0),
+        ).unwrap();
+        let bot_count: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM bots", [], |row| row.get(0),
+        ).unwrap();
+        let (first_replay, first_replay_launched) = admit(
+            &mut store, &config.id, "First isolated task", "client-bound-first", false,
+        ).unwrap();
+        assert!(!first_replay_launched, "an idempotent replay must not launch a worker");
+        let first_replay_response = replayed_ticket_response(&store, &first_replay).unwrap();
+        assert_eq!(first_replay_response.task_client_capability.as_deref(), Some(first_capability.as_str()),
+            "a lost response can recover the same capability after the worker finishes");
+        assert_eq!(store.db.query_row::<i64,_,_>(
+            "SELECT COUNT(*) FROM sa_assignments", [], |row| row.get(0),
+        ).unwrap(), assignment_count, "replay must not create another assignment");
+        assert_eq!(store.db.query_row::<i64,_,_>(
+            "SELECT COUNT(*) FROM sessions", [], |row| row.get(0),
+        ).unwrap(), session_count, "replay must not create another worker session");
+        assert_eq!(store.db.query_row::<i64,_,_>(
+            "SELECT COUNT(*) FROM bots", [], |row| row.get(0),
+        ).unwrap(), bot_count, "replay must not create a worker bot");
+
+        let (second, second_launched) = admit(
+            &mut store, &config.id, "Second isolated task", "client-bound-second", false,
+        ).unwrap();
+        assert!(second_launched);
+        let second_capability = issue_task_client_capability(&store, &second).unwrap();
+        assert_ne!(first_capability, second_capability);
+        let (second_replay, second_replay_launched) = admit(
+            &mut store, &config.id, "Second isolated task", "client-bound-second", false,
+        ).unwrap();
+        assert!(!second_replay_launched);
+        let second_replay_response = replayed_ticket_response(&store, &second_replay).unwrap();
+        assert_eq!(second_replay_response.task_client_capability.as_deref(), Some(second_capability.as_str()));
+        assert!(authorize_task_client_capability(
+            &store, &second.id, &first_capability,
+        ).err().unwrap().contains("task_client_denied"));
+        assert!(authorize_task_client_capability(
+            &store, &first.id, second_replay_response.task_client_capability.as_deref().unwrap(),
+        ).err().unwrap().contains("task_client_denied"));
+        assert!(authorize_task_client_capability(
+            &store, &first.id, "callerId=superagent-ticket:forged",
+        ).err().unwrap().contains("task_client_denied"));
+        assert!(issue_task_client_capability(&store, &first).is_err(),
+            "a settled-ticket replay cannot produce another capability response");
+    }
+
+    #[test]
+    fn task_client_capability_is_invalid_after_the_ticket_moves_to_a_new_assignment() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (first_attempt, launched) = admit(
+            &mut store, &config.id, "Retry under the original mandate", "client-assignment-rotation", false,
+        ).unwrap();
+        assert!(launched);
+        let first_capability = issue_task_client_capability(&store, &first_attempt).unwrap();
+        fail_launch(&store, &first_attempt.id, "provider unavailable").unwrap();
+
+        let (retry, _, _) = retry_blocked(&mut store, &first_attempt.id, false).unwrap();
+        let retry_capability = issue_task_client_capability(&store, &retry).unwrap();
+        assert_ne!(first_capability, retry_capability);
+        assert!(authorize_task_client_capability(
+            &store, &first_attempt.id, &first_capability,
+        ).err().unwrap().contains("task_client_denied"));
+        assert!(authorize_task_client_capability(
+            &store, &retry.id, &retry_capability,
+        ).is_ok());
+        let (replayed, launched) = admit(
+            &mut store, &config.id, "Retry under the original mandate", "client-assignment-rotation", false,
+        ).unwrap();
+        assert!(!launched, "the original request key must not create another assignment");
+        assert!(replayed_ticket_response(&store, &replayed).unwrap_err()
+            .contains("original task assignment changed"),
+            "the original idempotency key must not recover a capability for a retry assignment");
+        assert_eq!(assignments(&store, &retry.id, 10).unwrap().len(), 2,
+            "capability rotation follows the one explicit retry assignment");
+    }
+
+    #[test]
+    fn blocked_original_admission_never_recovers_its_first_retry_capability() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (occupier, launched) = admit(
+            &mut store, &config.id, "Occupy the worker", "client-replay-occupier", false,
+        ).unwrap();
+        assert!(launched);
+        let (blocked, launched) = admit(
+            &mut store, &config.id, "Wait for the worker", "client-replay-blocked", true,
+        ).unwrap();
+        assert!(!launched);
+        assert_eq!(blocked.state, "blocked");
+        let original_assignment: Option<String> = store.db.query_row(
+            "SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+            [&blocked.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(original_assignment, None,
+            "the blocked admission durably records that no assignment was created");
+
+        fail_launch(&store, &occupier.id, "Release the worker for the explicit retry").unwrap();
+        let (retry, _, _) = retry_blocked(&mut store, &blocked.id, false).unwrap();
+        let retry_assignment_id: String = store.db.query_row(
+            "SELECT id FROM sa_assignments WHERE ticket_id=?1 AND state='running'",
+            [&blocked.id], |row| row.get(0),
+        ).unwrap();
+        let retry_attempt: i64 = store.db.query_row(
+            "SELECT attempt FROM sa_assignments WHERE id=?1",
+            [&retry_assignment_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(retry_attempt, 1,
+            "this is the counterexample: a retry can be attempt 1 without belonging to original admission");
+        let retry_capability = issue_task_client_capability(&store, &retry).unwrap();
+        let retry_session = assignment_session(&store, &retry.id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &retry_session, true, "Retry evidence").unwrap());
+        assert!(authorize_task_client_capability(&store, &retry.id, &retry_capability).is_ok());
+
+        let before_counts: (i64, i64, i64) = store.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM sa_assignments),
+                    (SELECT COUNT(*) FROM sessions),
+                    (SELECT COUNT(*) FROM bots)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        let path = store.path.clone();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+
+        let migrated_original_assignment: Option<String> = store.db.query_row(
+            "SELECT original_admission_assignment_id FROM sa_tickets WHERE id=?1",
+            [&blocked.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(migrated_original_assignment, None,
+            "migration must not relabel the first later retry as an original assignment");
+        let persisted_retry_assignment: String = store.db.query_row(
+            "SELECT id FROM sa_assignments WHERE ticket_id=?1 AND attempt=1",
+            [&blocked.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(persisted_retry_assignment, retry_assignment_id,
+            "migration preserves the retry's exact assignment identity");
+        assert!(authorize_task_client_capability(&store, &blocked.id, &retry_capability).is_ok(),
+            "the retry capability remains valid for its own assignment");
+
+        let (replayed, replay_launched) = admit(
+            &mut store, &config.id, "Wait for the worker", "client-replay-blocked", false,
+        ).unwrap();
+        assert!(!replay_launched, "replay must not create another worker or assignment");
+        let response = replayed_ticket_response(&store, &replayed).unwrap();
+        assert_eq!(response.task_client_capability, None,
+            "an original admission with no assignment cannot recover the retry capability");
+        let after_counts: (i64, i64, i64) = store.db.query_row(
+            "SELECT (SELECT COUNT(*) FROM sa_assignments),
+                    (SELECT COUNT(*) FROM sessions),
+                    (SELECT COUNT(*) FROM bots)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(after_counts, before_counts,
+            "old-key replay leaves assignment, session and bot counts unchanged");
+        assert_eq!(assignments(&store, &blocked.id, 10).unwrap().len(), 1);
+        assert!(store.db.execute(
+            "UPDATE sa_tickets SET original_admission_assignment_id=?2 WHERE id=?1",
+            params![blocked.id, retry_assignment_id],
+        ).is_err(), "a retry assignment cannot be installed as original after admission");
+    }
+
+    #[test]
+    fn task_client_replay_rejects_legacy_mandates_without_a_private_seed() {
+        let mut store = fixture();
+        let config = enabled(&store);
+        let (ticket, launched) = admit(
+            &mut store, &config.id, "Legacy task authorization", "legacy-task-client", false,
+        ).unwrap();
+        assert!(launched);
+        let session = assignment_session(&store, &ticket.id).unwrap().unwrap();
+        assert!(on_run_finished(&store, &session, true, "Legacy task evidence").unwrap());
+        store.db.execute(
+            "UPDATE sa_mandates SET authorization_id='legacy-authorization-id' WHERE ticket_id=?1",
+            [&ticket.id],
+        ).unwrap();
+
+        let (replayed, launched) = admit(
+            &mut store, &config.id, "Legacy task authorization", "legacy-task-client", false,
+        ).unwrap();
+        assert!(!launched);
+        assert!(replayed_ticket_response(&store, &replayed).unwrap_err()
+            .contains("no private task-client seed"),
+            "legacy mandate identifiers must not be used as HMAC seeds");
+    }
+
 }

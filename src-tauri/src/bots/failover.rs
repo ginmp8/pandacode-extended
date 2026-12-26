@@ -176,10 +176,13 @@ pub(crate) fn failed_turn(store: &Store, session: &str) -> Result<Option<FailedT
     if acted {
         return Ok(None);
     }
-    let errors: String = store
-        .db
-        .query_row("SELECT COALESCE(group_concat(content,'\n'),'') FROM messages WHERE session_id=?1 AND id>?2 AND role='error'", params![session, prompt_id], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    let errors = {
+        let mut query = store.db.prepare_cached("SELECT content FROM messages WHERE session_id=?1 AND id>?2 AND role='error' ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = query.query_map(params![session,prompt_id], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
+        let mut errors = Vec::new();
+        for row in rows { errors.push(crate::storage::error_text(&row.map_err(|e| e.to_string())?).into_owned()); }
+        errors.join("\n")
+    };
     let task = store.session(session)?;
     let limited = task.limited_at.filter(|limited| *limited >= at).map(|_| task.limited_until);
     Ok(Some(FailedTurn { prompt_id, text, image_ids: Vec::new(), limited, errors }))
@@ -273,7 +276,7 @@ async fn switch(app: &tauri::AppHandle, bot: &Bot, session: &str, turn: &FailedT
     };
     {
         let state = app.state::<AppState>();
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         // Configure first (it opens its own transaction for the handoff), so a refusal keeps the prompt.
         store.configure(session, &to.provider, &to.model, None)?;
         store.db.execute("DELETE FROM messages WHERE session_id=?1 AND id>=?2", params![session, turn.prompt_id]).map_err(|e| e.to_string())?;
@@ -287,10 +290,10 @@ async fn switch(app: &tauri::AppHandle, bot: &Bot, session: &str, turn: &FailedT
         failover.switched(session, from, to, cause);
     }
     let _ = app.emit("sessions-changed", ());
-    let result = crate::launch_task_in_project(app.clone(), app.state::<AppState>(), session.to_owned(), Some(turn.text.clone()), Some(turn.image_ids.clone()), Some(bot.project_id.clone())).await;
+    let result = crate::launch_unattended(app.clone(), app.state::<AppState>(), session.to_owned(), Some(turn.text.clone()), Some(turn.image_ids.clone()), Some(bot.project_id.clone())).await;
     if let Err(error) = result {
         let state = app.state::<AppState>();
-        if let Ok(store) = state.store.lock() {
+        if let Ok(store) = crate::task_mode_gate::write_then_lock(&state.store) {
             let _ = store.db.execute("DELETE FROM messages WHERE session_id=?1 AND id>=?2", params![session, turn.prompt_id]);
             let _ = store.db.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,?2,'user',?3,?4)", params![turn.prompt_id,session,held.0,held.1]);
             let _ = store.configure(session, &from.provider, &from.model, None);
@@ -333,6 +336,11 @@ pub(crate) fn remember_images(session: &str, image_ids: &[String]) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn remembered_images(session: &str) -> Option<Vec<String>> {
+    state().lock().ok().and_then(|failover| failover.images.get(session).cloned())
+}
+
 pub(crate) fn clear_images(session: &str) {
     if let Ok(mut failover) = state().lock() {
         failover.images.remove(session);
@@ -359,10 +367,16 @@ pub async fn bot_model_switches(state: State<'_, AppState>, session_id: String) 
     switches(&*state.store.lock().map_err(|e| e.to_string())?, &session_id)
 }
 
+/// Reads only `model-switch` rows, newest first, through the partial index
+/// `bot_activity_model_switch(id DESC) WHERE kind='model-switch'`, so neither other activity
+/// nor a sort is touched (and other `bots::log` rows maintain no extra index). Switches are not narrowed by bot: the row's
+/// `sessionId` alone says where it belongs.
+const SWITCHES: &str = "SELECT id,summary,detail,at FROM bot_activity WHERE kind='model-switch' AND json_extract(detail,'$.sessionId')=?1 ORDER BY id DESC LIMIT 200";
+
 pub(crate) fn switches(store: &Store, session: &str) -> Result<Vec<super::Activity>> {
     let mut statement = store
         .db
-        .prepare("SELECT id,summary,detail,at FROM bot_activity WHERE kind='model-switch' AND json_extract(detail,'$.sessionId')=?1 ORDER BY id DESC LIMIT 200")
+        .prepare_cached(SWITCHES)
         .map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([session], |r| Ok(super::Activity { id: r.get(0)?, kind: "model-switch".into(), summary: r.get(1)?, detail: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(), at: r.get(3)? }))
@@ -418,6 +432,35 @@ pub async fn bot_failover_decide(app: tauri::AppHandle, session_id: String, acti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_images_are_scoped_to_the_current_prompt_and_session() {
+        let first = crate::storage::id();
+        let second = crate::storage::id();
+        remember_images(&first, &["first-image".into()]);
+        remember_images(&second, &["second-image".into()]);
+        assert_eq!(remembered_images(&first), Some(vec!["first-image".into()]));
+        remember_images(&first, &["replacement".into()]);
+        assert_eq!(remembered_images(&first), Some(vec!["replacement".into()]));
+        remember_images(&first, &[]);
+        assert_eq!(remembered_images(&first), None);
+        assert_eq!(remembered_images(&second), Some(vec!["second-image".into()]));
+        clear_images(&second);
+        assert_eq!(remembered_images(&second), None);
+    }
+
+    #[test]
+    fn switches_read_only_model_switch_rows_through_the_partial_index() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let plan: Vec<String> = {
+            let mut statement = store.db.prepare(&format!("EXPLAIN QUERY PLAN {SWITCHES}")).unwrap();
+            let rows = statement.query_map(["s"], |r| r.get::<_, String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert!(plan.iter().any(|step| step.contains("bot_activity_model_switch")), "{plan:?}");
+        assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
+        assert!(switches(&store, "s").unwrap().is_empty());
+    }
 
     fn model(provider: &str, model: &str) -> BackupModel {
         BackupModel { provider: provider.into(), model: model.into() }

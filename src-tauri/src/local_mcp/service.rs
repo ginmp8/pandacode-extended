@@ -1,7 +1,7 @@
 #[cfg(target_os = "windows")]
 use super::admission::AdmissionEpoch;
 #[cfg(target_os = "windows")]
-use super::connection_lifecycle::connection_io;
+use super::connection_lifecycle::{connection_io, read_idle_stdio_line, read_line_bounded};
 use super::{receipts, AdmissionGate};
 #[cfg(target_os = "windows")]
 use super::{AuthenticatedClient, Protocol, ToolCall, ToolExecutor, ToolFailure};
@@ -408,27 +408,12 @@ pub async fn run_stdio() -> Result<()> {
         let mut stdin = BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
         loop {
-            let line = tokio::select! {
-                biased;
-                pipe_state = async {
-                    use tokio::io::AsyncBufReadExt;
-                    pipe_reader.fill_buf().await.map(|bytes| bytes.is_empty())
-                } => match pipe_state {
-                    Ok(true) => {
-                        return Err(
-                            "PandaCode closed the MCP connection while the adapter was idle."
-                                .into(),
-                        )
-                    }
-                    Ok(false) => {
-                        return Err(
-                            "PandaCode sent data without an outstanding MCP request.".into(),
-                        )
-                    }
-                    Err(error) => return Err(error.to_string()),
-                },
-                input = read_line_bounded(&mut stdin, super::MAX_TOOL_REQUEST_BYTES) => input?,
-            };
+            let line = read_idle_stdio_line(
+                &mut stdin,
+                &mut pipe_reader,
+                super::MAX_TOOL_REQUEST_BYTES,
+            )
+            .await?;
             let Some(line) = line else {
                 return Ok(());
             };
@@ -633,47 +618,6 @@ async fn handle_connection(
             else {
                 return Ok(());
             };
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-async fn read_line_bounded<R>(
-    reader: &mut tokio::io::BufReader<R>,
-    limit: usize,
-) -> Result<Option<Vec<u8>>>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncBufReadExt;
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf().await.map_err(|error| error.to_string())?;
-        if available.is_empty() {
-            return if line.is_empty() {
-                Ok(None)
-            } else {
-                Err("MCP request ended before its newline delimiter.".into())
-            };
-        }
-        let count = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(available.len(), |position| position + 1);
-        if line.len().saturating_add(count) > limit {
-            return Err("MCP request exceeds the 64 KiB limit.".into());
-        }
-        let has_newline = available.get(count.saturating_sub(1)) == Some(&b'\n');
-        line.extend_from_slice(&available[..count]);
-        reader.consume(count);
-        if has_newline {
-            if line.last() == Some(&b'\n') {
-                line.pop();
-            }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return Ok(Some(line));
         }
     }
 }

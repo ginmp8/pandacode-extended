@@ -344,6 +344,13 @@ fn durable_receipt_decision_replays_same_payload_and_conflicts_on_change() {
 }
 
 #[test]
+fn durable_receipt_decision_rejects_incomplete_or_invalid_receipts() {
+    assert!(decide_receipt("same", Some(("same", "complete", None))).is_err());
+    assert!(decide_receipt("same", Some(("same", "complete", Some("not-json")))).is_err());
+    assert!(decide_receipt("same", Some(("same", "unknown", Some("{}")))).is_err());
+}
+
+#[test]
 fn durable_submit_failure_replays_the_same_terminal_error_for_a_retry() {
     let failure = json!({"_mcpTerminalError":{"code":"submit_failed","message":"submit_turn could not start the task."}});
     let encoded = failure.to_string();

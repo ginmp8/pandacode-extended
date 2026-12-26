@@ -885,6 +885,39 @@ test('numbers fall back to oldest first for hosts without index, after any index
   assert.deepEqual([...commentNumbers(withResolved)], [['r', 1], ['o', 2]]);
 });
 
+test('fallback numbers do not collide with indexed comments', () => {
+  const list = [comment({ id: 'n', createdAt: 1 }), comment({ id: 'i', createdAt: 5, index: 1 })];
+  assert.deepEqual([...commentNumbers(list)], [['i', 2], ['n', 3]]);
+  assert.deepEqual([...commentNumbers([list[0], { ...list[1], index: 4 }])], [['i', 5], ['n', 2]]);
+  assert.deepEqual([...commentNumbers([comment({ id: 'a', createdAt: 1, index: 1 }), comment({ id: 'b', createdAt: 2, index: 1 })])], [['a', 2], ['b', 3]]);
+});
+
+test('invalid host indexes fall back and ties do not depend on response order', () => {
+  const list = [comment({ id: 'b', index: -1 }), comment({ id: 'a', index: NaN }), comment({ id: 'c', index: 1.5 })];
+  assert.deepEqual([...commentNumbers(list)], [['a', 1], ['b', 2], ['c', 3]]);
+  assert.deepEqual([...commentNumbers([...list].reverse())], [...commentNumbers(list)]);
+});
+
+test('reserved host numbers and safe integer boundaries keep display labels unique and ID-stable', () => {
+  const list = [
+    comment({ id: 'z-zero', index: 0, createdAt: 1 }),
+    comment({ id: 'max-bound', index: Number.MAX_SAFE_INTEGER, createdAt: 0 }),
+    comment({ id: 'fallback', createdAt: 0 }),
+    comment({ id: 'a-zero', index: 0, createdAt: 1 }),
+    comment({ id: 'next-host', index: 1, createdAt: 4 }),
+    comment({ id: 'last-host', index: Number.MAX_SAFE_INTEGER - 1, createdAt: 9 }),
+    comment({ id: 'unsafe', index: Number.MAX_SAFE_INTEGER + 1, createdAt: 0 }),
+  ];
+  const numbers = commentNumbers(list);
+  assert.deepEqual([...numbers], [
+    ['a-zero', 1], ['z-zero', 3], ['next-host', 2], ['last-host', Number.MAX_SAFE_INTEGER],
+    ['fallback', 5], ['max-bound', 6], ['unsafe', 7],
+  ]);
+  assert.deepEqual([...commentNumbers([...list].reverse())], [...numbers]);
+  assert.equal(new Set(numbers.values()).size, list.length);
+  assert.ok([...numbers.values()].every(number => Number.isSafeInteger(number) && number > 0));
+});
+
 test('host comment index is kept only as a non-negative integer', async () => {
   const { cleanComment } = await import('../src/connect/api/design.ts');
   assert.deepEqual(cleanComment({ ...comment(), index: 0 }), { ...comment(), index: 0 });

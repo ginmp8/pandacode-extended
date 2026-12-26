@@ -45,23 +45,36 @@ export const OUTSIDE_PREVIEW = 'Outside preview';
 export const MOVED_SINCE_COMMENT = 'Moved since comment';
 export const UNVERIFIED_ANCHOR = 'Anchor not verified on phone';
 
-/** comments.json order: by host `index` when both have one, indexed before unindexed, else oldest first. */
-function fileOrder(a: DesignComment, b: DesignComment): number {
-  const ai = a.index, bi = b.index;
-  if (ai !== undefined && bi !== undefined) return ai - bi || a.createdAt - b.createdAt;
-  if (ai !== undefined) return -1;
-  if (bi !== undefined) return 1;
-  return a.createdAt - b.createdAt;
+/** Valid host positions can be converted to safe, positive pin numbers. */
+function commentIndex(comment: DesignComment): number | undefined {
+  const index = comment.index;
+  return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < Number.MAX_SAFE_INTEGER ? index : undefined;
 }
 
-/**
- * Pin numbers as desktop shows them: 1 + the comment's place in comments.json, across every artboard and both
- * statuses, so a number never shifts when another comment is resolved or reopened. The host lists newest first but
- * gives each comment its file `index`; an older host sends none, so oldest first stands in for the file's append
- * order there (and after any indexed ones).
- */
+/** comments.json order: indexed first, then oldest first for older hosts. */
+function fileOrder(a: DesignComment, b: DesignComment): number {
+  const ai = commentIndex(a), bi = commentIndex(b);
+  if (ai !== undefined && bi !== undefined && ai !== bi) return ai - bi;
+  if (ai !== undefined && bi === undefined) return -1;
+  if (ai === undefined && bi !== undefined) return 1;
+  return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+}
+
+/** Keep host file positions; fallback labels cover only loaded comments and never reuse a reserved number. */
 export function commentNumbers(comments: readonly DesignComment[]): Map<string, number> {
-  return new Map([...comments].sort(fileOrder).map((c, i) => [c.id, (c.index ?? i) + 1]));
+  const ordered = [...comments].sort(fileOrder);
+  const reserved = new Set(ordered.flatMap(c => { const index = commentIndex(c); return index === undefined ? [] : [index + 1]; }));
+  const used = new Set<number>();
+  return new Map(ordered.map((c, i) => {
+    const index = commentIndex(c);
+    let number = index === undefined ? i + 1 : index + 1;
+    if (index === undefined || used.has(number)) {
+      number = i + 1;
+      while (reserved.has(number) || used.has(number)) number++;
+    }
+    used.add(number);
+    return [c.id, number];
+  }));
 }
 
 /** True when a comment's stored `artboard` is the board the screen was opened on. A route naming `home.html` matches

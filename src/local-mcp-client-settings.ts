@@ -8,6 +8,7 @@ type Client = {
 };
 type Snapshot = {
   enabled: boolean;
+  availability: 'disabled' | 'starting' | 'retrying' | 'ready' | 'ended';
   clients: Client[];
   projects: { id: string; name: string }[];
 };
@@ -86,7 +87,14 @@ export function mountLocalMcpClients(host: HTMLElement, invoke: Invoke): () => v
     refresh.disabled = busy;
     state.textContent = busy ? 'Updating client permissions…' : !snapshot ? '' :
       !snapshot.enabled ? 'Local MCP is off. You can still revoke credentials.' :
-      snapshot.clients.length === 0 ? 'No clients have been enrolled.' : '';
+      snapshot.availability === 'ready' ? 'Listener ready at last check; client pairing is not confirmed by this status.' :
+      snapshot.availability === 'starting' ? 'Listener starting; availability is not confirmed.' :
+      snapshot.availability === 'retrying' ? 'Listener unavailable; retrying pipe creation.' :
+      snapshot.availability === 'ended' ? 'Listener stopped. Toggle local MCP off and on to try again.' :
+      'Listener availability is not confirmed.';
+    if (!busy && snapshot?.enabled && snapshot?.clients.length === 0) {
+      state.textContent += ' No clients have been enrolled.';
+    }
     for (const client of snapshot?.clients ?? []) {
       const { clientId } = client;
       const card = element('section');
@@ -223,5 +231,6 @@ export function mountLocalMcpClients(host: HTMLElement, invoke: Invoke): () => v
 
   refresh.onclick = () => { void update('list_clients'); };
   void update('list_clients');
+  // Refresh is explicit: an unsolicited read would discard an unsaved owner grant or revocation confirmation.
   return () => { disposed = true; host.replaceChildren(); };
 }

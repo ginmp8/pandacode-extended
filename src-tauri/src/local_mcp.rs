@@ -4,6 +4,9 @@
 #[cfg(not(test))]
 #[path = "local_mcp/admission.rs"]
 mod admission;
+#[path = "local_mcp/availability.rs"]
+#[cfg(any(target_os = "windows", test))]
+mod availability;
 #[cfg(not(test))]
 use self::admission::{AdmissionBarrier, AdmissionGate};
 #[cfg(all(not(test), target_os = "windows"))]

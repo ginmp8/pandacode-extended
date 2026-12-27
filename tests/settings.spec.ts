@@ -680,14 +680,17 @@ test.describe('local MCP owner settings component', () => {
     await page.goto('/owner-mcp-fixture');
   });
 
-  const mount = async (page: Page, enabled: boolean, stopFails = false) => {
-    await page.evaluate(({ enabled, stopFails }) => {
+  const mount = async (page: Page, enabled: boolean, stopFails = false,
+    availability = enabled ? 'ready' : 'disabled') => {
+    await page.evaluate(({ enabled, stopFails, availability }) => {
       const fixture = window as any;
       const pending = { clientId: 'pending-id', identity: '<img src="broken">', state: 'pending',
         projectScope: 'none', projectIds: [], capabilities: [] };
       const revoked = { ...pending, clientId: 'revoked-id', identity: 'Closed client', state: 'revoked' };
       const legacy = { ...pending, clientId: 'legacy-id', identity: 'Old client', state: 'legacy' };
-      const snapshot = { enabled, clients: [pending, revoked, legacy], projects: [{ id: 'p1', name: 'First project' }] };
+      const snapshot = { enabled, availability,
+        clients: [pending, revoked, legacy], projects: [{ id: 'p1', name: 'First project' }] };
+      fixture.ownerSnapshot = snapshot;
       fixture.ownerInvocations = [];
       fixture.disposeClients = fixture.mountLocalMcpClients(document.querySelector('#clients'),
         async (command: string, args?: { scope: Record<string, any>; capabilities: string[] }) => {
@@ -705,7 +708,7 @@ test.describe('local MCP owner settings component', () => {
             default: throw new Error('Unexpected owner command');
           }
         });
-    }, { enabled, stopFails });
+    }, { enabled, stopFails, availability });
   };
 
   test('requires explicit project scope and sends only selected supported actions', async ({ page }) => {
@@ -762,6 +765,46 @@ test.describe('local MCP owner settings component', () => {
       ['plugin:local-mcp-enrollment|revoke_client', { clientId: 'pending-id' }],
       ['plugin:local-mcp-enrollment|list_clients', null],
     ]);
+  });
+
+  test('listener status does not discard a permission draft while the owner is editing', async ({ page }) => {
+    await page.clock.install();
+    await mount(page, true, false, 'starting');
+    await expect(page.getByText('Listener starting; availability is not confirmed.')).toBeVisible();
+    await page.getByRole('button', { name: 'Grant permissions' }).click();
+    const scope = page.getByRole('combobox', { name: 'Project scope' });
+    await scope.selectOption('all_projects');
+    await page.getByRole('checkbox', { name: 'Read project and task information' }).check();
+    await page.evaluate(() => { (window as any).ownerSnapshot.availability = 'ready'; });
+    await page.clock.fastForward(1600);
+    await expect(scope).toHaveValue('all_projects');
+    await expect(page.getByRole('checkbox', { name: 'Read project and task information' })).toBeChecked();
+    expect(await page.evaluate(() => (window as any).ownerInvocations)).toEqual([
+      ['plugin:local-mcp-enrollment|list_clients', null],
+    ]);
+  });
+
+  test('shows listener availability from the owner snapshot', async ({ page }) => {
+    await mount(page, true, false, 'starting');
+    await expect(page.getByText('Listener starting; availability is not confirmed.')).toBeVisible();
+    await page.evaluate(() => { (window as any).ownerSnapshot.availability = 'retrying'; });
+    await page.getByRole('button', { name: 'Refresh clients' }).click();
+    await expect(page.getByText('Listener unavailable; retrying pipe creation.')).toBeVisible();
+    await page.evaluate(() => { (window as any).ownerSnapshot.availability = 'ready'; });
+    await page.getByRole('button', { name: 'Refresh clients' }).click();
+    await expect(page.getByText('Listener ready at last check; client pairing is not confirmed by this status.')).toBeVisible();
+    await page.evaluate(() => { (window as any).ownerSnapshot.availability = 'ended'; });
+    await page.getByRole('button', { name: 'Refresh clients' }).click();
+    await expect(page.getByText('Listener stopped. Toggle local MCP off and on to try again.')).toBeVisible();
+    await page.evaluate(() => { delete (window as any).ownerSnapshot.availability; });
+    await page.getByRole('button', { name: 'Refresh clients' }).click();
+    await expect(page.getByText('Listener availability is not confirmed.')).toBeVisible();
+    await page.evaluate(() => {
+      (window as any).ownerSnapshot.enabled = false;
+      (window as any).ownerSnapshot.availability = 'disabled';
+    });
+    await page.getByRole('button', { name: 'Refresh clients' }).click();
+    await expect(page.getByText('Local MCP is off.', { exact: false })).toBeVisible();
   });
 
   test('ignores a late read after settings closes', async ({ page }) => {

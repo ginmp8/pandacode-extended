@@ -2,6 +2,8 @@
 use super::admission::AdmissionEpoch;
 #[cfg(target_os = "windows")]
 use super::connection_lifecycle::{connection_io, read_idle_stdio_line, read_line_bounded};
+#[cfg(target_os = "windows")]
+use super::availability::{ListenerAvailability, ListenerState};
 use super::{receipts, AdmissionGate};
 #[cfg(target_os = "windows")]
 use super::{AuthenticatedClient, Protocol, ToolCall, ToolExecutor, ToolFailure};
@@ -31,6 +33,8 @@ struct RunningService {
 #[cfg(target_os = "windows")]
 static SERVICE_TASK: OnceLock<Mutex<Option<RunningService>>> = OnceLock::new();
 static ADMISSIONS: OnceLock<AdmissionGate> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static LISTENER_STATE: OnceLock<Mutex<ListenerState<AdmissionEpoch>>> = OnceLock::new();
 static UI_REPLIES: OnceLock<Mutex<HashMap<String, oneshot::Sender<Value>>>> = OnceLock::new();
 #[cfg(target_os = "windows")]
 const MAX_PENDING_UI_REQUESTS: usize = 16;
@@ -50,6 +54,18 @@ struct PairingHello {
 
 fn admissions() -> &'static AdmissionGate {
     ADMISSIONS.get_or_init(AdmissionGate::default)
+}
+
+#[cfg(target_os = "windows")]
+fn listener_state() -> &'static Mutex<ListenerState<AdmissionEpoch>> {
+    LISTENER_STATE.get_or_init(|| Mutex::new(ListenerState::default()))
+}
+
+#[cfg(target_os = "windows")]
+fn update_listener_state(epoch: AdmissionEpoch, availability: ListenerAvailability) {
+    if let Ok(mut state) = listener_state().lock() {
+        state.update(epoch, availability);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -101,11 +117,21 @@ pub struct ProjectSummary {
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     enabled: bool,
+    availability: &'static str,
     clients: Vec<receipts::Client>,
     projects: Vec<ProjectSummary>,
 }
 
 fn snapshot(store: &crate::storage::Store) -> Result<Snapshot> {
+    let enabled = crate::feature_controls::get().local_mcp_enabled;
+    #[cfg(target_os = "windows")]
+    let availability = listener_state()
+        .lock()
+        .map_err(|_| "Local MCP availability state was poisoned.")?
+        .snapshot(enabled)
+        .as_str();
+    #[cfg(not(target_os = "windows"))]
+    let availability = "disabled";
     let projects = receipts::registered_projects(store)?
         .into_iter()
         .map(|project| ProjectSummary {
@@ -114,7 +140,8 @@ fn snapshot(store: &crate::storage::Store) -> Result<Snapshot> {
         })
         .collect();
     Ok(Snapshot {
-        enabled: crate::feature_controls::get().local_mcp_enabled,
+        enabled,
+        availability,
         clients: receipts::clients(store)?,
         projects,
     })
@@ -288,17 +315,25 @@ pub(crate) fn set_enabled(app: &AppHandle, enabled: bool) -> Result<()> {
             match (enabled, epoch) {
                 (true, Some(epoch)) => {
                     if current.is_none() {
+                        if let Ok(mut state) = listener_state().lock() {
+                            state.begin(epoch);
+                        }
                         let handle = app.clone();
                         let (stop, stop_receiver) = tokio::sync::watch::channel(false);
                         let task = tauri::async_runtime::spawn(async move {
-                            if let Err(error) = run_listener(handle, epoch, stop_receiver).await {
+                            let result = run_listener(handle, epoch, stop_receiver).await;
+                            if let Err(error) = result {
                                 eprintln!("Local MCP named-pipe service stopped: {error}");
                             }
+                            update_listener_state(epoch, ListenerAvailability::Ended);
                         });
                         *current = Some(RunningService { task, stop });
                     }
                 }
                 (false, None) => {
+                    if let Ok(mut state) = listener_state().lock() {
+                        state.disable();
+                    }
                     if let Some(service) = current.take() {
                         // The transition has already closed admissions and
                         // drained active calls. Now close accepted idle pipes
@@ -492,10 +527,18 @@ async fn run_listener(
             Ok(pipe) => pipe,
             Err(error) => {
                 eprintln!("Local MCP pipe could not be created: {error}");
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                update_listener_state(epoch, ListenerAvailability::Retrying);
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => return Ok(()),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                }
                 continue;
             }
         };
+        // Ready means Windows successfully created the named-pipe server.
+        // It says nothing about pairing or a connected client's execution.
+        update_listener_state(epoch, ListenerAvailability::Ready);
         first = false;
         pipe.connect().await.map_err(|error| error.to_string())?;
         let raw = pipe.as_raw_handle();

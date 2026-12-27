@@ -13,8 +13,11 @@ export const statusNames: Record<string, string> = { ready: 'Ready', running: 'W
 export const modelName = (selection: ModelSelection, providers: readonly Provider[]): string =>
   providers.find(p => p.id === selection.provider)?.models.find(m => m.id === selection.model)?.name ?? fallbackModel(selection.provider, selection.model || 'default').name;
 
-export const modelMarkup = (selection: ModelSelection, providers: readonly Provider[]): string =>
-  `<span class="provider-small ${escape(selection.provider)}">${providerLogo(selection.provider)}</span><span>${escape(modelName(selection, providers))}${selection.reasoningEffort ? `<small> · ${escape(selection.reasoningEffort)}</small>` : ''}</span>${icon('down')}`;
+export const modelMarkup = (selection: ModelSelection, providers: readonly Provider[]): string => {
+  const provider = providers.find(p => p.id === selection.provider);
+  const availability = provider?.installed === false ? 'Harness not installed' : provider ? '' : 'Harness availability unknown';
+  return `<span class="provider-small ${escape(selection.provider)}">${providerLogo(selection.provider)}</span><span>${escape(modelName(selection, providers))}${selection.reasoningEffort ? `<small> · ${escape(selection.reasoningEffort)}</small>` : ''}${availability ? `<small class="architect-model-warning">${escape(availability)}</small>` : ''}</span>${icon('down')}`;
+};
 
 /** Every provider the team's worker profiles and workers use, once each. */
 export const teamProviderIds = (team: TeamSnapshot): ProviderId[] =>

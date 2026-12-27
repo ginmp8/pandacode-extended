@@ -258,6 +258,25 @@ test('pull requests show their CI status, and Actions lists runs with a fix for 
   await expect(page.locator('#navigation .task-item.selected')).toContainText('Fix CI on devon/contrast');
 });
 
+test('Actions clear only the pull filter when switching repositories', async ({ page }) => {
+  await openHub(page);
+  await tab(page, /Actions/).click();
+  const event = hub(page).getByRole('combobox', { name: 'Filter runs by event' });
+  const pull = hub(page).getByRole('combobox', { name: 'Filter runs by pull request' });
+  const latest = hub(page).getByRole('checkbox', { name: 'Latest per pull request' });
+  await event.selectOption('pull_request');
+  await latest.check();
+  await pull.selectOption('130');
+  await expect(pull).toHaveValue('130');
+
+  await repoList(page).getByRole('option', { name: /meadow/ }).click();
+  await expect(pull).toHaveValue('0');
+  await expect(latest).toBeChecked();
+  // Only Orbit has runs in the preview, so check the event preference there.
+  await repoList(page).getByRole('option', { name: /orbit\s*orbit-labs/ }).click();
+  await expect(event).toHaveValue('pull_request');
+});
+
 test('Actions show each run’s event, pull request, attempts and duration, filtered by event and pull request', async ({ page }) => {
   await openHub(page);
   await tab(page, /Actions/).click();
@@ -265,8 +284,10 @@ test('Actions show each run’s event, pull request, attempts and duration, filt
   await expect(run(9087).locator('.gh-event')).toHaveText('Pull request');
   await expect(run(9050).locator('.gh-event')).toHaveText('Push');
   await expect(run(9087).locator('.gh-run-pull')).toHaveText('#124');
+  await expect(run(9087).locator('.gh-run-pull')).toHaveAccessibleName(/#124 .*Linked by GitHub/);
   // A fork's run has no pull request link from GitHub; its head branch finds it.
   await expect(run(9118).locator('.gh-run-pull')).toHaveText('#127');
+  await expect(run(9118).locator('.gh-run-pull')).toHaveAccessibleName(/#127 .*Inferred from same head branch/);
   await expect(run(9087).locator('.gh-attempt')).toHaveText('×2');
   await expect(run(9105).locator('.gh-duration')).toHaveText('4m 30s');
 

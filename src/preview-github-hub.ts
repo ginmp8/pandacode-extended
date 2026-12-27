@@ -1,3 +1,4 @@
+import type { HubRunSnapshot } from './github-runs';
 /* Browser-preview data for the GitHub view: a few repositories, their open pull requests
  * and issues, workflow runs and one re-run's jobs, steps, summary and earlier attempt. `orbit-labs/orbit` is checked out as the sample `orbit` project; the others
  * are only on GitHub until cloned. */
@@ -74,7 +75,10 @@ const runDetails: Record<number, RunDetails> = {
 };
 
 export const previewHub = {
-  runs: (repo: string): HubRun[] => structuredClone(runs[repo] ?? []),
+  runs: (repo: string): HubRunSnapshot => {
+    const rows = structuredClone(runs[repo] ?? []);
+    return { runs: rows, totalCount: rows.length };
+  },
   runDetails: (repo: string, id: number): RunDetails => structuredClone(repo in runs ? runDetails[id] ?? { jobs: [], artifacts: [], attempts: [] } : { jobs: [], artifacts: [], attempts: [] }),
   pulls: (repo: string): HubPull[] => structuredClone(pulls[repo] ?? []),
   issues: (repo: string): HubIssue[] => structuredClone(issues[repo] ?? []),

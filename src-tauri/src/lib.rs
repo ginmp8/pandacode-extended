@@ -11610,9 +11610,9 @@ async fn github_repo_issues(repo: String, attended: Option<bool>) -> Result<Vec<
     .await
 }
 #[tauri::command]
-async fn github_repo_runs(repo: String, attended: Option<bool>) -> Result<Vec<github_hub::HubRun>> {
+async fn github_repo_runs(repo: String, attended: Option<bool>) -> Result<github_hub::HubRunSnapshot> {
     tab_scoped(attended, async move {
-        blocking(move || github_hub::runs(&repo)).await
+        blocking(move || github_hub::run_snapshot(&repo)).await
     })
     .await
 }

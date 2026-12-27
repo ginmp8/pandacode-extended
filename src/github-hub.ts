@@ -6,6 +6,7 @@
 import './github-hub.css';
 import { escape, icon, markdownHtml, morph, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
 import { projectTitle } from './project-title';
+import type { HubRunSnapshot } from './github-runs';
 import { runsBody, statusBadge, type DetailsLoad, type HubRun, type RunDetails, type RunFilter } from './github-actions';
 import { cascade, trackSegment } from './motion';
 import { providerLogo } from './provider-logos';
@@ -20,7 +21,7 @@ export interface HubIssue { number: number; title: string; author: string; updat
 export type { HubRun } from './github-actions';
 interface ProjectRepo { projectId: string; repo: string }
 type Tab = 'threads' | 'pulls' | 'issues' | 'actions';
-type Load<T> = { items?: T[]; error?: string; loading: boolean; at: number };
+type Load<T> = { items?: T; error?: string; loading: boolean; at: number };
 
 export interface HubHost {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
@@ -63,8 +64,8 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   let runFilter: RunFilter = { event: '', pull: 0, latest: false };
   const expanded = new Set<number>(), details = new Map<string, DetailsLoad>();
   const detailsKey = (run: HubRun) => `${selected}#${run.id}#${run.attempt}#${run.state}`;
-  const pulls = new Map<string, Load<HubPull>>(), issues = new Map<string, Load<HubIssue>>(), runs = new Map<string, Load<HubRun>>();
-  const loads: Record<Exclude<Tab, 'threads'>, Map<string, Load<unknown>>> = { pulls, issues, actions: runs };
+  const pulls = new Map<string, Load<HubPull[]>>(), issues = new Map<string, Load<HubIssue[]>>(), runs = new Map<string, Load<HubRunSnapshot>>();
+  const loads = { pulls, issues, actions: runs };
 
   root.classList.add('gh-hub');
   root.innerHTML = `<aside class="gh-repos" aria-label="GitHub repositories">
@@ -86,6 +87,13 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   const threads = (projectId: string | undefined) => projectId ? host.sessions().filter(task => task.projectId === projectId && !task.archived && !task.draft).sort((a, b) => b.updatedAt - a.updatedAt) : [];
   const matches = (text: string) => !query || text.toLowerCase().includes(query.toLowerCase());
 
+  function setSelectedRepo(name: string): boolean {
+    if (name === selected) return false;
+    selected = name;
+    runFilter = { ...runFilter, pull: 0 };
+    return true;
+  }
+
   async function loadRepos(force = false): Promise<void> {
     if (repos && !force) return;
     reposError = '';
@@ -94,7 +102,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
     if (local.status === 'fulfilled') mapping = new Map(local.value.map(item => [item.repo, item.projectId]));
     if (list.status === 'fulfilled') {
       repos = list.value;
-      if (!repo()) selected = repos.find(item => mapping.has(item.nameWithOwner))?.nameWithOwner ?? repos[0]?.nameWithOwner ?? '';
+      if (!repo()) setSelectedRepo(repos.find(item => mapping.has(item.nameWithOwner))?.nameWithOwner ?? repos[0]?.nameWithOwner ?? '');
     } else { repos = repos ?? []; reposError = list.reason instanceof Error ? list.reason.message : String(list.reason); }
     render();
     void loadItems(force);
@@ -105,7 +113,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       const current = cache.get(name);
       if (current?.loading || (!force && current && Date.now() - current.at < STALE)) return;
       cache.set(name, { ...current, loading: true, at: current?.at ?? 0 });
-      try { cache.set(name, { items: await host.call<T[]>(command, { repo: name, attended: true }), loading: false, at: Date.now() }); }
+      try { cache.set(name, { items: await host.call<T>(command, { repo: name, attended: true }), loading: false, at: Date.now() }); }
       catch (cause) { cache.set(name, { error: errorText(cause), loading: false, at: Date.now() }); }
       if (!disposed && name === selected) render();
     };
@@ -145,7 +153,8 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
 
   function renderTabs(): void {
     const name = selected, project = projectFor(name);
-    const count = (id: Tab) => id === 'threads' ? (project ? threads(project.id).length : null) : loads[id].get(name)?.items?.length ?? null;
+    const count = (id: Tab) => id === 'threads' ? (project ? threads(project.id).length : null)
+      : id === 'actions' ? runs.get(name)?.items?.runs.length ?? null : loads[id].get(name)?.items?.length ?? null;
     const group = $('.gh-tabs');
     group.innerHTML = TABS.map(item => { const n = count(item.id); return `<button type="button" role="tab" data-gh-tab="${item.id}" aria-selected="${item.id === tab}">${item.label}${n !== null ? `<span class="gh-count">${n}</span>` : ''}</button>`; }).join('');
     trackSegment(group, group.querySelector<HTMLElement>('[aria-selected="true"]'));
@@ -170,12 +179,14 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
     if (!item) return repos ? emptyState('github', 'Choose a repository', 'Its threads, pull requests and issues appear here.') : skeleton(6);
     const project = projectFor(item.nameWithOwner);
     if (tab === 'threads') return threadsBody(project);
-    const load = loads[tab].get(item.nameWithOwner);
-    const items = load?.items;
-    if (!items) return load?.error ? emptyState('alert', 'Couldn’t load from GitHub', escape(load.error), '<button type="button" class="secondary-button" data-gh="refresh">Try again</button>') : skeleton(6);
-    if (tab === 'pulls') return pullsBody(items as HubPull[], project);
-    if (tab === 'issues') return issuesBody(items as HubIssue[], project);
-    return runsBody(items as HubRun[], pulls.get(item.nameWithOwner)?.items, runFilter, query, expanded, run => details.get(detailsKey(run)));
+    const name = item.nameWithOwner;
+    function loaded<T>(load: Load<T> | undefined, renderItems: (items: T) => string): string {
+      if (load?.items) return renderItems(load.items);
+      return load?.error ? emptyState('alert', 'Couldn’t load from GitHub', escape(load.error), '<button type="button" class="secondary-button" data-gh="refresh">Try again</button>') : skeleton(6);
+    }
+    if (tab === 'pulls') return loaded(pulls.get(name), items => pullsBody(items, project));
+    if (tab === 'issues') return loaded(issues.get(name), items => issuesBody(items, project));
+    return loaded(runs.get(name), snapshot => runsBody(snapshot, pulls.get(name)?.items, runFilter, query, expanded, run => details.get(detailsKey(run))));
   }
 
   function threadsBody(project: Project | undefined): string {
@@ -285,8 +296,8 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   }
 
   function select(name: string): void {
-    if (name === selected) return;
-    selected = name; store('pandacode.githubRepo', name); query = '';
+    if (!setSelectedRepo(name)) return;
+    store('pandacode.githubRepo', name); query = '';
     $<HTMLInputElement>('[data-gh-filter="items"]').value = '';
     render(); cascade(root.querySelectorAll<HTMLElement>('.gh-body .gh-row'), 14, 120);
     void loadItems();
@@ -315,7 +326,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       return;
     }
     if (data.ghIssue && issue) { void issueAction(data.ghIssue as IssueAction, issue).catch(report); return; }
-    const run = runs.get(selected)?.items?.find(item => item.id === Number(target.closest<HTMLElement>('[data-gh-run]')?.dataset.ghRun));
+    const run = runs.get(selected)?.items?.runs.find(item => item.id === Number(target.closest<HTMLElement>('[data-gh-run]')?.dataset.ghRun));
     if ('ghRunFix' in data && run) void fixRun(run).catch(report);
     if ('ghRunToggle' in data && run) void toggleRun(run);
   };

@@ -296,11 +296,35 @@ pub fn runs_of(value: &serde_json::Value) -> Vec<HubRun> {
         .collect()
 }
 
-/// The repository's most recent workflow runs, newest first.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubRunSnapshot {
+    pub runs: Vec<HubRun>,
+    pub total_count: Option<u64>,
+}
+
+fn snapshot_of(value: &serde_json::Value) -> HubRunSnapshot {
+    let runs = runs_of(value);
+    let total_count = value.get("total_count").and_then(|n| n.as_u64())
+        .filter(|&n| n >= runs.len() as u64 && n <= 9_007_199_254_740_991)
+        .filter(|_| {
+            let mut ids = std::collections::HashSet::new();
+            value["workflow_runs"].is_array()
+                && runs.iter().all(|run| run.id > 0 && ids.insert(run.id))
+        });
+    HubRunSnapshot { runs, total_count }
+}
+
+/// Connect's list endpoint still returns rows only.
 pub fn runs(repo: &str) -> Result<Vec<HubRun>, String> {
+    Ok(run_snapshot(repo)?.runs)
+}
+
+/// The repository's most recent workflow runs, newest first.
+pub fn run_snapshot(repo: &str) -> Result<HubRunSnapshot, String> {
     let repo = valid_repo(repo)?;
     let capture = run_gh(&account_root(), &["api", &format!("repos/{repo}/actions/runs?per_page={LIST_LIMIT}")], TIMEOUT)?;
-    Ok(runs_of(&json(&capture)?))
+    Ok(snapshot_of(&json(&capture)?))
 }
 
 /// At most `limit` bytes of `value`, cut on a character boundary and marked when cut.
@@ -726,6 +750,45 @@ mod tests {
         assert_eq!(run_state("in_progress", ""), "in_progress");
         assert_eq!(run_state("queued", ""), "queued");
         assert_eq!(run_state("waiting", ""), "queued");
+    }
+
+    #[test]
+    fn snapshot_preserves_the_reported_total_even_for_a_short_page() {
+        let snapshot = snapshot_of(&json!({"total_count": 51, "workflow_runs": [{"id": 42}]}));
+        assert_eq!(snapshot.runs[0].id, 42);
+        assert_eq!(serde_json::to_value(snapshot).unwrap()["totalCount"], 51);
+        assert_eq!(snapshot_of(&json!({"total_count": 0, "workflow_runs": []})).total_count, Some(0));
+    }
+
+    #[test]
+    fn zero_total_requires_an_explicit_empty_array() {
+        for value in [json!({"total_count": 0}), json!({"total_count": 0, "workflow_runs": {}})] {
+            let snapshot = snapshot_of(&value);
+            assert!(snapshot.runs.is_empty());
+            assert_eq!(snapshot.total_count, None);
+        }
+    }
+
+    #[test]
+    fn malformed_or_duplicate_run_ids_invalidate_only_the_total() {
+        for row in [json!(null), json!({}), json!({"id": "7"}), json!({"id": 0}), json!({"id": -1}), json!({"id": 42})] {
+            let value = json!({"total_count": 2, "workflow_runs": [{"id": 42}, row]});
+            let snapshot = snapshot_of(&value);
+            assert_eq!(snapshot.total_count, None, "{value}");
+            assert_eq!(serde_json::to_value(snapshot.runs).unwrap(), serde_json::to_value(runs_of(&value)).unwrap());
+        }
+    }
+
+    #[test]
+    fn unknown_totals_are_null_and_do_not_discard_runs() {
+        let mut value = json!({"workflow_runs": [{"id": 42}]});
+        assert!(serde_json::to_value(snapshot_of(&value)).unwrap()["totalCount"].is_null());
+        for count in [json!(null), json!("1"), json!(-1), json!(1.5), json!(0), json!(9007199254740992_u64)] {
+            value["total_count"] = count;
+            let snapshot = snapshot_of(&value);
+            assert_eq!(snapshot.total_count, None);
+            assert_eq!(snapshot.runs[0].id, 42);
+        }
     }
 
     #[test]

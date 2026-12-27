@@ -147,45 +147,151 @@ pub(super) fn branches_page(branches: crate::workspace::BranchList, project: &st
         "source":"native_local_branch_catalog"})
 }
 
-fn parse_cursor(cursor: Option<&str>) -> Result<(i64, Option<usize>), String> {
-    let Some(cursor) = cursor else { return Ok((0, None)); };
+fn result_cursor(
+    client: &str,
+    task: &str,
+    run: Option<&str>,
+    worker: Option<&str>,
+    id: i64,
+    offset: Option<usize>,
+) -> String {
+    let position = format!("{id}:{}", offset.unwrap_or(0));
+    let fields = [
+        "get_task_results",
+        client,
+        task,
+        run.unwrap_or(""),
+        worker.unwrap_or(""),
+        position.as_str(),
+    ];
+    let binding = fields
+        .iter()
+        .map(|field| format!("{}:{field}", field.len()))
+        .collect::<String>();
+    let digest = format!("{:x}", Sha256::digest(binding.as_bytes()));
+    format!("v1:{id}:{}:{}", offset.unwrap_or(0), &digest[..16])
+}
+
+fn parse_result_cursor(
+    cursor: Option<&str>,
+    client: &str,
+    task: &str,
+    run: Option<&str>,
+    worker: Option<&str>,
+) -> Result<(i64, Option<usize>), String> {
+    let Some(cursor) = cursor else {
+        return Ok((0, None));
+    };
+    if let Some(encoded) = cursor.strip_prefix("v1:") {
+        let mut parts = encoded.split(':');
+        let id = parts
+            .next()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v >= 0)
+            .ok_or("invalid_cursor: malformed result continuation.")?;
+        let raw_offset = parts
+            .next()
+            .ok_or("invalid_cursor: malformed result continuation.")?;
+        let offset = raw_offset
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n <= MAX_MESSAGE_BYTES * 3)
+            .ok_or("invalid_cursor: malformed result continuation.")?;
+        if offset > 0 && id == 0 {
+            return Err("invalid_cursor: malformed result continuation.".into());
+        }
+        let digest = parts
+            .next()
+            .ok_or("invalid_cursor: malformed result continuation.")?;
+        if parts.next().is_some()
+            || digest.len() != 16
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || result_cursor(
+                client,
+                task,
+                run,
+                worker,
+                id,
+                (offset != 0).then_some(offset),
+            ) != cursor
+        {
+            return Err("invalid_cursor: continuation does not match this result stream.".into());
+        }
+        return Ok((id, (offset != 0).then_some(offset)));
+    }
+    // Earlier clients sent raw message IDs or message:byte-offset pairs.
     let (id, offset) = match cursor.split_once(':') {
         Some((id, offset)) => (id, Some(offset)),
         None => (cursor, None),
     };
-    let id = id.parse::<i64>().ok().filter(|id| *id >= 0)
+    let id = id
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id >= 0)
         .ok_or("invalid_cursor: expected a nonnegative message ID.")?;
-    let offset = offset.map(|offset| {
-        offset.parse::<usize>().ok().filter(|n| *n > 0 && id > 0 && *n <= MAX_MESSAGE_BYTES * 3)
-            .ok_or("invalid_cursor: invalid message continuation offset.")
-    }).transpose()?;
+    let offset = offset
+        .map(|offset| {
+            offset
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0 && id > 0 && *n <= MAX_MESSAGE_BYTES * 3)
+                .ok_or("invalid_cursor: invalid message continuation offset.")
+        })
+        .transpose()?;
     Ok((id, offset))
 }
 
 pub(super) fn results(db: &Connection, client_id: &str, args: &Value) -> Result<Value, String> {
-    let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+    let task_id = args["task_id"]
+        .as_str()
+        .ok_or("invalid_arguments: task_id is required.")?;
     let project = owned_project(db, client_id, task_id)?;
     let worker_id = args.get("worker_id").and_then(Value::as_str);
     let session_id = if let Some(worker_id) = worker_id {
         db.query_row(
             "SELECT w.session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id
              WHERE w.parent_session_id=?1 AND w.worker_id=?2 AND s.project_id=?3",
-            params![task_id, worker_id, project], |row| row.get::<_, String>(0),
-        ).optional().map_err(|error| error.to_string())?
-            .ok_or("task_not_owned: the worker does not belong to this task.")?
+            params![task_id, worker_id, project],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .ok_or("task_not_owned: the worker does not belong to this task.")?
     } else {
         task_id.to_owned()
     };
-    let run_id = args.get("run_id").map(|v| v.as_str().filter(|id| !id.is_empty() && id.len() <= 128)
-        .ok_or("invalid_arguments: invalid run ID.")).transpose()?;
+    let run_id = args
+        .get("run_id")
+        .map(|v| {
+            v.as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 128)
+                .ok_or("invalid_arguments: invalid run ID.")
+        })
+        .transpose()?;
     if let Some(run) = run_id {
-        let owned: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM local_mcp_runs
+        let owned: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_mcp_runs
             WHERE task_id=?1 AND session_id=?2 AND worker_id IS ?3 AND run_id=?4)",
-            params![task_id,session_id,worker_id,run], |row| row.get(0)).map_err(|e|e.to_string())?;
-        if !owned { return Err("task_not_owned: run does not belong to this result stream.".into()); }
+                params![task_id, session_id, worker_id, run],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !owned {
+            return Err("task_not_owned: run does not belong to this result stream.".into());
+        }
     }
-    let (after, within) = parse_cursor(args.get("cursor").and_then(Value::as_str))?;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64);
+    let (after, within) = parse_result_cursor(
+        args.get("cursor").and_then(Value::as_str),
+        client_id,
+        task_id,
+        run_id,
+        worker_id,
+    )?;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_PAGE as u64);
     if !(1..=MAX_PAGE as u64).contains(&limit) {
         return Err("invalid_arguments: result limit must be between one and four.".into());
     }
@@ -197,44 +303,70 @@ pub(super) fn results(db: &Connection, client_id: &str, args: &Value) -> Result<
          AND (?6 IS NULL OR id IN (SELECT message_id FROM local_mcp_run_results WHERE run_id=?6))
          AND (id>?2 OR (?5 AND id=?2)) ORDER BY id LIMIT ?4"
     ).map_err(|error| error.to_string())?;
-    let rows = statement.query_map(params![session_id, after, MAX_MESSAGE_BYTES as i64, limit as i64 + 1, within.is_some(), run_id], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, i64>(2)?))
-    }).map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(
+            params![
+                session_id,
+                after,
+                MAX_MESSAGE_BYTES as i64,
+                limit as i64 + 1,
+                within.is_some(),
+                run_id
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
     if within.is_some() && rows.first().map(|row| row.0) != Some(after) {
         return Err("invalid_cursor: continuation does not belong to this result stream.".into());
     }
     let mut has_more = rows.len() > limit as usize;
-    let mut last = after.to_string();
+    let mut last = result_cursor(client_id, task_id, run_id, worker_id, after, within);
     let mut items = Vec::new();
     for (id, content, created_at) in rows.into_iter().take(limit as usize) {
         let offset = if id == after { within.unwrap_or(0) } else { 0 };
-        last = id.to_string();
+        last = result_cursor(client_id, task_id, run_id, worker_id, id, None);
         let Some(content) = content else {
-            if offset != 0 { return Err("invalid_cursor: message is unavailable for continuation.".into()); }
+            if offset != 0 {
+                return Err("invalid_cursor: message is unavailable for continuation.".into());
+            }
             items.push(json!({"messageId":id.to_string(),"createdAt":created_at,
                 "content":"","truncated":true,"messageComplete":false,"reason":"message_size_limit"}));
             continue;
         };
         let sanitized = super::protocol::redacted_text(&content, usize::MAX);
-        if offset > sanitized.len() || !sanitized.is_char_boundary(offset)
-            || (offset != 0 && offset == sanitized.len()) {
+        if offset > sanitized.len()
+            || !sanitized.is_char_boundary(offset)
+            || (offset != 0 && offset == sanitized.len())
+        {
             return Err("invalid_cursor: continuation is outside the redacted message.".into());
         }
         let mut end = (offset + PREVIEW_BYTES).min(sanitized.len());
-        while !sanitized.is_char_boundary(end) { end -= 1; }
+        while !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
         let complete = end == sanitized.len();
         items.push(json!({"messageId":id.to_string(),"createdAt":created_at,
             "content":&sanitized[offset..end],"offset":offset,"truncated":offset!=0 || !complete,
             "messageComplete":complete}));
         if !complete {
-            last = format!("{id}:{end}");
+            last = result_cursor(client_id, task_id, run_id, worker_id, id, Some(end));
             has_more = true;
             break;
         }
     }
     let mut page = json!({"taskId":task_id,"workerId":worker_id,"items":items,"hasMore":has_more,
         "nextCursor":has_more.then(|| last.clone()),"afterCursor":last});
-    if let Some(run) = run_id { page["runId"] = json!(run); }
+    if let Some(run) = run_id {
+        page["runId"] = json!(run);
+    }
     Ok(page)
 }
 
@@ -560,30 +692,66 @@ mod tests {
     #[test]
     fn results_are_owned_paged_redacted_and_bounded() {
         let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let (first, _) = super::super::pairing::store::issue_pending(&mut store.db, "First", 1).unwrap();
-        let (second, _) = super::super::pairing::store::issue_pending(&mut store.db, "Second", 2).unwrap();
+        let (first, _) =
+            super::super::pairing::store::issue_pending(&mut store.db, "First", 1).unwrap();
+        let (second, _) =
+            super::super::pairing::store::issue_pending(&mut store.db, "Second", 2).unwrap();
         let db = &store.db;
-        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')", []).unwrap();
+        db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",
+            [],
+        )
+        .unwrap();
         for client in [&first, &second] {
-            db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1", [client]).unwrap();
-            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')", [client]).unwrap();
+            db.execute(
+                "UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",
+                [client],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",
+                [client],
+            )
+            .unwrap();
         }
-        let task = store.create_session("p","codex","model","ask").unwrap();
-        db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)", params![task.id, first]).unwrap();
-        store.message(&task.id, "user", "private user prompt").unwrap();
-        store.message(&task.id, "assistant", "password: secret-value first").unwrap();
-        store.message(&task.id, "tool", "private tool output").unwrap();
-        store.message(&task.id, "assistant", &"é".repeat(3000)).unwrap();
+        let task = store.create_session("p", "codex", "model", "ask").unwrap();
+        db.execute(
+            "INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",
+            params![task.id, first],
+        )
+        .unwrap();
+        store
+            .message(&task.id, "user", "private user prompt")
+            .unwrap();
+        store
+            .message(&task.id, "assistant", "password: secret-value first")
+            .unwrap();
+        store
+            .message(&task.id, "tool", "private tool output")
+            .unwrap();
+        store
+            .message(&task.id, "assistant", &"é".repeat(3000))
+            .unwrap();
         let args = json!({"task_id":task.id,"limit":1});
         assert!(results(db, &second, &args).is_err_and(|e| e.starts_with("task_not_owned:")));
         let page = results(db, &first, &args).unwrap();
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
         assert_eq!(page["items"][0]["content"], "password: [redacted] first");
+        assert!(page["afterCursor"].as_str().unwrap().starts_with("v1:"));
+        assert!(page["afterCursor"].as_str().unwrap().len() <= 48);
         assert_eq!(page["hasMore"], true);
-        let next = results(db, &first, &json!({"task_id":task.id,"cursor":page["nextCursor"]})).unwrap();
+        let next = results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"cursor":page["nextCursor"]}),
+        )
+        .unwrap();
         assert_eq!(next["items"].as_array().unwrap().len(), 1);
         assert_eq!(next["items"][0]["truncated"], true);
-        assert_eq!(next["items"][0]["content"].as_str().unwrap().len(), PREVIEW_BYTES);
+        assert_eq!(
+            next["items"][0]["content"].as_str().unwrap().len(),
+            PREVIEW_BYTES
+        );
         assert_eq!(next["hasMore"], true);
         let mut cursor = next["nextCursor"].clone();
         let mut joined = next["items"][0]["content"].as_str().unwrap().to_owned();
@@ -595,25 +763,201 @@ mod tests {
             cursor = part["nextCursor"].clone();
         }
         assert_eq!(joined, "é".repeat(3000));
-        let worker = store.create_session("p","codex","model","ask").unwrap();
+        let worker = store.create_session("p", "codex", "model", "ask").unwrap();
         db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-one',?2)", params![task.id, worker.id]).unwrap();
-        store.message(&worker.id, "assistant", &format!("{}password: hidden-across-page suffix", "x".repeat(PREVIEW_BYTES - 4))).unwrap();
-        let a = results(db, &first, &json!({"task_id":task.id,"worker_id":"worker-one"})).unwrap();
-        let b = results(db, &first, &json!({"task_id":task.id,"worker_id":"worker-one","cursor":a["nextCursor"]})).unwrap();
-        let sanitized = format!("{}{}", a["items"][0]["content"].as_str().unwrap(), b["items"][0]["content"].as_str().unwrap());
+        store
+            .message(
+                &worker.id,
+                "assistant",
+                &format!(
+                    "{}password: hidden-across-page suffix",
+                    "x".repeat(PREVIEW_BYTES - 4)
+                ),
+            )
+            .unwrap();
+        let a = results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"worker_id":"worker-one"}),
+        )
+        .unwrap();
+        let b = results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"worker_id":"worker-one","cursor":a["nextCursor"]}),
+        )
+        .unwrap();
+        let sanitized = format!(
+            "{}{}",
+            a["items"][0]["content"].as_str().unwrap(),
+            b["items"][0]["content"].as_str().unwrap()
+        );
         assert!(sanitized.ends_with("password: [redacted] suffix"));
         assert!(!sanitized.contains("hidden-across-page"));
-        assert!(results(db, &first, &json!({"task_id":task.id,"worker_id":"not-a-worker"})).is_err());
-        assert!(results(db, &second, &json!({"task_id":task.id,"worker_id":"worker-one"})).is_err());
-        assert!(results(db, &first, &json!({"task_id":task.id,"cursor":a["nextCursor"]})).is_err());
-        store.message(&task.id, "assistant", &"x".repeat(MAX_MESSAGE_BYTES + 1)).unwrap();
-        let oversized = results(db, &first, &json!({"task_id":task.id,"cursor":next["items"][0]["messageId"]})).unwrap();
+        assert!(results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"worker_id":"not-a-worker"})
+        )
+        .is_err());
+        assert!(results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"worker_id":"not-a-worker","cursor":"v1:malformed"})
+        )
+        .unwrap_err()
+        .starts_with("task_not_owned:"));
+        assert!(results(
+            db,
+            &second,
+            &json!({"task_id":task.id,"worker_id":"worker-one"})
+        )
+        .is_err());
+        assert!(results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"cursor":a["nextCursor"]})
+        )
+        .is_err());
+        assert!(results(db, &first, &json!({"task_id":task.id,"worker_id":"worker-one","run_id":"missing-run","cursor":a["nextCursor"]}))
+            .unwrap_err().starts_with("task_not_owned:"));
+        assert!(results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"worker_id":"worker-one","cursor":page["afterCursor"]})
+        )
+        .unwrap_err()
+        .starts_with("invalid_cursor:"));
+        assert!(results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"worker_id":"worker-one","cursor":"v1:bad"})
+        )
+        .unwrap_err()
+        .starts_with("invalid_cursor:"));
+        store
+            .message(&task.id, "assistant", &"x".repeat(MAX_MESSAGE_BYTES + 1))
+            .unwrap();
+        let oversized = results(
+            db,
+            &first,
+            &json!({"task_id":task.id,"cursor":next["items"][0]["messageId"]}),
+        )
+        .unwrap();
         assert_eq!(oversized["items"][0]["reason"], "message_size_limit");
         assert_eq!(oversized["items"][0]["content"], "");
         assert_eq!(oversized["hasMore"], false);
         assert!(results(db, &first, &json!({"task_id":task.id,"cursor":"-1"})).is_err());
-        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&first]).unwrap();
+        db.execute(
+            "UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1",
+            [&first],
+        )
+        .unwrap();
         assert!(results(db, &first, &args).is_err());
+    }
+
+    #[test]
+    fn results_legacy_cursor_can_skip_an_authorized_run_stream() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client, _) =
+            super::super::pairing::store::issue_pending(&mut store.db, "Client", 1).unwrap();
+        let db = &store.db;
+        db.execute(
+            "INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",
+            [&client],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",
+            [&client],
+        )
+        .unwrap();
+        let task = store.create_session("p", "codex", "model", "ask").unwrap();
+        db.execute(
+            "INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",
+            params![task.id, client],
+        )
+        .unwrap();
+        for (run, turn) in [("result-early", 1), ("result-late", 2)] {
+            db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,
+                saver_context_bytes,saver_context_present,prepared_at) VALUES(?1,?2,?2,?3,'codex','model','ask',0,0,?3)",
+                params![run,task.id,turn]).unwrap();
+        }
+        store
+            .message(&task.id, "assistant", "early authorized result")
+            .unwrap();
+        let early = db.last_insert_rowid();
+        store
+            .message(&task.id, "assistant", "early second result")
+            .unwrap();
+        let early_second = db.last_insert_rowid();
+        store
+            .message(&task.id, "assistant", "later authorized result")
+            .unwrap();
+        let late = db.last_insert_rowid();
+        let maximum_cursor = result_cursor(
+            &client,
+            &task.id,
+            Some("result-late"),
+            None,
+            i64::MAX,
+            Some(MAX_MESSAGE_BYTES * 3),
+        );
+        assert_eq!(
+            maximum_cursor.len(),
+            46,
+            "19-digit message ID plus maximum byte offset and digest"
+        );
+        db.execute("INSERT INTO local_mcp_run_results(message_id,run_id) VALUES(?1,'result-early'),(?2,'result-early'),(?3,'result-late')",params![early,early_second,late]).unwrap();
+        let first = results(
+            db,
+            &client,
+            &json!({"task_id":task.id,"run_id":"result-early","limit":1}),
+        )
+        .unwrap();
+        assert_eq!(first["items"][0]["messageId"], early.to_string());
+        let second=results(db,&client,&json!({"task_id":task.id,"run_id":"result-early","limit":1,"cursor":first["nextCursor"]})).unwrap();
+        assert_eq!(second["items"][0]["messageId"], early_second.to_string());
+        assert!(!second["hasMore"].as_bool().unwrap());
+        let cursor = late.to_string();
+        let early_page = results(
+            db,
+            &client,
+            &json!({"task_id":task.id,"run_id":"result-early","cursor":cursor}),
+        )
+        .unwrap();
+        assert!(
+            early_page["items"].as_array().unwrap().is_empty(),
+            "legacy raw cursor behavior is retained for compatibility"
+        );
+        let tagged_later = result_cursor(&client, &task.id, Some("result-late"), None, late, None);
+        assert!(results(
+            db,
+            &client,
+            &json!({"task_id":task.id,"run_id":"result-early","cursor":tagged_later})
+        )
+        .unwrap_err()
+        .starts_with("invalid_cursor:"));
+        let exact = results(
+            db,
+            &client,
+            &json!({"task_id":task.id,"run_id":"result-early"}),
+        )
+        .unwrap();
+        let poll = results(
+            db,
+            &client,
+            &json!({"task_id":task.id,"run_id":"result-early","cursor":exact["afterCursor"]}),
+        )
+        .unwrap();
+        assert_eq!(poll["afterCursor"], exact["afterCursor"]);
+        assert!(poll["nextCursor"].is_null());
+        assert!(poll["items"].as_array().unwrap().is_empty());
     }
 }
 

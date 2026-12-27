@@ -79,4 +79,9 @@ Call `list_team_profiles` with the ID of an authorized registered project and op
 
 Keep the accepted `turnId` from `submit_turn`. An identical key and payload replay that ID. Match it against the coordinator in `get_task_executions`, then refresh by `run_id`. A provider handoff records entry into the runner. Only a native turn event populates `nativeTurnAt`. Read the terminal outcome separately. Pass that same `run_id` to `get_task_results` with the owning `task_id` and, for a worker, its `worker_id`. Keep those selectors on every page. Only assistant messages saved for that dispatched run are returned. An empty page can mean no output yet or no historical attribution. Omitting `run_id` retains the session-wide stream.
 
+Result pages return opaque, selector-bound `v1` cursors; reuse each cursor with
+the same client, task, run/aggregate and worker/aggregate selectors. Within a
+long redacted message, the cursor also carries its UTF-8 byte offset. Legacy
+raw message ID and `message_id:byte_offset` cursors remain accepted.
+
 The requested snapshot uses the root task mode, SHA-256 of the configured team name (UTF-8, when present), and the first-party Caveman guidance level at preparation. Compare these with the actual launch and handoff configurations, provider-reported sandbox and approval policy, and individual worker runs. A team name alone cannot establish worker execution. The level at handoff requires the exact guidance digest to match. It cannot prove provider compliance. Missing observations remain null. These local observations do not establish that a chat connector submitted the request.

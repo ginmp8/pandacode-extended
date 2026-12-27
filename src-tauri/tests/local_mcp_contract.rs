@@ -172,6 +172,10 @@ async fn catalog_only_advertises_project_scoped_operations_with_closed_options()
         &json!({"project_id":"p","path":"C:/outside"})).is_err());
     assert!(protocol::validate_arguments("list_project_worktrees",
         &json!({"project_id":"p","limit":11})).is_err());
+    assert!(protocol::validate_arguments("list_project_worktrees",
+        &json!({"project_id":"p","cursor":"x".repeat(148)})).is_ok());
+    assert!(protocol::validate_arguments("list_project_worktrees",
+        &json!({"project_id":"p","cursor":"x".repeat(149)})).is_err());
     assert!(protocol::validate_arguments("get_task_tests",
         &json!({"task_id":"task-1","worker_id":"worker-1","cursor":"9","limit":10})).is_ok());
     assert!(protocol::validate_arguments("get_task_tests",

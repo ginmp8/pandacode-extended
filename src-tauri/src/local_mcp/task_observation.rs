@@ -112,6 +112,26 @@ pub(super) fn project_worktrees(db: &Connection, client: &str, args: &Value) -> 
     let cursor = args["cursor"].as_str().unwrap_or_default();
     let limit = args["limit"].as_u64().unwrap_or(10);
     if !(1..=10).contains(&limit) { return Err("invalid_arguments: invalid worktree page size.".into()); }
+    let after = if cursor.is_empty() {
+        String::new()
+    } else if let Some(token) = cursor.strip_prefix("v1:") {
+        let (id, digest) = token.rsplit_once(':').ok_or("invalid_cursor: malformed worktree continuation.")?;
+        if id.is_empty() || id.len()>128 || id.chars().any(char::is_control)
+            || digest.len()!=16 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || worktree_cursor(client,project,id)!=cursor {
+            return Err("invalid_cursor: continuation does not match this client and project.".into());
+        }
+        id.to_string()
+    } else {
+        if cursor.split_once(':').and_then(|(prefix,_)| prefix.strip_prefix('v'))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
+            return Err("invalid_cursor: unsupported worktree cursor version.".into());
+        }
+        if cursor.len()>128 || cursor.chars().any(char::is_control) {
+            return Err("invalid_cursor: invalid legacy task ID continuation.".into());
+        }
+        cursor.to_string()
+    };
     let mut stmt = db.prepare(
         "SELECT s.id,s.worktree_branch,s.status,s.archived
          FROM sessions s JOIN local_mcp_tasks t ON t.session_id=s.id
@@ -119,7 +139,7 @@ pub(super) fn project_worktrees(db: &Connection, client: &str, args: &Value) -> 
            AND s.id>?3 AND s.worktree_path IS NOT NULL AND s.draft=0
            AND s.remote_device IS NULL AND s.cloud IS NULL
          ORDER BY s.id LIMIT ?4").map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![client,project,cursor,limit as i64+1], |r| {
+    let rows = stmt.query_map(params![client,project,after,limit as i64+1], |r| {
         let id = r.get::<_,String>(0)?;
         let branch = r.get::<_,Option<String>>(1)?;
         Ok((id.clone(),json!({"taskId":id,"branch":branch.as_deref().map(|b|super::protocol::redacted_text(b,512)),
@@ -129,8 +149,16 @@ pub(super) fn project_worktrees(db: &Connection, client: &str, args: &Value) -> 
     let last = rows.iter().take(limit as usize).next_back().map(|r|r.0.clone());
     let items = rows.into_iter().take(limit as usize).map(|r|r.1).collect::<Vec<_>>();
     Ok(json!({"projectId":project,"items":items,"hasMore":has_more,
-        "nextCursor":if has_more { last } else { None },
+        "nextCursor":if has_more { last.map(|id|worktree_cursor(client,project,&id)) } else { None },
         "source":"registered_owned_task_associations","filesystemVerified":false}))
+}
+
+fn worktree_cursor(client: &str, project: &str, task: &str) -> String {
+    let fields = ["list_project_worktrees", client, project, task];
+    let binding = fields.iter().map(|field|format!("{}:{field}",field.len())).collect::<String>();
+    // This binds continuation to its selector; it grants no access by itself.
+    let digest = format!("{:x}",Sha256::digest(binding.as_bytes()));
+    format!("v1:{task}:{}",&digest[..16])
 }
 
 pub(super) fn branches_page(branches: crate::workspace::BranchList, project: &str, offset: usize, limit: usize) -> Value {
@@ -597,6 +625,45 @@ mod tests {
         assert!(project_worktrees(db,&first,&json!({"project_id":"q"})).is_err());
         db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1",[&first]).unwrap();
         assert!(project_worktrees(db,&first,&json!({"project_id":"p"})).is_err());
+    }
+
+    #[test]
+    fn worktree_cursors_reject_reuse_across_client_and_project_scopes() {
+        let mut store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (first,_) = super::super::pairing::store::issue_pending(&mut store.db,"First",1).unwrap();
+        let (second,_) = super::super::pairing::store::issue_pending(&mut store.db,"Second",2).unwrap();
+        let db=&store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture'),('q','Other','other')",[]).unwrap();
+        for client in [&first,&second] {
+            db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=0 WHERE id=?1",[client]).unwrap();
+            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[client]).unwrap();
+            for project in ["p","q"] { db.execute("INSERT INTO local_mcp_client_projects VALUES(?1,?2)",params![client,project]).unwrap(); }
+        }
+        for (id,client,project) in [("z1",&first,"p"),("z2",&first,"p"),
+                                    ("a1",&second,"p"),("a2",&second,"p"),
+                                    ("b1",&first,"q"),("b2",&first,"q")] {
+            let task=store.create_session(project,"codex","model","ask").unwrap();
+            db.execute("UPDATE sessions SET id=?2,draft=0,worktree_path='fixture',worktree_branch='branch' WHERE id=?1",params![task.id,id]).unwrap();
+            db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,?3,0)",params![id,client,project]).unwrap();
+        }
+        let first_page=project_worktrees(db,&first,&json!({"project_id":"p","limit":1})).unwrap();
+        let issued=first_page["nextCursor"].as_str().unwrap();
+        assert!(project_worktrees(db,&second,&json!({"project_id":"p","limit":1,"cursor":issued})).unwrap_err().starts_with("invalid_cursor:"),
+            "the old raw ID silently skipped this client's a1 and a2 rows");
+        assert!(issued.starts_with("v1:"),"generated worktree cursors are versioned and opaque");
+        let continued=project_worktrees(db,&first,&json!({"project_id":"p","limit":1,"cursor":issued})).unwrap();
+        assert_eq!(continued["items"][0]["taskId"],"z2");
+        assert!(project_worktrees(db,&first,&json!({"project_id":"q","limit":1,"cursor":issued})).unwrap_err().starts_with("invalid_cursor:"));
+        assert!(project_worktrees(db,&first,&json!({"project_id":"p","cursor":"v1:malformed"})).unwrap_err().starts_with("invalid_cursor:"));
+        let unsupported=issued.replacen("v1:","v2:",1);
+        assert!(project_worktrees(db,&first,&json!({"project_id":"p","cursor":unsupported})).unwrap_err().starts_with("invalid_cursor:"),
+            "unknown version must not be interpreted as a legacy task ID");
+        assert!(project_worktrees(db,&first,&json!({"project_id":"p","cursor":"v999:malformed"})).unwrap_err().starts_with("invalid_cursor:"));
+        let legacy=project_worktrees(db,&first,&json!({"project_id":"p","limit":1,"cursor":"z1"})).unwrap();
+        assert_eq!(legacy["items"][0]["taskId"],"z2");
+        let unbound_legacy=project_worktrees(db,&second,&json!({"project_id":"p","limit":1,"cursor":"a1"})).unwrap();
+        assert_eq!(unbound_legacy["items"][0]["taskId"],"a2");
+        assert!(project_worktrees(db,&first,&json!({"project_id":"p","cursor":"x".repeat(129)})).unwrap_err().starts_with("invalid_cursor:"));
     }
 
     #[test]

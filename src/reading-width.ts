@@ -30,7 +30,7 @@ export function setReadingWidth(next: ReadingWidth): void {
   width = next;
   apply();
   try { localStorage.setItem(preferenceKey, next); } catch { /* Keep it for this session. */ }
-  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-reading-width]')) {
+  for (const button of document.querySelectorAll<HTMLButtonElement>('button[data-reading-width]')) {
     button.setAttribute('aria-pressed', String(button.dataset.readingWidth === next));
   }
   // Menus, the action dock and the native browser's bounds are measured: they follow the new column.

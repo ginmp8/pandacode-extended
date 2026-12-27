@@ -29,6 +29,7 @@ async function openAppearance(page: Page) {
 
 test('reading width widens the thread and composer from Appearance and remembers the choice', async ({ page }) => {
   await open(page);
+  await expect(page.locator('html')).not.toHaveAttribute('aria-pressed');
   expect(await token(page, '--reading-width')).toBe('830px');
   expect(await token(page, '--composer-width')).toBe('950px');
   expect(await maxWidth(page, '#composer-area')).toBe('950px');
@@ -51,6 +52,19 @@ test('reading width widens the thread and composer from Appearance and remembers
   await expect.poll(() => token(page, '--reading-width')).toBe('1040px');
   await expect.poll(() => token(page, '--composer-width')).toBe('1160px');
   await expect.poll(() => width(page, '#settings-panel-appearance')).toBe('1040px');
+  await expect(page.locator('html')).not.toHaveAttribute('aria-pressed');
+
+  // Repeated switches in this document keep the root and the control state separate.
+  await comfortable.click();
+  await expect(comfortable).toHaveAttribute('aria-pressed', 'true');
+  await expect(wide).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(() => saved(page)).toBe('comfortable');
+  await expect(page.locator('html')).not.toHaveAttribute('aria-pressed');
+  await wide.click();
+  await expect(wide).toHaveAttribute('aria-pressed', 'true');
+  await expect(comfortable).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(() => saved(page)).toBe('wide');
+  await expect(page.locator('html')).not.toHaveAttribute('aria-pressed');
 
   // Back in the workspace the new measure is in force for the thread and the composer.
   await page.getByRole('button', { name: 'Back to the workspace', exact: true }).click();
@@ -72,4 +86,5 @@ test('reading width widens the thread and composer from Appearance and remembers
   await expect.poll(() => page.evaluate(() => document.documentElement.dataset.readingWidth)).toBeUndefined();
   await expect.poll(() => token(page, '--reading-width')).toBe('830px');
   await expect.poll(() => width(page, '#settings-panel-appearance')).toBe('830px');
+  await expect(page.locator('html')).not.toHaveAttribute('aria-pressed');
 });

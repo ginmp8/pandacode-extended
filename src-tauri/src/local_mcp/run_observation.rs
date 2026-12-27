@@ -278,6 +278,11 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
     if run_id.is_some() && args.get("cursor").is_some() {
         return Err("invalid_arguments: choose run_id for a refresh or cursor for a page.".into());
     }
+    if let Some(run_id)=run_id {
+        let known: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM local_mcp_runs WHERE task_id=?1 AND run_id=?2)",
+            params![task_id,run_id],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if !known {return Err("task_not_owned: run does not belong to this execution stream.".into());}
+    }
     let after = match args["cursor"].as_str() {
         Some(value) => parse_execution_cursor(value,client,task_id)?,
         None => 0,
@@ -383,6 +388,35 @@ pub(super) fn event_page(db: &Connection,client: &str,args: &serde_json::Value) 
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn exact_execution_refresh_denies_missing_and_other_task_runs() {
+        let mut store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client,_)=super::super::pairing::store::issue_pending(&mut store.db,"client",1).unwrap();
+        store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[&client]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[&client]).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        let task=store.create_session("p","codex","fixture-model","full").unwrap();
+        let empty_task=store.create_session("p","codex","fixture-model","full").unwrap();
+        let foreign_task=store.create_session("p","codex","fixture-model","full").unwrap();
+        for owned in [&task,&empty_task,&foreign_task] {
+            store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![owned.id,client]).unwrap();
+        }
+        for (run,owner) in [("known-run",&task),("other-task-run",&foreign_task)] {
+            store.db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,
+                saver_context_bytes,saver_context_present,prepared_at) VALUES(?1,?2,?2,1,'codex','fixture-model','full',0,0,1)",
+                params![run,owner.id]).unwrap();
+        }
+        let known=page(&store.db,&client,&json!({"task_id":task.id,"run_id":"known-run"})).unwrap();
+        assert_eq!(known["items"].as_array().unwrap().len(),1);
+        let aggregate=page(&store.db,&client,&json!({"task_id":empty_task.id})).unwrap();
+        assert_eq!(aggregate["items"],json!([]));
+        assert!(aggregate["afterCursor"].is_string());
+        let missing=page(&store.db,&client,&json!({"task_id":task.id,"run_id":"missing-run"})).unwrap_err();
+        let other_task=page(&store.db,&client,&json!({"task_id":task.id,"run_id":"other-task-run"})).unwrap_err();
+        assert!(missing.starts_with("task_not_owned:"),"{missing}");
+        assert!(other_task.starts_with("task_not_owned:"),"{other_task}");
+        assert_eq!(missing,other_task);
+    }
     #[test]
     fn prepare_rolls_back_metadata_on_event_failure_and_retries_cleanly() {
         let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
@@ -568,8 +602,8 @@ mod tests {
         finish(&store,"later",true,false).unwrap();
         assert_eq!(page(&store.db,&client,&exact).unwrap()["items"][0]["outcome"],"completed");
         assert!(page(&store.db,&other,&exact).is_err());
-        let unknown = page(&store.db,&client,&json!({"task_id":task.id,"run_id":"unknown"})).unwrap();
-        assert_eq!(unknown["items"],json!([]));
+        assert!(page(&store.db,&client,&json!({"task_id":task.id,"run_id":"unknown"}))
+            .unwrap_err().starts_with("task_not_owned:"));
         assert!(page(&store.db,&client,&json!({"task_id":task.id,"run_id":"later","cursor":"1"})).is_err());
     }
 

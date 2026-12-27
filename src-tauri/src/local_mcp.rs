@@ -32,6 +32,9 @@ pub(crate) mod test_observation;
 #[cfg(any(target_os = "windows", test))]
 #[path = "local_mcp/task_contract.rs"]
 mod task_contract;
+#[cfg(any(target_os = "windows", test))]
+#[path = "local_mcp/status_projection.rs"]
+mod status_projection;
 
 #[path = "local_mcp/authorization.rs"]
 pub(crate) mod authorization;

@@ -1245,27 +1245,17 @@ impl DesktopExecutor {
             execution_ids.extend(workers);
         }
         drop(store);
-        let mut pending = Vec::new();
-        let mut live = false;
-        for id in execution_ids {
-            if let Some(agent) = agents.get(&id) {
-                live = true;
-                if owned && agent.waiting_for_input() {
-                    pending.push(json!({"sessionId":id,"state":"waiting_for_input"}));
-                } else if owned && agent.has_pending_approvals() {
-                    pending.push(json!({"sessionId":id,"state":"approval_required"}));
-                }
-            }
-        }
-        let execution_state = if stop_requested && (live || matches!(task.status.as_str(), "running" | "waiting")) {
-            "cancelling"
-        } else if pending.iter().any(|item| item["state"] == "waiting_for_input") {
-            "waiting_for_input"
-        } else if !pending.is_empty() {
-            "approval_required"
-        } else if live {
-            "running"
-        } else if task.task_stage == "completed" {
+        let mut execution_ids = execution_ids;
+        execution_ids.sort();
+        execution_ids.dedup();
+        let states = execution_ids.iter().filter_map(|id| agents.get(id).map(|agent| {
+            (id.as_str(), crate::local_mcp::status_projection::LiveState {
+                live: true,
+                waiting_for_input: owned && agent.waiting_for_input(),
+                has_pending_approvals: owned && agent.has_pending_approvals(),
+            })
+        })).collect::<Vec<_>>();
+        let settled_status = if task.task_stage == "completed" {
             "completed"
         } else if task.task_stage == "pending" && task.status == "idle" {
             "pending"
@@ -1274,9 +1264,19 @@ impl DesktopExecutor {
         } else {
             task.status.as_str()
         };
-        Ok(json!({"taskId":task.id,"projectId":task.project_id,"title":task.title,
-            "status":task.status,"stage":task.task_stage,"updatedAt":task.updated_at,
-            "executionState":execution_state,"pendingDecisions":pending,"resultsAvailableToClient":owned}))
+        let projection = crate::local_mcp::status_projection::project(
+            owned, stop_requested, task.status.as_str(), settled_status, &states,
+        );
+        let title = super::protocol::redacted_text(&task.title, 256);
+        let title_preview = title != task.title;
+        let mut result = json!({"taskId":task.id,"projectId":task.project_id,"title":title,
+            "titlePreview":title_preview,"status":task.status,"stage":task.task_stage,"updatedAt":task.updated_at,
+            "executionState":projection.execution_state,"pendingDecisions":projection.pending,"resultsAvailableToClient":owned});
+        if projection.omitted > 0 {
+            result["pendingDecisionsTotal"] = json!(projection.total);
+            result["pendingDecisionsOmitted"] = json!(projection.omitted);
+        }
+        Ok(result)
     }
 
     async fn task_settings(

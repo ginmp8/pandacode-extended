@@ -43,6 +43,7 @@ export function mountTeamProfiles(host: HTMLElement, options: {
     update.hidden = !modified;
     update.disabled = pending;
     status.textContent = modified ? 'Modified' : options.pendingSetup && sameTeamSetup(options.pendingSetup, setup) ? 'Pending' : profile ? 'Saved' : '';
+    picker.setAttribute('aria-description', [picker.querySelector('span')!.textContent, status.textContent].filter(Boolean).join(' · '));
   }
   function closeEditor(): void { edit = undefined; editor.hidden = true; error.hidden = true; }
   function editName(mode: 'create' | 'rename'): void {

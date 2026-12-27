@@ -2060,9 +2060,26 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         ticket.orchestrationId !== teamId || !tickets.some(item =>
           item.id === id && item.orchestrationId === teamId) ||
         ![100,200].includes(limit)) return;
+    const loadControl = document.activeElement instanceof HTMLElement &&
+      host.contains(document.activeElement) &&
+      document.activeElement.matches('[data-sa-activity-load]')
+      ? document.activeElement : null;
     activityDisplay = {ticketId:id,teamId,limit,rows:ticketDetails!.activity.slice(0,50)};
     activityPending = true; activityError = '';
     render();
+    const activityFilter = host.querySelector<HTMLInputElement>('[data-sa-activity-filter]');
+    let ownsRecovery = Boolean(loadControl && activityFilter);
+    // The filter is replaced on every render; track semantic ownership, not a DOM node.
+    const isActivityFilter = (element:EventTarget|null):boolean =>
+      element instanceof HTMLElement && host.contains(element) &&
+      element.matches('[data-sa-activity-filter]');
+    const revokeFilterOwnership = (event:FocusEvent):void=>{
+      if (!isActivityFilter(event.target)) ownsRecovery = false;
+    };
+    if (ownsRecovery) {
+      activityFilter!.focus({preventScroll:true});
+      document.addEventListener('focusin',revokeFilterOwnership);
+    }
     const current = () => request === activityRequest && version === activityContextVersion &&
       workspaceView === 'run' && selected === teamId && inspectedTicket === id &&
       ticketDetails?.ticket.id === id && ticketDetails.ticket.orchestrationId === teamId;
@@ -2076,8 +2093,16 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       if (!current()) return;
       activityPending = false;
       activityError = cause instanceof Error ? cause.message : 'Native activity could not be loaded.';
+    } finally {
+      document.removeEventListener('focusin',revokeFilterOwnership);
     }
+    const recoverFocus = current() && ownsRecovery && isActivityFilter(document.activeElement);
     render();
+    // Successful reads keep focus on the filter; errors return it to Retry only
+    // if no deliberate focus movement occurred during this read.
+    if (recoverFocus && activityError) {
+      host.querySelector<HTMLElement>('[data-sa-activity-load]')?.focus({preventScroll:true});
+    }
   }
   async function reload(): Promise<void> {
     loading = true;

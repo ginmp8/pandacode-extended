@@ -86,6 +86,7 @@ async function mountNativeFixture(page: Page, options: {
   activityRows?: number;
   activityFailsOnce?: boolean;
   activityDeferFirst?: boolean;
+  activityFailOnRead?: number;
   councilObservation?: {
     nativeStatus:string; nativeRound:number; nativeStale:boolean;
     nativePassVerified:boolean; ticketArtifactBound:boolean; nativeApproved:boolean;
@@ -157,7 +158,7 @@ async function mountNativeFixture(page: Page, options: {
     let activityFailuresRemaining=opts.activityFailsOnce ? 1 : 0;
     let activityDeferred:((value:typeof auditRows)=>void)|null=null;
     (window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity=()=>{
-      if (!activityDeferred || auditRows.length!==55) throw Error('Expected pending 55-row activity response');
+      if (!activityDeferred) throw Error('Expected pending native activity response');
       activityDeferred(auditRows); activityDeferred=null;
     };
     const demandQueries:Array<Record<string,unknown>>=[];
@@ -276,7 +277,13 @@ async function mountNativeFixture(page: Page, options: {
         if(args.ticketId!=='demand-1')throw Error('Wrong native Ticket');
         if(activityFailuresRemaining>0){activityFailuresRemaining--;throw Error('Temporary native activity read failure');}
         if(opts.activityDeferFirst && activityReads.length===1)
-          return await new Promise<typeof auditRows>(resolve=>{activityDeferred=resolve;}) as never;
+          return await new Promise<typeof auditRows>((resolve,reject)=>{
+            activityDeferred=rows=>opts.activityFailOnRead===1
+              ? reject(Error('Temporary native activity read failure'))
+              : resolve(rows.slice(0,Number(args.limit)));
+          }) as never;
+        if(opts.activityFailOnRead===activityReads.length)
+          throw Error('Temporary native activity read failure');
         return auditRows.slice(0,Number(args.limit)) as never;
       }
       if(command==='superagent_graph')return {
@@ -937,6 +944,125 @@ test('native activity retries a failed scoped read',async({page})=>{
     {ticketId:'demand-1',limit:100},
   ]);
   expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity pagination preserves keyboard focus through pending, retry and the 200-event limit',async({page,baseURL})=>{
+  const origin=new URL(baseURL!).origin;
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.routeWebSocket('**/*',socket=>{
+    const url=new URL(socket.url()),local=new URL(origin);
+    if(url.hostname===local.hostname && url.port===local.port)socket.connectToServer();
+    else socket.close();
+  });
+  await page.goto('/?bots=sample');
+  await expect(page.locator('#boot-prompt')).toHaveCount(0);
+  await expect(page.locator('#prompt')).toBeVisible();
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:205,
+    activityDeferFirst:true,activityFailOnRead:2});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await expect(activity).toContainText('50 native events loaded');
+  await expect(activity).toContainText('checkpoint-156');
+  await expect(activity).not.toContainText('checkpoint-155');
+  await activity.locator('[data-sa-activity-filter]').fill('checkpoint-1');
+
+  // Keyboard activation exposes the pending status while the first page is deferred.
+  const load100=activity.getByRole('button',{name:'Load older events (100)'});
+  await load100.focus();
+  await page.keyboard.press('Enter');
+  await expect(activity.getByRole('status')).toContainText('latest 50 snapshot remains visible');
+  const pendingFocusRetained=await activity.evaluate(element=>element.contains(document.activeElement));
+  await page.evaluate(()=>(window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity());
+  await expect(activity).toContainText('100 native events loaded');
+  await expect(activity).toContainText('checkpoint-106');
+  await expect(activity).not.toContainText('checkpoint-105');
+
+  const successFocusRetained=await activity.locator('[data-sa-activity-filter]').evaluate(
+    element=>document.activeElement===element);
+  await activity.getByRole('button',{name:'Load older events (200)'}).focus();
+  await page.keyboard.press('Enter');
+  await expect(activity.getByRole('alert')).toContainText('Temporary native activity read failure');
+  await expect(activity.locator('[data-sa-activity-filter]')).toHaveValue('checkpoint-1');
+  await expect(activity).toContainText('50 native events loaded');
+  await expect(activity).toContainText('checkpoint-156');
+  await expect(activity).not.toContainText('checkpoint-106');
+  const retry=activity.getByRole('button',{name:'Retry loading older activity'});
+  await expect(retry).toBeVisible();
+  const retryFocusRetained=await retry.evaluate(element=>document.activeElement===element);
+  await retry.focus();
+  await page.keyboard.press('Enter');
+  await expect(activity).toContainText('200 native events loaded');
+  await expect(activity.locator('[data-sa-activity-filter]')).toHaveValue('checkpoint-1');
+  await expect(activity.getByRole('button',{name:/Load older events|Retry loading older activity/})).toHaveCount(0);
+  const finalFocusRetained=await activity.locator('[data-sa-activity-filter]').evaluate(
+    element=>document.activeElement===element);
+  await activity.locator('[data-sa-activity-filter]').fill('');
+  await expect(activity).toContainText('checkpoint-006');
+  await expect(activity).not.toContainText('checkpoint-005');
+  expect({pendingFocusRetained,successFocusRetained,retryFocusRetained,finalFocusRetained}).toEqual({
+    pendingFocusRetained:true,successFocusRetained:true,retryFocusRetained:true,finalFocusRetained:true,
+  });
+  expect(await page.evaluate(()=>(window as unknown as {
+    saFixtureActivityReads:Array<{args:Record<string,unknown>}>
+  }).saFixtureActivityReads.map(read=>read.args))).toEqual([
+    {ticketId:'demand-1',limit:100},{ticketId:'demand-1',limit:200},{ticketId:'demand-1',limit:200},
+  ]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity deferred pagination preserves deliberate outside focus',async({page,baseURL})=>{
+  const origin=new URL(baseURL!).origin;
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.routeWebSocket('**/*',socket=>{
+    const url=new URL(socket.url()),local=new URL(origin);
+    if(url.hostname===local.hostname && url.port===local.port)socket.connectToServer();
+    else socket.close();
+  });
+  await page.goto('/?bots=sample');
+  await expect(page.locator('#boot-prompt')).toHaveCount(0);
+  await expect(page.locator('#prompt')).toBeVisible();
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:205,activityDeferFirst:true});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await activity.getByRole('button',{name:'Load older events (100)'}).focus();
+  await page.keyboard.press('Enter');
+  await expect(activity.getByRole('status')).toContainText('latest 50 snapshot remains visible');
+  const outside=host.getByRole('button',{name:'Teams',exact:true});
+  await outside.focus();
+  await expect(outside).toBeFocused();
+  await page.evaluate(()=>(window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity());
+  await expect(activity).toContainText('100 native events loaded');
+  await expect(outside).toBeFocused();
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('native activity pagination does not reclaim focus after moving away and back to the filter',async({page,baseURL})=>{
+  const origin=new URL(baseURL!).origin;
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.routeWebSocket('**/*',socket=>{
+    const url=new URL(socket.url()),local=new URL(origin);
+    if(url.hostname===local.hostname && url.port===local.port)socket.connectToServer();
+    else socket.close();
+  });
+  await page.goto('/?bots=sample');
+  await expect(page.locator('#boot-prompt')).toHaveCount(0);
+  await expect(page.locator('#prompt')).toBeVisible();
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:205,activityDeferFirst:true,activityFailOnRead:1});
+  await host.getByRole('button',{name:'Demands / Runs',exact:true}).click();
+  await host.locator('[data-sa-open-demand="demand-1"]').click();
+  const activity=host.locator('.sa-activity-source').locator('xpath=..');
+  await activity.getByRole('button',{name:'Load older events (100)'}).focus();
+  await page.keyboard.press('Enter');
+  await expect(activity.getByRole('status')).toBeVisible();
+  const outside=host.getByRole('button',{name:'Teams',exact:true});
+  await outside.focus();
+  await activity.locator('[data-sa-activity-filter]').focus();
+  await page.evaluate(()=>(window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity());
+  await expect(activity.getByRole('alert')).toContainText('Temporary native activity read failure');
+  await expect(activity.locator('[data-sa-activity-filter]')).toBeFocused();
+  await expect(activity.getByRole('button',{name:'Retry loading older activity'})).not.toBeFocused();
 });
 
 test('native activity drops a deferred response after leaving the selected Run',async({page})=>{

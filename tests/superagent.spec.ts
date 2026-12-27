@@ -526,6 +526,8 @@ test('Team member history opens exact attempts and pages beyond the recent Ticke
   await expect(history).toContainText('No automatic');
   await history.getByRole('button',{name:'Load chat history'}).click();
   await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  await expect(history.getByRole('status')).toHaveCount(1);
+  await expect(history.getByRole('status')).toHaveText('Chat history loaded.');
   await expect(history).toContainText('ticket-0');
   await expect(history).not.toContainText('other-team-ticket');
   await history.getByRole('button',{name:'Load older chats'}).click();
@@ -556,6 +558,31 @@ test('Team member history opens exact attempts and pages beyond the recent Ticke
   expect(await page.evaluate(()=> (window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
 });
 
+test('Team member history exposes delayed loading and completion status',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,memberHistory:true,memberHistoryDeferReads:[1]});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect.poll(()=>page.evaluate(()=>Boolean(
+    (window as unknown as {saResolveMemberHistory?:Array<unknown>}).saResolveMemberHistory?.[1]))).toBe(true);
+
+  const status=history.getByRole('status');
+  await expect(status).toHaveCount(1);
+  await expect(status).toBeVisible();
+  await expect(status).toHaveText('Loading chat history');
+
+  await page.evaluate(()=>{
+    (window as unknown as {saResolveMemberHistory:Array<(rows:unknown[])=>void>})
+      .saResolveMemberHistory[1]([]);
+  });
+  await expect(status).toHaveCount(1);
+  await expect(status).toBeVisible();
+  await expect(status).toHaveText('No recorded native chats for this member in this Team.');
+  await expect(status).not.toHaveText('Loading chat history');
+});
+
 test('Team member history returns keyboard focus to live load and retry controls',async({page})=>{
   await page.goto('/?bots=sample');
   const host=await mountNativeFixture(page,{withTicket:true,memberHistory:true,memberHistoryFailReads:[3]});
@@ -579,9 +606,14 @@ test('Team member history returns keyboard focus to live load and retry controls
   await refresh.press('Enter');
   const retry=history.getByRole('button',{name:'Load chat history'});
   await expect(host.getByRole('alert')).toContainText('Temporary native member history read failure');
+  await expect(host.getByRole('alert')).toHaveCount(1);
+  await expect(history.getByRole('status')).toHaveCount(1);
+  await expect(history.getByRole('status')).toHaveText('Chat history could not be loaded. Try again.');
+  await expect(history.getByRole('alert')).toHaveCount(0);
   await expect(retry).toBeFocused();
   await retry.press('Enter');
   await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  await expect(history.getByRole('status')).toHaveText('Chat history loaded.');
   await expect(history.getByRole('button',{name:'Refresh chat history'})).toBeFocused();
 });
 
@@ -626,6 +658,8 @@ test('Team member history keeps deliberate focus through deferred success and st
   await expect(host).toHaveAttribute('aria-busy','false');
   await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(0);
   await expect(history).not.toContainText('late-worker-ticket');
+  await expect(history.getByRole('status')).toHaveText('');
+  await expect(history.getByRole('status')).not.toContainText('loaded');
   await expect(outside).toBeFocused();
 });
 

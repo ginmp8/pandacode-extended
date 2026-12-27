@@ -327,6 +327,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let runChatReturn: {teamId:string;ticketId:string;assignmentId:string;botId:string;sessionId:string} | null=null;
   let memberHistory: {teamId:string; botId:string; policyRevision:number;
     rows:MemberHistoryEntry[]; hasMore:boolean} | null = null;
+  let memberHistoryStatus = '';
   let preview: Preview | null = null, inspected: unknown = null;
   let confirm: { message: string; action: () => Promise<void> } | null = null;
   let taskKey = crypto.randomUUID();
@@ -383,6 +384,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let autoStatus: AutoSourceStatus | null = null, autoDailyLimit = 3;
   let linkedDecisions: SourceDecision[] = [], linkedDecisionsLoaded = false;
   const safe = (value: unknown) => escape(String(value ?? ''));
+  const setMemberHistoryStatus = (message: string): void => {
+    memberHistoryStatus = message;
+    const status = host.querySelector<HTMLElement>('[data-sa-member-history-status]');
+    if (status) status.textContent = message;
+  };
   const fetchDemandPage = (query: DemandQuery) =>
     call<DemandIndex[]>('superagent_all_demands', {
       query: {archived:globalArchived, ...query,
@@ -1610,6 +1616,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       ? memberInspectBotId : (chosen?.coordinatorBotId ?? '');
     const inspectedMemberBot = bots.find(bot => bot.id === inspectedMemberId);
     const history = chosen ? currentMemberHistory(chosen) : null;
+    const historyStatus = memberHistoryStatus ||
+      (history && !history.rows.length ? 'No recorded native chats for this member in this Team.' : '');
     const inspectedMemberRole = inspectedMemberId === chosen?.coordinatorBotId
       ? 'Coordinator' : memberWorkers.includes(inspectedMemberId)
         ? 'Worker' : 'Independent reviewer';
@@ -1708,12 +1716,13 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         '<p>Native bot configuration is not proof of harness eligibility or completed work.</p>' +
         '<section class="sa-member-history" aria-label="Native member chat history"><h4>Chat history</h4>' +
         '<p>Recorded native attempts for this Team and member. No automatic polling or execution.</p>' +
+        '<p data-sa-member-history-status role="status">' + safe(historyStatus) + '</p>' +
         '<button type="button" data-sa-load-member-history>' + (history?'Refresh chat history':'Load chat history') + '</button>' +
         (history ? (history.rows.length ? '<ul class="sa-member-history-list">' + history.rows.map(row=>
           '<li><div><strong>Ticket ' + safe(row.ticketId) + '</strong><small>Attempt ' + row.attempt +
           ' · ' + safe(activityTime(row.createdAt)) + (row.archived?' · Archived':'') + '</small></div>' +
           nativeBadge(row.state) + '<button type="button" data-sa-member-chat="' + safe(row.id) +
-          '">Open chat</button></li>').join('') + '</ul>' : '<p>No recorded native chats for this member in this Team.</p>') +
+          '">Open chat</button></li>').join('') + '</ul>' : '') +
           (history.hasMore?'<button type="button" data-sa-load-older-member-history>Load older chats</button>':'') : '') +
         '</section></aside></div>' +
         '<section class="sa-pane sa-team-policy"><header><div><h3>Execution policy</h3>' +
@@ -2130,6 +2139,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     teamDemands = []; teamDemandsLoaded = false; teamDemandsHasMore = false;
     teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
     memberHistory=null;
+    setMemberHistoryStatus('');
     recentBotActivityTeamId=''; recentBotActivityLoaded=false;
     recentBotActivity.clear();
     reviewQueue = []; reviewQueueLoaded = false;
@@ -2786,8 +2796,21 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       let restoreHistoryFocus=false;
       if (hadFocus) document.addEventListener('focusin',noteFocusMove);
       void work(async()=>{
-        try { restoreHistoryFocus=await loadMemberHistory(cfg,older); }
-        catch (cause) { restoreHistoryFocus=true; throw cause; }
+        setMemberHistoryStatus('Loading chat history');
+        try {
+          restoreHistoryFocus=await loadMemberHistory(cfg,older);
+          if (!restoreHistoryFocus) setMemberHistoryStatus('');
+          else {
+            const history=currentMemberHistory(cfg);
+            setMemberHistoryStatus(history?.rows.length
+              ? 'Chat history loaded.'
+              : 'No recorded native chats for this member in this Team.');
+          }
+        } catch (cause) {
+          restoreHistoryFocus=true;
+          setMemberHistoryStatus('Chat history could not be loaded. Try again.');
+          throw cause;
+        }
       }).then(()=>{
         document.removeEventListener('focusin',noteFocusMove);
         if (!hadFocus || focusMoved || !restoreHistoryFocus || document.activeElement!==document.body) return;
@@ -2824,6 +2847,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     if (target.dataset.saMemberInspect) {
       if (!current()) return;
       memberHistory=null;
+      setMemberHistoryStatus('');
       memberInspectBotId = target.dataset.saMemberInspect;
       render();
       host.querySelector<HTMLButtonElement>(
@@ -3121,6 +3145,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         return;
       }
       memberHistory=null;
+      setMemberHistoryStatus('');
       selected = next;
       teamArchived = false; // A new Team opens its own active work, never another Team's archive.
       tickets = [];

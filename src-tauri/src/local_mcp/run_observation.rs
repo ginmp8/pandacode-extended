@@ -97,6 +97,31 @@ pub(crate) fn observes_progress(event: &AgentEvent) -> bool {progress_kind(event
 
 fn sha256(text: &str) -> String {format!("{:x}",Sha256::digest(text.as_bytes()))}
 
+#[cfg(any(target_os = "windows", test))]
+fn event_cursor(task: &str, run: Option<&str>, worker: Option<&str>, client: &str, position: i64) -> String {
+    let position_text=position.to_string();
+    let fields = ["get_task_events", client, task, run.unwrap_or(""), worker.unwrap_or(""), position_text.as_str()];
+    let binding = fields.iter().map(|field|format!("{}:{}",field.len(),field)).collect::<String>();
+    format!("v1:{}:{}",position,sha256(&binding))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_event_cursor(value: &str, task: &str, run: Option<&str>, worker: Option<&str>, client: &str) -> Result<i64> {
+    if let Some(token) = value.strip_prefix("v1:") {
+        let (position, digest) = token.split_once(':').ok_or("invalid_cursor: invalid event cursor.")?;
+        let parsed = position.parse::<i64>().ok().filter(|n|*n>=0 && n.to_string()==position)
+            .ok_or("invalid_cursor: invalid event cursor.")?;
+        if digest.len()!=64 || !digest.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || event_cursor(task,run,worker,client,parsed)!=value {
+            return Err("invalid_cursor: invalid event cursor for this selector.".into());
+        }
+        Ok(parsed)
+    } else {
+        // Legacy numeric cursors carry no selector binding.
+        value.parse::<i64>().ok().filter(|v|*v>=0).ok_or_else(||"invalid_cursor: invalid event cursor.".into())
+    }
+}
+
 /// Check the exact captured first-party guidance in the actual RunConfig passed
 /// to the provider entry point. This proves payload presence, not compliance or
 /// acknowledgement by the external harness.
@@ -300,7 +325,7 @@ pub(super) fn event_page(db: &Connection,client: &str,args: &serde_json::Value) 
         if !owned {return Err("task_not_owned: run does not belong to this event stream.".into());}
     }
     let after=match args["cursor"].as_str() {
-        Some(value)=>value.parse::<i64>().ok().filter(|v|*v>=0).ok_or("invalid_cursor: invalid event cursor.")?,
+        Some(value)=>parse_event_cursor(value,task,run,worker,client)?,
         None=>0,
     };
     let limit=args["limit"].as_u64().unwrap_or(25);
@@ -318,10 +343,11 @@ pub(super) fn event_page(db: &Connection,client: &str,args: &serde_json::Value) 
         JOIN local_mcp_runs r USING(run_id) WHERE r.task_id=?1
           AND (?2 IS NULL OR r.run_id=?2) AND (?3 IS NULL OR r.worker_id=?3)",params![task,run,worker],|row|row.get(0)).map_err(|e|e.to_string())?;
     let has_more=rows.len()>limit as usize;
-    let last=rows.iter().take(limit as usize).next_back().map_or(after,|row|row.0).to_string();
+    let last=rows.iter().take(limit as usize).next_back().map_or(after,|row|row.0);
+    let next_cursor=event_cursor(task,run,worker,client,last);
     let items=rows.into_iter().take(limit as usize).map(|row|row.1).collect::<Vec<Value>>();
-    let mut page=json!({"taskId":task,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||last.clone()),
-        "afterCursor":last,"omittedProgressEvents":omitted,"historyFromSchema":77,
+    let mut page=json!({"taskId":task,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||next_cursor.clone()),
+        "afterCursor":next_cursor,"omittedProgressEvents":omitted,"historyFromSchema":77,
         "evidenceScope":"Ordered native metadata only; pre-upgrade history is not reconstructed. Terminal outcomes are retained beyond the per-run progress cap."});
     if let Some(run)=run {page["runId"]=json!(run);}
     Ok(page)
@@ -461,7 +487,21 @@ mod tests {
         assert!(exact["hasMore"].as_bool().unwrap());
         let exact_next=event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","cursor":exact["nextCursor"],"limit":1})).unwrap();
         assert_eq!(exact_next["items"][0]["kind"],"provider_handoff");
+        assert_ne!(exact_next["afterCursor"],exact["afterCursor"]);
+        let exact_poll=event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","cursor":exact_next["afterCursor"]})).unwrap();
+        assert_eq!(exact_poll["items"].as_array().unwrap().len(),0);
+        assert_eq!(exact_poll["afterCursor"],exact_next["afterCursor"]);
+        assert!(exact_poll["nextCursor"].is_null());
         assert!(!exact_next["hasMore"].as_bool().unwrap());
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"cursor":exact["nextCursor"]})).unwrap_err().starts_with("invalid_cursor:"));
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","cursor":exact["nextCursor"]})).unwrap_err().starts_with("task_not_owned:"));
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","cursor":"v1:01:bad"})).unwrap_err().starts_with("invalid_cursor:"));
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","cursor":"v1:1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})).unwrap_err().starts_with("invalid_cursor:"));
+        let legacy=event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","cursor":"1","limit":1})).unwrap();
+        assert_eq!(legacy["items"].as_array().unwrap().len(),1);
+        // Before v1, the same numeric position from this exact worker stream was accepted by the aggregate selector.
+        let legacy_reuse=event_page(&store.db,&client,&json!({"task_id":task.id,"cursor":"4","limit":1})).unwrap();
+        assert_eq!(legacy_reuse["items"][0]["eventId"],"5");
         assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"run","worker_id":"worker-one"})).is_err());
         assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"missing"})).is_err());
         assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"missing"})).is_err());
@@ -473,6 +513,10 @@ mod tests {
         assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"foreign-task-run"})).is_err());
         let aggregate_before=event_page(&store.db,&client,&json!({"task_id":task.id})).unwrap();
         assert!(aggregate_before.get("runId").is_none());
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"cursor":aggregate_before["afterCursor"]})).is_ok());
+        assert!(event_page(&store.db,&client,&json!({"task_id":foreign_task.id,"cursor":aggregate_before["afterCursor"]})).unwrap_err().starts_with("invalid_cursor:"));
+        let root_stream=event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"run"})).unwrap();
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","cursor":root_stream["afterCursor"]})).unwrap_err().starts_with("invalid_cursor:"));
         assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"worker_id":"worker-one"})).unwrap_err().starts_with("invalid_arguments:"));
         for _ in 0..PROGRESS_LIMIT {progress(&store.db,"run",Some(&task.id),"tool_finished",false).unwrap();}
         for _ in 0..PROGRESS_LIMIT {progress(&store.db,"worker-run",Some(&worker.id),"tool_finished",false).unwrap();}

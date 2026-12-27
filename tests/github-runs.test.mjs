@@ -7,7 +7,7 @@ const snapshot = previewHub.runs('orbit-labs/orbit');
 test('preview returns the seven recent runs and their known total', () => {
   assert.equal(snapshot.totalCount, 7);
   assert.equal(snapshot.runs.length, 7);
-  assert.deepEqual(previewHub.runs('empty'), { runs: [], totalCount: 0 });
+  assert.deepEqual(previewHub.runs('empty'), { runs: [], totalCount: 0, complete: true });
 });
 
 test('only a consistent total establishes completeness before filtering', async () => {
@@ -71,4 +71,35 @@ test('latest separates numeric branches from PRs in the same workflow', async ()
   const push = { ...shared, id: 2, event: 'push', branch: '130', pulls: [] };
   const filter = { pull: 0, latest: true, event: '' };
   assert.deepEqual(filterRuns([shared, push], undefined, filter, ''), [shared, push]);
+});
+
+test('shared run evidence follows the selected head, independently of inferred links and page totals', async () => {
+  const { associations, filterRuns, relation, normalizeRuns } = await import('../src/github-runs.ts');
+  const [linked, fork] = snapshot.runs;
+  const repo = linked.repo;
+  const [other, pull] = previewHub.pulls(repo);
+  const shared = { ...linked, pulls: [127, 130], associations: [127, 130].map(number =>
+    ({ repo, pull: number, sourceHeadSha: linked.testedSha })) };
+  const current = { ...snapshot.runs[2], createdAt: linked.createdAt };
+  assert.equal(relation(shared, pull, repo), 'current');
+  assert.equal(relation(shared, other, repo), 'earlier');
+  assert.equal(associations(fork, [pull], repo)[0].source, 'inferred');
+  assert.equal(relation(fork, pull, repo), 'unknown');
+  assert.deepEqual(filterRuns([shared, current], [pull, other], { pull: 130, latest: true, event: '' }, '', repo), [shared, current]);
+  for (const response of [[shared], { items: [shared], complete: true }, { runs: [shared], totalCount: 1 },
+    { runs: [shared], totalCount: null, complete: true }, { runs: [shared], totalCount: 51, complete: true }])
+    assert.equal(normalizeRuns(response).complete, false);
+  assert.deepEqual(normalizeRuns({ runs: [shared], totalCount: 1, complete: false }), { runs: [shared], totalCount: 1, complete: false });
+});
+
+test('duplicate attempts retain a single link without certifying page coverage or conflicting identity', async () => {
+  const { normalizeRuns, relation } = await import('../src/github-runs.ts');
+  const [first] = snapshot.runs;
+  const retry = { ...first, state: 'queued', attempt: 2 };
+  const normalize = row => normalizeRuns({ runs: [row, first], totalCount: 2, complete: true });
+  assert.deepEqual(normalize(retry), { runs: [retry], totalCount: null, complete: false });
+  const [conflict] = normalize({ ...retry, workflowId: 12, event: 'push', headRepoId: 'R_conflicting' }).runs;
+  assert.equal(conflict.attemptVerified, false);
+  assert.equal(conflict.ambiguousIdentity, true);
+  assert.equal(relation(conflict, previewHub.pulls(first.repo)[1], first.repo), 'unknown');
 });

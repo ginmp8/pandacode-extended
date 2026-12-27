@@ -16,15 +16,17 @@ export const previewRepos: HubRepo[] = [
   { nameWithOwner: 'you/tauri', description: 'Fork for a WebView patch.', private: false, fork: true, archived: false, pushedAt: at(40 * day), url: 'https://github.com/you/tauri', defaultBranch: 'dev', openIssues: 0, language: 'Rust' },
 ];
 
+const previewHead = (pull: number) => pull.toString(16).padStart(40, '0');
+const orbitRepo = 'orbit-labs/orbit';
 const pulls: Record<string, HubPull[]> = {
   'orbit-labs/orbit': [
-    { number: 130, title: 'Debounce library search and cache the index', author: 'you', state: 'open', head: 'feat/instant-search', base: 'main', updatedAt: at(25 * 60_000), url: 'https://github.com/orbit-labs/orbit/pull/130', review: 'review_required', checks: 'passing', additions: 86, deletions: 31, labels: ['performance'] },
-    { number: 127, title: 'Offline sync for the reading list', author: 'mara', state: 'draft', head: 'mara/offline-sync', base: 'main', updatedAt: at(4 * 3600_000), url: 'https://github.com/orbit-labs/orbit/pull/127', review: '', checks: 'pending', additions: 412, deletions: 58, labels: ['sync'] },
-    { number: 124, title: 'Fix dark mode contrast for muted text', author: 'devon', state: 'open', head: 'devon/contrast', base: 'main', updatedAt: at(day), url: 'https://github.com/orbit-labs/orbit/pull/124', review: 'changes_requested', checks: 'failing', additions: 14, deletions: 9, labels: ['design', 'a11y'] },
-    { number: 119, title: 'Bump vite from 7.1 to 7.3', author: 'dependabot', state: 'open', head: 'dependabot/npm/vite-7.3', base: 'main', updatedAt: at(3 * day), url: 'https://github.com/orbit-labs/orbit/pull/119', review: 'approved', checks: 'passing', additions: 22, deletions: 22, labels: ['dependencies'] },
+    { number: 130, repo: 'orbit-labs/orbit', headOid: previewHead(130), headRepoId: 'R_preview_orbit', title: 'Debounce library search and cache the index', author: 'you', state: 'open', head: 'feat/instant-search', base: 'main', updatedAt: at(25 * 60_000), url: 'https://github.com/orbit-labs/orbit/pull/130', review: 'review_required', checks: 'passing', additions: 86, deletions: 31, labels: ['performance'] },
+    { number: 127, repo: 'orbit-labs/orbit', headOid: previewHead(127), headRepoId: 'R_preview_orbit', title: 'Offline sync for the reading list', author: 'mara', state: 'draft', head: 'mara/offline-sync', base: 'main', updatedAt: at(4 * 3600_000), url: 'https://github.com/orbit-labs/orbit/pull/127', review: '', checks: 'pending', additions: 412, deletions: 58, labels: ['sync'] },
+    { number: 124, repo: 'orbit-labs/orbit', headOid: previewHead(124), headRepoId: 'R_preview_orbit', title: 'Fix dark mode contrast for muted text', author: 'devon', state: 'open', head: 'devon/contrast', base: 'main', updatedAt: at(day), url: 'https://github.com/orbit-labs/orbit/pull/124', review: 'changes_requested', checks: 'failing', additions: 14, deletions: 9, labels: ['design', 'a11y'] },
+    { number: 119, repo: 'orbit-labs/orbit', headOid: previewHead(119), headRepoId: 'R_preview_orbit', title: 'Bump vite from 7.1 to 7.3', author: 'dependabot', state: 'open', head: 'dependabot/npm/vite-7.3', base: 'main', updatedAt: at(3 * day), url: 'https://github.com/orbit-labs/orbit/pull/119', review: 'approved', checks: 'passing', additions: 22, deletions: 22, labels: ['dependencies'] },
   ],
   'orbit-labs/orbit-api': [
-    { number: 52, title: 'Stream search results over SSE', author: 'you', state: 'open', head: 'feat/sse', base: 'main', updatedAt: at(5 * 3600_000), url: 'https://github.com/orbit-labs/orbit-api/pull/52', review: 'review_required', checks: 'passing', additions: 230, deletions: 40, labels: [] },
+    { number: 52, repo: 'orbit-labs/orbit-api', headOid: previewHead(52), headRepoId: 'R_preview_orbit', title: 'Stream search results over SSE', author: 'you', state: 'open', head: 'feat/sse', base: 'main', updatedAt: at(5 * 3600_000), url: 'https://github.com/orbit-labs/orbit-api/pull/52', review: 'review_required', checks: 'passing', additions: 230, deletions: 40, labels: [] },
   ],
 };
 
@@ -45,9 +47,11 @@ const issues: Record<string, HubIssue[]> = {
 };
 
 const minute = 60_000;
-/** `pulls` empty with a pull_request event stands for a fork's run, matched by head branch. */
+/** A pull request event without explicit associations stays unverified, even on the same branch. */
 const run = (id: number, workflow: string, title: string, branch: string, state: string, ago: number, more: Partial<HubRun> = {}): HubRun =>
-  ({ id, workflow, title, branch, event: 'pull_request', state, createdAt: at(ago), startedAt: at(ago - 10_000), updatedAt: at(Math.max(0, ago - 4 * minute - 40_000)), url: `https://github.com/orbit-labs/orbit/actions/runs/${id}`, attempt: 1, pulls: [], ...more });
+  ({ id, workflow, title, branch, event: 'pull_request', state, createdAt: at(ago), startedAt: at(ago - 10_000), updatedAt: at(Math.max(0, ago - 4 * minute - 40_000)), url: `https://github.com/orbit-labs/orbit/actions/runs/${id}`, attempt: 1, attemptVerified: true, pulls: [], repo: orbitRepo, headRepoId: 'R_preview_orbit', workflowId: workflow === 'CI' ? 1 : id,
+    testedSha: previewHead(more.pulls?.[0] ?? id),
+    associations: (more.pulls ?? []).map(pull => ({ pull, repo: orbitRepo, sourceHeadSha: previewHead(pull) })), ...more });
 const runs: Record<string, HubRun[]> = {
   'orbit-labs/orbit': [
     run(9120, 'CI', 'Offline sync for the reading list', 'mara/offline-sync', 'in_progress', 4 * minute, { pulls: [127] }),
@@ -77,7 +81,7 @@ const runDetails: Record<number, RunDetails> = {
 export const previewHub = {
   runs: (repo: string): HubRunSnapshot => {
     const rows = structuredClone(runs[repo] ?? []);
-    return { runs: rows, totalCount: rows.length };
+    return { runs: rows, totalCount: rows.length, complete: true };
   },
   runDetails: (repo: string, id: number): RunDetails => structuredClone(repo in runs ? runDetails[id] ?? { jobs: [], artifacts: [], attempts: [] } : { jobs: [], artifacts: [], attempts: [] }),
   pulls: (repo: string): HubPull[] => structuredClone(pulls[repo] ?? []),

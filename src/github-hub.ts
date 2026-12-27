@@ -6,7 +6,7 @@
 import './github-hub.css';
 import { escape, icon, markdownHtml, morph, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
 import { projectTitle } from './project-title';
-import type { HubRunSnapshot } from './github-runs';
+import { normalizeRuns, type HubRunSnapshot, type RunResponse } from './github-runs';
 import { runsBody, statusBadge, type DetailsLoad, type HubRun, type RunDetails, type RunFilter } from './github-actions';
 import { cascade, trackSegment } from './motion';
 import { providerLogo } from './provider-logos';
@@ -16,12 +16,14 @@ import type { Project, Session, TaskLink } from './types';
 import { errorText } from './error-text';
 
 export interface HubRepo { nameWithOwner: string; description: string; private: boolean; fork: boolean; archived: boolean; pushedAt: string; url: string; defaultBranch: string; openIssues: number; language: string }
-export interface HubPull { number: number; title: string; author: string; state: string; head: string; base: string; updatedAt: string; url: string; review: string; checks: string; additions: number; deletions: number; labels: string[] }
+export interface HubPull { number: number; title: string; author: string; state: string; head: string; base: string; updatedAt: string; url: string; review: string; checks: string; additions: number; deletions: number; labels: string[]; repo?: string; headRepoId?: string | null; headOid?: string | null; mergeTestOid?: string | null }
 export interface HubIssue { number: number; title: string; author: string; updatedAt: string; url: string; comments: number; labels: string[]; assignees: string[] }
 export type { HubRun } from './github-actions';
 interface ProjectRepo { projectId: string; repo: string }
 type Tab = 'threads' | 'pulls' | 'issues' | 'actions';
 type Load<T> = { items?: T; error?: string; loading: boolean; at: number };
+
+type RunsLoad = Load<HubRunSnapshot> & { pairedPulls?: HubPull[]; paired?: boolean; retained?: HubRun[] };
 
 export interface HubHost {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
@@ -64,7 +66,8 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   let runFilter: RunFilter = { event: '', pull: 0, latest: false };
   const expanded = new Set<number>(), details = new Map<string, DetailsLoad>();
   const detailsKey = (run: HubRun) => `${selected}#${run.id}#${run.attempt}#${run.state}`;
-  const pulls = new Map<string, Load<HubPull[]>>(), issues = new Map<string, Load<HubIssue[]>>(), runs = new Map<string, Load<HubRunSnapshot>>();
+  const pulls = new Map<string, Load<HubPull[]>>(), issues = new Map<string, Load<HubIssue[]>>(), runs = new Map<string, RunsLoad>();
+  const pairGeneration = new Map<string, number>();
   const loads = { pulls, issues, actions: runs };
 
   root.classList.add('gh-hub');
@@ -97,6 +100,10 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   async function loadRepos(force = false): Promise<void> {
     if (repos && !force) return;
     reposError = '';
+    // Start an existing selection's paired refresh now, not after the repo list;
+    // it must stop presenting last-known evidence as fresh as soon as Refresh is clicked.
+    const refreshing = force ? selected : '';
+    if (refreshing) void loadItems(true);
     const [list, local] = await Promise.allSettled([host.call<HubRepo[]>('github_repos', { attended: true }), host.call<ProjectRepo[]>('github_project_repos', { attended: true })]);
     if (disposed) return;
     if (local.status === 'fulfilled') mapping = new Map(local.value.map(item => [item.repo, item.projectId]));
@@ -105,7 +112,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       if (!repo()) setSelectedRepo(repos.find(item => mapping.has(item.nameWithOwner))?.nameWithOwner ?? repos[0]?.nameWithOwner ?? '');
     } else { repos = repos ?? []; reposError = list.reason instanceof Error ? list.reason.message : String(list.reason); }
     render();
-    void loadItems(force);
+    if (!refreshing || refreshing !== selected) void loadItems(force);
   }
   async function loadItems(force = false): Promise<void> {
     const name = selected; if (!name) return;
@@ -117,7 +124,42 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       catch (cause) { cache.set(name, { error: errorText(cause), loading: false, at: Date.now() }); }
       if (!disposed && name === selected) render();
     };
-    await Promise.all([fetch(pulls, 'github_repo_pulls'), fetch(issues, 'github_repo_issues'), fetch(runs, 'github_repo_runs')]);
+    async function fetchPair(): Promise<void> {
+      const previous = runs.get(name);
+      if (!force && (previous?.loading || (previous && !previous.error && Date.now() - previous.at < STALE))) return;
+      const generation = (pairGeneration.get(name) ?? 0) + 1;
+      pairGeneration.set(name, generation);
+      runs.set(name, { ...previous, loading: true, at: previous?.at ?? 0 });
+      const oldPulls = pulls.get(name);
+      pulls.set(name, { ...oldPulls, loading: true, at: oldPulls?.at ?? 0 });
+      if (!disposed && name === selected) render();
+      const [pr, actions] = await Promise.allSettled([
+        host.call<HubPull[]>('github_repo_pulls', { repo: name, attended: true }).then(items => {
+          if (!Array.isArray(items)) throw new Error('Invalid pull-request response');
+          return items;
+        }),
+        host.call<RunResponse>('github_repo_runs', { repo: name, attended: true }).then(normalizeRuns),
+      ]);
+      if (disposed || pairGeneration.get(name) !== generation) return;
+      const at = Date.now();
+      const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
+      if (pr.status === 'fulfilled') pulls.set(name, { items: pr.value, loading: false, at });
+      else pulls.set(name, { loading: false, at, error: message(pr.reason) });
+      if (actions.status === 'fulfilled') {
+        const paired = pr.status === 'fulfilled';
+        const complete = paired && actions.value.complete;
+        const seen = new Set(actions.value.runs.map(run => run.id));
+        const retained = complete ? [] : [...(previous?.items?.runs ?? []), ...(previous?.retained ?? [])]
+          .filter(run => !seen.has(run.id));
+        runs.set(name, { items: actions.value, retained,
+          pairedPulls: paired ? pr.value : previous?.pairedPulls,
+          paired, loading: false, at, error: pr.status === 'rejected' ? message(pr.reason) : undefined });
+      } else {
+        runs.set(name, { ...previous, paired: false, loading: false, at: previous?.at ?? 0, error: message(actions.reason) });
+      }
+      if (name === selected) render();
+    }
+    await Promise.all([fetchPair(), fetch(issues, 'github_repo_issues')]);
   }
 
   function renderRepos(): void {
@@ -186,7 +228,10 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
     }
     if (tab === 'pulls') return loaded(pulls.get(name), items => pullsBody(items, project));
     if (tab === 'issues') return loaded(issues.get(name), items => issuesBody(items, project));
-    return loaded(runs.get(name), snapshot => runsBody(snapshot, pulls.get(name)?.items, runFilter, query, expanded, run => details.get(detailsKey(run))));
+    const actions = runs.get(name);
+    return loaded(actions, snapshot => runsBody(snapshot, actions?.pairedPulls, runFilter, query, expanded,
+      run => details.get(detailsKey(run)), Date.now(), { repo: name, paired: actions?.paired === true,
+        retained: actions?.retained, at: actions?.at, refreshing: actions?.loading, error: actions?.error }));
   }
 
   function threadsBody(project: Project | undefined): string {
@@ -326,7 +371,9 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
       return;
     }
     if (data.ghIssue && issue) { void issueAction(data.ghIssue as IssueAction, issue).catch(report); return; }
-    const run = runs.get(selected)?.items?.runs.find(item => item.id === Number(target.closest<HTMLElement>('[data-gh-run]')?.dataset.ghRun));
+    const actions = runs.get(selected);
+    const id = Number(target.closest<HTMLElement>('[data-gh-run]')?.dataset.ghRun);
+    const run = actions?.items?.runs.find(item => item.id === id) ?? actions?.retained?.find(item => item.id === id);
     if ('ghRunFix' in data && run) void fixRun(run).catch(report);
     if ('ghRunToggle' in data && run) void toggleRun(run);
   };

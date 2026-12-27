@@ -255,6 +255,10 @@ jobs:
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
             npx playwright test tests/bot-manifests.spec.ts tests/bot-collaboration.spec.ts tests/bots.spec.ts tests/bots-channels.spec.ts \
             --grep "bot manifests|bot collaboration|bot actions menu aligns|switches directly from a shared channel to a bot conversation|resized bot settings textareas" --workers=1
+      - name: Preserve GitHub Actions PR-head evidence
+        run: |
+          PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
+            npx playwright test tests/github-hub.spec.ts --grep "Actions keeps PR-head evidence, retry identity and stale snapshots separate" --workers=1
 
       - name: Exercise changes inspector scroll restoration
         run: |

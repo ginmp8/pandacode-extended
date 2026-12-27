@@ -367,6 +367,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let recentBotActivity=new Map<string,{
     ticketId:string; state:string; at:number; attempt:number;
   }>();
+  // Focus recovery belongs to the current activity inspection presentation only.
+  let teamActivityFocusGeneration=0;
 
   let effectReceipts: EffectReceipt[] = [], effectReceiptsLoaded = false;
   let runGraph: RunGraph | null = null, runGraphLoaded = false;
@@ -2129,6 +2131,9 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     }
   }
   async function reload(): Promise<void> {
+    // Public native refresh invalidates pending focus recovery, even if the
+    // refreshed Team and policy happen to have the same identity and revision.
+    teamActivityFocusGeneration++;
     // Every native reload invalidates older member reads, even if the selected
     // Team/member and policy revision happen to match again.
     memberChatEpoch.begin(memberChatContext());
@@ -2642,6 +2647,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       if (!cfg || workspaceView!=='team' || busy || loading) return;
       const teamId=cfg.id, policyRevision=cfg.policyRevision;
       const candidates=tickets.filter(item=>item.orchestrationId===teamId).slice(0,8);
+      const focusGeneration=++teamActivityFocusGeneration;
+      const hadFocus=document.activeElement===target;
+      let focusMoved=false, activityReadSettled=false;
+      const noteFocusMove=(event:FocusEvent)=>{if(event.target!==target) focusMoved=true;};
+      if (hadFocus) document.addEventListener('focusin',noteFocusMove);
       void work(async()=>{
         const snapshots:TicketDetails[]=[];
         try {
@@ -2654,6 +2664,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
             snapshots.push(snapshot);
           }
         } catch (cause) {
+          activityReadSettled=true;
           if (selected===teamId && current()?.policyRevision===policyRevision &&
               recentBotActivityTeamId===teamId && recentBotActivityLoaded) {
             recentBotActivityFailureTeamId=teamId;
@@ -2680,7 +2691,17 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         recentBotActivityTeamId=teamId;
         recentBotActivityLoaded=true;
         recentBotActivityFailureTeamId='';
-      });
+        activityReadSettled=true;
+      }).then(()=>{
+        document.removeEventListener('focusin',noteFocusMove);
+        const live=current();
+        if (!hadFocus || focusMoved || !activityReadSettled ||
+            focusGeneration!==teamActivityFocusGeneration || workspaceView!=='team' ||
+            teamPanel!=='overview' || !live || live.id!==teamId ||
+            live.policyRevision!==policyRevision || document.activeElement!==document.body) return;
+        host.querySelector<HTMLButtonElement>('[data-sa-load-team-activity]')
+          ?.focus({preventScroll:true});
+      },()=>document.removeEventListener('focusin',noteFocusMove));
       return;
     }
     if (target.hasAttribute('data-sa-refresh-team-demands')) {

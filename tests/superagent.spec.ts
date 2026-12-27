@@ -88,6 +88,7 @@ async function mountNativeFixture(page: Page, options: {
   activityFailsOnce?: boolean;
   activityDeferFirst?: boolean;
   activityFailOnRead?: number;
+  snapshotDeferReads?: number[];
   snapshotFailOnReads?: number[];
   councilObservation?: {
     nativeStatus:string; nativeRound:number; nativeStale:boolean;
@@ -209,6 +210,12 @@ async function mountNativeFixture(page: Page, options: {
         finalizationGate:opts.councilObservation===undefined ? 'not_pending' : 'council_required',
       };
     };
+    let resolveSnapshotRead:(()=>void)|null=null;
+    (window as unknown as {saFixtureResolveSnapshot:()=>void}).saFixtureResolveSnapshot=()=>{
+      if(!resolveSnapshotRead)throw Error('Expected pending native Ticket snapshot response');
+      resolveSnapshotRead();
+      resolveSnapshotRead=null;
+    };
     const mounted=mountSuperagent(host,async(command,args={})=>{
       if(command==='bots_list')return bots as never;
       if(command==='superagent_list')return [
@@ -285,7 +292,10 @@ async function mountNativeFixture(page: Page, options: {
       }
       if(command==='superagent_snapshot'){
         snapshotReads.push({args});
-        if(opts.snapshotFailOnReads?.includes(snapshotReads.length))
+        const readNumber=snapshotReads.length;
+        if(opts.snapshotDeferReads?.includes(readNumber))
+          await new Promise<void>(resolve=>{resolveSnapshotRead=resolve;});
+        if(opts.snapshotFailOnReads?.includes(readNumber))
           throw Error('Temporary native Ticket snapshot read failure');
         return snapshot(String(args.ticketId)) as never;
       }
@@ -2164,6 +2174,107 @@ test('Team activity keeps its last snapshot visible when a later inspection fail
     {args:{ticketId:'demand-1',limit:1}},
     {args:{ticketId:'demand-1',limit:1}},
   ]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]})
+    .saFixtureMutations)).toEqual([]);
+});
+
+test('Team activity restores keyboard focus after deferred inspection succeeds and fails',async({page})=>{
+  await page.goto('/?bots=sample');
+  // Wait for the real launch-composer handoff before mounting the fixture.
+  await expect(page.locator('#boot-prompt')).toHaveCount(0);
+  await expect(page.locator('#prompt')).toBeVisible();
+  const host=await mountNativeFixture(page,{
+    withTicket:true,withOtherTeam:true,snapshotDeferReads:[1,2,3],snapshotFailOnReads:[2],
+  });
+  await host.getByRole('button',{name:'Details'}).first().click();
+  const activity=host.getByRole('region',{name:'Recent native Team activity'});
+  const inspect=activity.getByRole('button',{name:'Inspect Worker activity'});
+  const snapshotReads=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureSnapshotReads:Array<{args:Record<string,unknown>}>
+  }).saFixtureSnapshotReads);
+  const resolveSnapshot=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureResolveSnapshot:()=>void
+  }).saFixtureResolveSnapshot());
+
+  await inspect.focus();
+  await expect(inspect).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect.poll(async()=>(await snapshotReads()).length).toBe(1);
+  await expect(host).toHaveAttribute('aria-busy','true');
+  expect(await snapshotReads()).toEqual([{args:{ticketId:'demand-1',limit:1}}]);
+  await expect.poll(()=>page.evaluate(()=>document.activeElement===document.body)).toBe(true);
+  await resolveSnapshot();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(activity).toContainText('Last recorded bot assignments');
+  await expect(activity).toContainText('Attempt 1');
+  await expect(inspect).toBeEnabled();
+  await expect(inspect).toBeFocused();
+
+  await page.keyboard.press('Enter');
+  await expect.poll(async()=>(await snapshotReads()).length).toBe(2);
+  await expect(host).toHaveAttribute('aria-busy','true');
+  await expect.poll(()=>page.evaluate(()=>document.activeElement===document.body)).toBe(true);
+  await resolveSnapshot();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(host.getByRole('alert')).toHaveText('Temporary native Ticket snapshot read failure');
+  await expect(inspect).toBeEnabled();
+  await expect(inspect).toBeFocused();
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]})
+    .saFixtureMutations)).toEqual([]);
+
+  await page.keyboard.press('Enter');
+  await expect.poll(async()=>(await snapshotReads()).length).toBe(3);
+  await expect(host).toHaveAttribute('aria-busy','true');
+  await page.evaluate(async()=>(window as unknown as {
+    saFixtureRefresh:()=>Promise<void>
+  }).saFixtureRefresh());
+  await resolveSnapshot();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect.poll(()=>page.evaluate(()=>document.activeElement===document.body)).toBe(true);
+  await expect(inspect).not.toBeFocused();
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]})
+    .saFixtureMutations)).toEqual([]);
+});
+
+test('Team activity does not steal focus after a deliberate move or blur',async({page})=>{
+  await page.goto('/?bots=sample');
+  await expect(page.locator('#boot-prompt')).toHaveCount(0);
+  await expect(page.locator('#prompt')).toBeVisible();
+  const host=await mountNativeFixture(page,{
+    withTicket:true,withOtherTeam:true,snapshotDeferReads:[1,2],
+  });
+  await host.getByRole('button',{name:'Details'}).first().click();
+  const outside=page.getByRole('button',{name:'New chat',exact:true});
+  const activity=host.getByRole('region',{name:'Recent native Team activity'});
+  const inspect=activity.getByRole('button',{name:'Inspect Worker activity'});
+  const snapshotReads=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureSnapshotReads:Array<{args:Record<string,unknown>}>
+  }).saFixtureSnapshotReads);
+  const resolveSnapshot=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureResolveSnapshot:()=>void
+  }).saFixtureResolveSnapshot());
+
+  await inspect.focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(async()=>(await snapshotReads()).length).toBe(1);
+  await expect(host).toHaveAttribute('aria-busy','true');
+  await outside.focus();
+  await expect(outside).toBeFocused();
+  await resolveSnapshot();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(outside).toBeFocused();
+
+  await inspect.focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(async()=>(await snapshotReads()).length).toBe(2);
+  await expect(host).toHaveAttribute('aria-busy','true');
+  await outside.focus();
+  await outside.evaluate(element=>(element as HTMLElement).blur());
+  await expect.poll(()=>page.evaluate(()=>document.activeElement===document.body)).toBe(true);
+  await resolveSnapshot();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect.poll(()=>page.evaluate(()=>document.activeElement===document.body)).toBe(true);
+  await expect(inspect).not.toBeFocused();
   expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]})
     .saFixtureMutations)).toEqual([]);
 });

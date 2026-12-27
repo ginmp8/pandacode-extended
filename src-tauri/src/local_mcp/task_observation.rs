@@ -2,6 +2,7 @@
 //! The cursor is the durable message ID, not an offset into a moving transcript.
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const PREVIEW_BYTES: usize = 2048;
 const MAX_PAGE: usize = 4;
@@ -242,6 +243,38 @@ fn observed_string(value: &Value, key: &str, max: usize) -> Value {
         .map(Value::String).unwrap_or(Value::Null)
 }
 
+fn changes_cursor(task: &str, run: Option<&str>, worker: Option<&str>, client: &str, message: i64, index: i64) -> String {
+    let position = format!("{message}:{index}");
+    let fields = ["get_task_changes", client, task, run.unwrap_or(""), worker.unwrap_or(""), position.as_str()];
+    let binding = fields.iter().map(|field| format!("{}:{}", field.len(), field)).collect::<String>();
+    // This is a selector binding, not an authentication token or grant.
+    let digest = format!("{:x}", Sha256::digest(binding.as_bytes()));
+    format!("v1{message}:{index}:{}", &digest[..16])
+}
+
+fn parse_changes_cursor(value: &str, task: &str, run: Option<&str>, worker: Option<&str>, client: &str) -> Result<(i64, i64), String> {
+    if let Some(token) = value.strip_prefix("v1") {
+        let (position, digest) = token.rsplit_once(':').ok_or("invalid_cursor: malformed change continuation.")?;
+        let (message, index) = position.split_once(':').ok_or("invalid_cursor: malformed change continuation.")?;
+        let message = message.parse::<i64>().ok().filter(|n| *n > 0 && n.to_string() == message)
+            .ok_or("invalid_cursor: invalid capture message ID.")?;
+        let index = index.parse::<i64>().ok().filter(|n| *n >= -1 && n.to_string() == index)
+            .ok_or("invalid_cursor: invalid file index.")?;
+        if digest.len() != 16 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || changes_cursor(task, run, worker, client, message, index) != value {
+            return Err("invalid_cursor: continuation does not match this change selector.".into());
+        }
+        return Ok((message, index));
+    }
+    // Legacy message_id:file_index continuations remain explicitly unbound.
+    let (message, index) = value.split_once(':').ok_or("invalid_cursor: expected capture ID and file index.")?;
+    let message = message.parse::<i64>().ok().filter(|n| *n > 0)
+        .ok_or("invalid_cursor: invalid capture ID.")?;
+    let index = index.parse::<i64>().ok().filter(|n| *n >= -1)
+        .ok_or("invalid_cursor: invalid file index.")?;
+    Ok((message, index))
+}
+
 /// Immutable, native turn-change capture metadata. No raw patches or command
 /// output are disclosed, and attribution/concurrent-capture flags are retained.
 pub(super) fn changes(db: &Connection, client_id: &str, args: &Value) -> Result<Value, String> {
@@ -266,12 +299,7 @@ pub(super) fn changes(db: &Connection, client_id: &str, args: &Value) -> Result<
     }
     let (after,index) = match args["cursor"].as_str() {
         None => (0i64,-1i64),
-        Some(cursor) => {
-            let (a,b) = cursor.split_once(':').ok_or("invalid_cursor: expected capture ID and file index.")?;
-            let a = a.parse::<i64>().ok().filter(|n|*n>0).ok_or("invalid_cursor: invalid capture ID.")?;
-            let b = b.parse::<i64>().ok().filter(|n|*n>=-1).ok_or("invalid_cursor: invalid file index.")?;
-            (a,b)
-        }
+        Some(cursor) => parse_changes_cursor(cursor, task_id, run_id, worker_id, client_id)?,
     };
     let limit = args["limit"].as_u64().unwrap_or(8);
     if !(1..=8).contains(&limit) { return Err("invalid_arguments: change limit must be between one and eight.".into()); }
@@ -311,7 +339,7 @@ pub(super) fn changes(db: &Connection, client_id: &str, args: &Value) -> Result<
     }
     Ok(json!({"taskId":task_id,"workerId":worker_id,"items":items,
         "source":"native_turn_change_capture","hasMore":has_more,
-        "nextCursor":has_more.then(||format!("{}:{}",last.0,last.1))}))
+        "nextCursor":has_more.then(||changes_cursor(task_id,run_id,worker_id,client_id,last.0,last.1))}))
 }
 
 #[cfg(all(not(test), target_os = "windows"))]
@@ -490,6 +518,25 @@ mod tests {
         let filtered=changes(db,&first,&json!({"task_id":task.id,"run_id":"root-run"})).unwrap();
         assert_eq!(filtered["items"].as_array().unwrap().len(),2);
         assert_eq!(filtered["items"][0]["runId"],"root-run");
+        db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,
+            saver_context_bytes,saver_context_present,prepared_at) VALUES('later-run',?1,?1,2,'codex','model','ask',0,0,2)", [&task.id]).unwrap();
+        let later_message:i64=db.query_row("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',2) RETURNING id",[&task.id],|r|r.get(0)).unwrap();
+        db.execute("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at) VALUES('later-capture',?1,?2,?3,2)",
+            params![task.id,later_message,summary.to_string()]).unwrap();
+        db.execute("INSERT INTO local_mcp_turn_changes(change_id,session_id,run_id) VALUES('later-capture',?1,'later-run')", [&task.id]).unwrap();
+        let later_page=changes(db,&first,&json!({"task_id":task.id,"run_id":"later-run","limit":1})).unwrap();
+        assert!(changes(db,&first,&json!({"task_id":task.id,"run_id":"root-run","cursor":later_page["nextCursor"]}))
+            .unwrap_err().starts_with("invalid_cursor:"));
+        assert!(changes(db,&first,&json!({"task_id":task.id,"cursor":later_page["nextCursor"]}))
+            .unwrap_err().starts_with("invalid_cursor:"));
+        assert!(changes(db,&first,&json!({"task_id":task.id,"run_id":"later-run","cursor":"v1not-a-cursor"}))
+            .unwrap_err().starts_with("invalid_cursor:"));
+        assert!(changes(db,&second,&json!({"task_id":task.id,"cursor":later_page["nextCursor"]}))
+            .unwrap_err().starts_with("task_not_owned:"));
+        assert!(changes(db,&first,&json!({"task_id":task.id,"worker_id":"missing","cursor":"bad"}))
+            .unwrap_err().starts_with("task_not_owned:"));
+        let legacy=changes(db,&first,&json!({"task_id":task.id,"run_id":"root-run","cursor":format!("{message}:0"),"limit":1})).unwrap();
+        assert_eq!(legacy["items"][0]["captureId"],"capture");
         assert!(changes(db,&first,&json!({"task_id":task.id,"run_id":"legacy-run"})).is_err());
 
         db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)",params![task.id,worker.id]).unwrap();
@@ -501,8 +548,13 @@ mod tests {
         db.execute("INSERT INTO local_mcp_turn_changes(change_id,session_id,run_id) VALUES('worker-capture',?1,'worker-run')",[worker.id]).unwrap();
         assert!(changes(db,&first,&json!({"task_id":task.id,"run_id":"worker-run"})).is_err());
         assert!(changes(db,&first,&json!({"task_id":task.id,"worker_id":"worker-1","run_id":"root-run"})).is_err());
-        let worker_page=changes(db,&first,&json!({"task_id":task.id,"worker_id":"worker-1","run_id":"worker-run"})).unwrap();
+        let worker_page=changes(db,&first,&json!({"task_id":task.id,"worker_id":"worker-1","run_id":"worker-run","limit":1})).unwrap();
         assert_eq!(worker_page["items"][0]["captureId"],"worker-capture");
+        let worker_next=changes(db,&first,&json!({"task_id":task.id,"worker_id":"worker-1","run_id":"worker-run","limit":1,"cursor":worker_page["nextCursor"]})).unwrap();
+        assert_eq!(worker_next["items"][0]["file"]["path"],"b.rs");
+        assert!(worker_page["nextCursor"].as_str().unwrap().len()<=42);
+        assert!(changes(db,&first,&json!({"task_id":task.id,"worker_id":"worker-1","cursor":worker_page["nextCursor"]}))
+            .unwrap_err().starts_with("invalid_cursor:"));
     }
 
     #[test]

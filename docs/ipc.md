@@ -372,6 +372,10 @@ uses a durable link written atomically with the native capture, and accepts only
 a run owned by the selected task and root/worker session. Each item reports
 `runId` when the capture has that explicit link and `null` for legacy or otherwise
 unlinked captures. Without `run_id`, the existing session aggregate remains.
+When a page has more items, `nextCursor` is an opaque continuation scoped to
+the exact client, task, run/aggregate, worker/aggregate selector and capture
+position. Pass it back unchanged with the same selector. Legacy raw
+`message_id:file_index` continuations remain accepted without selector binding.
 
 Task-scoped Run Script discovery, execution, and preview readiness commands are
 documented in [Run and preview](run-project.md). Execution uses the existing

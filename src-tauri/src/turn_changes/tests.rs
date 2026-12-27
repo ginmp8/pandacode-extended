@@ -97,7 +97,7 @@ fn run_capture_links_are_exact_session_scoped_and_transactional() {
     let wrong_id = wrong_session.summary.id.clone();
     persist_dated_for_run(&store, &task.id, wrong_session, 3, Some("other-session-run")).unwrap();
     let links: Vec<(String,String)> = {
-        let mut stmt=store.db.prepare("SELECT change_id,run_id FROM local_mcp_turn_changes ORDER BY change_id").unwrap();
+        let mut stmt=store.db.prepare("SELECT change_id,run_id FROM local_mcp_turn_changes ORDER BY run_id,change_id").unwrap();
         stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<std::result::Result<_,_>>().unwrap()
     };
     assert_eq!(links, vec![(first_id,"run-a".into()),(second_id,"run-b".into())]);
@@ -114,6 +114,98 @@ fn run_capture_links_are_exact_session_scoped_and_transactional() {
         (SELECT COUNT(*) FROM local_mcp_turn_changes WHERE change_id=?1)", [&failed_id],
         |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(counts,(0,0));
+}
+
+#[test]
+fn v79_upgrade_preserves_old_rows_and_v80_links_cascade_independently() {
+    let f = Fixture::new(false);
+    let db_path = f.base.join("upgrade.sqlite");
+    let mut store = Store::open(&db_path).unwrap();
+    let (client, _) = crate::local_mcp::pairing::store::issue_pending(&mut store.db, "fixture", 1).unwrap();
+    store.db.execute("INSERT INTO projects(id,name,path) VALUES('upgrade-project','Project','fixture')", []).unwrap();
+    let task = store.create_session("upgrade-project", "codex", "model", "ask").unwrap();
+    store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'upgrade-project',0)", params![task.id,client]).unwrap();
+    let run_config = crate::providers::RunConfig {
+        session_id: task.id.clone(), provider: "codex".into(), model: "model".into(),
+        reasoning_effort: None, mode: "ask".into(), reviewer_boundary: false,
+        reviewer_policy: None, cwd: "fixture".into(), resume_id: None, prompt: "fixture".into(),
+        instructions: String::new(), skill: None, goal: None, codex_settings: None, images: vec![],
+    };
+    crate::local_mcp::run_observation::prepare(&store, &run_config, "preexisting-run", 1).unwrap();
+    let linked_capture = capture(&f, || f.write("before.txt", "old capture\n"));
+    let linked_id = linked_capture.summary.id.clone();
+    persist_dated(&store, &task.id, linked_capture, 1).unwrap();
+    let unrelated_capture = capture(&f, || f.write("unrelated.txt", "unrelated capture\n"));
+    let unrelated_id = unrelated_capture.summary.id.clone();
+    persist_dated(&store, &task.id, unrelated_capture, 2).unwrap();
+
+    // Deterministically downgrade only the v80 objects, leaving all v79 data intact.
+    store.db.execute_batch("DROP TABLE local_mcp_turn_changes;
+        DROP INDEX local_mcp_runs_id_session;
+        DROP INDEX turn_changes_id_session;
+        PRAGMA user_version=79;").unwrap();
+    let v79: i64 = store.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(v79, 79);
+    let absent: i64 = store.db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN
+        ('local_mcp_turn_changes','local_mcp_turn_changes_run','local_mcp_runs_id_session','turn_changes_id_session')", [], |r| r.get(0)).unwrap();
+    assert_eq!(absent, 0);
+    drop(store);
+
+    let store = Store::open(&db_path).unwrap();
+    let version: i64 = store.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 80);
+    let old_run: (String, String) = store.db.query_row("SELECT run_id,session_id FROM local_mcp_runs WHERE run_id='preexisting-run'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(old_run, ("preexisting-run".into(), task.id.clone()));
+    let captures: Vec<String> = { let mut q=store.db.prepare("SELECT id FROM turn_changes ORDER BY id").unwrap(); q.query_map([],|r|r.get(0)).unwrap().collect::<std::result::Result<_,_>>().unwrap() };
+    assert_eq!(captures.len(), 2);
+    assert!(captures.contains(&linked_id) && captures.contains(&unrelated_id));
+    let links: i64 = store.db.query_row("SELECT COUNT(*) FROM local_mcp_turn_changes", [], |r| r.get(0)).unwrap();
+    assert_eq!(links, 0);
+    let integrity: Vec<String> = { let mut q=store.db.prepare("PRAGMA foreign_key_check").unwrap(); q.query_map([],|r|Ok(format!("{}:{}",r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).unwrap().collect::<std::result::Result<_,_>>().unwrap() };
+    assert!(integrity.is_empty(), "foreign key violations: {integrity:?}");
+
+    store.db.execute("INSERT INTO local_mcp_turn_changes(change_id,session_id,run_id) VALUES(?1,?2,?3)", params![linked_id,task.id,"preexisting-run"]).unwrap();
+    store.db.execute("DELETE FROM local_mcp_runs WHERE run_id='preexisting-run'", []).unwrap();
+    let linked_count: i64 = store.db.query_row("SELECT COUNT(*) FROM local_mcp_turn_changes WHERE change_id=?1", [&linked_id], |r| r.get(0)).unwrap();
+    assert_eq!(linked_count, 0);
+    let capture_count: i64 = store.db.query_row("SELECT COUNT(*) FROM turn_changes WHERE id=?1", [&linked_id], |r| r.get(0)).unwrap();
+    assert_eq!(capture_count, 1);
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM turn_changes WHERE id=?1", [&unrelated_id], |r| r.get::<_,i64>(0)).unwrap(), 1);
+
+    // Reinsert a run and link, then verify deleting the capture only removes its link.
+    crate::local_mcp::run_observation::prepare(&store, &run_config, "second-run", 2).unwrap();
+    store.db.execute("INSERT INTO local_mcp_turn_changes(change_id,session_id,run_id) VALUES(?1,?2,'second-run')", params![linked_id,task.id]).unwrap();
+    store.db.execute("DELETE FROM turn_changes WHERE id=?1", [&linked_id]).unwrap();
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM local_mcp_turn_changes WHERE change_id=?1", [&linked_id], |r| r.get::<_,i64>(0)).unwrap(), 0);
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM turn_changes WHERE id=?1", [&unrelated_id], |r| r.get::<_,i64>(0)).unwrap(), 1);
+}
+
+#[test]
+fn v79_link_migration_failure_rolls_back_all_v80_ddl() {
+    let f = Fixture::new(false);
+    let db_path = f.base.join("failed-upgrade.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    store.db.execute_batch("DROP TABLE local_mcp_turn_changes;
+        DROP INDEX local_mcp_runs_id_session;
+        DROP INDEX turn_changes_id_session;
+        CREATE TABLE local_mcp_turn_changes_run(id INTEGER);
+        PRAGMA user_version=79;").unwrap();
+    let before: i64 = store.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(before, 79);
+    drop(store);
+
+    let error = match Store::open(&db_path) { Ok(_) => panic!("v79 migration unexpectedly succeeded"), Err(error) => error };
+    assert!(error.contains("already a table named local_mcp_turn_changes_run"), "unexpected migration error: {error}");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let after: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, 79);
+    let v80_indexes: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN
+        ('turn_changes_id_session','local_mcp_runs_id_session','local_mcp_turn_changes_run')", [], |r| r.get(0)).unwrap();
+    assert_eq!(v80_indexes, 0);
+    let link_table: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='local_mcp_turn_changes'", [], |r| r.get(0)).unwrap();
+    assert_eq!(link_table, 0);
+    let conflict_table: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='local_mcp_turn_changes_run'", [], |r| r.get(0)).unwrap();
+    assert_eq!(conflict_table, 1);
 }
 
 fn capture(f: &Fixture, edit: impl FnOnce()) -> Captured {

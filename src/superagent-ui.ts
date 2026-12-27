@@ -2780,7 +2780,23 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       const cfg=current();
       if (!cfg || !memberHistoryIsVisible() || busy || loading) return;
       const older=target.hasAttribute('data-sa-load-older-member-history');
-      void work(async()=>{await loadMemberHistory(cfg,older);});
+      const hadFocus=document.activeElement===target;
+      let focusMoved=false;
+      const noteFocusMove=(event:FocusEvent)=>{if(event.target!==target) focusMoved=true;};
+      let restoreHistoryFocus=false;
+      if (hadFocus) document.addEventListener('focusin',noteFocusMove);
+      void work(async()=>{
+        try { restoreHistoryFocus=await loadMemberHistory(cfg,older); }
+        catch (cause) { restoreHistoryFocus=true; throw cause; }
+      }).then(()=>{
+        document.removeEventListener('focusin',noteFocusMove);
+        if (!hadFocus || focusMoved || !restoreHistoryFocus || document.activeElement!==document.body) return;
+        const focusTarget=older
+          ? host.querySelector<HTMLButtonElement>('[data-sa-load-older-member-history]') ??
+            host.querySelector<HTMLButtonElement>('[data-sa-load-member-history]')
+          : host.querySelector<HTMLButtonElement>('[data-sa-load-member-history]');
+        focusTarget?.focus({preventScroll:true});
+      },()=>document.removeEventListener('focusin',noteFocusMove));
       return;
     }
     if (target.dataset.saMemberChat) {

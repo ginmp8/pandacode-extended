@@ -82,6 +82,7 @@ async function mountNativeFixture(page: Page, options: {
   demandAdmission?: 'denied'|'launchFailed';
   archiveProviderUnsettled?: boolean;
   memberHistory?: boolean; memberHistoryCrossTeam?: boolean; memberHistoryDeferReads?: number[];
+  memberHistoryFailReads?: number[];
   omitRunAssignmentOnRefresh?: boolean;
   activityRows?: number;
   activityFailsOnce?: boolean;
@@ -275,6 +276,8 @@ async function mountNativeFixture(page: Page, options: {
             const fixture=window as unknown as {saResolveMemberHistory:Array<(rows:typeof list)=>void>};
             (fixture.saResolveMemberHistory??=[])[historyRead]=resolve;
           }) as never;
+        if(opts.memberHistoryFailReads?.includes(historyRead))
+          throw Error('Temporary native member history read failure');
         return (opts.memberHistoryCrossTeam ? [all.at(-1)] : list) as never;
       }
       if(command==='superagent_snapshot')return snapshot(String(args.ticketId)) as never;
@@ -551,6 +554,107 @@ test('Team member history opens exact attempts and pages beyond the recent Ticke
   await expect(history).toContainText('other-team-ticket');
   await expect(history).not.toContainText('ticket-0');
   expect(await page.evaluate(()=> (window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations)).toEqual([]);
+});
+
+test('Team member history returns keyboard focus to live load and retry controls',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,memberHistory:true,memberHistoryFailReads:[3]});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  const load=history.getByRole('button',{name:'Load chat history'});
+  await load.focus();
+  await load.press('Enter');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  const refresh=history.getByRole('button',{name:'Refresh chat history'});
+  await expect(refresh).toBeFocused();
+
+  const older=history.getByRole('button',{name:'Load older chats'});
+  await older.focus();
+  await older.press('Enter');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(22);
+  await expect(history.getByRole('button',{name:'Load older chats'})).toHaveCount(0);
+  await expect(refresh).toBeFocused();
+
+  await refresh.press('Enter');
+  const retry=history.getByRole('button',{name:'Load chat history'});
+  await expect(host.getByRole('alert')).toContainText('Temporary native member history read failure');
+  await expect(retry).toBeFocused();
+  await retry.press('Enter');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  await expect(history.getByRole('button',{name:'Refresh chat history'})).toBeFocused();
+});
+
+test('Team member history keeps deliberate focus through deferred success and stale rerenders',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,memberHistory:true,memberHistoryDeferReads:[2,3]});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  const load=history.getByRole('button',{name:'Load chat history'});
+  await load.focus();
+  await load.press('Enter');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  const refresh=history.getByRole('button',{name:'Refresh chat history'});
+  await refresh.focus();
+  await refresh.press('Enter');
+  await expect.poll(()=>page.evaluate(()=>Boolean(
+    (window as unknown as {saResolveMemberHistory?:Array<unknown>}).saResolveMemberHistory?.[2]))).toBe(true);
+  const outside=page.getByRole('button',{name:'New chat',exact:true});
+  await outside.focus();
+  await expect(outside).toBeFocused();
+  await page.evaluate(()=>{
+    (window as unknown as {saResolveMemberHistory:Array<(rows:unknown[])=>void>})
+      .saResolveMemberHistory[2]([]);
+  });
+  await expect(history).toContainText('No recorded native chats');
+  await expect(outside).toBeFocused();
+
+  const refreshed=history.getByRole('button',{name:'Refresh chat history'});
+  await refreshed.focus();
+  await refreshed.press('Enter');
+  await expect.poll(()=>page.evaluate(()=>Boolean(
+    (window as unknown as {saResolveMemberHistory?:Array<unknown>}).saResolveMemberHistory?.[3]))).toBe(true);
+  await outside.focus();
+  await page.evaluate(async()=>(window as unknown as {saFixtureRefresh:()=>Promise<void>}).saFixtureRefresh());
+  await page.evaluate(()=>{
+    (window as unknown as {saResolveMemberHistory:Array<(rows:unknown[])=>void>})
+      .saResolveMemberHistory[3]([{id:'late-worker-assignment',ticketId:'late-worker-ticket',
+        orchestrationId:'team-1',botId:'worker',sessionId:'late-worker-session',attempt:1,
+        state:'finished',createdAt:5000,updatedAt:6000,archived:false}]);
+  });
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(0);
+  await expect(history).not.toContainText('late-worker-ticket');
+  await expect(outside).toBeFocused();
+});
+
+test('Team member history does not recover focus after deliberate outside focus and blur',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,memberHistory:true,memberHistoryDeferReads:[2]});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  const older=history.getByRole('button',{name:'Load older chats'});
+  await older.focus();
+  await older.press('Enter');
+  await expect.poll(()=>page.evaluate(()=>Boolean(
+    (window as unknown as {saResolveMemberHistory?:Array<unknown>}).saResolveMemberHistory?.[2]))).toBe(true);
+  const outside=page.getByRole('button',{name:'New chat',exact:true});
+  await outside.focus();
+  await expect(outside).toBeFocused();
+  await outside.evaluate(button=>button.blur());
+  await expect.poll(()=>page.evaluate(()=>document.activeElement===document.body)).toBe(true);
+  await page.evaluate(()=>{
+    (window as unknown as {saResolveMemberHistory:Array<(rows:unknown[])=>void>}).saResolveMemberHistory[2]([]);
+  });
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(20);
+  await expect(older).toHaveCount(0);
+  await expect.poll(()=>page.evaluate(()=>document.activeElement===document.body)).toBe(true);
+  await expect(history.getByRole('button',{name:'Refresh chat history'})).not.toBeFocused();
 });
 
 test('leaving and returning to Team overview invalidates the original member chat request',async({page})=>{

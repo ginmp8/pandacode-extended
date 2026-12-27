@@ -277,6 +277,23 @@ test('Actions clear only the pull filter when switching repositories', async ({ 
   await expect(event).toHaveValue('pull_request');
 });
 
+test('Actions expose both GitHub links and filter by the secondary PR', async ({ page }) => {
+  await page.route('**/src/preview-github-hub.ts*', async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace(/pulls: *\[127\]/, 'pulls: [127, 132]');
+    await route.fulfill({ response, body });
+  });
+  await openHub(page);
+  await tab(page, /Actions/).click();
+  const run = hub(page).locator('[data-gh-run="9120"]');
+  await expect(run.locator('.gh-run-pull')).toHaveText(['#127', '#132']);
+  for (const number of [127, 132])
+    await expect(run.locator(`[data-gh-run-pull="${number}"]`)).toHaveAccessibleName(new RegExp(`#${number} .*Linked by GitHub`));
+  await hub(page).getByRole('combobox', { name: 'Filter runs by pull request' }).selectOption('132');
+  await expect(hub(page).locator('.gh-run')).toHaveCount(1);
+  await expect(run).toBeVisible();
+});
+
 test('Actions show each run’s event, pull request, attempts and duration, filtered by event and pull request', async ({ page }) => {
   await openHub(page);
   await tab(page, /Actions/).click();

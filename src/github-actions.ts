@@ -4,7 +4,7 @@
  * `github_run_details`: each job's steps and check-run summary, and a re-run's earlier attempts.
  * Runs GitHub couldn't start (`startup_failure`) read "Didn't start". */
 import { escape, icon } from './dom';
-import { association, completeness, filterRuns, type HubRunSnapshot } from './github-runs';
+import { associations, completeness, filterRuns, type HubRunSnapshot } from './github-runs';
 import { age } from './github-hub-prompts';
 import { glyph, type HubPull } from './github-hub';
 
@@ -54,7 +54,7 @@ export function size(bytes: number): string {
 
 function filters(runs: HubRun[], pulls: HubPull[] | undefined, filter: RunFilter): string {
   const events = [...new Set(runs.map(run => run.event).filter(Boolean))].sort();
-  const numbers = [...new Set([...runs.map(run => association(run, pulls)?.number ?? 0).filter(Boolean), ...(filter.pull ? [filter.pull] : [])])].sort((a, b) => b - a);
+  const numbers = [...new Set([...runs.flatMap(run => associations(run, pulls).map(link => link.number)), ...(filter.pull ? [filter.pull] : [])])].sort((a, b) => b - a);
   const option = (value: string | number, label: string, on: boolean) => `<option value="${escape(String(value))}" ${on ? 'selected' : ''}>${escape(label)}</option>`;
   return `<div class="gh-run-filters">
     <select data-gh-run-filter="event" aria-label="Filter runs by event">${option('', 'All events', !filter.event)}${events.map(event => option(event, eventLabel(event), event === filter.event)).join('')}</select>
@@ -90,14 +90,16 @@ export function runsBody(snapshot: HubRunSnapshot, pulls: HubPull[] | undefined,
     ? `Loaded ${runs.length} of ${totalCount} runs.` : `Loaded ${runs.length} runs. Total unknown.`} Filters apply to loaded runs only.</p>`;
   const list = filterRuns(runs, pulls, filter, query);
   const row = (run: HubRun) => {
-    const link = association(run, pulls), pull = link?.number;
-    const inferred = link?.source === 'inferred';
-    const label = `Show runs for #${pull} · ${inferred ? 'Inferred from same head branch' : 'Linked by GitHub'} · ${escape(run.branch)}`;
+    const chips = associations(run, pulls).map(({ number: pull, source }) => {
+      const inferred = source === 'inferred';
+      const label = `Show runs for #${pull} · ${inferred ? 'Inferred from same head branch' : 'Linked by GitHub'} · ${escape(run.branch)}`;
+      return `<button type="button" class="gh-ref gh-run-pull" data-gh-run-pull="${pull}" aria-label="${label}" title="${label}">${glyph('pull')}#${pull}</button>${inferred ? '<span class="gh-ref">Inferred</span>' : ''}`;
+    }).join('');
     const open = expanded.has(run.id), time = runDuration(run, now);
     const fix = run.state === 'failed' || run.state === 'not_started' ? `<button type="button" class="gh-act gh-primary" data-gh-run-fix>${icon('spark')}Fix</button>` : '';
     return `<div class="gh-run-item"><div class="gh-row gh-run" data-gh-run="${run.id}" tabindex="-1">${statusBadge(run.state)}<span class="gh-workflow">${escape(run.workflow)}</span>
-        ${pull ? `<button type="button" class="gh-ref gh-run-pull" data-gh-run-pull="${pull}" aria-label="${label}" title="${label}">${glyph('pull')}#${pull}</button>${inferred ? '<span class="gh-ref">Inferred</span>' : ''}` : ''}<span class="gh-row-title" title="${escape(run.title)}">${escape(run.title)}</span>
-        <span class="gh-row-meta"><span class="gh-event" data-event="${escape(run.event)}">${escape(eventLabel(run.event))}</span>${pull ? '' : `<span class="gh-ref" title="${escape(run.branch)}">${glyph('pull')}${escape(run.branch)}</span>`}${run.attempt > 1 ? `<span class="gh-attempt" title="Attempt ${run.attempt}">×${run.attempt}</span>` : ''}${time ? `<span class="gh-duration" title="Duration">${escape(time)}</span>` : ''}</span>
+        ${chips}<span class="gh-row-title" title="${escape(run.title)}">${escape(run.title)}</span>
+        <span class="gh-row-meta"><span class="gh-event" data-event="${escape(run.event)}">${escape(eventLabel(run.event))}</span>${chips ? '' : `<span class="gh-ref" title="${escape(run.branch)}">${glyph('pull')}${escape(run.branch)}</span>`}${run.attempt > 1 ? `<span class="gh-attempt" title="Attempt ${run.attempt}">×${run.attempt}</span>` : ''}${time ? `<span class="gh-duration" title="Duration">${escape(time)}</span>` : ''}</span>
         <time>${escape(age(run.createdAt))}</time>
         <span class="gh-actions"><button type="button" class="gh-act" data-gh-run-toggle aria-expanded="${open}" aria-controls="gh-run-${run.id}">${icon('chevron')}Details</button><button type="button" class="gh-act" data-gh-open="${escape(run.url)}">${icon('external')}Open</button>${fix}</span></div>
       ${open ? `<div class="gh-run-details" id="gh-run-${run.id}">${detailsBody(run, details(run), now)}</div>` : ''}</div>`;

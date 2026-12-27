@@ -65,6 +65,9 @@ test('restores focus to the exact Feature controls toggle after a Local MCP chan
 });
 
 test('duplicate Local MCP display notifications show one finished task without stealing the open draft', async ({ page, baseURL }) => {
+  // This full preview fixture has a cold-start cost; keep all assertion deadlines unchanged.
+  // Hosted CI reached the final assertions at the 20-second global test budget.
+  test.setTimeout(35_000);
   const origin = new URL(baseURL!).origin;
   // The real application preview is local-only. No request may leave this fixture.
   await page.route('**/*', route =>

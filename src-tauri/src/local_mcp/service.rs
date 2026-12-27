@@ -1245,7 +1245,6 @@ impl DesktopExecutor {
             execution_ids.extend(workers);
         }
         drop(store);
-        let mut execution_ids = execution_ids;
         execution_ids.sort();
         execution_ids.dedup();
         let states = execution_ids.iter().filter_map(|id| agents.get(id).map(|agent| {

@@ -98,6 +98,31 @@ pub(crate) fn observes_progress(event: &AgentEvent) -> bool {progress_kind(event
 fn sha256(text: &str) -> String {format!("{:x}",Sha256::digest(text.as_bytes()))}
 
 #[cfg(any(target_os = "windows", test))]
+fn execution_cursor(client: &str, task: &str, run: Option<&str>, position: i64) -> String {
+    let position=position.to_string();
+    let fields=["get_task_executions",client,task,run.unwrap_or(""),position.as_str()];
+    let binding=fields.iter().map(|field|format!("{}:{}",field.len(),field)).collect::<String>();
+    format!("v1:{position}:{}",&sha256(&binding)[..16])
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_execution_cursor(value: &str, client: &str, task: &str) -> Result<i64> {
+    if let Some(token)=value.strip_prefix("v1:") {
+        let (position,digest)=token.split_once(':').ok_or("invalid_cursor: invalid execution cursor.")?;
+        let parsed=position.parse::<i64>().ok().filter(|n|*n>=0 && n.to_string()==position)
+            .ok_or("invalid_cursor: invalid execution cursor.")?;
+        if digest.len()!=16 || !digest.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || execution_cursor(client,task,None,parsed)!=value {
+            return Err("invalid_cursor: execution cursor does not match this task and client.".into());
+        }
+        return Ok(parsed);
+    }
+    // Legacy numeric positions remain accepted and unbound for compatibility.
+    value.parse::<i64>().ok().filter(|n|*n>=0)
+        .ok_or_else(||"invalid_cursor: invalid execution cursor.".into())
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn event_cursor(task: &str, run: Option<&str>, worker: Option<&str>, client: &str, position: i64) -> String {
     let position_text=position.to_string();
     let fields = ["get_task_events", client, task, run.unwrap_or(""), worker.unwrap_or(""), position_text.as_str()];
@@ -254,7 +279,7 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
         return Err("invalid_arguments: choose run_id for a refresh or cursor for a page.".into());
     }
     let after = match args["cursor"].as_str() {
-        Some(value) => value.parse::<i64>().ok().filter(|value| *value>=0).ok_or("invalid_cursor: invalid execution cursor.")?,
+        Some(value) => parse_execution_cursor(value,client,task_id)?,
         None => 0,
     };
     let limit = args["limit"].as_u64().unwrap_or(10);
@@ -295,9 +320,10 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
             "finishedAt":r.get::<_,Option<i64>>(19)?,"outcome":r.get::<_,Option<String>>(20)?})))
     }).map_err(|e|e.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     let has_more = rows.len()>limit as usize;
-    let last = rows.iter().take(limit as usize).next_back().map_or(after,|r|r.0).to_string();
+    let last = rows.iter().take(limit as usize).next_back().map_or(after,|r|r.0);
     let items = rows.into_iter().take(limit as usize).map(|r|r.1).collect::<Vec<Value>>();
-    Ok(json!({"taskId":task_id,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||last.clone()),"afterCursor":last,
+    let cursor=run_id.is_none().then(||execution_cursor(client,task_id,None,last));
+    Ok(json!({"taskId":task_id,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||cursor.clone()).flatten(),"afterCursor":cursor,
         "evidenceScope":"Native launch configuration and separately reported thread settings; missing values are not inferred."}))
 }
 
@@ -642,5 +668,50 @@ mod tests {
         assert!(guidance_present(&format!("task{guidance}\nextra"),&hash,guidance.len()));
         assert!(!guidance_present("task without guidance",&hash,guidance.len()));
         assert!(!guidance_present(&guidance.replace("Ultra","Light"),&hash,guidance.len()));
+    }
+
+    #[test]
+    fn execution_cursors_are_bound_to_task_client_and_run_selector() {
+        let mut store=Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client,_)=super::super::pairing::store::issue_pending(&mut store.db,"client",1).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        let task=store.create_session("p","codex","fixture-model","full").unwrap();
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,client]).unwrap();
+        store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[&client]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[&client]).unwrap();
+        for (run,turn) in [("first-run",1),("later-run",2)] {
+            store.db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,
+                saver_context_bytes,saver_context_present,prepared_at) VALUES(?1,?2,?2,?3,'codex','fixture-model','full',0,0,1)",
+                params![run,task.id,turn]).unwrap();
+        }
+        let aggregate=page(&store.db,&client,&json!({"task_id":task.id,"limit":1})).unwrap();
+        assert_eq!(aggregate["items"][0]["runId"],"first-run");
+        assert!(aggregate["afterCursor"].as_str().unwrap().len()<=39);
+        assert_eq!(execution_cursor(&client,&task.id,None,i64::MAX).len(),39);
+        let later=page(&store.db,&client,&json!({"task_id":task.id,"run_id":"later-run"})).unwrap();
+        assert_eq!(later["items"].as_array().unwrap().len(),1);
+        assert_eq!(later["items"][0]["runId"],"later-run");
+        assert!(later["nextCursor"].is_null());
+        assert!(later["afterCursor"].is_null());
+        let later_again=page(&store.db,&client,&json!({"task_id":task.id,"run_id":"later-run"})).unwrap();
+        assert_eq!(later_again["items"],later["items"]);
+        assert!(later_again["nextCursor"].is_null() && later_again["afterCursor"].is_null());
+        let legacy=page(&store.db,&client,&json!({"task_id":task.id,"cursor":"0","limit":1})).unwrap();
+        assert_eq!(legacy["items"][0]["runId"],"first-run");
+        assert!(aggregate["nextCursor"].as_str().unwrap().starts_with("v1:"));
+        let continued=page(&store.db,&client,&json!({"task_id":task.id,"cursor":aggregate["nextCursor"]})).unwrap();
+        assert_eq!(continued["items"][0]["runId"],"later-run");
+        assert_ne!(continued["afterCursor"],aggregate["nextCursor"]);
+        assert!(continued["nextCursor"].is_null());
+        assert!(page(&store.db,&client,&json!({"task_id":task.id,"cursor":"v1:01:bad"})).unwrap_err().starts_with("invalid_cursor:"));
+        assert!(page(&store.db,&client,&json!({"task_id":task.id,"cursor":aggregate["nextCursor"],"run_id":"later-run"})).unwrap_err().starts_with("invalid_arguments:"));
+        let other=super::super::pairing::store::issue_pending(&mut store.db,"other",2).unwrap().0;
+        store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[&other]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[&other]).unwrap();
+        assert!(page(&store.db,&other,&json!({"task_id":task.id,"cursor":aggregate["nextCursor"]})).unwrap_err().starts_with("task_not_owned:"));
+        let other_task=store.create_session("p","codex","fixture-model","full").unwrap();
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![other_task.id,client]).unwrap();
+        assert!(page(&store.db,&client,&json!({"task_id":other_task.id,"cursor":aggregate["nextCursor"]})).unwrap_err().starts_with("invalid_cursor:"));
+        assert!(page(&store.db,&client,&json!({"task_id":other_task.id,"cursor":"0"})).is_ok(),"legacy raw positions are unbound");
     }
 }

@@ -8,6 +8,32 @@ use std::path::Path;
 type Result<T> = std::result::Result<T,String>;
 const MAX_RECEIPTS_PER_RUN: i64 = 64;
 
+#[cfg(any(target_os="windows",test))]
+fn tests_cursor(tool: &str, client: &str, task: &str, run: Option<&str>, worker: Option<&str>, position: i64) -> String {
+    let position = position.to_string();
+    let fields = [tool, client, task, run.unwrap_or(""), worker.unwrap_or(""), position.as_str()];
+    let binding = fields.iter().map(|field| format!("{}:{}", field.len(), field)).collect::<String>();
+    let digest = format!("{:x}", Sha256::digest(binding.as_bytes()));
+    format!("v1:{position}:{}", &digest[..16])
+}
+
+#[cfg(any(target_os="windows",test))]
+fn parse_tests_cursor(value: &str, client: &str, task: &str, run: Option<&str>, worker: Option<&str>) -> Result<i64> {
+    if let Some(token) = value.strip_prefix("v1:") {
+        let (position, digest) = token.split_once(':').ok_or("invalid_cursor: malformed test continuation.")?;
+        let position = position.parse::<i64>().ok().filter(|n| *n >= 0 && n.to_string() == position)
+            .ok_or("invalid_cursor: invalid test receipt position.")?;
+        if digest.len() != 16 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || tests_cursor("get_task_tests", client, task, run, worker, position) != value {
+            return Err("invalid_cursor: continuation does not match this test selector.".into());
+        }
+        return Ok(position);
+    }
+    // Legacy numeric positions remain accepted and unbound for compatibility.
+    value.parse::<i64>().ok().filter(|n| *n >= 0)
+        .ok_or_else(|| "invalid_cursor: invalid test receipt cursor.".into())
+}
+
 pub(crate) fn install_schema(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS local_mcp_tests(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,7 +156,7 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
         if !owned {return Err("task_not_owned: run does not belong to this test stream.".into());}
     }
     let after=match args["cursor"].as_str() {
-        Some(v)=>v.parse::<i64>().ok().filter(|v|*v>=0).ok_or("invalid_cursor: invalid test receipt cursor.")?,
+        Some(v)=>parse_tests_cursor(v,client,task,run,worker)?,
         None=>0,
     };
     let limit=args["limit"].as_u64().unwrap_or(10);
@@ -152,8 +178,9 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
     let more=rows.len()>limit as usize;
     let last=rows.iter().take(limit as usize).next_back().map_or(after,|r|r.0);
     let items=rows.into_iter().take(limit as usize).map(|r|r.1).collect::<Vec<Value>>();
-    let mut page=json!({"taskId":task,"items":items,"hasMore":more,"nextCursor":more.then(||last.to_string()),
-        "afterCursor":last.to_string(),"receiptLimitPerRun":MAX_RECEIPTS_PER_RUN,
+    let mut page=json!({"taskId":task,"items":items,"hasMore":more,
+        "nextCursor":more.then(||tests_cursor("get_task_tests",client,task,run,worker,last)),
+        "afterCursor":tests_cursor("get_task_tests",client,task,run,worker,last),"receiptLimitPerRun":MAX_RECEIPTS_PER_RUN,
         "supportedCommands":["cargo test","npm test"],"provider":"codex",
         "evidenceScope":"Native provider command exits and matching bounded Git checkout snapshots at observation boundaries; not CI, ignored-file coverage, or independent proof of test assertions."});
     if let Some(run)=run {page["runId"]=json!(run);}
@@ -190,6 +217,46 @@ mod tests {
         tool.input=format!("cargo test\nWorking directory: {}",cwd.display());
         tool.name="Tool".into();
         assert!(!is_test_event(&tool));
+    }
+
+    #[test]
+    fn receipt_cursor_from_later_run_does_not_skip_earlier_aggregate_receipts() {
+        let mut store=Store::open(Path::new(":memory:")).unwrap();
+        let (client,_)=super::super::pairing::store::issue_pending(&mut store.db,"first",1).unwrap();
+        let db=&store.db;
+        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[&client]).unwrap();
+        let task=store.create_session("p","codex","model","ask").unwrap();
+        db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,client]).unwrap();
+        for (run,turn) in [("early",7),("late",8)] {
+            db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,
+                saver_context_bytes,saver_context_present,prepared_at,dispatched_at)
+                VALUES(?1,?2,?2,?3,'codex','model','ask',0,0,1,2)",params![run,task.id,turn]).unwrap();
+        }
+        let worker=store.create_session("p","codex","model","ask").unwrap();
+        db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-one',?2)",params![task.id,worker.id]).unwrap();
+        db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,worker_id,turn_id,provider,model,mode,
+            saver_context_bytes,saver_context_present,prepared_at,dispatched_at)
+            VALUES('worker-run',?1,?2,'worker-one',9,'codex','model','ask',0,0,1,2)",params![task.id,worker.id]).unwrap();
+        db.execute_batch("INSERT INTO local_mcp_tests(run_id,tool_sha256,command,state)
+            VALUES('early','early-1','cargo test','passed'),('early','early-2','npm test','passed'),
+            ('late','late-1','cargo test','passed'),('late','late-2','npm test','passed');").unwrap();
+        let late=page(db,&client,&json!({"task_id":task.id,"run_id":"late","limit":1})).unwrap();
+        assert_eq!(late["nextCursor"],late["afterCursor"]);
+        assert!(late["nextCursor"].as_str().unwrap().len()<=39);
+        assert_eq!(tests_cursor("get_task_tests",&client,&task.id,Some("late"),None,i64::MAX).len(),39);
+        assert!(late["nextCursor"].as_str().unwrap().starts_with("v1:"));
+        let late_next=page(db,&client,&json!({"task_id":task.id,"run_id":"late","cursor":late["nextCursor"],"limit":1})).unwrap();
+        assert_eq!(late_next["items"][0]["runId"],"late");
+        assert!(page(db,&client,&json!({"task_id":task.id,"run_id":"early","cursor":late["nextCursor"]})).unwrap_err().starts_with("invalid_cursor:"));
+        assert!(page(db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","cursor":late["nextCursor"]})).unwrap_err().starts_with("invalid_cursor:"));
+        assert!(page(db,&client,&json!({"task_id":task.id,"cursor":late["nextCursor"],"limit":1})).unwrap_err().starts_with("invalid_cursor:"),
+            "a cursor from the later exact run must be rejected by the aggregate selector");
+        assert!(page(db,&client,&json!({"task_id":task.id,"cursor":"v1:nope"})).unwrap_err().starts_with("invalid_cursor:"));
+        let legacy=page(db,&client,&json!({"task_id":task.id,"cursor":"0","limit":1})).unwrap();
+        assert_eq!(legacy["items"][0]["runId"],"early");
+        assert!(legacy["afterCursor"].as_str().unwrap().starts_with("v1:"));
     }
 
     #[test]
@@ -250,6 +317,10 @@ mod tests {
         assert_eq!(empty["items"].as_array().unwrap().len(),1);
         let no_receipts=page(db,&client,&json!({"task_id":task.id,"run_id":"empty-run"})).unwrap();
         assert_eq!(no_receipts["items"].as_array().unwrap().len(),0);
+        assert!(no_receipts["afterCursor"].as_str().unwrap().starts_with("v1:"));
+        let empty_poll=page(db,&client,&json!({"task_id":task.id,"run_id":"empty-run","cursor":no_receipts["afterCursor"]})).unwrap();
+        assert_eq!(empty_poll["afterCursor"],no_receipts["afterCursor"]);
+        assert!(empty_poll["nextCursor"].is_null());
         assert!(page(db,&client,&json!({"task_id":task.id,"run_id":"other-task-run"})).is_err());
         settle(db,"run").unwrap();
         assert_eq!(page(db,&client,&args).unwrap()["items"][0]["state"],"uncertain");
@@ -258,5 +329,7 @@ mod tests {
         assert_eq!(page(db,&client,&json!({"task_id":task.id,"cursor":first["nextCursor"]})).unwrap()["items"][0]["state"],"interrupted");
         db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1",[&client]).unwrap();
         assert!(page(db,&client,&args).is_err());
+        let revoked=page(db,&client,&json!({"task_id":task.id,"cursor":"malformed"})).unwrap_err();
+        assert!(revoked.starts_with("client_not_granted:") || revoked.contains("revoked"),"{revoked}");
     }
 }

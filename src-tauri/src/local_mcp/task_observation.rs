@@ -524,6 +524,53 @@ pub(super) fn workspace_page(status: crate::workspace::GitStatus, task_id: &str,
         "source":"native_git_status","attribution":"checkout_snapshot_not_task_attribution"})
 }
 
+#[cfg(any(test, target_os = "windows"))]
+const MAX_SAFE_SNAPSHOT_REVISION: u64 = 9_007_199_254_740_991;
+
+#[cfg(any(test, target_os = "windows"))]
+fn validate_worker_snapshot(team: &crate::architect::TeamSnapshot, args: &Value) -> Result<(), String> {
+    let generation = args.get("generation").and_then(Value::as_u64);
+    let revision = args.get("snapshot_revision").and_then(Value::as_u64);
+    match (generation, revision) {
+        (None, None) if args.get("generation").is_none() && args.get("snapshot_revision").is_none() => Ok(()),
+        (Some(generation), Some(revision))
+            if generation <= MAX_SAFE_SNAPSHOT_REVISION && revision <= MAX_SAFE_SNAPSHOT_REVISION
+                && generation == team.generation && revision == team.revision => Ok(()),
+        (Some(generation), Some(revision))
+            if generation <= MAX_SAFE_SNAPSHOT_REVISION && revision <= MAX_SAFE_SNAPSHOT_REVISION =>
+                Err("stale_snapshot: Team snapshot changed; list_task_workers again.".into()),
+        _ => Err("invalid_arguments: generation and snapshot_revision must be supplied together within the supported range.".into()),
+    }
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(super) fn workers(store: &crate::storage::Store, client_id: &str, args: &Value) -> Result<Value, String> {
+    let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
+    let project = owned_project(&store.db, client_id, task_id)?;
+    let team = crate::architect::load(store,task_id)?.ok_or("task_not_pending: task has no configured Team.")?;
+    validate_worker_snapshot(&team, args)?;
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    if !(1..=10).contains(&limit) || offset>10000 {
+        return Err("invalid_arguments: invalid worker page.".into());
+    }
+    let mut items = Vec::new();
+    for worker in team.workers.iter().skip(offset).take(limit) {
+        let session = store.session(&worker.session_id)?;
+        if session.project_id != project { return Err("project_not_granted: worker project differs from its task.".into()); }
+        items.push(json!({"workerId":worker.id,"profileId":worker.profile_id,
+            "status":worker.status,"attempt":worker.attempt,"parentWorker":worker.parent_worker,
+            "abandoned":worker.abandoned,"readOnly":worker.read_only,
+            "configuration":{"provider":session.provider,"model":session.model,
+                "reasoningEffort":session.reasoning_effort,"mode":session.mode,"source":"native_saved_settings"},
+            "launchEvidence":false}));
+    }
+    let next = offset + items.len();
+    Ok(json!({"taskId":task_id,"generation":team.generation,"revision":team.dispatch_revision,"snapshotRevision":team.revision,
+        "teamStatus":team.status,"items":items,"hasMore":next<team.workers.len(),
+        "nextOffset":(next<team.workers.len()).then_some(next)}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,51 +1097,4 @@ mod tests {
         assert!(poll["nextCursor"].is_null());
         assert!(poll["items"].as_array().unwrap().is_empty());
     }
-}
-
-#[cfg(any(test, target_os = "windows"))]
-const MAX_SAFE_SNAPSHOT_REVISION: u64 = 9_007_199_254_740_991;
-
-#[cfg(any(test, target_os = "windows"))]
-fn validate_worker_snapshot(team: &crate::architect::TeamSnapshot, args: &Value) -> Result<(), String> {
-    let generation = args.get("generation").and_then(Value::as_u64);
-    let revision = args.get("snapshot_revision").and_then(Value::as_u64);
-    match (generation, revision) {
-        (None, None) if args.get("generation").is_none() && args.get("snapshot_revision").is_none() => Ok(()),
-        (Some(generation), Some(revision))
-            if generation <= MAX_SAFE_SNAPSHOT_REVISION && revision <= MAX_SAFE_SNAPSHOT_REVISION
-                && generation == team.generation && revision == team.revision => Ok(()),
-        (Some(generation), Some(revision))
-            if generation <= MAX_SAFE_SNAPSHOT_REVISION && revision <= MAX_SAFE_SNAPSHOT_REVISION =>
-                Err("stale_snapshot: Team snapshot changed; list_task_workers again.".into()),
-        _ => Err("invalid_arguments: generation and snapshot_revision must be supplied together within the supported range.".into()),
-    }
-}
-
-#[cfg(all(not(test), target_os = "windows"))]
-pub(super) fn workers(store: &crate::storage::Store, client_id: &str, args: &Value) -> Result<Value, String> {
-    let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
-    let project = owned_project(&store.db, client_id, task_id)?;
-    let team = crate::architect::load(store,task_id)?.ok_or("task_not_pending: task has no configured Team.")?;
-    validate_worker_snapshot(&team, args)?;
-    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-    if !(1..=10).contains(&limit) || offset>10000 {
-        return Err("invalid_arguments: invalid worker page.".into());
-    }
-    let mut items = Vec::new();
-    for worker in team.workers.iter().skip(offset).take(limit) {
-        let session = store.session(&worker.session_id)?;
-        if session.project_id != project { return Err("project_not_granted: worker project differs from its task.".into()); }
-        items.push(json!({"workerId":worker.id,"profileId":worker.profile_id,
-            "status":worker.status,"attempt":worker.attempt,"parentWorker":worker.parent_worker,
-            "abandoned":worker.abandoned,"readOnly":worker.read_only,
-            "configuration":{"provider":session.provider,"model":session.model,
-                "reasoningEffort":session.reasoning_effort,"mode":session.mode,"source":"native_saved_settings"},
-            "launchEvidence":false}));
-    }
-    let next = offset + items.len();
-    Ok(json!({"taskId":task_id,"generation":team.generation,"revision":team.dispatch_revision,"snapshotRevision":team.revision,
-        "teamStatus":team.status,"items":items,"hasMore":next<team.workers.len(),
-        "nextOffset":(next<team.workers.len()).then_some(next)}))
 }

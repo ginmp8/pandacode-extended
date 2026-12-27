@@ -530,6 +530,30 @@ mod tests {
     use crate::storage::Store;
 
     #[test]
+    fn worker_snapshot_continuations_are_bound_to_current_team_snapshot() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client, _) = super::super::pairing::store::issue_pending(&mut store.db, "Client", 1).unwrap();
+        let (other, _) = super::super::pairing::store::issue_pending(&mut store.db, "Other", 2).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')", []).unwrap();
+        store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1", [&client]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')", [&client]).unwrap();
+        store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1", [&other]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')", [&other]).unwrap();
+        let task = store.create_session("p", "codex", "model", "ask").unwrap();
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)", params![task.id, client]).unwrap();
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![task.id,
+            json!({"sessionId":task.id,"config":{"workers":[],"maxParallel":1,"maxRounds":1,"maxAssignments":1,"workspace":"fixture","summaryLimit":1},"status":"running","round":1,"revision":8,"workers":[],
+                "error":null,"summary":null,"updatedAt":1,"generation":3,"dispatchRevision":5}).to_string()]).unwrap();
+        let team = crate::architect::load(&store, &task.id).unwrap().unwrap();
+        assert!(validate_worker_snapshot(&team, &json!({"generation":3,"snapshot_revision":8})).is_ok());
+        assert!(validate_worker_snapshot(&team, &json!({"generation":2,"snapshot_revision":8})).unwrap_err().starts_with("stale_snapshot:"));
+        assert!(validate_worker_snapshot(&team, &json!({"generation":3,"snapshot_revision":7})).unwrap_err().starts_with("stale_snapshot:"));
+        assert!(validate_worker_snapshot(&team, &json!({"generation":3})).unwrap_err().starts_with("invalid_arguments:"));
+        assert!(validate_worker_snapshot(&team, &json!({})).is_ok());
+        assert!(owned_project(&store.db, &other, &task.id).unwrap_err().starts_with("task_not_owned:"));
+    }
+
+    #[test]
     fn project_pages_are_bounded_and_stable_after_insertions() {
         let mut projects = vec![("c".to_string(),"last".to_string()),("a".to_string(),"first".to_string()),
             ("b".to_string(),"x".repeat(10000))];
@@ -1028,11 +1052,31 @@ mod tests {
     }
 }
 
+#[cfg(any(test, target_os = "windows"))]
+const MAX_SAFE_SNAPSHOT_REVISION: u64 = 9_007_199_254_740_991;
+
+#[cfg(any(test, target_os = "windows"))]
+fn validate_worker_snapshot(team: &crate::architect::TeamSnapshot, args: &Value) -> Result<(), String> {
+    let generation = args.get("generation").and_then(Value::as_u64);
+    let revision = args.get("snapshot_revision").and_then(Value::as_u64);
+    match (generation, revision) {
+        (None, None) if args.get("generation").is_none() && args.get("snapshot_revision").is_none() => Ok(()),
+        (Some(generation), Some(revision))
+            if generation <= MAX_SAFE_SNAPSHOT_REVISION && revision <= MAX_SAFE_SNAPSHOT_REVISION
+                && generation == team.generation && revision == team.revision => Ok(()),
+        (Some(generation), Some(revision))
+            if generation <= MAX_SAFE_SNAPSHOT_REVISION && revision <= MAX_SAFE_SNAPSHOT_REVISION =>
+                Err("stale_snapshot: Team snapshot changed; list_task_workers again.".into()),
+        _ => Err("invalid_arguments: generation and snapshot_revision must be supplied together within the supported range.".into()),
+    }
+}
+
 #[cfg(all(not(test), target_os = "windows"))]
 pub(super) fn workers(store: &crate::storage::Store, client_id: &str, args: &Value) -> Result<Value, String> {
     let task_id = args["task_id"].as_str().ok_or("invalid_arguments: task_id is required.")?;
     let project = owned_project(&store.db, client_id, task_id)?;
     let team = crate::architect::load(store,task_id)?.ok_or("task_not_pending: task has no configured Team.")?;
+    validate_worker_snapshot(&team, args)?;
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     if !(1..=10).contains(&limit) || offset>10000 {

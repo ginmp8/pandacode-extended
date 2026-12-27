@@ -163,6 +163,90 @@ fn clipped(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+pub(super) struct ModelCatalogEffort {
+    pub(super) id: String,
+    pub(super) name: String,
+}
+
+pub(super) struct ModelCatalogRow {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) reasoning_efforts: Vec<ModelCatalogEffort>,
+    pub(super) default_reasoning_effort: Option<String>,
+    pub(super) context_window: Option<u64>,
+}
+
+pub(super) fn model_page(
+    models: &[ModelCatalogRow],
+    offset: usize,
+    limit: usize,
+    effort_usable: impl Fn(&str) -> bool,
+) -> Value {
+    const PAGE_BYTES: usize = 48 * 1024;
+    const EFFORTS: usize = 8;
+    fn preview(value: &str, maximum: usize) -> (String, bool) {
+        let clean: String = value.chars().filter(|c| !c.is_control()).collect();
+        let safe = redacted_text(&clean, maximum);
+        let changed = safe != value;
+        (safe, changed)
+    }
+
+    let end = offset.saturating_add(limit).min(models.len());
+    let mut items = Vec::new();
+    let mut omitted = 0usize;
+    let mut consumed = offset.min(models.len());
+    for model in models.iter().skip(offset).take(end.saturating_sub(offset)) {
+        // Same native ID boundary as create/configure, not character-count only.
+        if model.id.is_empty() || model.id.len() > 200 || model.id.chars().any(char::is_control) {
+            omitted += 1;
+            consumed += 1;
+            continue;
+        }
+        let (name, name_preview) = preview(&model.name, 80);
+        let default_usable = model.default_reasoning_effort.as_deref().is_none_or(&effort_usable);
+        let mut efforts = Vec::new();
+        let mut complete = default_usable;
+        for effort in &model.reasoning_efforts {
+            if !effort_usable(&effort.id) {
+                complete = false;
+                continue;
+            }
+            if efforts.len() == EFFORTS {
+                complete = false;
+                break;
+            }
+            let (effort_name, effort_preview) = preview(&effort.name, 48);
+            let mut entry = json!({"id":effort.id,"name":effort_name});
+            if effort_preview { entry["namePreview"] = json!(true); }
+            efforts.push(entry);
+        }
+        let mut item = json!({"id":model.id,"name":name,"reasoningEfforts":efforts,
+            "defaultReasoningEffort":default_usable.then_some(model.default_reasoning_effort.as_deref()).flatten(),"contextWindow":model.context_window});
+        if name_preview { item["namePreview"] = json!(true); }
+        if !complete {
+            item["metadataOmitted"] = json!(true);
+            item["reasoningEffortsComplete"] = json!(false);
+        }
+        let mut candidate = items.clone();
+        candidate.push(item);
+        let page = json!({"items":candidate,"nextOffset":(consumed+1<models.len()).then_some(consumed+1),"omitted":omitted});
+        if serde_json::to_vec(&page).map_or(true, |bytes| bytes.len() > PAGE_BYTES) {
+            // Do not skip a usable ID merely because the current page is full.
+            // A single bounded item fits this budget by construction.
+            if !items.is_empty() { break; }
+            omitted += 1;
+            consumed += 1;
+            continue;
+        }
+        items = candidate;
+        consumed += 1;
+    }
+    let mut page = json!({"items":items,"nextOffset":(consumed<models.len()).then_some(consumed)});
+    if omitted > 0 { page["omitted"] = json!(omitted); }
+    page
+}
+
+
 fn bounded_redacted(mut value: Value) -> Value {
     redact(&mut value);
     if serde_json::to_vec(&value).map_or(true, |bytes| bytes.len() > MAX_TOOL_RESULT_BYTES) {
@@ -425,6 +509,124 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    fn model_fixture_effort(id: &str) -> bool {
+        !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    #[test]
+    fn model_page_matches_native_selection_constraints() {
+        let make = |id: String, name: String, efforts: Vec<ModelCatalogEffort>, default: Option<String>| ModelCatalogRow {
+            id, name, reasoning_efforts: efforts,
+            default_reasoning_effort: default, context_window: None,
+        };
+        let models = [
+            make("bad\nmodel".into(), "Bad".into(), vec![], None),
+            make("界".repeat(68), "Oversized bytes".into(), vec![], None),
+            make("exact-valid".into(), "A".repeat(90), vec![
+                ModelCatalogEffort { id: "high".into(), name: "High".into() },
+                ModelCatalogEffort { id: "bad\nflag".into(), name: "Invalid".into() },
+            ], Some("".into())),
+        ];
+        let page = model_page(&models, 0, 3, model_fixture_effort);
+        assert_eq!(page["omitted"], 2, "native selection rejects control IDs and IDs exceeding 200 bytes");
+        let item = &page["items"][0];
+        assert_eq!(item["id"], "exact-valid");
+        assert_eq!(item["reasoningEfforts"], json!([{"id":"high","name":"High"}]));
+        assert_eq!(item["defaultReasoningEffort"], Value::Null);
+        assert_eq!(item["metadataOmitted"], true);
+        assert_eq!(item["namePreview"], true);
+        assert_eq!(item["reasoningEffortsComplete"], false);
+    }
+
+    #[test]
+    fn model_page_overflow_preserves_traversal_state() {
+        let models = (0..11)
+            .map(|index| ModelCatalogRow {
+                id: format!("model-{index}"),
+                name: "😀\\\n".repeat(1000),
+
+                reasoning_efforts: (0..100)
+                    .map(|effort| ModelCatalogEffort {
+                        id: format!("effort-{effort}"),
+                        name: "😀\\\n".repeat(1000),
+
+                    })
+                    .collect(),
+                default_reasoning_effort: None,
+                context_window: None,
+            })
+            .collect::<Vec<_>>();
+        let page = bounded_redacted(model_page(&models, 0, 10, model_fixture_effort));
+        assert_eq!(page["nextOffset"], 10);
+        assert_eq!(page["items"][0]["id"], "model-0");
+        assert_eq!(page["items"][0]["reasoningEffortsComplete"], false);
+        assert!(page["items"][0]["metadataOmitted"].as_bool().unwrap());
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 48 * 1024);
+    }
+
+    #[test]
+    fn model_page_preserves_small_shape_and_advances_over_unusable_rows() {
+        let models = vec![
+            ModelCatalogRow {
+                id: "m😀-id".into(),
+                name: "Display".into(),
+
+                reasoning_efforts: vec![ModelCatalogEffort {
+                    id: "e-1".into(),
+                    name: "Effort".into(),
+
+                }],
+                default_reasoning_effort: None,
+                context_window: None,
+            },
+            ModelCatalogRow {
+                id: "x".repeat(201),
+                name: "unusable".into(),
+
+                reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                context_window: None,
+            },
+            ModelCatalogRow {
+                id: "tail".into(),
+                name: "Tail".into(),
+
+                reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                context_window: None,
+            },
+        ];
+        let first = model_page(&models, 0, 2, model_fixture_effort);
+        assert_eq!(
+            first["items"][0],
+            json!({"id":"m😀-id","name":"Display","reasoningEfforts":[{"id":"e-1","name":"Effort"}],"defaultReasoningEffort":null,"contextWindow":null})
+        );
+        assert_eq!(first["nextOffset"], 2);
+        assert_eq!(first["omitted"], 1);
+        assert_eq!(model_page(&models, 2, 10, model_fixture_effort)["items"][0]["id"], "tail");
+    }
+
+    #[test]
+    fn one_oversized_catalog_row_keeps_the_page_continuation() {
+        let models = vec![
+            ModelCatalogRow {
+                id: "large".into(), name: "Large".into(),
+                reasoning_efforts: (0..100).map(|index| ModelCatalogEffort {
+                    id: format!("effort-{index}"), name: "\u{0001}😀\\".repeat(1000),
+                }).collect(), default_reasoning_effort: None, context_window: None,
+            },
+            ModelCatalogRow { id: "next".into(), name: "Next".into(),
+                reasoning_efforts: vec![], default_reasoning_effort: None, context_window: None },
+            ModelCatalogRow { id: "later".into(), name: "Later".into(),
+                reasoning_efforts: vec![], default_reasoning_effort: None, context_window: None },
+        ];
+        let page = model_page(&models, 0, 2, model_fixture_effort);
+        assert_eq!(page["nextOffset"], 2);
+        assert_eq!(page["items"][0]["reasoningEffortsComplete"], false);
+        assert_eq!(page["items"][1]["id"], "next");
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 48 * 1024);
+    }
 
     #[test]
     fn execution_refresh_accepts_only_a_bounded_run_id() {

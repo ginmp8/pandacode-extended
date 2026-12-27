@@ -772,13 +772,20 @@ impl DesktopExecutor {
                 }
                 let offset = args["offset"].as_u64().unwrap_or(0) as usize;
                 let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-                let items: Vec<Value> = if name == "list_models" {
-                    crate::providers::list_models(args["provider"].as_str().unwrap()).await?
-                        .into_iter().map(|model| json!({"id":model.id,"name":model.name,
-                            "reasoningEfforts":model.reasoning_efforts.into_iter().map(|effort| json!({"id":effort.id,"name":effort.name})).collect::<Vec<_>>(),
-                            "defaultReasoningEffort":model.default_reasoning_effort,
-                            "contextWindow":model.context_window})).collect()
-                } else {
+                if name == "list_models" {
+                    let provider = args["provider"].as_str().unwrap();
+                    let models: Vec<_> = crate::providers::list_models(provider).await?.into_iter().map(|model|
+                        super::protocol::ModelCatalogRow {
+                            id: model.id, name: model.name,
+                            reasoning_efforts: model.reasoning_efforts.into_iter().map(|effort|
+                                super::protocol::ModelCatalogEffort { id: effort.id, name: effort.name }).collect(),
+                            default_reasoning_effort: model.default_reasoning_effort,
+                            context_window: model.context_window,
+                        }).collect();
+                    return Ok(super::protocol::model_page(&models, offset, limit,
+                        |effort| crate::providers::validate_reasoning_effort(provider, Some(effort)).is_ok()));
+                }
+                let items: Vec<Value> = {
                     crate::architect::architect_council_reviewer_options(
                         self.app.state::<AppState>(), args["task_id"].as_str().unwrap().to_owned()
                     ).await?.into_iter().map(|item| {

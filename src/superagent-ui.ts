@@ -362,6 +362,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   // Bounded, opt-in native observations; never a live-presence or completion claim.
   let recentBotActivityTeamId='';
   let recentBotActivityLoaded=false;
+  // Failure describes the cached snapshot, not whichever Team is visible.
+  let recentBotActivityFailureTeamId='';
   let recentBotActivity=new Map<string,{
     ticketId:string; state:string; at:number; attempt:number;
   }>();
@@ -1669,6 +1671,10 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           }).join('') + '</div>'
         : '<p>Inspect native activity to see the most recently recorded attempt for ' +
           'each configured bot. No automatic polling or execution is started.</p>') +
+      (recentBotActivityFailureTeamId===chosen.id &&
+        recentBotActivityTeamId===chosen.id && recentBotActivityLoaded
+        ? '<p role="status">Latest inspection failed. Showing previously recorded assignments.</p>'
+        : '') +
       '<h4 class="sa-activity-section-title">Recent Team Demands</h4>' +
       (!teamDemandsLoaded ? '<p role="status">Load native Team Demands to see activity.</p>' :
         (scopedTeamDemands.slice(0,5).map(item=>
@@ -2141,6 +2147,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     memberHistory=null;
     setMemberHistoryStatus('');
     recentBotActivityTeamId=''; recentBotActivityLoaded=false;
+    recentBotActivityFailureTeamId='';
     recentBotActivity.clear();
     reviewQueue = []; reviewQueueLoaded = false;
     // Keep updated controls hidden until the mutating operation has settled.
@@ -2637,13 +2644,21 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       const candidates=tickets.filter(item=>item.orchestrationId===teamId).slice(0,8);
       void work(async()=>{
         const snapshots:TicketDetails[]=[];
-        // Sequential and bounded to avoid a burst of native SQLite reads.
-        for (const ticket of candidates) {
-          const snapshot=await call<TicketDetails>('superagent_snapshot',
-            {ticketId:ticket.id,limit:1});
-          if (snapshot.ticket.id!==ticket.id || snapshot.ticket.orchestrationId!==teamId)
-            throw new Error('Native Worker activity snapshot belongs to another Team or Ticket.');
-          snapshots.push(snapshot);
+        try {
+          // Sequential and bounded to avoid a burst of native SQLite reads.
+          for (const ticket of candidates) {
+            const snapshot=await call<TicketDetails>('superagent_snapshot',
+              {ticketId:ticket.id,limit:1});
+            if (snapshot.ticket.id!==ticket.id || snapshot.ticket.orchestrationId!==teamId)
+              throw new Error('Native Worker activity snapshot belongs to another Team or Ticket.');
+            snapshots.push(snapshot);
+          }
+        } catch (cause) {
+          if (selected===teamId && current()?.policyRevision===policyRevision &&
+              recentBotActivityTeamId===teamId && recentBotActivityLoaded) {
+            recentBotActivityFailureTeamId=teamId;
+          }
+          throw cause;
         }
         if (selected!==teamId || current()?.policyRevision!==policyRevision) return;
         const observed=new Map<string,{
@@ -2664,6 +2679,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         recentBotActivity=observed;
         recentBotActivityTeamId=teamId;
         recentBotActivityLoaded=true;
+        recentBotActivityFailureTeamId='';
       });
       return;
     }

@@ -88,6 +88,7 @@ async function mountNativeFixture(page: Page, options: {
   activityFailsOnce?: boolean;
   activityDeferFirst?: boolean;
   activityFailOnRead?: number;
+  snapshotFailOnReads?: number[];
   councilObservation?: {
     nativeStatus:string; nativeRound:number; nativeStale:boolean;
     nativePassVerified:boolean; ticketArtifactBound:boolean; nativeApproved:boolean;
@@ -156,6 +157,8 @@ async function mountNativeFixture(page: Page, options: {
     })).reverse();
     const activityReads:Array<{command:string;args:Record<string,unknown>}> = [];
     (window as unknown as {saFixtureActivityReads:typeof activityReads}).saFixtureActivityReads=activityReads;
+    const snapshotReads:Array<{args:Record<string,unknown>}> = [];
+    (window as unknown as {saFixtureSnapshotReads:typeof snapshotReads}).saFixtureSnapshotReads=snapshotReads;
     let activityFailuresRemaining=opts.activityFailsOnce ? 1 : 0;
     let activityDeferred:((value:typeof auditRows)=>void)|null=null;
     (window as unknown as {saFixtureResolveActivity:()=>void}).saFixtureResolveActivity=()=>{
@@ -280,7 +283,12 @@ async function mountNativeFixture(page: Page, options: {
           throw Error('Temporary native member history read failure');
         return (opts.memberHistoryCrossTeam ? [all.at(-1)] : list) as never;
       }
-      if(command==='superagent_snapshot')return snapshot(String(args.ticketId)) as never;
+      if(command==='superagent_snapshot'){
+        snapshotReads.push({args});
+        if(opts.snapshotFailOnReads?.includes(snapshotReads.length))
+          throw Error('Temporary native Ticket snapshot read failure');
+        return snapshot(String(args.ticketId)) as never;
+      }
       if(command==='superagent_activity'){
         activityReads.push({command,args});
         if(args.ticketId!=='demand-1')throw Error('Wrong native Ticket');
@@ -2071,6 +2079,93 @@ test('Team member activity is native, bounded, read-only and scoped to its Team'
     (window as unknown as {saFixtureMutations:Array<{command:string}>})
       .saFixtureMutations);
   expect(mutations).toEqual([]);
+});
+
+test('Team activity keeps its last snapshot visible when a later inspection fails',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{
+    withTicket:true,withOtherTeam:true,snapshotFailOnReads:[2,4,5],
+  });
+  await host.getByRole('button',{name:'Details'}).first().click();
+  const activity=host.getByRole('region',{name:'Recent native Team activity'});
+  const snapshotReads=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureSnapshotReads:Array<{args:Record<string,unknown>}>
+  }).saFixtureSnapshotReads);
+  expect(await snapshotReads()).toEqual([]);
+
+  await activity.getByRole('button',{name:'Inspect Worker activity'}).click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(activity).toContainText('Last recorded bot assignments');
+  await expect(activity).toContainText('Worker');
+  await expect(activity).toContainText('Attempt 1');
+  expect(await snapshotReads()).toEqual([{args:{ticketId:'demand-1',limit:1}}]);
+
+  await activity.getByRole('button',{name:'Inspect Worker activity'}).click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(host.getByRole('alert')).toHaveText('Temporary native Ticket snapshot read failure');
+  await expect(activity.locator('.sa-team-activity-list')).toBeVisible();
+  await expect(activity).toContainText('Worker');
+  await expect(activity).toContainText('Attempt 1');
+  const retainedStatus=activity.getByRole('status').filter({
+    hasText:'Latest inspection failed. Showing previously recorded assignments.',
+  });
+  await expect(retainedStatus).toHaveCount(1);
+  await expect(retainedStatus).toBeVisible();
+  expect(await snapshotReads()).toEqual([
+    {args:{ticketId:'demand-1',limit:1}},
+    {args:{ticketId:'demand-1',limit:1}},
+  ]);
+
+  await activity.getByRole('button',{name:'Inspect Worker activity'}).click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(retainedStatus).toHaveCount(0);
+  await expect(activity.locator('.sa-team-activity-list')).toBeVisible();
+  await expect(activity).toContainText('Attempt 1');
+  expect(await snapshotReads()).toEqual([
+    {args:{ticketId:'demand-1',limit:1}},
+    {args:{ticketId:'demand-1',limit:1}},
+    {args:{ticketId:'demand-1',limit:1}},
+  ]);
+
+  await activity.getByRole('button',{name:'Inspect Worker activity'}).click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(retainedStatus).toHaveCount(1);
+  await openTeam(host,'Other Private Team');
+  const otherActivity=host.getByRole('region',{name:'Recent native Team activity'});
+  await expect(otherActivity.getByRole('status').filter({
+    hasText:'Latest inspection failed. Showing previously recorded assignments.',
+  })).toHaveCount(0);
+  await openTeam(host,'Native Team');
+  await expect(activity.getByRole('status').filter({
+    hasText:'Latest inspection failed. Showing previously recorded assignments.',
+  })).toHaveCount(1);
+  await expect(activity.locator('.sa-team-activity-list')).toBeVisible();
+  await expect(activity).toContainText('Attempt 1');
+
+  await activity.getByRole('button',{name:'Inspect Worker activity'}).click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(activity.locator('.sa-team-activity-list')).toBeVisible();
+  await expect(activity).toContainText('Attempt 1');
+  await expect(activity.getByRole('status').filter({
+    hasText:'Latest inspection failed. Showing previously recorded assignments.',
+  })).toHaveCount(1);
+  await page.evaluate(async()=>(window as unknown as {
+    saFixtureRefresh:()=>Promise<void>
+  }).saFixtureRefresh());
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(activity.getByRole('status').filter({
+    hasText:'Latest inspection failed. Showing previously recorded assignments.',
+  })).toHaveCount(0);
+  await expect(activity.locator('.sa-team-activity-list')).toHaveCount(0);
+  expect(await snapshotReads()).toEqual([
+    {args:{ticketId:'demand-1',limit:1}},
+    {args:{ticketId:'demand-1',limit:1}},
+    {args:{ticketId:'demand-1',limit:1}},
+    {args:{ticketId:'demand-1',limit:1}},
+    {args:{ticketId:'demand-1',limit:1}},
+  ]);
+  expect(await page.evaluate(()=>(window as unknown as {saFixtureMutations:unknown[]})
+    .saFixtureMutations)).toEqual([]);
 });
 
 

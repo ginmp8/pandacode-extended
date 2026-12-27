@@ -81,7 +81,7 @@ async function mountNativeFixture(page: Page, options: {
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
   demandAdmission?: 'denied'|'launchFailed';
   archiveProviderUnsettled?: boolean;
-  memberHistory?: boolean; memberHistoryCrossTeam?: boolean;
+  memberHistory?: boolean; memberHistoryCrossTeam?: boolean; memberHistoryDeferReads?: number[];
   omitRunAssignmentOnRefresh?: boolean;
   activityRows?: number;
   activityFailsOnce?: boolean;
@@ -269,6 +269,12 @@ async function mountNativeFixture(page: Page, options: {
             (row.createdAt===args.beforeCreatedAt && row.id<String(args.beforeId)))
           .sort((a,b)=>b.createdAt-a.createdAt || (a.id<b.id?1:-1))
           .slice(0,Number(args.limit));
+        const historyRead=reads.filter(read=>read.command==='superagent_member_history').length;
+        if(opts.memberHistoryDeferReads?.includes(historyRead))
+          return await new Promise<typeof list>(resolve=>{
+            const fixture=window as unknown as {saResolveMemberHistory:Array<(rows:typeof list)=>void>};
+            (fixture.saResolveMemberHistory??=[])[historyRead]=resolve;
+          }) as never;
         return (opts.memberHistoryCrossTeam ? [all.at(-1)] : list) as never;
       }
       if(command==='superagent_snapshot')return snapshot(String(args.ticketId)) as never;
@@ -582,6 +588,32 @@ test('Team member history refuses a native page from another Team',async({page})
   await expect(host.getByRole('alert')).toContainText('another Team or member');
   await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(0);
   expect(await page.evaluate(()=> (window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents)).toEqual([]);
+});
+
+test('Team member history discards a deferred read invalidated by a native refresh',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,memberHistory:true,memberHistoryDeferReads:[1]});
+  await openTeam(host,'Native Team');
+  await host.locator('[data-sa-member-inspect="worker"]').click();
+  const history=host.getByRole('region',{name:'Native member chat history'});
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect.poll(()=>page.evaluate(()=>Boolean(
+    (window as unknown as {saResolveMemberHistory?:Array<unknown>}).saResolveMemberHistory?.[1]))).toBe(true);
+  // Use the real public refresh entry point, not a disabled button event.
+  await page.evaluate(async()=>(window as unknown as {saFixtureRefresh:()=>Promise<void>}).saFixtureRefresh());
+  await page.evaluate(()=>{
+    (window as unknown as {saResolveMemberHistory:Array<(rows:unknown[])=>void>})
+      .saResolveMemberHistory[1]([{id:'late-worker-assignment',ticketId:'late-worker-ticket',
+        orchestrationId:'team-1',botId:'worker',sessionId:'late-worker-session',attempt:1,
+        state:'finished',createdAt:5000,updatedAt:6000,archived:false}]);
+  });
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(history.getByRole('button',{name:'Open chat',exact:true})).toHaveCount(0);
+  await expect(history).not.toContainText('late-worker-ticket');
+  await history.getByRole('button',{name:'Load chat history'}).click();
+  await expect(history.locator('[data-sa-member-chat="history-retry"]')).toBeVisible();
+  await expect(history.locator('[data-sa-member-chat="history-retry"]').locator('..')).toContainText('Attempt 2');
+  await expect(history).not.toContainText('late-worker-ticket');
 });
 
 test('Team details expose native bot inspector and scoped Demand tasks tab',async({page})=>{

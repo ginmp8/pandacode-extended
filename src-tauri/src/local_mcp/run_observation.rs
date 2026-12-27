@@ -25,6 +25,21 @@ pub(crate) fn install_schema(db: &Connection) -> Result<()> {
     CREATE INDEX IF NOT EXISTS local_mcp_runs_task ON local_mcp_runs(task_id,id);").map_err(|e| e.to_string())
 }
 
+/// Explicit, immutable link from a native change capture to the run that
+/// produced it. Composite foreign keys prevent linking across sessions.
+pub(crate) fn install_change_links_schema(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS turn_changes_id_session ON turn_changes(id,session_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS local_mcp_runs_id_session ON local_mcp_runs(run_id,session_id);
+    CREATE TABLE IF NOT EXISTS local_mcp_turn_changes(
+        change_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        FOREIGN KEY(change_id,session_id) REFERENCES turn_changes(id,session_id) ON DELETE CASCADE,
+        FOREIGN KEY(run_id,session_id) REFERENCES local_mcp_runs(run_id,session_id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS local_mcp_turn_changes_run ON local_mcp_turn_changes(run_id,change_id);").map_err(|e| e.to_string())
+}
+
 /// Only native lifecycle metadata, never prompts, tool arguments, output, or
 /// credentials. Old runs are not retrospectively presented as observed events.
 pub(crate) fn install_progress_schema(db: &Connection) -> Result<()> {

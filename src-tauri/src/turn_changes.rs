@@ -1517,7 +1517,15 @@ pub fn persist(store: &Store, sid: &str, capture: Captured) -> Result<i64> {
 }
 /// `persist`, with when the turn last wrote (`Tracker::last_write`, 0 when unknown) saved as
 /// `lastWriteAt`, which the team's Council dates the change by.
-pub fn persist_dated(store: &Store, sid: &str, mut capture: Captured, last_write: i64) -> Result<i64> {
+#[cfg(test)]
+pub fn persist_dated(store: &Store, sid: &str, capture: Captured, last_write: i64) -> Result<i64> {
+    persist_dated_for_run(store, sid, capture, last_write, None)
+}
+
+/// Persist a capture and its exact native run association atomically. A supplied
+/// run ID is linked only when the durable run belongs to this exact session;
+/// ordinary native runs and historical captures stay unlinked.
+pub fn persist_dated_for_run(store: &Store, sid: &str, mut capture: Captured, last_write: i64, run_id: Option<&str>) -> Result<i64> {
     let transaction = store
         .db
         .unchecked_transaction()
@@ -1554,6 +1562,11 @@ pub fn persist_dated(store: &Store, sid: &str, mut capture: Captured, last_write
         return Err("Turn change snapshot exceeded its storage limit.".into());
     }
     store.db.execute("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes) VALUES(?1,?2,?3,?4,?5,?6)",params![capture.summary.id,sid,message_id,summary,storage::now(),bytes]).map_err(|e|e.to_string())?;
+    if let Some(run_id) = run_id {
+        store.db.execute("INSERT INTO local_mcp_turn_changes(change_id,session_id,run_id)
+            SELECT ?1,?2,run_id FROM local_mcp_runs WHERE run_id=?3 AND session_id=?2",
+            params![capture.summary.id,sid,run_id]).map_err(|e|e.to_string())?;
+    }
     for (path, data) in details {
         store
             .db

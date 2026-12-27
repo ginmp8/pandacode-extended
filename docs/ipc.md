@@ -367,6 +367,12 @@ reads the current checkout. Removed historical bodies return an explicit retenti
 notice. Worker snapshots use the worker's session ID. See
 [turn changes](turn-changes.md) for capture semantics and limits.
 
+The local MCP `get_task_changes` page accepts an optional `run_id`. That filter
+uses a durable link written atomically with the native capture, and accepts only
+a run owned by the selected task and root/worker session. Each item reports
+`runId` when the capture has that explicit link and `null` for legacy or otherwise
+unlinked captures. Without `run_id`, the existing session aggregate remains.
+
 Task-scoped Run Script discovery, execution, and preview readiness commands are
 documented in [Run and preview](run-project.md). Execution uses the existing
 managed terminal event/lifecycle contract; it never interpolates shell commands.

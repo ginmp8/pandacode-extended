@@ -65,6 +65,57 @@ fn write_tool(tracker: &mut Tracker, id: &str, status: &str, paths: &[&str]) {
         },
     );
 }
+
+#[test]
+fn run_capture_links_are_exact_session_scoped_and_transactional() {
+    let f = Fixture::new(false);
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let (client, _) = crate::local_mcp::pairing::store::issue_pending(&mut store.db, "fixture", 1).unwrap();
+    store.db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')", []).unwrap();
+    let task = store.create_session("p", "codex", "model", "ask").unwrap();
+    store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)", params![task.id,client]).unwrap();
+    let run_config = crate::providers::RunConfig {
+        session_id: task.id.clone(), provider: "codex".into(), model: "model".into(),
+        reasoning_effort: None, mode: "ask".into(), reviewer_boundary: false,
+        reviewer_policy: None, cwd: "fixture".into(), resume_id: None, prompt: "fixture".into(),
+        instructions: String::new(), skill: None, goal: None, codex_settings: None, images: vec![],
+    };
+    crate::local_mcp::run_observation::prepare(&store, &run_config, "run-a", 1).unwrap();
+    crate::local_mcp::run_observation::prepare(&store, &run_config, "run-b", 2).unwrap();
+    let other = store.create_session("p", "codex", "model", "ask").unwrap();
+    store.db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,
+        saver_context_bytes,saver_context_present,prepared_at) VALUES('other-session-run',?1,?2,1,'codex','model','ask',0,0,1)",
+        params![task.id,other.id]).unwrap();
+    let make_capture = |path: &str| capture(&f, || f.write(path, "new\n"));
+    let first = make_capture("a.txt");
+    let first_id = first.summary.id.clone();
+    persist_dated_for_run(&store, &task.id, first, 1, Some("run-a")).unwrap();
+    let second = make_capture("b.txt");
+    let second_id = second.summary.id.clone();
+    persist_dated_for_run(&store, &task.id, second, 2, Some("run-b")).unwrap();
+    let wrong_session = make_capture("c.txt");
+    let wrong_id = wrong_session.summary.id.clone();
+    persist_dated_for_run(&store, &task.id, wrong_session, 3, Some("other-session-run")).unwrap();
+    let links: Vec<(String,String)> = {
+        let mut stmt=store.db.prepare("SELECT change_id,run_id FROM local_mcp_turn_changes ORDER BY change_id").unwrap();
+        stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<std::result::Result<_,_>>().unwrap()
+    };
+    assert_eq!(links, vec![(first_id,"run-a".into()),(second_id,"run-b".into())]);
+    assert!(!links.iter().any(|(change,_)| change==&wrong_id));
+    assert!(store.db.execute("INSERT INTO local_mcp_turn_changes(change_id,session_id,run_id)
+        VALUES(?1,?2,'other-session-run')", params![wrong_id,task.id]).is_err());
+    store.db.execute_batch("CREATE TEMP TRIGGER fail_capture_detail BEFORE INSERT ON turn_change_files
+        BEGIN SELECT RAISE(ABORT,'capture detail failure'); END;").unwrap();
+    let failed = make_capture("d.txt");
+    let failed_id = failed.summary.id.clone();
+    assert!(persist_dated_for_run(&store, &task.id, failed, 4, Some("run-a")).unwrap_err().contains("capture detail failure"));
+    let counts: (i64,i64) = store.db.query_row("SELECT
+        (SELECT COUNT(*) FROM turn_changes WHERE id=?1),
+        (SELECT COUNT(*) FROM local_mcp_turn_changes WHERE change_id=?1)", [&failed_id],
+        |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(counts,(0,0));
+}
+
 fn capture(f: &Fixture, edit: impl FnOnce()) -> Captured {
     let before = scan(&f.root, &f.cache, None);
     edit();

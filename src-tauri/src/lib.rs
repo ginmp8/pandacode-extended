@@ -1145,13 +1145,14 @@ fn persist_turn_changes(
     sid: &str,
     capture: turn_changes::Captured,
     last_write: i64,
+    run_id: &str,
 ) {
     let change_id = capture.summary.id.clone();
     match store
         .lock()
         .map_err(|e| e.to_string())
         .and_then(|store| {
-            let message_id = turn_changes::persist_dated(&store, sid, capture, last_write)?;
+            let message_id = turn_changes::persist_dated_for_run(&store, sid, capture, last_write, Some(run_id))?;
             Ok((message_id, turn_changes::summary(&store, sid, &change_id)?))
         })
     {
@@ -2481,6 +2482,7 @@ async fn launch_operation_admitted(
         let coalescer = Arc::new(Mutex::new(providers::Coalescer::default()));
         let coalescer_sink = coalescer.clone();
         let registered_run_id = run_id.clone();
+        let changes_run_id = registered_run_id.clone();
         let native_current = move || native_desktop.is_none_or(NativeDesktopRun::is_current);
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
             if !native_current() { return; }
@@ -2625,7 +2627,7 @@ async fn launch_operation_admitted(
                             })
                     });
                     if let Some((capture, last_write)) = capture {
-                        persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, last_write);
+                        persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, last_write, &changes_run_id);
                     }
                 }
             }
@@ -2777,7 +2779,7 @@ async fn launch_operation_admitted(
             })
             .await
             {
-                persist_turn_changes(&app, &store, &session_id, capture, last_write);
+                persist_turn_changes(&app, &store, &session_id, capture, last_write, &registered_run_id);
             }
         }
         if cloud {

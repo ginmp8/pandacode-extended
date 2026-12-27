@@ -256,6 +256,14 @@ pub(super) fn changes(db: &Connection, client_id: &str, args: &Value) -> Result<
         ).optional().map_err(|e|e.to_string())?.ok_or("task_not_owned: worker does not belong to this task.")?,
         None => task_id.to_owned(),
     };
+    let run_id = args["run_id"].as_str();
+    if let Some(run_id) = run_id {
+        let owned: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM local_mcp_runs r
+            WHERE r.run_id=?1 AND r.task_id=?2 AND r.session_id=?3
+            AND ((?4 IS NULL AND r.worker_id IS NULL) OR r.worker_id=?4))",
+            params![run_id,task_id,session,worker_id], |r| r.get(0)).map_err(|e|e.to_string())?;
+        if !owned { return Err("run_not_owned: run does not belong to this selected task session.".into()); }
+    }
     let (after,index) = match args["cursor"].as_str() {
         None => (0i64,-1i64),
         Some(cursor) => {
@@ -271,20 +279,22 @@ pub(super) fn changes(db: &Connection, client_id: &str, args: &Value) -> Result<
         json_extract(c.summary,'$.additions'),json_extract(c.summary,'$.deletions'),
         COALESCE(json_extract(c.summary,'$.truncated'),0),COALESCE(json_extract(c.summary,'$.concurrent'),0),
         COALESCE(json_extract(c.summary,'$.attributed'),0),json_extract(c.summary,'$.error') IS NOT NULL,
-        COALESCE(CAST(f.key AS INTEGER),-1),f.value
+        COALESCE(CAST(f.key AS INTEGER),-1),f.value,l.run_id
         FROM turn_changes c LEFT JOIN json_each(c.summary,'$.files') f
-        WHERE c.session_id=?1 AND (c.message_id>?2 OR (c.message_id=?2 AND COALESCE(CAST(f.key AS INTEGER),-1)>?3))
-        ORDER BY c.message_id,COALESCE(CAST(f.key AS INTEGER),-1) LIMIT ?4").map_err(|e|e.to_string())?;
-    let rows = stmt.query_map(params![session,after,index,limit as i64+1], |r| {
+        LEFT JOIN local_mcp_turn_changes l ON l.change_id=c.id AND l.session_id=c.session_id
+        WHERE c.session_id=?1 AND (?2 IS NULL OR l.run_id=?2)
+        AND (c.message_id>?3 OR (c.message_id=?3 AND COALESCE(CAST(f.key AS INTEGER),-1)>?4))
+        ORDER BY c.message_id,COALESCE(CAST(f.key AS INTEGER),-1) LIMIT ?5").map_err(|e|e.to_string())?;
+    let rows = stmt.query_map(params![session,run_id,after,index,limit as i64+1], |r| {
         Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,
             r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,
             r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?,r.get::<_,bool>(8)?,
-            r.get::<_,i64>(9)?,r.get::<_,Option<String>>(10)?))
+            r.get::<_,i64>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,Option<String>>(11)?))
     }).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     let has_more = rows.len()>limit as usize;
     let mut last = (after,index);
     let mut items = Vec::new();
-    for (message,capture,created,adds,deletes,truncated,concurrent,attributed,error,idx,file) in rows.into_iter().take(limit as usize) {
+    for (message,capture,created,adds,deletes,truncated,concurrent,attributed,error,idx,file,linked_run) in rows.into_iter().take(limit as usize) {
         let file = file.map(|value| serde_json::from_str::<Value>(&value)).transpose().map_err(|e|e.to_string())?;
         let projected = file.map(|f| json!({
             "path":observed_string(&f,"path",500),"oldPath":observed_string(&f,"oldPath",500),
@@ -296,7 +306,7 @@ pub(super) fn changes(db: &Connection, client_id: &str, args: &Value) -> Result<
         items.push(json!({"captureId":capture,"messageId":message.to_string(),"createdAt":created,
             "captureAdditions":adds,"captureDeletions":deletes,"captureTruncated":truncated,
             "concurrent":concurrent,"attributed":attributed,"captureError":error,
-            "fileIndex":idx,"file":projected}));
+            "runId":linked_run,"fileIndex":idx,"file":projected}));
         last = (message,idx);
     }
     Ok(json!({"taskId":task_id,"workerId":worker_id,"items":items,
@@ -446,13 +456,14 @@ mod tests {
         let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let (first,_) = super::super::pairing::store::issue_pending(&mut store.db,"First",1).unwrap();
         let (second,_) = super::super::pairing::store::issue_pending(&mut store.db,"Second",2).unwrap();
-        let db=&store.db;
-        db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('p','Project','fixture')",[]).unwrap();
         for client in [&first,&second] {
-            db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[client]).unwrap();
-            db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[client]).unwrap();
+            store.db.execute("UPDATE local_mcp_clients SET granted=1,global_scope=1 WHERE id=?1",[client]).unwrap();
+            store.db.execute("INSERT INTO local_mcp_client_capabilities VALUES(?1,'read')",[client]).unwrap();
         }
         let task=store.create_session("p","codex","model","ask").unwrap();
+        let worker=store.create_session("p","codex","model","ask").unwrap();
+        let db=&store.db;
         db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![task.id,first]).unwrap();
         let message: i64=db.query_row("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',1) RETURNING id",
             [&task.id],|r|r.get(0)).unwrap();
@@ -467,10 +478,31 @@ mod tests {
         assert_eq!(first_page["items"][0]["file"]["path"],"a.rs");
         assert_eq!(first_page["items"][0]["attributed"],false);
         assert_eq!(first_page["items"][0]["concurrent"],true);
+        assert_eq!(first_page["items"][0]["runId"],Value::Null);
         assert!(!first_page.to_string().contains("private-patch"));
         let next=changes(db,&first,&json!({"task_id":task.id,"limit":1,"cursor":first_page["nextCursor"]})).unwrap();
         assert_eq!(next["items"][0]["file"]["path"],"b.rs");
         assert_eq!(next["hasMore"],false);
+
+        db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,
+            saver_context_bytes,saver_context_present,prepared_at) VALUES('root-run',?1,?1,1,'codex','model','ask',0,0,1)", [&task.id]).unwrap();
+        db.execute("INSERT INTO local_mcp_turn_changes(change_id,session_id,run_id) VALUES('capture',?1,'root-run')", [&task.id]).unwrap();
+        let filtered=changes(db,&first,&json!({"task_id":task.id,"run_id":"root-run"})).unwrap();
+        assert_eq!(filtered["items"].as_array().unwrap().len(),2);
+        assert_eq!(filtered["items"][0]["runId"],"root-run");
+        assert!(changes(db,&first,&json!({"task_id":task.id,"run_id":"legacy-run"})).is_err());
+
+        db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)",params![task.id,worker.id]).unwrap();
+        db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,worker_id,turn_id,provider,model,mode,
+            saver_context_bytes,saver_context_present,prepared_at) VALUES('worker-run',?1,?2,'worker-1',2,'codex','model','ask',0,0,2)",params![task.id,worker.id]).unwrap();
+        let worker_message:i64=db.query_row("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',2) RETURNING id",[&worker.id],|r|r.get(0)).unwrap();
+        db.execute("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at) VALUES('worker-capture',?1,?2,?3,2)",
+            params![worker.id,worker_message,summary.to_string()]).unwrap();
+        db.execute("INSERT INTO local_mcp_turn_changes(change_id,session_id,run_id) VALUES('worker-capture',?1,'worker-run')",[worker.id]).unwrap();
+        assert!(changes(db,&first,&json!({"task_id":task.id,"run_id":"worker-run"})).is_err());
+        assert!(changes(db,&first,&json!({"task_id":task.id,"worker_id":"worker-1","run_id":"root-run"})).is_err());
+        let worker_page=changes(db,&first,&json!({"task_id":task.id,"worker_id":"worker-1","run_id":"worker-run"})).unwrap();
+        assert_eq!(worker_page["items"][0]["captureId"],"worker-capture");
     }
 
     #[test]

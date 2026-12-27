@@ -265,7 +265,25 @@ pub(super) fn page(db: &Connection, client: &str, args: &serde_json::Value) -> R
 pub(super) fn event_page(db: &Connection,client: &str,args: &serde_json::Value) -> Result<serde_json::Value> {
     use serde_json::{json,Value};
     let task=args["task_id"].as_str().ok_or("invalid_arguments: task_id required.")?;
-    super::task_observation::owned_project(db,client,task)?;
+    let project=super::task_observation::owned_project(db,client,task)?;
+    let worker=args["worker_id"].as_str();
+    let run=args.get("run_id").map(|v|v.as_str().filter(|id| !id.is_empty() && id.len()<=128)
+        .ok_or("invalid_arguments: invalid run ID.")).transpose()?;
+    if worker.is_some() && run.is_none() {
+        return Err("invalid_arguments: worker_id requires run_id for exact event observation.".into());
+    }
+    if let Some(run)=run {
+        let session=if let Some(worker)=worker {
+            db.query_row("SELECT w.session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id
+                WHERE w.parent_session_id=?1 AND w.worker_id=?2 AND s.project_id=?3",
+                params![task,worker,project],|row|row.get::<_,String>(0)).optional().map_err(|e|e.to_string())?
+                .ok_or("task_not_owned: the worker does not belong to this task.")?
+        } else { task.to_owned() };
+        let owned:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM local_mcp_runs
+            WHERE task_id=?1 AND session_id=?2 AND worker_id IS ?3 AND run_id=?4)",
+            params![task,session,worker,run],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if !owned {return Err("task_not_owned: run does not belong to this event stream.".into());}
+    }
     let after=match args["cursor"].as_str() {
         Some(value)=>value.parse::<i64>().ok().filter(|v|*v>=0).ok_or("invalid_cursor: invalid event cursor.")?,
         None=>0,
@@ -274,20 +292,24 @@ pub(super) fn event_page(db: &Connection,client: &str,args: &serde_json::Value) 
     if !(1..=50).contains(&limit){return Err("invalid_arguments: invalid event page limit.".into());}
     let mut stmt=db.prepare("SELECT e.id,e.run_id,e.kind,e.recorded_at,r.worker_id,r.session_id
         FROM local_mcp_run_events e JOIN local_mcp_runs r USING(run_id)
-        WHERE r.task_id=?1 AND e.id>?2 ORDER BY e.id LIMIT ?3").map_err(|e|e.to_string())?;
-    let rows=stmt.query_map(params![task,after,limit as i64+1],|row|{
+        WHERE r.task_id=?1 AND e.id>?2 AND (?3 IS NULL OR r.run_id=?3)
+          AND (?4 IS NULL OR r.worker_id=?4) ORDER BY e.id LIMIT ?5").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map(params![task,after,run,worker,limit as i64+1],|row|{
         let id=row.get::<_,i64>(0)?;
         Ok((id,json!({"eventId":id.to_string(),"runId":row.get::<_,String>(1)?,"kind":row.get::<_,String>(2)?,
             "recordedAt":row.get::<_,i64>(3)?,"workerId":row.get::<_,Option<String>>(4)?,"sessionId":row.get::<_,String>(5)?})))
     }).map_err(|e|e.to_string())?.collect::<std::result::Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     let omitted: i64=db.query_row("SELECT COALESCE(SUM(o.omitted),0) FROM local_mcp_run_event_omissions o
-        JOIN local_mcp_runs r USING(run_id) WHERE r.task_id=?1",[task],|row|row.get(0)).map_err(|e|e.to_string())?;
+        JOIN local_mcp_runs r USING(run_id) WHERE r.task_id=?1
+          AND (?2 IS NULL OR r.run_id=?2) AND (?3 IS NULL OR r.worker_id=?3)",params![task,run,worker],|row|row.get(0)).map_err(|e|e.to_string())?;
     let has_more=rows.len()>limit as usize;
     let last=rows.iter().take(limit as usize).next_back().map_or(after,|row|row.0).to_string();
     let items=rows.into_iter().take(limit as usize).map(|row|row.1).collect::<Vec<Value>>();
-    Ok(json!({"taskId":task,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||last.clone()),
+    let mut page=json!({"taskId":task,"items":items,"hasMore":has_more,"nextCursor":has_more.then(||last.clone()),
         "afterCursor":last,"omittedProgressEvents":omitted,"historyFromSchema":77,
-        "evidenceScope":"Ordered native metadata only; pre-upgrade history is not reconstructed. Terminal outcomes are retained beyond the per-run progress cap."}))
+        "evidenceScope":"Ordered native metadata only; pre-upgrade history is not reconstructed. Terminal outcomes are retained beyond the per-run progress cap."});
+    if let Some(run)=run {page["runId"]=json!(run);}
+    Ok(page)
 }
 
 #[cfg(test)]
@@ -410,8 +432,41 @@ mod tests {
         assert_eq!(next["items"][0]["kind"],"native_session");
         assert!(!next.to_string().contains("private-thread-id"));
         assert!(event_page(&store.db,&other,&args).is_err());
+        let worker=store.create_session("p","codex","fixture-model","full").unwrap();
+        store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-one',?2)",params![task.id,worker.id]).unwrap();
+        let worker_config=RunConfig{session_id:worker.id.clone(),..config.clone()};
+        prepare(&store,&worker_config,"worker-run",44).unwrap();
+        // Provider handoff is a separate native event, not inferred from preparation.
+        dispatched(&store,"worker-run",&worker_config).unwrap();
+        let exact=event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","limit":1})).unwrap();
+        assert_eq!(exact["runId"],"worker-run");
+        assert_eq!(exact["items"][0]["runId"],"worker-run");
+        assert_eq!(exact["items"][0]["workerId"],"worker-one");
+        assert_eq!(exact["items"].as_array().unwrap().len(),1);
+        assert!(exact["hasMore"].as_bool().unwrap());
+        let exact_next=event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one","cursor":exact["nextCursor"],"limit":1})).unwrap();
+        assert_eq!(exact_next["items"][0]["kind"],"provider_handoff");
+        assert!(!exact_next["hasMore"].as_bool().unwrap());
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"run","worker_id":"worker-one"})).is_err());
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"missing"})).is_err());
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"missing"})).is_err());
+        assert!(event_page(&store.db,&other,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one"})).is_err());
+        let foreign_task=store.create_session("p","codex","fixture-model","full").unwrap();
+        store.db.execute("INSERT INTO local_mcp_tasks VALUES(?1,?2,'p',0)",params![foreign_task.id,client]).unwrap();
+        store.db.execute("INSERT INTO local_mcp_runs(run_id,task_id,session_id,turn_id,provider,model,mode,
+            saver_context_bytes,saver_context_present,prepared_at) VALUES('foreign-task-run',?1,?1,45,'codex','fixture-model','full',0,0,1)",[&foreign_task.id]).unwrap();
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"foreign-task-run"})).is_err());
+        let aggregate_before=event_page(&store.db,&client,&json!({"task_id":task.id})).unwrap();
+        assert!(aggregate_before.get("runId").is_none());
+        assert!(event_page(&store.db,&client,&json!({"task_id":task.id,"worker_id":"worker-one"})).unwrap_err().starts_with("invalid_arguments:"));
         for _ in 0..PROGRESS_LIMIT {progress(&store.db,"run",Some(&task.id),"tool_finished",false).unwrap();}
-        assert!(event_page(&store.db,&client,&args).unwrap()["omittedProgressEvents"].as_i64().unwrap()>0);
+        for _ in 0..PROGRESS_LIMIT {progress(&store.db,"worker-run",Some(&worker.id),"tool_finished",false).unwrap();}
+        let root_omitted=event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"run"})).unwrap()["omittedProgressEvents"].as_i64().unwrap();
+        let worker_omitted=event_page(&store.db,&client,&json!({"task_id":task.id,"run_id":"worker-run","worker_id":"worker-one"})).unwrap()["omittedProgressEvents"].as_i64().unwrap();
+        let aggregate_omitted=event_page(&store.db,&client,&args).unwrap()["omittedProgressEvents"].as_i64().unwrap();
+        assert!(root_omitted>0);
+        assert!(worker_omitted>0);
+        assert_eq!(aggregate_omitted,root_omitted+worker_omitted);
         recover(&store.db).unwrap();
         assert_eq!(page(&store.db,&client,&args).unwrap()["items"][0]["outcome"],"interrupted");
         finish(&store,"run",true,false).unwrap();

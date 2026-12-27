@@ -305,6 +305,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let bots: Bot[] = [], presets: Config[] = [], tickets: Ticket[] = [];
   let allDemands: DemandIndex[] = [], allDemandsLoaded = false, allDemandsHasMore = false;
   let teamDemands: DemandIndex[] = [], teamDemandsLoaded = false, teamDemandsHasMore = false;
+  let teamDemandRefreshGeneration = 0;
+  let teamDemandRefreshFailure: {teamId:string;archived:boolean} | null = null;
   let teamArchived = false, globalArchived = false;
   let teamDemandLayout: 'board' | 'list' = 'board';
   let teamPlanTicketId = '', teamPlan: DemandPlanEvidence | null = null, teamPlanLoaded = false,
@@ -411,9 +413,18 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   }
   async function refreshTeamDemands(teamId: string, archived = teamArchived): Promise<void> {
     if (selected !== teamId) return;
+    const generation=++teamDemandRefreshGeneration;
+    teamDemandRefreshFailure=null;
     teamDemands=[]; teamDemandsLoaded=false; teamDemandsHasMore=false;
     teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
-    const rows=await loadTeamDemandPage(teamId,archived);
+    let rows:DemandIndex[];
+    try {
+      rows=await loadTeamDemandPage(teamId,archived);
+    } catch (cause) {
+      if (teamDemandRefreshGeneration===generation && selected===teamId && teamArchived===archived)
+        teamDemandRefreshFailure={teamId,archived};
+      throw cause;
+    }
     if (selected !== teamId || teamArchived !== archived) return;
     teamDemands=rows; teamDemandsHasMore=rows.length === 100; teamDemandsLoaded=true;
   }
@@ -1232,7 +1243,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         !teamArchived + '">Active Demands</button>' +
       '<button type="button" data-sa-team-archived="archived" aria-pressed="' +
         teamArchived + '">Archived (restore)</button></div>' +
-      (!teamDemandsLoaded ? '</div><p role="status">Loading this Team\'s native Demands…</p>' :
+      (!teamDemandsLoaded ? '</div><p role="status">' +
+        (teamDemandRefreshFailure?.teamId===chosen.id &&
+          teamDemandRefreshFailure?.archived===teamArchived
+          ? 'Could not load this Team\'s native Demands.'
+          : 'Loading this Team\'s native Demands…') + '</p>' :
         '<div class="sa-demand-layout-toggle" role="group" aria-label="Team Demand presentation">' +
         (['board','list'] as const).map(layout=>
           '<button type="button" data-sa-team-demand-layout="' + layout +
@@ -2147,6 +2162,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     // Mutations invalidate the cross-Team index. Never show stale global
     // status as if the native Tickets had already been re-read.
     allDemands = []; allDemandsLoaded = false; allDemandsHasMore = false;
+    teamDemandRefreshGeneration++;
+    teamDemandRefreshFailure=null;
     teamDemands = []; teamDemandsLoaded = false; teamDemandsHasMore = false;
     teamPlanTicketId=''; teamPlan=null; teamPlanLoaded=false; teamPlanFailed=false;
     memberHistory=null;
@@ -3183,6 +3200,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       }
       memberHistory=null;
       setMemberHistoryStatus('');
+      teamDemandRefreshGeneration++;
+      teamDemandRefreshFailure=null;
       selected = next;
       teamArchived = false; // A new Team opens its own active work, never another Team's archive.
       tickets = [];

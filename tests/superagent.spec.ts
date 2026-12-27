@@ -77,6 +77,7 @@ async function mountNativeFixture(page: Page, options: {
   withTicket?: boolean; ticketState?: string; blockedHasPlan?: boolean; revoked?: boolean;
   demandPlanFailsOnce?: boolean;
   demandPlanDeferFirst?: boolean;
+  teamDemandFailOnRead?: number;
   longHistoryDisplay?: {demandObjective:string;workItemObjective:string;blockedReason:string};
   withOtherTeam?: boolean; omitOtherBlockedCount?: boolean;
   demandAdmission?: 'denied'|'launchFailed';
@@ -167,6 +168,7 @@ async function mountNativeFixture(page: Page, options: {
       activityDeferred(auditRows); activityDeferred=null;
     };
     const demandQueries:Array<Record<string,unknown>>=[];
+    let teamDemandReadCount=0;
     (window as unknown as {saFixtureDemandQueries:typeof demandQueries})
       .saFixtureDemandQueries=demandQueries;
     (window as unknown as {saFixtureReads:typeof reads}).saFixtureReads=reads;
@@ -247,6 +249,11 @@ async function mountNativeFixture(page: Page, options: {
       if(command==='superagent_all_demands'){
         const query=(args.query ?? args) as {orchestrationId?:string;archived?:boolean};
         demandQueries.push(query as Record<string,unknown>);
+        if(query.orchestrationId===cfg.id && query.archived===false){
+          teamDemandReadCount++;
+          if(opts.teamDemandFailOnRead===teamDemandReadCount)
+            throw Error('Synthetic native Team Demand refresh failure');
+        }
         const items=[
           ...(ticket?[{id:ticket.id,orchestrationId:ticket.orchestrationId,
             objective:ticket.objective,state:ticket.state,revision:ticket.revision,
@@ -1536,6 +1543,88 @@ test('Team tasks board shows only its own native Demands and per-Demand WorkItem
   await expect(details).toContainText('Fix the native example');
   await details.getByRole('button',{name:'Back to Team Tasks'}).click();
   await expect(host.getByRole('region',{name:'Team Demands and Tasks'})).toBeVisible();
+});
+
+test('UX17 failed Team task refresh shows scoped failure and retries',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{
+    withTicket:true,withOtherTeam:true,teamDemandFailOnRead:2,
+  });
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  const teamDemandCards=team.locator('.sa-demand-card[data-sa-demand-team="team-1"]');
+  await expect(teamDemandCards).toHaveCount(1);
+  await expect(team).toContainText('Fix the native example');
+  await expect(team).not.toContainText('Private demand from another Team');
+  const selectedTeamQueries=()=>page.evaluate(()=>(window as unknown as {
+    saFixtureDemandQueries:Array<Record<string,unknown>>;
+  }).saFixtureDemandQueries.filter(query=>
+    query.orchestrationId==='team-1' && query.archived===false));
+  expect(await selectedTeamQueries()).toHaveLength(1);
+
+  const refresh=team.getByRole('button',{name:'Refresh Team Tasks',exact:true});
+  await refresh.click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(host.getByRole('alert'))
+    .toHaveText('Synthetic native Team Demand refresh failure');
+  expect(await selectedTeamQueries()).toHaveLength(2);
+  await expect(teamDemandCards).toHaveCount(0);
+  await expect(team).not.toContainText('Fix the native example');
+  const status=team.getByRole('status');
+  await expect(status).toContainText("Could not load this Team's native Demands.");
+  await expect(status).not.toContainText('Loading');
+  await expect(refresh).toBeVisible();
+  await expect(refresh).toBeEnabled();
+
+  await refresh.click();
+  await expect(host).toHaveAttribute('aria-busy','false');
+  await expect(teamDemandCards).toHaveCount(1);
+  await expect(team).toContainText('Fix the native example');
+  await expect(team).not.toContainText('Private demand from another Team');
+  await expect(team.getByRole('status')).toContainText('1 Team Demands loaded.');
+  expect(await selectedTeamQueries()).toHaveLength(3);
+  const mutations=await page.evaluate(()=>(window as unknown as {
+    saFixtureMutations:Array<{command:string;args:Record<string,unknown>}>;
+  }).saFixtureMutations);
+  expect(mutations).toEqual([]);
+});
+
+test('UX17 failed Team task refresh clears its status when archive scope changes',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,teamDemandFailOnRead:2});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  const refresh=team.getByRole('button',{name:'Refresh Team Tasks',exact:true});
+  await refresh.click();
+  await expect(host.getByRole('alert'))
+    .toHaveText('Synthetic native Team Demand refresh failure');
+  await expect(team.getByRole('status'))
+    .toHaveText("Could not load this Team's native Demands.");
+
+  await team.getByRole('button',{name:'Archived (restore)'}).click();
+  await expect(team.getByRole('status')).toContainText('0 Team Demands loaded.');
+  await expect(team.getByRole('status'))
+    .not.toContainText("Could not load this Team's native Demands.");
+});
+
+test('UX17 failed Team task refresh clears its status when Team changes',async({page})=>{
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{
+    withTicket:true,withOtherTeam:true,teamDemandFailOnRead:2,
+  });
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const team=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await team.getByRole('button',{name:'Refresh Team Tasks',exact:true}).click();
+  await expect(team.getByRole('status'))
+    .toHaveText("Could not load this Team's native Demands.");
+
+  await host.getByRole('button',{name:'All Teams'}).click();
+  await host.locator('[data-sa-team-tasks="team-2"]').click();
+  const otherTeam=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await expect(otherTeam).toContainText('Private demand from another Team');
+  await expect(otherTeam.getByRole('status')).toContainText('1 Team Demands loaded.');
+  await expect(otherTeam.getByRole('status'))
+    .not.toContainText("Could not load this Team's native Demands.");
 });
 
 test('Team task timeline reports a failed native WorkItem read and retries it',async({page})=>{

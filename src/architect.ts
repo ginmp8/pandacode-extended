@@ -29,7 +29,7 @@ import { renderCoordination } from './coordination-message';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import type { AgentEvent, LiveTextSnapshot, Message, MessagePage, Provider, ProviderId, ProviderModel, Session, ToolActivity } from './types';
 import { errorText } from './error-text';
-import { ACCESS_EXCEPTION, accessDismissed, dismissAccess, loadCatalogs, modelMarkup, modelName, statusNames, teamProviderIds, withCatalogs } from './architect-view-catalog';
+import { ACCESS_EXCEPTION, accessDismissed, dismissAccess, loadCatalogs, modelDescription, modelMarkup, modelName, statusNames, teamProviderIds, withCatalogs } from './architect-view-catalog';
 import { TeamHydration, fillHistoryGap, fullSetupTeam, leanGuidanceCheck, teamCut, trimHistoryWindow } from './architect-hydration';
 
 type SetupOptions = {
@@ -159,6 +159,12 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   const parallelHelp = 'Maximum simultaneous assignments. The architect dispatches independent work; overlapping writes or dependencies may wait.';
   const guidanceHelp = 'Extra instructions for the lead, added to the built-in architect rules and sent with them. Leave it empty to use the guidance from Settings → Agent teams, or the built-in rules alone when none is set.';
   host.innerHTML = `<form class="architect-setup"><section class="architect-config-section"><div class="architect-section-label"><h3>Architect</h3><span>Plans & reviews</span></div><button class="architect-model" type="button" aria-label="Choose architect model" aria-haspopup="dialog" aria-expanded="false">${modelMarkup(architect, providers)}</button><div class="architect-guidance"><label for="team-guidance">Lead guidance</label>${infoMark(guidanceHelp, 'Lead guidance')}<span class="sr-only" id="team-guidance-help">${escape(guidanceHelp)}</span><textarea id="team-guidance" name="leadGuidance" rows="3" aria-describedby="team-guidance-help" placeholder="Extra instructions for the lead, on top of the built-in team rules.">${escape(config.leadGuidance ?? '')}</textarea><button type="button" class="secondary-button architect-guidance-reset">Reset to default</button></div></section><section class="architect-config-section"><div class="architect-section-label"><h3>Workers</h3><button type="button" class="architect-add" aria-label="Add worker profile">${icon('plus')} Add</button></div><div class="architect-profiles"></div></section><section class="architect-parallel"><div class="architect-parallel-controls"><label for="team-parallel">At once</label>${infoMark(parallelHelp, 'How parallel workers run')}<span id="team-parallel-help" class="sr-only">${parallelHelp}</span></div><div class="architect-parallel-controls"><label><input id="team-unlimited" type="checkbox" aria-label="Unlimited workers" aria-describedby="team-parallel-help" ${config.maxParallel === 0 ? 'checked' : ''}>Unlimited</label><input id="team-parallel" name="maxParallel" aria-label="Workers at once" aria-describedby="team-parallel-help" type="number" min="1" step="1" value="${config.maxParallel || 3}" ${config.maxParallel === 0 ? 'hidden' : ''} ${config.maxParallel === 0 ? 'disabled' : ''} required></div></section><p class="architect-workspace-note"><span class="architect-workspace-line">Write scopes decide who edits what; overlaps wait.</span><span class="architect-workspace-line">Ordinary workers have full access; native Council reviewers stay isolated and read-only. Deploy and scheduling go back to the lead.</span></p>${task.resumeId && !team ? '<p class="architect-workspace-note">A fresh architect context enables delegation. Your saved conversation stays here.</p>' : ''}${team ? `<p class="architect-workspace-note">Next architect turn ${infoMark(setupHelp, 'When team changes apply')}<span class="sr-only">${setupHelp}</span></p>` : ''}<p class="architect-setup-error" role="alert" hidden></p><div class="architect-setup-footer">${canDisable ? '<button class="secondary-button architect-disable" type="button">Use a single agent</button>' : '<span>Remembered for new tasks</span>'}<button class="primary-button" type="submit">${team && !canDisable ? 'Apply setup' : 'Save setup'}</button></div></form>`;
+  const setModelDescription = (button: HTMLButtonElement, selection: ModelSelection): void => {
+    const description = modelDescription(selection, providers);
+    if (description) button.setAttribute('aria-description', description);
+    else button.removeAttribute('aria-description');
+  };
+  setModelDescription(host.querySelector<HTMLButtonElement>('.architect-model')!, architect);
   const form = host.querySelector<HTMLFormElement>('form')!;
   const guidanceField = host.querySelector<HTMLTextAreaElement>('#team-guidance')!;
   const profiles = host.querySelector<HTMLElement>('.architect-profiles')!;
@@ -192,14 +198,15 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   function choose(anchor: HTMLButtonElement, selection: ModelSelection, canSwitchProvider: boolean): void {
     picker?.();
     picker = openModelPicker({ anchor, providers, current: { ...selection, model: selection.model || 'default' }, canSwitchProvider, loadModels: options.loadModels,
-      onSelect: async (provider, model) => { selection.provider = provider; selection.model = model; selection.reasoningEffort = null; anchor.innerHTML = modelMarkup(selection, providers); savedProfiles.changed(); },
-      onEffortSelect: async effort => { selection.reasoningEffort = effort; anchor.innerHTML = modelMarkup(selection, providers); savedProfiles.changed(); },
+      onSelect: async (provider, model) => { selection.provider = provider; selection.model = model; selection.reasoningEffort = null; anchor.innerHTML = modelMarkup(selection, providers); setModelDescription(anchor, selection); savedProfiles.changed(); },
+      onEffortSelect: async effort => { selection.reasoningEffort = effort; anchor.innerHTML = modelMarkup(selection, providers); setModelDescription(anchor, selection); savedProfiles.changed(); },
       onClose: () => { picker = undefined; },
     });
   }
   function renderProfiles(): void {
     profiles.innerHTML = config.workers.map((profile, index) => `<div class="architect-profile" data-profile-id="${escape(profile.id)}"><div class="architect-profile-heading"><span class="architect-profile-number">${index + 1}</span><input aria-label="Worker profile ${index + 1} name" maxlength="60" value="${escape(profile.name)}"><button type="button" class="icon-button" aria-label="Remove worker profile ${index + 1}" ${config.workers.length === 1 ? 'disabled' : ''}>${icon('close')}</button></div><button type="button" class="architect-model" aria-label="Choose model for worker ${index + 1}" aria-haspopup="dialog" aria-expanded="false">${modelMarkup(profile, providers)}</button></div>`).join('');
     profiles.querySelectorAll<HTMLElement>('.architect-profile').forEach((row, index) => {
+      setModelDescription(row.querySelector<HTMLButtonElement>('.architect-model')!, config.workers[index]);
       row.querySelector('input')!.addEventListener('input', event => { config.workers[index].name = (event.target as HTMLInputElement).value; });
       row.querySelector('.icon-button')!.addEventListener('click', () => { picker?.(); config.workers.splice(index, 1); renderProfiles(); savedProfiles.changed(); });
       row.querySelector<HTMLButtonElement>('.architect-model')!.addEventListener('click', event => choose(event.currentTarget as HTMLButtonElement, config.workers[index], true));
@@ -208,10 +215,16 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   renderProfiles();
   function refreshModelLabels(): void {
     if (disposed) return;
-    host.querySelector<HTMLButtonElement>('.architect-model')!.innerHTML = modelMarkup(architect, providers);
+    const architectButton = host.querySelector<HTMLButtonElement>('.architect-model')!;
+    architectButton.innerHTML = modelMarkup(architect, providers);
+    setModelDescription(architectButton, architect);
     profiles.querySelectorAll<HTMLElement>('.architect-profile').forEach(row => {
       const profile = config.workers.find(profile => profile.id === row.dataset.profileId);
-      if (profile) row.querySelector<HTMLElement>('.architect-model')!.innerHTML = modelMarkup(profile, providers);
+      if (profile) {
+        const button = row.querySelector<HTMLButtonElement>('.architect-model')!;
+        button.innerHTML = modelMarkup(profile, providers);
+        setModelDescription(button, profile);
+      }
     });
   }
   void Promise.allSettled([...new Set(providers.filter(p => p.installed).map(p => p.id))].map(options.loadModels)).then(refreshModelLabels);

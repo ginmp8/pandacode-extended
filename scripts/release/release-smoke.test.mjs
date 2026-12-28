@@ -32,6 +32,20 @@ test('release-smoke.yml never overrides the release profile', () => {
   assert.ok(!code.includes('codegen-units'), 'release-smoke.yml sets codegen-units');
 });
 
+test('rust-platforms reserves setup time before the real audio smoke on Apple silicon', () => {
+  const job = ci.split(/^  rust-platforms:$/m)[1]?.split(/^  \S/m)[0];
+  assert.ok(job, 'missing rust-platforms job');
+  const step = job.split(/^      - name: Real audio smoke \(release profile\)$/m)[1]?.split(/^      - /m)[0];
+  assert.ok(step, 'missing real audio smoke step');
+  assert.equal(job.match(/^    timeout-minutes: .*$/m)?.[0],
+    `    timeout-minutes: \${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 210 || 120) }}`);
+  assert.equal(step.match(/^        timeout-minutes: .*$/m)?.[0],
+    `        timeout-minutes: \${{ matrix.target == 'darwin-x86_64' && 300 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}`);
+  assert.match(step, /^ +node scripts\/release\/audio-smoke-identity\.mjs record /m);
+  assert.match(step, /grep -q 'release audio: verified executable; starting test at'/);
+  assert.match(smokeCommands(step).join('\n'), /^cargo test --locked --release \$CGU_OVERRIDE .* --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture .+$/);
+});
+
 test('ci.yml applies the codegen-units override only on darwin-aarch64 and linux-aarch64', () => {
   const uses = ci.split('\n').filter((line) => line.includes('codegen-units=') && !line.trim().startsWith('#'));
   assert.equal(uses.length, 1, `codegen-units override outside CGU_OVERRIDE: ${uses.join(' | ')}`);

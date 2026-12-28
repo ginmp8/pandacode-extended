@@ -717,7 +717,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Leave time for Clippy before the longer macOS release smoke; Intel Mac needs
     # about 18 minutes of setup, Clippy and engine tests on top of its 300-minute smoke limit.
-    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}
+    # Apple silicon took 67m49s before smoke. Allow its full 120 minutes plus ~22 minutes of margin.
+    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 210 || 120) }}
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:

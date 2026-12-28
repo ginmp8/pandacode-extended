@@ -232,6 +232,20 @@ mod tests {
     }
 
     #[test]
+    fn legacy_projection_matches_the_default_page() {
+        let states = [
+            ("session-a", LiveState { live: true, waiting_for_input: true, has_pending_approvals: true }),
+            ("session-b", LiveState { live: true, waiting_for_input: false, has_pending_approvals: true }),
+        ];
+        let legacy = project(true, false, "running", "running", &states);
+        let default_page = project_page(true, false, "running", "running", &states, 0, MAX_PENDING_DECISIONS);
+        assert_eq!(legacy.execution_state, default_page.execution_state);
+        assert_eq!(legacy.pending, default_page.pending);
+        assert_eq!(legacy.total, default_page.total);
+        assert_eq!(legacy.omitted, default_page.omitted);
+    }
+
+    #[test]
     fn page_slicing_keeps_same_session_rows_distinct_and_unowned_has_no_counts() {
         let states = [("session-a", LiveState { live: true, waiting_for_input: true, has_pending_approvals: true })];
         let approval = project_page(true, false, "running", "running", &states, 1, 1);

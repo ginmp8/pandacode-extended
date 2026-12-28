@@ -1270,10 +1270,16 @@ impl DesktopExecutor {
         } else {
             task.status.as_str()
         };
-        let projection = crate::local_mcp::status_projection::project_page(
-            owned, stop_requested, task.status.as_str(), settled_status, &states,
-            decision_offset, decision_limit,
-        );
+        let projection = if paged {
+            crate::local_mcp::status_projection::project_page(
+                owned, stop_requested, task.status.as_str(), settled_status, &states,
+                decision_offset, decision_limit,
+            )
+        } else {
+            crate::local_mcp::status_projection::project(
+                owned, stop_requested, task.status.as_str(), settled_status, &states,
+            )
+        };
         let title = super::protocol::redacted_text(&task.title, 256);
         let title_preview = title != task.title;
         let mut result = json!({"taskId":task.id,"projectId":task.project_id,"title":title,

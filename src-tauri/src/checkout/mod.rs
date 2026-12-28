@@ -186,6 +186,19 @@ impl CheckoutDir {
         (self.token_for_head(None, None), false)
     }
 
+    // A branch switch changes HEAD, but does not replace the checkout.
+    pub(crate) fn git_incarnation(&self) -> Option<String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let git = resolve_git_checkout(self)?;
+        let mut key = DefaultHasher::new();
+        self.token_for_head(None, Some(&git)).hash(&mut key);
+        // Where available, birth times distinguish immediately reused directory IDs.
+        for dir in [self, &git.dir, git.common()] {
+            std::fs::metadata(dir.canonical_path()).ok()?.created().ok().hash(&mut key);
+        }
+        Some(format!("{:016x}", key.finish()))
+    }
+
     fn token_for_head(&self, head: Option<&[u8]>, registration: Option<&GitCheckout>) -> String {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();

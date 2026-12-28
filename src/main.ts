@@ -184,6 +184,7 @@ import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost } from './app-ment
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, decorateFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import './worktrees.css';
+import { checkoutNotice, type CheckoutDelta } from './checkout-notice';
 import { githubEnabled, referenceNumbers } from './github-links';
 // The board heading draws GitHub's Import button, so its sheet stays in the shell.
 import './github.css';
@@ -2117,6 +2118,7 @@ function syncSkyCrowd(count: number): void {
   if (thinned) { sky.refresh(); tiles.refreshScenes(); }
 }
 function setLiveStream(id: string, live?: Stream): void {
+  if (live && id === state.sessionId) checkoutChange.dismiss();
   if (live) state.streams.set(id, live);
   else if (!state.streams.delete(id)) return;
   const count = state.streams.size;
@@ -2173,6 +2175,11 @@ window.addEventListener('pagehide', () => {
 function projectOf(id?: string | null): Project | undefined { return state.projects.find(p => p.id === id); }
 function project(): Project | undefined { return projectOf(state.projectId); }
 function workspaceContext(s = session()): { projectId: string; sessionId?: string } { return { projectId: s?.projectId ?? state.projectId, ...(s && !isPendingDraft(s.id) ? { sessionId: s.id } : {}) }; }
+const checkoutChange = checkoutNotice(() => JSON.stringify([state.generation, state.sessionId, workspaceKey(), workspacePath()]));
+function checkoutNoticeHtml(): string {
+  const message = checkoutChange.text();
+  return message ? `<div class="ds-row" role="status"><span>${escape(message)}</span><button type="button" class="icon-button" data-action="dismiss-checkout-change" aria-label="Dismiss checkout notice">${icon('close')}</button></div>` : '';
+}
 function workspaceKey(): string { return `${state.projectId}:${session()?.worktreePath ?? ''}`; }
 /** PDFs and images open in a file tab like other documents; the tab still offers the browser preview. */
 const OPENS_IN_TAB = /\.(?:pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
@@ -5702,7 +5709,7 @@ function renderComposer(): void {
   // The approval panel's node outlives the redraw too, so its focus and open rows stay put.
   const approvalSlot = document.querySelector('#approval-bar'), approvalFocus = focusIn(approvalSlot);
   const questionFocus = focusIn(document.querySelector('#composer .composer-questions'));
-  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, resumable: !botProjects.has(s.projectId), editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
+  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${checkoutNoticeHtml()}${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, resumable: !botProjects.has(s.projectId), editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
   markLayoutClamp();
   const form = oldPrompt?.form;
   if (form && oldPrompt?.dataset.sessionId === s.id) {
@@ -7000,6 +7007,10 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   applyTaskDetails(id, details, asked, steady && state.streams.get(id) === requestedStream && finishingStreams.get(id) === requestedFinishing);
   // The fresh draft already drew the saved task with its team known and no loading state.
   if (!freshDraft || details !== askedTask) { renderHeader(); renderComposer(); }
+  if (!webMode && !placeholder && !details.draft && !details.remoteDevice && !details.cloud && !botProjects.has(details.projectId) && !teams.get(id) && !isRunning(id)) {
+    void checkoutChange.open(() => call<CheckoutDelta>('checkout_delta', { projectId: details.projectId, sessionId: id }))
+      .then(() => { if (generation === state.generation && checkoutChange.text()) renderComposer(); });
+  }
   if (changingTask) prewarmAfterDwell(id);
   scheduleLimitResumes();
   // What the queue held back while the team was unknown goes now.
@@ -12241,6 +12252,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'pin-task': if (session()) await pinTask(session()!.id); break;
     case 'rename': showRename(); break;
     case 'worktree': if (!isPendingDraft(state.sessionId)) worktrees.openDialog(newTaskView() ? 'attach' : 'new'); break;
+    case 'dismiss-checkout-change': checkoutChange.dismiss(); renderComposer(); break;
     case 'branch-menu': if (!isPendingDraft(state.sessionId)) await worktrees.showMenu(element); break;
     case 'open-url': if (element.dataset.url) await openExternalUrl(element.dataset.url); break;
     case 'board-import': github.showImport(state.projectFilter || project()?.id || state.projects[0]?.id || ''); break;

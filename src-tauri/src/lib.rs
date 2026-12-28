@@ -39,6 +39,7 @@ mod chats;
 mod browser;
 mod child_env;
 mod checkout;
+mod checkout_delta;
 mod checks;
 mod code_search;
 mod connections;
@@ -8651,6 +8652,12 @@ async fn start_prepared_run(
             let tracker = blocking_snapshot(|| turn_changes::Tracker::start(changes_root, changes_cache));
             Some(Arc::new(Mutex::new(tracker)))
         };
+        let baseline = (tracker.is_some() && turn_message_id > 0 && !unattended && !cloud
+            && native_desktop.is_none() && team.is_none() && !managed_worker && !team_worker
+            && !config.reviewer_boundary && kind.is_none() && restore_stage.is_none()
+            && !chats::is_chat_folder(&config.cwd))
+            .then(|| blocking_snapshot(|| checkout_delta::Binding::start(&store, &project_id, &session_id, &config.cwd)))
+            .flatten();
         let tracker_sink = tracker.clone();
         let persistence_error = Arc::new(Mutex::new(None::<String>));
         let errors_sink = persistence_error.clone();
@@ -9197,8 +9204,8 @@ async fn start_prepared_run(
             }
         }
         // Match the registry -> mode gate -> store lock order used for Start and Stop, without
-        // ever waiting on the mode gate while `agents` is held. Stop cannot arrive between the
-        // final stage decision and registry removal.
+        // ever waiting on the mode gate while `agents` is held. Team settlement keeps both guards
+        // through removal. Ordinary checkout capture can yield the registry after final persistence.
         let (mut registry, mode_gate) = if team.is_some() {
             match lock_agents_with_mode_gate(&agents) {
                 Ok((registry, gate)) => (Some(registry), Some(gate)),
@@ -9207,11 +9214,12 @@ async fn start_prepared_run(
         } else {
             (lock_agents(&agents).ok(), None)
         };
-        if native_desktop.is_some() && !registry.as_ref().is_some_and(|entries| {
+        let current_run = registry.as_ref().is_some_and(|entries| {
             entries.get(&session_id).is_some_and(|run| run.run_id == settle_id)
-        }) {
+        });
+        if (native_desktop.is_some() || baseline.is_some()) && !current_run {
             // Cannot persist or remove another run's state after losing the
-            // registry identity. This applies only to the scoped lane.
+            // registry identity.
             return None;
         }
         // A team worker stopped for a request it could not resolve fails with that reason, unless
@@ -9371,6 +9379,15 @@ async fn start_prepared_run(
             }
         }
         let limited = newly_limited.load(Ordering::SeqCst);
+        // Only ordinary runs have a baseline. Losing ownership during capture
+        // must also skip removal and the final events for the replacement.
+        if let Some((binding, token)) = baseline {
+            debug_assert!(mode_gate.is_none());
+            registry = Some(binding.settle(
+                &store, &session_id, &token, successful, was_stopped, limited, is_bot,
+                &agents, registry.take()?, &settle_id,
+            )?);
+        }
         if let Some(reason) = headless::run_end_hold_reason(successful, was_stopped, limited, is_bot) {
             headless::hold_queue(&app, &session_id, reason);
         }
@@ -10011,6 +10028,15 @@ async fn jj_log(state: State<'_, AppState>, project_id: String, session_id: Opti
         blocking(move || jj::log(&root, limit.unwrap_or(20))).await
     })
     .await
+}
+
+#[tauri::command]
+async fn checkout_delta(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: String,
+) -> Result<Option<checkout_delta::Delta>> {
+    checkout_delta::compare(state.store.clone(), project_id, session_id).await
 }
 
 #[tauri::command]
@@ -15362,6 +15388,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         browser::browser_inspect,
         list_providers,
         list_provider_models,
+        checkout_delta,
         git_status,
         git_diff,
         git_compare,

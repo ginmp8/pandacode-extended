@@ -3,7 +3,8 @@ import { escape, icon, morph } from './dom';
 import { trackSegment } from './motion';
 import { hidePopover, showPopover } from './popover-motion';
 import { tokenCount } from './model-catalog';
-import { LEVELS, PACKS, contextFor, defaults, estimate, setDefaults, suggestion, threadSaver, updateThread, type PackId } from './token-saver';
+import { LEVELS, PACKS, contextFor, defaults, estimate, guidance, setDefaults, suggestion, threadSaver, updateThread, type PackId } from './token-saver';
+import { handleMcpTokenSaverRequest } from './local-mcp-token-saver';
 import type { TaskTokenUsage } from './types';
 
 /* The composer's Saver control and its panel: per-thread token-saving packs. */
@@ -204,6 +205,18 @@ export function createTokenSaver(host: TokenSaverHost) {
 
   return {
     button, open, close, loadTools,
+    async mcpRequest(operation: string, sessionId: string, settings: unknown) {
+      await loadTools();
+      const value = handleMcpTokenSaverRequest({
+        packIds: PACKS.map(pack => pack.id), levels: LEVELS.map(level => level.id),
+        read: threadSaver, update: updateThread, guidance, available,
+      }, operation, sessionId, settings);
+      if (operation === 'token_saver.set') {
+        if (panelSession === sessionId) render(sessionId);
+        host.changed(sessionId);
+      }
+      return value;
+    },
     /** The folded guidance block for an outgoing message, if one is due. */
     contextFor: (sessionId: string) => contextFor(sessionId, available()),
   };

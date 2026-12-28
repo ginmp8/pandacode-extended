@@ -52,6 +52,10 @@ mod jev_decisions;
 mod local_servers;
 mod local_signing;
 mod message_queue;
+mod local_mcp;
+mod local_mcp_enrollment;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod native_keyring;
 mod model_health;
 mod model_routing;
 mod moodboards;
@@ -947,6 +951,17 @@ async fn configure_session(
     model: String,
     project_id: Option<String>,
 ) -> Result<Session> {
+    #[cfg(not(test))]
+    {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let task = store.session(&session_id)?;
+        local_mcp::receipts::authorize_task_configuration(
+            &store,
+            &session_id,
+            project_id.as_deref().unwrap_or(&task.project_id),
+            &task.mode,
+        )?;
+    }
     if project_id.is_none() {
         remote::catalog::check_mirror(&app, &state, &session_id, &provider, &model)?;
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"provider": provider, "model": model})).await?;
@@ -969,6 +984,17 @@ async fn set_reasoning_effort(
     session_id: String,
     reasoning_effort: Option<String>,
 ) -> Result<Session> {
+    #[cfg(not(test))]
+    {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let task = store.session(&session_id)?;
+        local_mcp::receipts::authorize_task_configuration(
+            &store,
+            &session_id,
+            &task.project_id,
+            &task.mode,
+        )?;
+    }
     remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"effort": reasoning_effort})).await?;
     // Match send/configure's lock order so a send cannot capture the old
     // configuration halfway through a settings change.
@@ -992,6 +1018,17 @@ async fn update_session(
     model: Option<String>,
     mode: Option<String>,
 ) -> Result<()> {
+    #[cfg(not(test))]
+    if model.is_some() || mode.is_some() {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let task = store.session(&session_id)?;
+        local_mcp::receipts::authorize_task_configuration(
+            &store,
+            &session_id,
+            &task.project_id,
+            mode.as_deref().unwrap_or(&task.mode),
+        )?;
+    }
     // A mirror's permissions are its host's; the local row follows below.
     if let Some(mode) = &mode {
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"mode": mode})).await?;
@@ -1110,13 +1147,14 @@ fn persist_turn_changes(
     sid: &str,
     capture: turn_changes::Captured,
     last_write: i64,
+    run_id: &str,
 ) {
     let change_id = capture.summary.id.clone();
     match store
         .lock()
         .map_err(|e| e.to_string())
         .and_then(|store| {
-            let message_id = turn_changes::persist_dated(&store, sid, capture, last_write)?;
+            let message_id = turn_changes::persist_dated_for_run(&store, sid, capture, last_write, Some(run_id))?;
             Ok((message_id, turn_changes::summary(&store, sid, &change_id)?))
         })
     {
@@ -1180,10 +1218,23 @@ fn bounded_tail(text: &mut String, limit: usize) {
     }
 }
 
+#[cfg(test)]
 fn flush_assistant(db: &Store, sid: &str, assistant: &Mutex<String>) -> Result<()> {
+    flush_run_assistant(db, sid, assistant, "")
+}
+
+fn flush_run_assistant(db: &Store, sid: &str, assistant: &Mutex<String>, run_id: &str) -> Result<()> {
     let mut text = assistant.lock().map_err(|error| error.to_string())?;
     if !text.is_empty() {
+        // Bind the exact inserted row before releasing the buffer. Never infer
+        // run ownership from timestamps, message order or the latest session.
+        let tx = db.db.unchecked_transaction().map_err(|e| e.to_string())?;
         db.message(sid, "assistant", &text)?;
+        tx.execute("INSERT INTO local_mcp_run_results(message_id,run_id)
+            SELECT last_insert_rowid(),run_id FROM local_mcp_runs
+            WHERE run_id=?1 AND session_id=?2 AND dispatched_at IS NOT NULL AND outcome IS NULL",
+            rusqlite::params![run_id,sid]).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e|e.to_string())?;
         text.clear();
     }
     Ok(())
@@ -1221,11 +1272,22 @@ fn flush_coalesced(app: &tauri::AppHandle, coalescer: &Arc<Mutex<providers::Coal
     }
 }
 
+#[cfg(test)]
 fn save_agent_activity(
     db: &Store,
     assistant: &Mutex<String>,
     activity: &mut AgentEvent,
     usage: Option<&ContextUsage>,
+) -> Result<()> {
+    save_run_activity(db, assistant, activity, usage, "")
+}
+
+fn save_run_activity(
+    db: &Store,
+    assistant: &Mutex<String>,
+    activity: &mut AgentEvent,
+    usage: Option<&ContextUsage>,
+    run_id: &str,
 ) -> Result<()> {
     match activity.kind.as_str() {
         "goal" => {
@@ -1265,7 +1327,7 @@ fn save_agent_activity(
             Ok(())
         }
         "goal_input" => {
-            flush_assistant(db, &activity.session_id, assistant)?;
+            flush_run_assistant(db, &activity.session_id, assistant, run_id)?;
             db.message(&activity.session_id, "user", &activity.text)
                 .map(|_| ())
         }
@@ -1279,12 +1341,12 @@ fn save_agent_activity(
         // Provider message boundaries separate commentary from subsequent
         // replies even when no tool call appears between them. Persist the
         // previous text before forwarding the boundary; the marker is not a row.
-        "message_start" | "turn_complete" => flush_assistant(db, &activity.session_id, assistant),
+        "message_start" | "turn_complete" => flush_run_assistant(db, &activity.session_id, assistant, run_id),
         // PandaCode's own line about the run, never the agent's reply: readers of a worker's
         // report and of a thread's last reply take `assistant` rows only.
         "note" => {
             bounded_tail(&mut activity.text, 8192);
-            let flushed = flush_assistant(db, &activity.session_id, assistant);
+            let flushed = flush_run_assistant(db, &activity.session_id, assistant, run_id);
             flushed.and(db.message(&activity.session_id, "system", &activity.text))
         }
         "tool" | "error" => {
@@ -1301,7 +1363,7 @@ fn save_agent_activity(
                 None => true,
             };
             let flushed = if activity.kind == "error" || starts_tool {
-                flush_assistant(db, &activity.session_id, assistant)
+                flush_run_assistant(db, &activity.session_id, assistant, run_id)
             } else {
                 Ok(())
             };
@@ -1675,6 +1737,10 @@ fn prepare_task_run_in_project(
         return Err("This task is already running in an agent or harness console.".into());
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    #[cfg(not(test))]
+    local_mcp::receipts::authorize_task_start(&store, &session_id, "submitTurn")?;
+    #[cfg(any(target_os = "windows", test))]
+    local_mcp::turn_claim::validate_current(&store.db, &session_id)?;
     let team_maintenance = admission.team.is_none()
         && admission.command.as_ref().is_some_and(PreparedCommand::runs_bare_on_team);
     let native_assignment = superagent::has_task_assignment_history(&store, &session_id)?;
@@ -1712,6 +1778,8 @@ fn prepare_task_run_in_project(
     // so a running ordinary task cannot slip between SuperAgent's early busy
     // snapshot and this final project/lease check.
     let running_sessions = agents.keys().cloned().collect::<Vec<_>>();
+    #[cfg(not(test))]
+    local_mcp::receipts::guard_workspace_admission(&store, &session_id, &running_sessions)?;
     superagent::guard_run_admission(&store, &session_id, &running_sessions)?;
     if admission.cloud_attach {
         return prepare_cloud_attach(&store, &mut agents, session, tx, stopped);
@@ -1928,6 +1996,9 @@ fn prepare_task_run_in_project(
         }
     } else {
         agents.insert(session_id.clone(), agent);
+    }
+    if let Err(error) = local_mcp::run_observation::prepare(&store, &config, &run_id, turn_message_id) {
+        eprintln!("Could not record local MCP execution metadata: {error}");
     }
     Ok(PreparedRun {
         config,
@@ -2413,6 +2484,7 @@ async fn launch_operation_admitted(
         let coalescer = Arc::new(Mutex::new(providers::Coalescer::default()));
         let coalescer_sink = coalescer.clone();
         let registered_run_id = run_id.clone();
+        let changes_run_id = registered_run_id.clone();
         let native_current = move || native_desktop.is_none_or(NativeDesktopRun::is_current);
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
             if !native_current() { return; }
@@ -2422,6 +2494,15 @@ async fn launch_operation_admitted(
             last_event.store(storage::now(), Ordering::SeqCst);
             if e.kind == "done" || e.kind == providers::HEARTBEAT {
                 return;
+            }
+            if local_mcp::run_observation::observes_progress(&e)
+                || (e.kind == "tool" && e.tool.as_ref().is_some_and(local_mcp::test_observation::is_test_event))
+            {
+                if let Ok(db) = store_sink.lock() {
+                    if let Err(error) = local_mcp::run_observation::event(&db, &run_id, &e) {
+                        eprintln!("Could not record local MCP provider acknowledgement: {error}");
+                    }
+                }
             }
             let usage = if e.kind == "usage" {
                 let Some(usage) = e.data.as_ref().and_then(ContextUsage::from_value) else {
@@ -2489,7 +2570,7 @@ async fn launch_operation_admitted(
                         .lock()
                         .map_err(|error| error.to_string())
                         .and_then(|db| {
-                            save_agent_activity(&db, &assistant_sink, &mut e, usage.as_ref())
+                            save_run_activity(&db, &assistant_sink, &mut e, usage.as_ref(), &run_id)
                         })
                 };
                 if let Err(error) = saved {
@@ -2548,7 +2629,7 @@ async fn launch_operation_admitted(
                             })
                     });
                     if let Some((capture, last_write)) = capture {
-                        persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, last_write);
+                        persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, last_write, &changes_run_id);
                     }
                 }
             }
@@ -2637,6 +2718,13 @@ async fn launch_operation_admitted(
         });
         // The harness and model this run used, for model health.
         let ran = (config.provider.clone(), config.model.clone());
+        let record_handoff = |config: &RunConfig| {
+            if let Ok(db) = store.lock() {
+                if let Err(error) = local_mcp::run_observation::dispatched(&db, &registered_run_id,config) {
+                    eprintln!("Could not record local MCP provider handoff: {error}");
+                }
+            }
+        };
         let reached_harness = Arc::new(AtomicBool::new(false));
         let result = if stopped.load(Ordering::SeqCst) || !native_current() {
             Ok(())
@@ -2648,10 +2736,12 @@ async fn launch_operation_admitted(
                     .into(),
             )
         } else if let Some(run) = native_desktop {
+            record_handoff(&config);
             providers::run_with_desktop_tools(
                 config, sink, rx, host, reached_harness.clone(), run.epoch, stopped.clone(),
             ).await
         } else {
+            record_handoff(&config);
             providers::run_with_tools(config, sink, rx, host, reached_harness.clone()).await
         };
         flush_coalesced(&app, &coalescer);
@@ -2676,7 +2766,7 @@ async fn launch_operation_admitted(
         if let Err(error) = store
             .lock()
             .map_err(|e| e.to_string())
-            .and_then(|db| flush_assistant(&db, &session_id, &assistant))
+            .and_then(|db| flush_run_assistant(&db, &session_id, &assistant, &registered_run_id))
         {
             if let Ok(mut slot) = persistence_error.lock() {
                 *slot = Some(error);
@@ -2691,7 +2781,7 @@ async fn launch_operation_admitted(
             })
             .await
             {
-                persist_turn_changes(&app, &store, &session_id, capture, last_write);
+                persist_turn_changes(&app, &store, &session_id, capture, last_write, &registered_run_id);
             }
         }
         if cloud {
@@ -2779,7 +2869,7 @@ async fn launch_operation_admitted(
                     *slot = Some(error);
                 }
             }
-            if let Err(error) = flush_assistant(&db, &session_id, &assistant) {
+            if let Err(error) = flush_run_assistant(&db, &session_id, &assistant, &registered_run_id) {
                 if let Ok(mut slot) = persistence_error.lock() {
                     *slot = Some(error);
                 }
@@ -2824,6 +2914,9 @@ async fn launch_operation_admitted(
                         }
                     }
                 }
+            }
+            if let Err(error) = local_mcp::run_observation::finish(&db, &registered_run_id, successful, was_stopped) {
+                eprintln!("Could not finalize local MCP execution metadata: {error}");
             }
             if let Some(title) = &title_run {
                 if title.finish(&db, successful).unwrap_or(false) {
@@ -3000,12 +3093,65 @@ async fn stop_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<()> {
+    stop_session_inner(app, state, session_id, None).await
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+pub(crate) async fn stop_session_from_local_mcp(
+    app: tauri::AppHandle,
+    session_id: String,
+    client_id: String,
+) -> Result<()> {
+    stop_session_inner(
+        app.clone(),
+        app.state::<AppState>(),
+        session_id,
+        Some(client_id),
+    )
+    .await
+}
+
+async fn stop_session_inner(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    requester: Option<String>,
+) -> Result<()> {
+    #[cfg(not(test))]
+    if let Some(client_id) = requester.as_deref() {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let task = local_mcp::receipts::authorize_project_task(
+            &store,
+            client_id,
+            &session_id,
+            "cancelTask",
+            false,
+        )?;
+        if !matches!(task.status.as_str(), "running" | "waiting") {
+            return Err("task_not_running: cancel_task only stops a running task.".into());
+        }
+    }
     if remote::mirror::stop(&app, &state, &session_id).await?.is_some() {
         return Ok(());
     }
     remote::orchestrate::task_stopped(&app, &session_id);
     let is_team = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
+        #[cfg(not(test))]
+        if let Some(client_id) = requester.as_deref() {
+            let task = local_mcp::receipts::authorize_project_task(
+                &store,
+                client_id,
+                &session_id,
+                "cancelTask",
+                false,
+            )?;
+            if !matches!(task.status.as_str(), "running" | "waiting") {
+                return Err("task_not_running: cancel_task only stops a running task.".into());
+            }
+        }
+        #[cfg(test)]
+        let _ = &requester;
         // Saved before the run hears of it: a quit right after Stop must not leave the
         // task looking interrupted by the restart (which a machine-thread wake resumes).
         store.request_stop(&session_id)?;
@@ -4348,6 +4494,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             api.prevent_exit();
             return;
         }
+        local_mcp::service::stop(app);
         tray::mark_main_exiting();
         let state = app.state::<AppState>();
         if state.shutdown.load(Ordering::SeqCst) == 2 {
@@ -4421,6 +4568,11 @@ fn app_context() -> tauri::Context<tauri::Wry> {
     context
 }
 
+#[cfg(not(test))]
+pub async fn run_local_mcp_stdio() -> std::result::Result<(), String> {
+    local_mcp::service::run_stdio().await
+}
+
 pub fn run() {
     // The npx installer signs the fresh bundle this way, before any window exists.
     if std::env::args().skip(1).any(|arg| arg == "--local-sign") {
@@ -4432,6 +4584,7 @@ pub fn run() {
             tray::show(app)
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(local_mcp_enrollment::init())
         // Updates come only from GitHub Releases, verified against the public key in tauri.conf.json.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -4443,6 +4596,11 @@ pub fn run() {
                 }
             });
             let dir = setup_common(app)?;
+            if feature_controls::get().local_mcp_enabled {
+                if let Err(error) = local_mcp::service::set_enabled(app.handle(), true) {
+                    eprintln!("The local MCP service could not start: {error}");
+                }
+            }
             app.manage(voice::Voice::new(dir.clone()));
             agents_dock::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
             overlay::setup(app.handle(), &dir).map_err(std::io::Error::other)?;
@@ -4566,6 +4724,7 @@ pub fn run() {
                 agent_updates::update_agent,
                 feature_controls::feature_controls_get,
                 feature_controls::feature_controls_set,
+            local_mcp::service::local_mcp_ui_reply,
                 moodboards::list_moodboards,
                 moodboards::create_moodboard,
                 moodboards::read_moodboard,

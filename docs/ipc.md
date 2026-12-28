@@ -367,6 +367,24 @@ reads the current checkout. Removed historical bodies return an explicit retenti
 notice. Worker snapshots use the worker's session ID. See
 [turn changes](turn-changes.md) for capture semantics and limits.
 
+The local MCP `get_task_changes` page accepts an optional `run_id`. That filter
+uses a durable link written atomically with the native capture, and accepts only
+a run owned by the selected task and root/worker session. Each item reports
+`runId` when the capture has that explicit link and `null` for legacy or otherwise
+unlinked captures. Without `run_id`, the existing session aggregate remains.
+When a page has more items, `nextCursor` is an opaque continuation scoped to
+the exact client, task, run/aggregate, worker/aggregate selector and capture
+position. Pass it back unchanged with the same selector. Legacy raw
+`message_id:file_index` continuations remain accepted without selector binding.
+
+`get_task_results` uses the same selector-bound cursor pattern for its client,
+task, run/aggregate, worker/aggregate selector and message position. Its opaque
+`v1` cursor includes an optional redacted-message byte offset; pass it back
+unchanged with the same selectors. Legacy raw `message_id` and
+`message_id:byte_offset` inputs remain accepted for compatibility. Result
+continuations are computed after redaction, stay on UTF-8 boundaries, and never
+split messages withheld by the 64 KiB source limit.
+
 Task-scoped Run Script discovery, execution, and preview readiness commands are
 documented in [Run and preview](run-project.md). Execution uses the existing
 managed terminal event/lifecycle contract; it never interpolates shell commands.

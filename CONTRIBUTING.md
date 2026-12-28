@@ -58,8 +58,8 @@ npx tsc --noEmit                                     # typecheck
 npm run build                                        # typecheck + bundle; tests read dist/
 npm test                                             # Node unit tests (tests/*.test.mjs)
 npm run test:release                                 # release script tests
-cargo test --manifest-path src-tauri/Cargo.toml      # Rust tests
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --features mcp-adapter
+cargo clippy --manifest-path src-tauri/Cargo.toml --features mcp-adapter --all-targets -- -D warnings
 ```
 
 For UI changes, also run the relevant Playwright tests in Chrome and WebKit

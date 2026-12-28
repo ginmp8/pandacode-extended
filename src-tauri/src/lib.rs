@@ -54,6 +54,8 @@ mod local_signing;
 mod message_queue;
 mod local_mcp;
 mod local_mcp_enrollment;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod native_keyring;
 mod model_health;
 mod model_routing;
 mod moodboards;

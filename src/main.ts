@@ -149,7 +149,6 @@ import { changeUiScale, initializeUiSizing, setUiScale } from './ui-size';
 // Apply the saved reading width before the lazy Settings import.
 import './reading-width';
 import { approvalBarHtml, focusApprovalDetails, hasReviewedApproval, recordVisibleApprovalRows, updateApprovalBar, type ApprovalReview } from './approval-bar';
-import { locatePrompt, promptChoices } from './prompt-outline';
 import { createThreadFind } from './thread-find';
 import { captureAccountSwitches, captureTools, fillMatchingToolBodies, hydrateToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
 import { installPointerDrag } from './pointer-drag';
@@ -3727,7 +3726,7 @@ function clearPromptSlice(): void {
   promptSlice?.remove();
   promptSlice = undefined;
 }
-function jumpToPrompt(messageId: number): void {
+function jumpToPrompt(messageId: number, locatePrompt: typeof import('./prompt-outline').locatePrompt): void {
   const { sessionId, generation } = state;
   releaseTranscript(); stopTailEase();
   const controller = jumpAbort = new AbortController();
@@ -10324,7 +10323,7 @@ async function forgetChat(projectId: string): Promise<void> {
   if (await call<boolean>('chat_cleanup', { projectId }).catch(() => false)) state.projects = state.projects.filter(p => p.id !== projectId);
 }
 type ChoiceOptions = Omit<Parameters<typeof openChoiceMenu>[0], 'anchor' | 'onClose'> & { afterClose?: () => void };
-async function showChoices(anchor: HTMLElement, choices: ChoiceOptions | (() => Promise<ChoiceOptions>)): Promise<void> {
+async function showChoices(anchor: HTMLElement, choices: ChoiceOptions | ((signal: AbortSignal) => Promise<ChoiceOptions | undefined>)): Promise<void> {
   wakeIdleShed();
   // A second click on the trigger closes its menu; a right-click (a point) moves it there instead.
   const point = typeof choices === 'function' ? undefined : choices.point;
@@ -10333,9 +10332,9 @@ async function showChoices(anchor: HTMLElement, choices: ChoiceOptions | (() => 
   closeMenus();
   const { signal, release } = beginMenuOpen(anchor);
   const generation = state.generation;
-  let options: ChoiceOptions;
+  let options: ChoiceOptions | undefined;
   try {
-    options = await (typeof choices === 'function' ? choices() : choices);
+    options = await (typeof choices === 'function' ? choices(signal) : choices);
   } catch (error) {
     if (signal.aborted) return;
     throw error;
@@ -10343,7 +10342,7 @@ async function showChoices(anchor: HTMLElement, choices: ChoiceOptions | (() => 
     release();
   }
   const live = liveAnchor(anchor);
-  if (signal.aborted || generation !== state.generation || !live) return;
+  if (!options || signal.aborted || generation !== state.generation || !live) return;
   anchor = live;
   choiceMenuAnchor = anchor;
   choiceMenuCleanup = openChoiceMenu({ ...options, anchor, onClose: () => {
@@ -10427,10 +10426,18 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
     if (s.id !== state.sessionId || generation !== state.generation) return;
     closeChoiceMenu();
     if (id === 'prompt-outline') {
-      run(showChoices(anchor, () => promptChoices(s.id, call, messageId => {
-        closeChoiceMenu();
-        if (s.id === state.sessionId && generation === state.generation) jumpToPrompt(messageId);
-      })));
+      run(showChoices(anchor, async signal => {
+        const current = () => !signal.aborted && s.id === state.sessionId && generation === state.generation
+          && !state.sharedChannelId && transcriptVisible();
+        const { promptChoices, locatePrompt } = await import('./prompt-outline');
+        if (!current()) return;
+        const options = await promptChoices(s.id, call, messageId => {
+          if (!current()) return;
+          closeChoiceMenu();
+          jumpToPrompt(messageId, locatePrompt);
+        });
+        return current() ? options : undefined;
+      }));
     } else run(action(id, anchor));
   } });
 }

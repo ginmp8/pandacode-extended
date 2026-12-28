@@ -15,6 +15,7 @@ test.beforeEach(async ({ page }) => {
   history[2].content = '\n\nAttached image: private.png';
   history[4].content += '\n\nScheduled wake-up (PandaCode scheduler)\nprivate trace';
   await exposePreviewMessages(page, { [sid]: history }, `
+    if (command === 'prompt_outline' && window.__outlineReads) window.__outlineReads.push(args.sessionId);
     if (window.__historyReads && args.sessionId === 'session-2') {
       if (command === 'get_messages') {
         window.__historyReads.push('page:' + args.beforeId);
@@ -31,7 +32,7 @@ test.beforeEach(async ({ page }) => {
   await page.locator('.task-item[data-id="session-2"]').click();
   await expect(row(page, 158)).toBeInViewport();
   await settled(page);
-  await page.evaluate(() => { (window as any).__historyReads = []; });
+  await page.evaluate(() => { (window as any).__historyReads = []; (window as any).__outlineReads = []; });
 });
 const reads = (page: Page) => page.evaluate(() => (window as any).__historyReads);
 
@@ -81,6 +82,32 @@ for (const next of ['switch', '158', '040']) test(`late window loses to ${next}`
     await expect(row(page, Number(next))).toBeInViewport();
     expect(await reads(page)).toEqual(next === '158' ? [100000] : [100000, 100040]);
   }
+});
+
+test('switching tasks during lazy outline loading does not request the old list', async ({ page }) => {
+  let started!: () => void, resume!: () => void;
+  const requested = new Promise<void>(resolve => { started = resolve; });
+  const release = new Promise<void>(resolve => { resume = resolve; });
+  await page.route('**/src/prompt-outline.ts*', async route => {
+    started();
+    await release;
+    await route.continue();
+  });
+  await page.locator('#task-menu-trigger').click();
+  await page.getByRole('menuitem', { name: 'Prompt outline', exact: true }).click();
+  await requested;
+  const received = page.waitForResponse(response => response.url().includes('/src/prompt-outline.ts') && response.ok());
+  try {
+    await page.locator('.task-item[data-id="session-1"]').click();
+    await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  } finally { resume(); }
+  await received;
+  await settled(page);
+  await expect(page.getByRole('menu', { name: 'Prompt outline' })).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__outlineReads)).toEqual([]);
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await outline(page);
+  expect(await page.evaluate(() => (window as any).__outlineReads)).toEqual([sid]);
 });
 
 test('deleted target is recoverable', async ({ page }) => {

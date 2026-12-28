@@ -615,7 +615,7 @@ test('transcript replacements transfer visibility and release the old thread fai
     const render = loadFunction('main.ts', 'drawTranscript', {
       document: { getElementById: () => null },
       closeContentMenus() {}, session: () => scenario.task, showThreadScene() {}, syncNewTaskPage() {},
-      transcriptRows: undefined, transcriptView: { view: { sessionId: '' } }, tailRoom: 0,
+      promptSlice: undefined, transcriptRows: undefined, transcriptView: { view: { sessionId: '' } }, tailRoom: 0,
       $: () => transcript, state, captureTools: () => new Map(), captureToolGroups: () => [],
       captureTurns: () => [], captureChangeCards: () => new Map(), captureAccountSwitches: () => [],
       readingTranscriptTool: () => false, releaseTranscriptHold() {}, unobserveStreamThought() {},

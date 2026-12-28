@@ -13,8 +13,8 @@ test('release-profile audio smoke reaches all upstream platforms with required m
   const audio = platforms.split('\n      - name: Real audio smoke (release profile)\n')[1]?.split(/\n      - /)[0];
   assert.ok(audio, 'The matrix release-audio step must be present');
   assert.deepEqual(job.match(/^    timeout-minutes: .*$/gm), [
-    "    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}",
-  ], 'The platform job reserves 330 minutes Intel, 150 ARM Mac, 120 elsewhere');
+    "    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 210 || 120) }}",
+  ], 'The platform job reserves 330 minutes Intel, 210 ARM Mac, 120 elsewhere');
   assert.deepEqual(audio.match(/^        timeout-minutes: .*$/gm), [
     "        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 300 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}",
   ], 'Release audio reserves 300 minutes Intel, 120 ARM Mac, 75 elsewhere');

@@ -20,6 +20,119 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
+#[cfg(all(feature = "mcp-adapter", not(target_os = "windows")))]
+mod native_non_windows_witness {
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Stdio,
+        time::Duration,
+    };
+    use tokio::{process::Command, time::timeout};
+
+    const UNSUPPORTED: &str =
+        "The app-wide local MCP stdio adapter is currently supported only on Windows.\n";
+    const ARGUMENT_REJECTION: &str =
+        "pandacode-mcp reads MCP JSON-RPC from stdin; it accepts no identity arguments.\n";
+
+    struct IsolatedHome(PathBuf);
+
+    impl IsolatedHome {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "pandacode-mcp-witness-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&path).expect("create isolated adapter directory");
+            Self(path)
+        }
+
+        fn assert_empty(&self) {
+            assert_eq!(
+                fs::read_dir(&self.0)
+                    .expect("inspect isolated adapter directory")
+                    .count(),
+                0,
+                "adapter created an unexpected file in its isolated directory"
+            );
+        }
+    }
+
+    impl Drop for IsolatedHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn isolated_command(home: &IsolatedHome) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pandacode-mcp"));
+        command
+            .current_dir(&home.0)
+            .env_clear()
+            .env("HOME", &home.0)
+            .env("XDG_CONFIG_HOME", &home.0)
+            .env("XDG_DATA_HOME", &home.0)
+            .env("XDG_CACHE_HOME", &home.0)
+            .env("XDG_STATE_HOME", &home.0)
+            .env("XDG_RUNTIME_DIR", &home.0)
+            .env("TMPDIR", &home.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    #[tokio::test]
+    async fn native_adapter_fails_closed_on_non_windows() {
+        let home = IsolatedHome::new();
+        // The unsupported adapter may exit before reading stdin. A fixed input
+        // file avoids a pipe-write race without requiring it to consume input.
+        const INITIALIZE: &[u8] = concat!(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"witness","version":"1"}}}"#, "\n").as_bytes();
+        let input = home.0.join("initialize.json");
+        fs::write(&input, INITIALIZE).expect("write harmless MCP initialize fixture");
+        let output = timeout(Duration::from_secs(5), async {
+            isolated_command(&home)
+                .stdin(Stdio::from(fs::File::open(&input).expect("open input fixture")))
+                .output()
+                .await
+        })
+        .await
+        .expect("adapter exceeded bounded timeout")
+        .expect("wait for adapter");
+        assert_eq!(fs::read(&input).expect("read fixture"), INITIALIZE);
+        fs::remove_file(&input).expect("remove input fixture");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty(), "unsupported adapter emitted stdout");
+        assert_eq!(output.stderr, UNSUPPORTED.as_bytes());
+        home.assert_empty();
+    }
+
+    #[tokio::test]
+    async fn native_adapter_rejects_identity_arguments_before_startup() {
+        let home = IsolatedHome::new();
+        let output = timeout(Duration::from_secs(5), async {
+            isolated_command(&home)
+                .arg("unexpected-identity")
+                .output()
+                .await
+        })
+        .await
+        .expect("argument rejection exceeded bounded timeout")
+        .expect("run built adapter");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, ARGUMENT_REJECTION.as_bytes());
+        home.assert_empty();
+    }
+}
+
 #[derive(Default)]
 struct ContractExecutor {
     calls: Arc<AtomicUsize>,

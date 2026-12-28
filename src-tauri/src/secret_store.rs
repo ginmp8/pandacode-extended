@@ -4,6 +4,8 @@
 //! Items saved in the Keychain by earlier versions move to the file on first use, at most one
 //! prompt per item, ever. Linux and Windows keep the OS store (Secret Service, Credential
 //! Manager). Values never enter prompts, logs, the database or the webview.
+#[cfg(all(not(test), any(target_os = "linux", target_os = "windows")))]
+use crate::native_keyring as keyring;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};

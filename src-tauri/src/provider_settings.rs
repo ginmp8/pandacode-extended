@@ -1,4 +1,6 @@
 //! Provider-specific configuration. API keys never enter the settings file or IPC replies.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use crate::native_keyring as keyring;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{

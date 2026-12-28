@@ -64,6 +64,8 @@ mod simulator;
 mod computer;
 mod pandadive;
 mod vm;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod native_keyring;
 mod secret_store;
 mod voice;
 mod cloud;

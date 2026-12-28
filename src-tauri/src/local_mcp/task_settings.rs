@@ -6,6 +6,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use super::task_contract::{validate_arguments, MODES, PROVIDERS};
 #[cfg(test)]
 use super::task_contract::tool_catalog;
@@ -16,6 +17,8 @@ const ATTACHMENTS_UNSUPPORTED: &str = "Attachments are per-turn context. Use sub
 const TOKEN_SAVER_UNSUPPORTED: &str = "Token Saver settings are stored in per-thread webview localStorage, not native task storage; the local MCP service has no native persistence seam for them.";
 const TEAM_UNSUPPORTED: &str = "Team changes must go through architect setup and its scheduler transition; task_settings cannot safely rewrite architect_teams directly.";
 const COUNCIL_UNSUPPORTED: &str = "Council changes must go through the native Council state transition and scheduler; task_settings cannot safely rewrite an architect snapshot directly.";
+const PROFILE_SNAPSHOT_DOMAIN: &[u8] = b"PandaCode local MCP Team profiles snapshot\0v1";
+const PROFILE_SNAPSHOT_SCAN_BUDGET: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TaskRow {
@@ -109,28 +112,62 @@ pub(crate) fn profile_page(store: &crate::storage::Store, client_id: &str, args:
     let library = crate::architect::profiles::read(store)?;
     let mut profiles = library.profiles.iter().collect::<Vec<_>>();
     profiles.sort_by(|left, right| left.id.cmp(&right.id));
+    let snapshot = args.get("snapshot").and_then(Value::as_bool).unwrap_or(false)
+        || args.get("snapshot_revision").is_some();
+    let revision = if snapshot {
+        if profiles.len() > PROFILE_SNAPSHOT_SCAN_BUDGET {
+            return Err(format!("snapshot_scan_limit: Saved Team profile snapshot exceeds the {PROFILE_SNAPSHOT_SCAN_BUDGET}-profile scan limit; narrow the library before retrying."));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(PROFILE_SNAPSHOT_DOMAIN);
+        hash_snapshot_field(&mut hasher, project_id.as_bytes());
+        hash_snapshot_field(&mut hasher, client_id.as_bytes());
+        hasher.update((profiles.len() as u64).to_be_bytes());
+        for profile in &profiles {
+            let visible = profile_projection(profile, library.active_profile_id.as_deref());
+            let bytes = serde_json::to_vec(&visible).map_err(|error| error.to_string())?;
+            hash_snapshot_field(&mut hasher, &bytes);
+        }
+        let revision = format!("{:x}", hasher.finalize());
+        if args.get("snapshot_revision").is_some_and(|value| value.as_str()!=Some(revision.as_str())) {
+            return Err("stale_snapshot: Saved Team profile view changed; list_team_profiles again.".into());
+        }
+        Some(revision)
+    } else { None };
     let total = profiles.len();
-    let items = profiles.into_iter().skip(offset).take(limit).map(|profile| {
-        let setup = &profile.setup;
-        let workers = setup.config.workers.iter().take(8).map(|worker| json!({
-            "id":worker.id,"name":worker.name,"provider":worker.provider,"model":worker.model,
-            "reasoningEffort":worker.reasoning_effort
-        })).collect::<Vec<_>>();
-        json!({
-            "profileId":profile.id,"name":profile.name,
-            "activeProfile":library.active_profile_id.as_deref() == Some(profile.id.as_str()),
-            "coordinator":{"provider":setup.architect.provider,"model":setup.architect.model,
-                "reasoningEffort":setup.architect.reasoning_effort},
-            "workers":workers,"workerCount":setup.config.workers.len(),
-            "workerProfilesTruncated":setup.config.workers.len()>8,
-            "maxParallel":setup.config.max_parallel,"maxAssignments":setup.config.max_assignments,
-            "councilConfigured":setup.config.council.is_some(),
-            "configurationState":"saved_configuration","updatedAt":profile.updated_at
-        })
-    }).collect::<Vec<_>>();
-    Ok(json!({"projectId":project_id,"items":items,
-        "nextOffset":(offset+items.len()<total).then_some(offset+items.len()),
-        "evidence":"Saved profiles only; native admission validates the selected setup."}))
+    let items = profiles.iter().skip(offset).take(limit)
+        .map(|profile| profile_projection(profile, library.active_profile_id.as_deref()))
+        .collect::<Vec<_>>();
+    let next_offset = (offset+items.len()<total).then_some(offset+items.len());
+    let mut response = json!({"projectId":project_id,"items":items,
+        "nextOffset":next_offset,
+        "evidence":"Saved profiles only; native admission validates the selected setup."});
+    if let Some(revision) = revision { response["snapshotRevision"] = json!(revision); }
+    Ok(response)
+}
+
+fn hash_snapshot_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn profile_projection(profile: &crate::architect::profiles::TeamProfile, active_profile_id: Option<&str>) -> Value {
+    let setup = &profile.setup;
+    let workers = setup.config.workers.iter().take(8).map(|worker| json!({
+        "id":worker.id,"name":worker.name,"provider":worker.provider,"model":worker.model,
+        "reasoningEffort":worker.reasoning_effort
+    })).collect::<Vec<_>>();
+    json!({
+        "profileId":profile.id,"name":profile.name,
+        "activeProfile":active_profile_id == Some(profile.id.as_str()),
+        "coordinator":{"provider":setup.architect.provider,"model":setup.architect.model,
+            "reasoningEffort":setup.architect.reasoning_effort},
+        "workers":workers,"workerCount":setup.config.workers.len(),
+        "workerProfilesTruncated":setup.config.workers.len()>8,
+        "maxParallel":setup.config.max_parallel,"maxAssignments":setup.config.max_assignments,
+        "councilConfigured":setup.config.council.is_some(),
+        "configurationState":"saved_configuration","updatedAt":profile.updated_at
+    })
 }
 
 fn get_task_settings(db: &Connection, client_id: &str, args: &Value) -> Result<Value> {
@@ -733,6 +770,73 @@ mod tests {
         assert!(profile_page(&store,&client,&json!({"project_id":"a","limit":5})).is_err());
         db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&client]).unwrap();
         assert!(profile_page(&store,&client,&args).unwrap_err().starts_with("client_not_granted:"));
+    }
+
+    #[test]
+    fn profile_snapshot_is_opt_in_view_bound_and_fails_stale_before_items() {
+        let mut store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let (client, _) = super::super::pairing::store::issue_pending(&mut store.db, "Fixture", 1).unwrap();
+        let db = &store.db;
+        db.execute_batch("INSERT INTO projects(id,name,path) VALUES ('a','A','fixture-a'),('b','B','fixture-b');").unwrap();
+        db.execute("UPDATE local_mcp_clients SET granted=1 WHERE id=?1", [&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_capabilities VALUES (?1,'read'),(?1,'teams')", [&client]).unwrap();
+        db.execute("INSERT INTO local_mcp_client_projects VALUES (?1,'a')", [&client]).unwrap();
+        let profile=|id: &str, name: &str, guidance: &str| json!({"id":id,"name":name,"updatedAt":1,"setup":{
+            "architect":{"provider":"codex","model":"model","reasoningEffort":"high"},
+            "config":{"workers":[],"maxParallel":2,"maxAssignments":5,"maxRounds":0,"workspace":"shared","summaryLimit":0,"leadGuidance":guidance}
+        }});
+        let save=|profiles: Value, hidden: &str| {
+            let library=json!({"enabled":true,"activeProfileId":null,"lastSetup":null,"leadGuidance":hidden,"profiles":profiles});
+            db.execute("UPDATE architect_library SET content=?1 WHERE id=1", [library.to_string()]).unwrap();
+        };
+        save(json!([profile("a","Alpha","private a"),profile("c","Charlie","private c")]), "private one");
+        let first=profile_page(&store,&client,&json!({"project_id":"a","limit":1,"snapshot":true})).unwrap();
+        let revision=first["snapshotRevision"].as_str().unwrap().to_string();
+        assert_eq!(first["items"].as_array().unwrap().len(),1);
+        assert_eq!(first["nextOffset"],1);
+        assert!(!first.to_string().contains("private"));
+        let second=profile_page(&store,&client,&json!({"project_id":"a","offset":1,"limit":1,"snapshot_revision":revision})).unwrap();
+        assert_eq!(second["items"][0]["profileId"],"c");
+        assert_eq!(second["snapshotRevision"],revision);
+
+        for changed in [
+            json!([profile("a","Alpha","private a"),profile("b","Bravo","private b"),profile("c","Charlie","private c")]),
+            json!([profile("a","Alpha","private a")]),
+            json!([profile("a","Renamed","private a"),profile("c","Charlie","private c")]),
+        ] {
+            save(changed,"private two");
+            let stale=profile_page(&store,&client,&json!({"project_id":"a","offset":1,"snapshot_revision":revision})).unwrap_err();
+            assert!(stale.starts_with("stale_snapshot:"));
+            assert!(!stale.contains("Bravo"));
+        }
+        // Revisions identify the visible content, not a mutation epoch. Restore
+        // that content first, then vary only hidden metadata independently.
+        save(json!([profile("a","Alpha","private a"),profile("c","Charlie","private c")]), "private one");
+        let restored=profile_page(&store,&client,&json!({"project_id":"a","offset":1,"snapshot":true})).unwrap();
+        assert_eq!(restored["snapshotRevision"],revision);
+        save(json!([profile("a","Alpha","changed hidden profile guidance"),profile("c","Charlie","private c")]), "changed hidden metadata");
+        let hidden_changed=profile_page(&store,&client,&json!({"project_id":"a","offset":1,"snapshot_revision":revision})).unwrap();
+        assert_eq!(hidden_changed["snapshotRevision"],revision);
+        assert_eq!(hidden_changed["items"],restored["items"]);
+        assert!(profile_page(&store,&client,&json!({"project_id":"b","offset":1,"snapshot_revision":revision})).unwrap_err().starts_with("project_not_granted:"));
+        assert!(profile_page(&store,&client,&json!({"project_id":"a","snapshot_revision":"bad"})).is_err());
+        assert!(profile_page(&store,&client,&json!({"project_id":"a","snapshot":true,"snapshot_revision":"0"})).is_err());
+
+        let legacy=profile_page(&store,&client,&json!({"project_id":"a","limit":1})).unwrap();
+        assert_eq!(legacy.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+            ["evidence","items","nextOffset","projectId"].into_iter().map(str::to_string).collect());
+        let too_many=(0..=PROFILE_SNAPSHOT_SCAN_BUDGET)
+            .map(|index| profile(&format!("p{index:03}"),"Profile","private"))
+            .collect::<Vec<_>>();
+        save(json!(too_many), "private");
+        let bounded=profile_page(&store,&client,&json!({"project_id":"a","snapshot":true})).unwrap_err();
+        assert!(bounded.starts_with("snapshot_scan_limit:"));
+        let legacy_over_scan_budget=profile_page(&store,&client,&json!({"project_id":"a","limit":1})).unwrap();
+        assert_eq!(legacy_over_scan_budget["items"].as_array().unwrap().len(),1);
+        assert_eq!(legacy_over_scan_budget["nextOffset"],1);
+        assert!(legacy_over_scan_budget.get("snapshotRevision").is_none());
+        db.execute("UPDATE local_mcp_pairings SET revoked=1 WHERE client_id=?1", [&client]).unwrap();
+        assert!(profile_page(&store,&client,&json!({"project_id":"a","offset":1,"snapshot_revision":revision})).unwrap_err().starts_with("client_not_granted:"));
     }
 
     #[test]

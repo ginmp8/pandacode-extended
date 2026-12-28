@@ -13,8 +13,16 @@ test('saved Team discovery is a closed, bounded, project-scoped read', () => {
   const page = settings.slice(settings.indexOf('pub(crate) fn profile_page('), settings.indexOf('fn get_task_settings('));
   assert.ok(page.indexOf('authorize(') < page.indexOf('profiles::read('));
   assert.match(page, /store\.project\(project_id\)\?/);
-  assert.match(page, /skip\(offset\)\.take\(limit\)/);
+  assert.match(page, /profiles\.iter\(\)\.skip\(offset\)\.take\(limit\)[\s\S]*?profile_projection/);
+  assert.doesNotMatch(page, /all_items|collect::<Vec<_>>\(\);\s*let snapshot/);
   assert.doesNotMatch(page, /"leadGuidance"|"catalog"|"objective"|"prompt"/);
+  assert.match(page, /snapshot_revision/);
+  assert.match(page, /stale_snapshot:/);
+  assert.match(page, /PROFILE_SNAPSHOT_DOMAIN/);
+  assert.match(page, /PROFILE_SNAPSHOT_SCAN_BUDGET/);
+  assert.match(page, /hash_snapshot_field\(&mut hasher/);
+  assert.match(page, /profile_projection\(profile, library\.active_profile_id\.as_deref\(\)\)/);
+  assert.match(page, /if let Some\(revision\) = revision/);
 });
 
 test('settings distinguish queued coordinator selection from native session configuration', () => {

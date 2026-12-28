@@ -329,7 +329,7 @@ fn tool_catalog() -> Vec<Value> {
     let mut tools: Vec<Value> = [
         ("list_harnesses", "Discover local installed harness types without exposing executable paths", json!({"type":"object","properties":{},"additionalProperties":false})),
         ("list_models", "Discover a harness's advertised model IDs and reasoning efforts; no inference", json!({"type":"object","properties":{"provider":{"type":"string","enum":task_contract::PROVIDERS},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["provider"],"additionalProperties":false})),
-        ("list_team_profiles", "Page saved Team profile IDs and model selections for use in an authorized project; configuration only, no lead guidance, native launch or global settings changes", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":4}},"required":["project_id"],"additionalProperties":false})),
+        ("list_team_profiles", "Page saved Team profile IDs and model selections for use in an authorized project; configuration only, no lead guidance, native launch or global settings changes", json!({"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":4},"snapshot":{"type":"boolean"},"snapshot_revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["project_id"],"additionalProperties":false})),
         ("list_council_reviewers", "Discover native Council reviewer eligibility for a task owned by this client", json!({"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0,"maximum":10000},"limit":{"type":"integer","minimum":1,"maximum":16}},"required":["task_id"],"additionalProperties":false})),
         ("get_capability_inventory", "Read the versioned public action permission matrix and explicit unsupported workflow operations; pairing is required, but an owner grant is not", json!({"type":"object","properties":{},"additionalProperties":false})),
         ("list_projects", "Page registered projects available to this client using the durable project ID cursor", json!({"type":"object","properties":{"cursor":{"type":"string","maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false})),
@@ -416,6 +416,16 @@ fn tool_schema(name: &str) -> Option<Value> {
 }
 
 pub fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
+    if name == "list_team_profiles" {
+        let revision = args.get("snapshot_revision");
+        if revision.is_some_and(|value| !value.as_str().is_some_and(|text|
+            text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))) {
+            return Err("invalid_arguments: snapshot_revision must be a lowercase SHA-256 token.".into());
+        }
+        if args.get("snapshot").is_some_and(|value| !value.is_boolean()) {
+            return Err("invalid_arguments: snapshot must be a boolean.".into());
+        }
+    }
     if task_contract::tool_catalog()
         .iter()
         .any(|tool| tool["name"].as_str() == Some(name))
@@ -474,6 +484,9 @@ pub fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
                 {
                     return Err(format!("{key} is outside its allowed range"));
                 }
+            }
+            Some("boolean") => {
+                if !value.is_boolean() { return Err(format!("{key} must be a boolean")); }
             }
             Some("array") if name == "stage_task_files" && key == "paths" => {
                 task_contract::validate_value(property, value, "arguments.paths")?;
@@ -818,6 +831,10 @@ mod tests {
         assert_eq!(profiles["scope"], "granted_project");
         assert_eq!(inventory["inventoryVersion"], 6);
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","limit":4})).is_ok());
+        assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","snapshot":true})).is_ok());
+        assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","snapshot_revision":"a"})).is_err());
+        assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","snapshot":"yes"})).is_err());
+        assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","snapshot_revision":"a".repeat(64)})).is_ok());
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","limit":5})).is_err());
         assert!(validate_arguments("list_team_profiles", &json!({"project_id":"p","client_id":"other"})).is_err());
         assert!(validate_arguments("list_team_profiles", &json!({})).is_err());

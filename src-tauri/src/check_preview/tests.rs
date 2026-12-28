@@ -71,6 +71,19 @@ fn closed_and_contained() {
 }
 
 #[test]
+fn manifest_rejects_hard_links() {
+    let mut result = Value::Null;
+    fixture(|a, b| {
+        fs::remove_file(a.join(PATH)).unwrap();
+        fs::hard_link(b.join(PATH), a.join(PATH)).unwrap();
+        result = preview(&open_checkout_dir(a).unwrap());
+    });
+    assert!(result["error"].is_string());
+    assert_eq!(result["gates"], json!([]));
+    assert!(result["digest"].is_null());
+}
+
+#[test]
 fn exact_local_task_only() {
     fixture(|a, b| {
         let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();

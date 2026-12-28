@@ -109,12 +109,15 @@ fn manifest(root: &Path) -> Result<Option<Vec<u8>>, &'static str> {
         Ok(meta) if meta.is_file() => (),
         _ => return Err(INVALID),
     }
-    let file = dir.open_git_file("checks.json").ok_or(INVALID)?;
+    let mut file = dir.open_git_file("checks.json").ok_or(INVALID)?;
+    let len = crate::checkout::checked_git_file_len(&file, LIMIT).ok_or(INVALID)?;
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1)
+    file.by_ref()
+        .take(LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| INVALID)?;
-    if bytes.len() as u64 > LIMIT {
+    if bytes.len() as u64 != len || crate::checkout::checked_git_file_len(&file, LIMIT) != Some(len)
+    {
         return Err(INVALID);
     }
     Ok(Some(bytes))

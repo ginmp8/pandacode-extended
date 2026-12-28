@@ -2118,6 +2118,7 @@ struct InvokeCall {
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
     const DESKTOP_ONLY: &[&str] = &[
+        "preview_checks",
         // Extended-only operations need a separate web authority review; never expose native
         // SuperAgent, Council approvals, host configuration, or external skills by accident.
         "retry_last_turn",

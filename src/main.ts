@@ -54,6 +54,7 @@ import { createBootSnapshot } from './boot-snapshot';
 import { createBootReplay, createBootWork, focusPromptOnBoot } from './boot-replay';
 import { TRACE_HEADER } from './schedules-trace';
 import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
+import { checkPreview } from './check-preview';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cancelRequest, cancelSession, notifyEvent } from './notifications';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
@@ -2181,6 +2182,11 @@ function workspacePath(task = session()): string {
   const parent = task ? state.projects.find(item => item.id === task.projectId) : project();
   return task?.worktreePath ?? (unreadableFields(parent).some(field => field === 'id' || field === 'path') ? '' : parent?.path ?? '');
 }
+const checksPreview = checkPreview(() => {
+  const task = session(), checkout = workspacePath(task);
+  if (!task || task.projectId !== state.projectId || task.remoteDevice || isPendingDraft(task.id) || !checkout) return;
+  return { projectId: task.projectId, sessionId: task.id, worktreePath: task.worktreePath ?? null, checkout };
+}, call);
 setTracePath(() => workspacePath() || undefined);
 configureFileLinks({
   context: () => state.projectId ? workspaceContext() : undefined,
@@ -3260,6 +3266,7 @@ function responseAge(timestamp: number, now: number): string {
   return minutes < 1 ? 'now' : minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1440)}d`;
 }
 function renderHeader(keepComposerContext = false): void {
+  checksPreview.sync();
   renderBoardView();
   syncProgressPip();
   syncColabPip();
@@ -10870,6 +10877,7 @@ function coverWorkspace(covered: boolean): void {
   for (const pane of document.querySelectorAll<HTMLElement>('.workspace>:is(.sidebar,.main-pane,.inspector)')) pane.inert = covered || pane.dataset.leaving !== undefined;
 }
 function closeSettings(): void {
+  checksPreview.clear();
   if (modelPickerCleanup || pendingMenuOpen?.anchor.id === 'default-model') closeModelPicker();
   settingsView?.dispose(); settingsView = undefined;
   // Embedded settings can change the next Claude launch without a configuration event.
@@ -12234,6 +12242,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'toggle-customize': await toggleCustomize(); break;
     case 'toggle-bots-view': if (customizeShown) closeCustomize(false); setSidebarView(sidebarView === 'bots' ? 'tasks' : 'bots'); break;
     case 'import-conversations': await showConversationImport(); break;
+    case 'preview-checks': await checksPreview.show(document.getElementById('check-proposal')!); break;
     case 'agent-updates': await agentUpdates.show(); break;
     case 'goal': case 'jobs': case 'usage': { const s = session(); if (s && !isPendingDraft(s.id)) await performSlashAction(name, '', s); break; }
     case 'harness-console': { const s = session(); if (s && !isPendingDraft(s.id)) await openHarnessConsole(s); break; }

@@ -40,6 +40,7 @@ mod browser;
 mod child_env;
 mod checkout;
 mod checks;
+mod check_preview;
 mod code_search;
 mod connections;
 mod crash_guard;
@@ -15556,6 +15557,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         prepare_file_preview,
         get_run_script,
         get_run_script_preview,
+        check_preview::preview_checks,
         run_turn_checks,
         start_run_script_terminal,
         start_terminal,

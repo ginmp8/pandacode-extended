@@ -1216,6 +1216,13 @@ impl DesktopExecutor {
         let task_id = args["task_id"]
             .as_str()
             .ok_or("invalid_arguments: task_id is required.")?;
+        let paged = args.get("decision_offset").is_some() || args.get("decision_limit").is_some();
+        let decision_offset = args.get("decision_offset").map_or(Some(0), |value| {
+            value.as_u64().filter(|n| *n <= crate::local_mcp::task_contract::MAX_DECISION_OFFSET as u64).map(|n| n as usize)
+        }).ok_or("invalid_arguments: decision_offset must be an integer from 0 to 10000.")?;
+        let decision_limit = args.get("decision_limit").map_or(Some(crate::local_mcp::task_contract::MAX_PENDING_DECISIONS), |value| {
+            value.as_u64().filter(|n| (1..=crate::local_mcp::task_contract::MAX_PENDING_DECISIONS as u64).contains(n)).map(|n| n as usize)
+        }).ok_or("invalid_arguments: decision_limit must be an integer from 1 to 64.")?;
         let state = self.app.state::<AppState>();
         // Match native lock order (agent registry before Store). Release the
         // Store before inspecting approval locks used by the live harness.
@@ -1263,17 +1270,23 @@ impl DesktopExecutor {
         } else {
             task.status.as_str()
         };
-        let projection = crate::local_mcp::status_projection::project(
+        let projection = crate::local_mcp::status_projection::project_page(
             owned, stop_requested, task.status.as_str(), settled_status, &states,
+            decision_offset, decision_limit,
         );
         let title = super::protocol::redacted_text(&task.title, 256);
         let title_preview = title != task.title;
         let mut result = json!({"taskId":task.id,"projectId":task.project_id,"title":title,
             "titlePreview":title_preview,"status":task.status,"stage":task.task_stage,"updatedAt":task.updated_at,
             "executionState":projection.execution_state,"pendingDecisions":projection.pending,"resultsAvailableToClient":owned});
-        if projection.omitted > 0 {
+        if paged && owned {
             result["pendingDecisionsTotal"] = json!(projection.total);
             result["pendingDecisionsOmitted"] = json!(projection.omitted);
+            result["pendingDecisionsNextOffset"] = if decision_offset + projection.pending.len() < projection.total {
+                json!(decision_offset + projection.pending.len())
+            } else {
+                Value::Null
+            };
         }
         Ok(result)
     }

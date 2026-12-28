@@ -1,7 +1,7 @@
 //! Pure projection of native live state into the local MCP status contract.
 use serde_json::{json, Value};
 
-pub(super) const MAX_PENDING_DECISIONS: usize = 64;
+use super::task_contract::MAX_PENDING_DECISIONS;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct LiveState {
@@ -24,6 +24,18 @@ pub(super) fn project(
     settled_status: &str,
     states: &[(&str, LiveState)],
 ) -> Projection {
+    project_page(owned, stop_requested, native_status, settled_status, states, 0, MAX_PENDING_DECISIONS)
+}
+
+pub(super) fn project_page(
+    owned: bool,
+    stop_requested: bool,
+    native_status: &str,
+    settled_status: &str,
+    states: &[(&str, LiveState)],
+    offset: usize,
+    limit: usize,
+) -> Projection {
     let live = states.iter().any(|(_, state)| state.live);
     let waiting = owned && states.iter().any(|(_, state)| state.waiting_for_input);
     let approval = owned && states.iter().any(|(_, state)| state.has_pending_approvals);
@@ -40,29 +52,24 @@ pub(super) fn project(
             settled_status.to_owned()
         };
     let mut all = Vec::new();
-    let mut total = 0;
     for (id, state) in states {
         if !owned {
             continue;
         }
         if state.waiting_for_input {
-            total += 1;
-            if all.len() < MAX_PENDING_DECISIONS {
-                all.push(json!({"sessionId":id,"state":"waiting_for_input"}));
-            }
+            all.push(json!({"sessionId":id,"state":"waiting_for_input"}));
         }
         if state.has_pending_approvals {
-            total += 1;
-            if all.len() < MAX_PENDING_DECISIONS {
-                all.push(json!({"sessionId":id,"state":"approval_required"}));
-            }
+            all.push(json!({"sessionId":id,"state":"approval_required"}));
         }
     }
+    let total = all.len();
+    let pending = all.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
     Projection {
         execution_state,
-        pending: all,
+        pending,
         total,
-        omitted: total.saturating_sub(MAX_PENDING_DECISIONS),
+        omitted: total.saturating_sub(offset.saturating_add(limit)),
     }
 }
 
@@ -191,5 +198,48 @@ mod tests {
         assert_eq!(projection.omitted, 200 - MAX_PENDING_DECISIONS);
         assert_eq!(projection.pending[0]["sessionId"], "s000");
         assert_eq!(projection.pending[1]["state"], "approval_required");
+    }
+
+    #[test]
+    fn decision_pages_reach_past_legacy_cap_and_report_live_page_bounds() {
+        let ids = (0..40).map(|n| format!("session-{n:02}")).collect::<Vec<_>>();
+        let states = ids.iter().map(|id| (id.as_str(), LiveState {
+            live: true, waiting_for_input: true, has_pending_approvals: true,
+        })).collect::<Vec<_>>();
+        let second = project_page(true, false, "running", "running", &states, 64, 16);
+        assert_eq!(second.total, 80);
+        assert_eq!(second.pending.len(), 16);
+        assert_eq!(second.pending[0], json!({"sessionId":"session-32","state":"waiting_for_input"}));
+        assert_eq!(second.omitted, 0);
+        let exact_legacy_boundary = project_page(true, false, "running", "running", &states, 0, 64);
+        assert_eq!(exact_legacy_boundary.pending.len(), 64);
+        assert_eq!(exact_legacy_boundary.total, 80);
+        assert_eq!(exact_legacy_boundary.omitted, 16);
+        let boundary = project_page(true, false, "running", "running", &states, 79, 1);
+        assert_eq!(boundary.pending, vec![json!({"sessionId":"session-39","state":"approval_required"})]);
+        assert_eq!(boundary.omitted, 0);
+        let beyond = project_page(true, false, "running", "running", &states, 80, 8);
+        assert!(beyond.pending.is_empty());
+        assert_eq!(beyond.total, 80);
+        assert_eq!(beyond.omitted, 0);
+        let empty = project_page(true, false, "running", "running", &[], 0, 8);
+        assert_eq!(empty.total, 0);
+        assert!(empty.pending.is_empty());
+        let exactly_full = project_page(true, false, "running", "running", &states[..32], 0, 64);
+        assert_eq!(exactly_full.pending.len(), 64);
+        assert_eq!(exactly_full.total, 64);
+        assert_eq!(exactly_full.omitted, 0);
+    }
+
+    #[test]
+    fn page_slicing_keeps_same_session_rows_distinct_and_unowned_has_no_counts() {
+        let states = [("session-a", LiveState { live: true, waiting_for_input: true, has_pending_approvals: true })];
+        let approval = project_page(true, false, "running", "running", &states, 1, 1);
+        assert_eq!(approval.pending, vec![json!({"sessionId":"session-a","state":"approval_required"})]);
+        let unowned = project_page(false, false, "completed", "completed", &states, 0, 1);
+        assert!(unowned.pending.is_empty());
+        assert_eq!(unowned.total, 0);
+        assert_eq!(unowned.omitted, 0);
+        assert_eq!(unowned.execution_state, "running");
     }
 }

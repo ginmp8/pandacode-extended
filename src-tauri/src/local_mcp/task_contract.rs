@@ -3,6 +3,9 @@ use serde_json::{json, Map, Value};
 
 type Result<T> = std::result::Result<T, String>;
 
+pub(super) const MAX_PENDING_DECISIONS: usize = 64;
+pub(super) const MAX_DECISION_OFFSET: usize = 10_000;
+
 pub(super) const PROVIDERS: &[&str] = &[
     "claude",
     "codex",

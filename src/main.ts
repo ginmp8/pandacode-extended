@@ -1,5 +1,4 @@
 import { revealSetting } from './settings-reveal';
-import { navigateMemberChat } from './superagent-member-chat-navigation';
 import { readLatest } from './queued-backstop';
 import { copyToClipboard } from './clipboard.ts';
 
@@ -11142,14 +11141,17 @@ async function showSuperagent(): Promise<void> {
       const detail = (event as CustomEvent<{sessionId?:string;botId?:string;isCurrent?:()=>boolean;rememberReturn?:()=>void}>).detail;
       if (!detail?.sessionId || !detail.botId || typeof detail.isCurrent !== 'function') return;
       const isCurrent=detail.isCurrent, shownEpoch=superagentNavigationEpoch;
-      void run(navigateMemberChat(detail.botId,detail.sessionId,
-        ()=>superagentShown && shownEpoch===superagentNavigationEpoch && isCurrent(),{
-          loadThreads: async botId => (await call<import('./bots').BotDetail>('bot_detail',{botId})).threads,
-          reloadSessions: ()=>reloadSessions(),
-          sessionExists: id=>Boolean(taskOf(id)) && !deletedSessions.has(id),
-          closeWorkspace: ()=>{detail.rememberReturn?.();closeSuperagent(false);},
-          selectSession: id=>selectSession(id,true),
-        }));
+      const botId=detail.botId, sessionId=detail.sessionId;
+      const current=()=>superagentShown && shownEpoch===superagentNavigationEpoch && isCurrent();
+      if (!current()) return;
+      void run(import('./superagent-member-chat-navigation').then(({ navigateMemberChat })=>
+        navigateMemberChat(botId,sessionId,current,{
+            loadThreads: async botId => (await call<import('./bots').BotDetail>('bot_detail',{botId})).threads,
+            reloadSessions: ()=>reloadSessions(),
+            sessionExists: id=>Boolean(taskOf(id)) && !deletedSessions.has(id),
+            closeWorkspace: ()=>{detail.rememberReturn?.();closeSuperagent(false);},
+            selectSession: id=>selectSession(id,true),
+          })));
     });
   }
   try {

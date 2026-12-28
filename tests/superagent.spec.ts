@@ -1042,6 +1042,69 @@ test('native run inspector opens the exact assigned bot conversation',async({pag
     (window as unknown as {saFixtureEvents:Array<{isCurrent:()=>boolean}>}).saFixtureEvents[0].isCurrent())).toBe(false);
 });
 
+test('main host drops a bot chat request that goes stale while the navigation module loads',async({page})=>{
+  let release!:()=>void, started!:()=>void;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const requested=new Promise<void>(resolve=>{started=resolve;});
+  // superagent-ui statically imports the helper, so holding it also holds the lazy workspace
+  // mount; the main-bound host and its event listener are already live.
+  await page.route('**/src/superagent-member-chat-navigation.ts*',async route=>{started();await gate;await route.continue();});
+  await page.route('**/src/preview-bots.ts*',async route=>{
+    const response=await route.fetch();
+    const source=await response.text();
+    const marker=/switch\s*\(command\)\s*\{/;
+    expect(source).toMatch(marker);
+    await route.fulfill({response,body:source.replace(marker,`
+      if (command==='bot_detail') {
+        (window.__botDetailCalls??=[]).push(args.botId);
+        if (args.botId==='current-bot') return {threads:[{channelId:'superagent',sessionId:'session-2'}]};
+      }
+      switch (command) {
+    `)});
+  });
+  await page.goto('/?bots=sample');
+  await page.evaluate(async()=>{await import('/src/preview-superagent.ts');});
+  const bar=page.locator('.sidebar-bots-bar');
+  if (await bar.getAttribute('aria-pressed')!=='true') await bar.click();
+  const sidebar=page.getByRole('region',{name:'Bots',exact:true});
+  await sidebar.getByRole('button',{name:'Bot actions'}).click();
+  await sidebar.getByRole('menuitem',{name:'Orchestrations'}).click();
+  const workspace=page.locator('#superagent-workspace');
+  const host=workspace.locator('#superagent-host');
+  await expect(workspace).toBeVisible();
+  await expect(host).toHaveAttribute('data-chat-navigation-bound','true');
+  await requested;
+  const calls=()=>page.evaluate(()=>(window as unknown as {__botDetailCalls?:string[]}).__botDetailCalls??[]);
+
+  await page.evaluate(()=>{
+    (window as unknown as {saStaleCurrent:boolean}).saStaleCurrent=true;
+    document.querySelector('#superagent-host')!.dispatchEvent(new CustomEvent('superagent-open-bot-chat',{
+      detail:{botId:'stale-bot',sessionId:'stale-session',
+        isCurrent:()=>(window as unknown as {saStaleCurrent:boolean}).saStaleCurrent},
+    }));
+  });
+  await page.evaluate(()=>{(window as unknown as {saStaleCurrent:boolean}).saStaleCurrent=false;});
+  await workspace.getByRole('button',{name:'Back to Bots'}).click();
+  await expect(workspace).toBeHidden();
+  release();
+  await page.evaluate(async()=>{await import('/src/superagent-member-chat-navigation.ts');});
+  expect(await calls()).toEqual([]);
+  await expect(workspace).toBeHidden();
+
+  // Positive control: a current request reaches the native thread read through the same handler.
+  const reopened=await openWorkspace(page);
+  await page.evaluate(()=>{
+    document.querySelector('#superagent-host')!.dispatchEvent(new CustomEvent('superagent-open-bot-chat',{
+      detail:{botId:'current-bot',sessionId:'session-2',isCurrent:()=>true},
+    }));
+  });
+  await expect.poll(calls).toEqual(['current-bot']);
+  await expect(reopened).toHaveAttribute('data-chat-navigation-bound','true');
+  await expect(workspace).toBeHidden();
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id','session-2');
+  expect(await calls()).toEqual(['current-bot']);
+});
+
 test('native activity expands older audit history from the selected Ticket',async({page})=>{
   await page.goto('/?bots=sample');
   const host=await mountNativeFixture(page,{withTicket:true,enabled:true,activityRows:55});

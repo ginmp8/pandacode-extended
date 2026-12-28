@@ -1,3 +1,4 @@
+import { CONTEXT_BOUNDARY } from './prompt-context';
 import { DISMISS_BATCH } from './thread-errors';
 import type { VoiceConfiguration, VoiceProfileInput, VoiceEvent, VoiceFailure, VoiceLocalCatalog, VoiceLocalModel, VoiceMicDevice, VoicePreferences } from './voice-types';
 import { VOICE_CANCELLED } from './voice-types';
@@ -918,6 +919,10 @@ function finishTiming(sessionId: string): void {
 /* A task on another computer: like remote/mirror.rs, its history here is what was copied
  * from the host, which happens when a run ends (just before its `done`). */
 const mirrorSynced = new Map<string, number>();
+function syncedHistory(sessionId: string): Message[] {
+  const synced = mirrorSynced.get(sessionId);
+  return (messages[sessionId] ?? []).filter(message => synced == null || message.id <= synced);
+}
 function syncMirror(sessionId: string): void { if (mirrorSynced.has(sessionId)) mirrorSynced.set(sessionId, id); }
 /* tests: a long mirror thread copied newest page first; older pages land below it with lower
  * ids (`remote_backfill_base + host id` natively) and announce themselves by `mirror-messages`. */
@@ -2802,9 +2807,23 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       result = { projects: projectList, sessions: sessionList, queues, activeSessionId: activeThread?.task.id ?? null, activeThread };
       break;
     }
+    case 'prompt_outline': {
+      result = syncedHistory(args.sessionId)
+        .filter(m => m.role === 'user' && typeof m.content === 'string' && m.id > 0 && (args.beforeId == null || m.id < args.beforeId))
+        .slice(-100).reverse().map(({ id, content }) => {
+          const typed = content.split(CONTEXT_BOUNDARY, 1)[0].trim().replace(/\s+/g, ' ');
+          return { id, label: [...typed].slice(0, 96).join('') || 'Untitled prompt' };
+        });
+      break;
+    }
+    case 'prompt_window': {
+      const history = syncedHistory(args.sessionId);
+      const index = history.findIndex(m => m.role === 'user' && m.id === args.messageId);
+      result = index < 0 ? [] : history.slice(Math.max(0, index - 12), index + 13);
+      break;
+    }
     case 'get_messages': {
-      const synced = mirrorSynced.get(args.sessionId);
-      const history = (messages[args.sessionId] ?? []).filter(message => synced == null || message.id <= synced);
+      const history = syncedHistory(args.sessionId);
       const current = session(args.sessionId).provider;
       const eligible = history.filter(m => args.beforeId == null || m.id < args.beforeId);
       // Keep full fixture bodies so cache-eviction specs can exercise the 1 MiB HTML and 2 MiB Find budgets.

@@ -5530,6 +5530,24 @@ async fn get_tool_output(
 }
 
 #[tauri::command]
+async fn prompt_outline(
+    state: State<'_, AppState>,
+    session_id: String,
+    before_id: Option<i64>,
+) -> Result<Vec<storage::Prompt>> {
+    read_scan(state.store.clone(), move |store| store.prompt_outline(&session_id, before_id)).await
+}
+
+#[tauri::command]
+async fn prompt_window(
+    state: State<'_, AppState>,
+    session_id: String,
+    message_id: i64,
+) -> Result<Vec<storage::Message>> {
+    read_scan(state.store.clone(), move |store| store.prompt_window(&session_id, message_id)).await
+}
+
+#[tauri::command]
 async fn get_messages(
     state: State<'_, AppState>,
     session_id: String,
@@ -15327,6 +15345,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         chats::chat_create,
         chats::chat_cleanup,
         get_messages,
+        prompt_outline,
+        prompt_window,
         get_tool_output,
         boot_commands::open_thread,
         boot_commands::bootstrap_state,

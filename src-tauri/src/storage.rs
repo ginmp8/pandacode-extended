@@ -258,6 +258,8 @@ const READ_ONLY_PRAGMAS: &str = "PRAGMA cache_size=-4096; PRAGMA temp_store=MEMO
 mod display;
 mod helpers;
 mod messages;
+mod prompt_outline;
+pub(crate) use prompt_outline::Prompt;
 pub(crate) mod model_audit;
 mod pandaos_lock;
 mod project_icons;

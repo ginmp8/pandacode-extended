@@ -13,7 +13,7 @@ export function say(n: number, role: string, content: string, sessionId = 'mirro
 export const accountSwitch = (n: number, detail: string): FixtureMessage => say(n, 'system', `Account switched\n${detail}`);
 
 /** Call before `page.goto`. `threads` are in place before the app's first request. */
-export async function exposePreviewMessages(page: Page, threads: Record<string, FixtureMessage[]> = {}): Promise<void> {
+export async function exposePreviewMessages(page: Page, threads: Record<string, FixtureMessage[]> = {}, beforeCommand = ''): Promise<void> {
   await page.addInitScript(seeded => { (window as any).__previewSeed = seeded; }, threads);
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch(), source = await response.text();
@@ -29,7 +29,7 @@ export async function exposePreviewMessages(page: Page, threads: Record<string, 
       `if ((command === 'architect_get' || command === 'remote_team') && args.sessionId === window.__holdTeam) await holdUntil('Team');`,
       `if ((command === 'architect_get' || command === 'remote_team') && window.__teams?.[args.sessionId]) return structuredClone(window.__teams[args.sessionId]);`,
     ].join('\n');
-    const held = source.replace(/switch\s*\(command\)\s*\{/, `${hold}\n$&`);
+    const held = source.replace(/switch\s*\(command\)\s*\{/, `${hold}\n${beforeCommand}\n$&`);
     await route.fulfill({ response, body: `${held}\nObject.assign(messages, window.__previewSeed);\nwindow.__previewMessages = messages;\n` });
   });
 }

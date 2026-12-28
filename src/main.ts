@@ -52,6 +52,7 @@ import { createQueueOps } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
 import { createBootSnapshot } from './boot-snapshot';
 import { createBootReplay, createBootWork, focusPromptOnBoot } from './boot-replay';
+import { CONTEXT_BOUNDARY } from './prompt-context';
 import { TRACE_HEADER } from './schedules-trace';
 import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
@@ -148,6 +149,7 @@ import { changeUiScale, initializeUiSizing, setUiScale } from './ui-size';
 // Apply the saved reading width before the lazy Settings import.
 import './reading-width';
 import { approvalBarHtml, focusApprovalDetails, hasReviewedApproval, recordVisibleApprovalRows, updateApprovalBar, type ApprovalReview } from './approval-bar';
+import { locatePrompt, promptChoices } from './prompt-outline';
 import { createThreadFind } from './thread-find';
 import { captureAccountSwitches, captureTools, fillMatchingToolBodies, hydrateToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
 import { installPointerDrag } from './pointer-drag';
@@ -1764,6 +1766,7 @@ function endUserScroll(): void {
 let readerScrolledSinceOpen = false;
 /** A scroll indicator jump drawing its turn (transcript-view.ts revealTurn). */
 let jumpAbort: AbortController | undefined;
+let promptLanding: number | undefined;
 /** The left-side thread scroll indicator, mounted once the transcript view is. */
 let scrollIndicator: ThreadScrollIndicator | undefined;
 function cancelFollow(): void { cancelAnimationFrame(followFrame); followFrame = 0; }
@@ -2016,7 +2019,9 @@ transcriptScroller.addEventListener('scroll', () => {
     }
   }
   // A pin is not the reader asking for history, and neither is a jump of ours drawing its turn.
-  if (!stickToBottom && !programmatic && !jumpAbort) loadOlderSoon();
+  if (promptSlice && stickToBottom && top >= scrollEnd - 2) clearPromptSlice();
+  if (!stickToBottom && !programmatic && !jumpAbort && top !== promptLanding) loadOlderSoon();
+  promptLanding = undefined;
 }, { passive: true });
 transcriptScroller.addEventListener('click', event => {
   const target = event.target as Element;
@@ -3663,7 +3668,7 @@ const transcriptView = mountTranscriptView<TranscriptTurn, RowViews>({
   report,
 });
 /** A typed prompt as the reader wrote it, without the context blocks attached to it. */
-const typedPrompt = (message: Message | undefined): string | undefined => message ? contextBlocks(message.content).typed || message.content : undefined;
+const typedPrompt = (message: Message | undefined): string | undefined => message ? contextBlocks(message.content).typed.trim() || 'Untitled prompt' : undefined;
 /** The saved turns' summaries, worked out once per window (the rail asks on every scroll frame). */
 let savedSummaryCache: { turns: readonly TranscriptTurn[]; summaries: ScrollTurnSummary[] } | undefined;
 function savedTurnSummaries(turns: readonly TranscriptTurn[], ids: readonly (readonly string[])[]): ScrollTurnSummary[] {
@@ -3716,8 +3721,64 @@ const toReadingLine = (element: Element | null): number | null =>
   element ? transcriptScroller.scrollTop + element.getBoundingClientRect().top - readingLine() : null;
 /** Focus left in a tool summary would hold the follow and pull the scroll back to it (WebKit). */
 function leaveToolFocus(viaKeyboard: boolean): void { if (!viaKeyboard && readingTranscriptTool()) transcriptScroller.focus({ preventScroll: true }); }
+// A detached slice never becomes part of the contiguous tail used by paging and live refresh.
+let promptSlice: (HTMLElement & { beforeId: number; lastId: number }) | undefined;
+function clearPromptSlice(): void {
+  promptSlice?.remove();
+  promptSlice = undefined;
+}
+function jumpToPrompt(messageId: number): void {
+  const { sessionId, generation } = state;
+  releaseTranscript(); stopTailEase();
+  const controller = jumpAbort = new AbortController();
+  const row = () => transcriptScroller.querySelector<HTMLElement>(`.user-message[data-message-id="${messageId}"]`);
+  void locatePrompt(sessionId, messageId, {
+    read: call,
+    current: () => !controller.signal.aborted && state.sessionId === sessionId && state.generation === generation && !state.sharedChannelId && transcriptVisible(),
+    mounted: () => Boolean(row()),
+    loaded: () => state.messages.some(m => m.id === messageId && m.role === 'user'),
+    reveal: () => transcriptView.revealTurn(String(messageId), controller.signal),
+    mount: rows => {
+      const first = state.messages.find(m => m.id > 0)?.id ?? Infinity;
+      const messages = rows.filter(m => m.id < first);
+      const slice = Object.assign(document.createElement('section'), {
+        beforeId: messages[0].id, lastId: messages[messages.length - 1].id,
+      });
+      slice.dataset.sessionId = sessionId;
+      slice.setAttribute('aria-label', 'Earlier conversation');
+      slice.innerHTML = turnRowsHtml(sessionId, messages, { ...shownThread(), messages });
+      const back = document.createElement('button');
+      back.className = 'ds-btn';
+      back.textContent = 'Return to recent messages';
+      back.onclick = () => jumpToLatest(true);
+      slice.append(back);
+      tagDesignOwner(slice, session());
+      clearPromptSlice();
+      promptSlice = slice;
+      transcriptScroller.prepend(slice);
+      paintSavedMarkdown(slice, messages, new Map(), workspaceContext(), followTranscript, transcriptScroller);
+    },
+    land: () => {
+      const target = row()!;
+      if (!promptSlice?.contains(target)) {
+        clearPromptSlice();
+        // A mounted row can still have deferred layout far outside the viewport.
+        transcriptView.rowElementForMessage(String(messageId));
+      }
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      transcriptScroller.scrollTop = Math.max(0, toReadingLine(target) ?? 0);
+      promptLanding = transcriptScroller.scrollTop;
+      noteTranscriptTop(); scrollIndicator?.syncScroll();
+    },
+    unavailable: () => notify('Prompt unavailable'),
+  }).finally(() => {
+    if (jumpAbort === controller) jumpAbort = undefined;
+  });
+}
 /** The rail's jump: draws down to the turn (it may be above the window) and eases its top to the reading line. */
 function jumpToTurn(targetId: string, viaKeyboard: boolean): void {
+  clearPromptSlice();
   cancelSmoothJump(); releaseTranscript(); stopTailEase();
   leaveToolFocus(viaKeyboard);
   const landed = (): void => { noteTranscriptTop(); scrollIndicator?.syncScroll(); };
@@ -3739,6 +3800,7 @@ function jumpToTurn(targetId: string, viaKeyboard: boolean): void {
 }
 /** The rail's jump to the end: once it lands, the thread follows again. */
 function jumpToLatest(viaKeyboard: boolean): void {
+  clearPromptSlice();
   cancelSmoothJump(); stopTailEase();
   if (tailRoom && !isTailBridging()) setTailRoom(0);
   leaveToolFocus(viaKeyboard);
@@ -3752,11 +3814,12 @@ function jumpToLatest(viaKeyboard: boolean): void {
 }
 /** The rail's Load earlier: fetches the older page and eases to the newest turn it added. */
 async function loadEarlierTurns(): Promise<void> {
+  clearPromptSlice();
   cancelSmoothJump(); releaseTranscript();
   const sessionId = state.sessionId, prevFirstId = transcriptView.view.ids[0]?.[0];
   await loadOlderMessages(true, false);
   const view = transcriptView.view;
-  if (state.sessionId !== sessionId || view.sessionId !== sessionId || prevFirstId === undefined) return;
+  if (promptSlice || jumpAbort || state.sessionId !== sessionId || view.sessionId !== sessionId || prevFirstId === undefined) return;
   const at = view.ids.findIndex(list => list.includes(prevFirstId));
   // The page joined into the old first turn: that turn now starts earlier.
   const target = at > 0 ? view.ids[at - 1][0] : at === 0 && view.ids[0][0] !== prevFirstId ? view.ids[0][0] : undefined;
@@ -3844,6 +3907,7 @@ function drawTranscript(preservePosition: boolean): void {
   closeContentMenus();
   const open = session();
   showThreadScene(open && !open.draft && !state.sharedChannelId ? open.id : null);
+  if (promptSlice && (open?.id !== promptSlice.dataset.sessionId || state.sharedChannelId)) clearPromptSlice();
   const heldRows = transcriptRows; transcriptRows = undefined;
   syncNewTaskPage();
   const transcript = $('#transcript');
@@ -3984,6 +4048,7 @@ function drawTranscript(preservePosition: boolean): void {
   if (pageIn || rowsSeed?.sessionId !== s.id) rowsSeed = undefined;
   const from = bot ? 0 : windowStart(ids, intact ? rowsView.first : seed), env = markupEnv(s.id, Boolean(bot));
   const { rows: drawn, added: drawnAdded } = drawRows(transcript, intact && !bot ? rowsView.rows : left?.rows ?? [], saved.slice(from).map(turn => savedTurnHtml(turn, s.id, Boolean(bot), env)), `${emptyHtml}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div>${bot ? '<div id="team-progress-host" class="turn-changes-row" hidden></div>' : ''}`);
+  if (promptSlice) transcript.prepend(promptSlice);
   const added = heldReply && running && !bot ? keepLiveRegion(transcript, drawnAdded, heldReply) : drawnAdded;
   transcriptTailSpacer(transcript);
   tagDesignOwner(transcript, s);
@@ -4303,7 +4368,6 @@ function messageHtml(m: Message, afterTrace = false, actions = true, thread = sh
 }
 // Context appended at send time (files, documents, folders, GitHub, browser, images) shows as
 // read-only chips under what you said; each opens its attachment (see message-attachments.ts).
-const CONTEXT_BOUNDARY = new RegExp(String.raw`\n\n(?=(?:File|Document|Folder|GitHub|Browser element|Main thread) context[ :(]|Attached (?:browser screenshot|image|mockup)[ :]|Bot brief:\n|Your ongoing role is:|Response style \(PandaCode token saver|${TRACE_HEADER.replace(/[()]/g, '\\$&')})`);
 function contextBlocks(content: string): { typed: string; blocks: string[]; wake: string[] } {
   const index = content.search(CONTEXT_BOUNDARY);
   if (index < 0) return { typed: content, blocks: [], wake: [] };
@@ -6433,18 +6497,21 @@ let olderFailedAt = 0;
 async function loadOlderMessages(anywhere = false, whole = anywhere, prefetch = false): Promise<void> {
   const transcript = $('#transcript'), sessionId = state.sessionId, generation = state.generation;
   if (!sessionId || state.sharedChannelId || state.messagesLoading || state.messagesError || !transcriptVisible() || (!anywhere && transcript.scrollTop > olderMargin(transcript.clientHeight))) return;
+  // The historical window has its own cursor. Leave the recent page and its cache intact.
+  const slice = anywhere ? undefined : promptSlice;
   // Turns already loaded but not drawn yet come first; a host's backfill (`anywhere`) is not the reader asking for them.
   // While they draw, the next page is fetched behind them once few are left, so the step after never waits on it.
-  if (!anywhere && transcriptView.showOlder(undefined, undefined, () => void loadOlderMessages())) { prefetchOlderPage(); return; }
-  if (!state.hasOlder) return;
+  if (!slice && !anywhere && transcriptView.showOlder(undefined, undefined, () => void loadOlderMessages())) { prefetchOlderPage(); return; }
+  if (!slice && !state.hasOlder) return;
   if (olderMessagesRequest?.sessionId === sessionId && olderMessagesRequest.generation === generation) return;
-  const beforeId = state.messages.find(message => message.id > 0)?.id;
+  const cursor = () => slice ? (slice === promptSlice ? slice.beforeId : undefined) : state.messages.find(message => message.id > 0)?.id;
+  const beforeId = cursor();
   if (!beforeId) return;
   const request = olderMessagesRequest = { sessionId, generation, beforeId };
   transcript.setAttribute('aria-busy', 'true');
   try {
     const older = await call<MessagePage>('get_messages', { sessionId, beforeId });
-    if (sessionId !== state.sessionId || generation !== state.generation || state.messages.find(message => message.id > 0)?.id !== beforeId) return;
+    if (sessionId !== state.sessionId || generation !== state.generation || cursor() !== beforeId) return;
     // Persisted pages are ordered by ID. The cursor is the first positive
     // ID, so this range excludes both loaded messages and transient prompts.
     const earlier = older.messages.filter(message => message.id > 0 && message.id < beforeId);
@@ -6453,17 +6520,34 @@ async function loadOlderMessages(anywhere = false, whole = anywhere, prefetch = 
     let joined = earlier.length - 1;
     while (joined > 0 && earlier[joined].role !== 'user') joined--;
     await prepareMarkdown(earlier.slice(joined).filter(message => message.content.length <= LAZY_REPLY_CHARS)).catch(report);
-    if (sessionId !== state.sessionId || generation !== state.generation || state.messages.find(message => message.id > 0)?.id !== beforeId) return;
-    state.hasOlder = Boolean(earlier.length && older.hasOlder);
+    if (sessionId !== state.sessionId || generation !== state.generation || cursor() !== beforeId) return;
+    if (slice) {
+      if (!earlier.length) { slice.beforeId = 0; return; }
+      const restore = captureTranscriptAnchor(transcript);
+      const fragment = document.createElement('template');
+      fragment.innerHTML = turnRowsHtml(sessionId, earlier, { ...shownThread(), messages: earlier });
+      paintSavedMarkdown(fragment.content, earlier, new Map(), workspaceContext(), followTranscript, transcript);
+      slice.prepend(fragment.content);
+      slice.beforeId = older.hasOlder ? earlier[0].id : 0;
+      restore();
+      promptLanding = transcript.scrollTop;
+      noteTranscriptTop();
+      return;
+    }
+    // A tail request can finish after a jump. Only join the gap below the slice.
+    // Keep the tail pageable from that seam once the reader returns to latest.
+    const lastId = promptSlice?.lastId ?? 0;
+    const gap = lastId ? earlier.filter(message => message.id > lastId) : earlier;
+    state.hasOlder = gap.length < earlier.length || Boolean(gap.length && older.hasOlder);
     // A prefetch that lands with the reader already near the top (they scrolled while it was out) draws as a step does.
     const readerWaiting = transcript.scrollTop <= olderMargin(transcript.clientHeight) && !stickToBottom;
-    if (earlier.length) showFetchedPage(earlier, whole, !prefetch || readerWaiting);
+    if (gap.length) showFetchedPage(gap, whole, !promptSlice && (!prefetch || readerWaiting));
   } catch {
     if (sessionId === state.sessionId && generation === state.generation) notify('Could not load earlier messages. Scroll up to retry.');
   } finally {
     if (olderMessagesRequest === request) { olderMessagesRequest = undefined; transcript.removeAttribute('aria-busy'); }
     // The reader asked for more while a prefetch held the request: their step runs now, from memory.
-    if (prefetch && sessionId === state.sessionId && generation === state.generation && !stickToBottom) void loadOlderMessages();
+    if (prefetch && !promptSlice && sessionId === state.sessionId && generation === state.generation && !stickToBottom) void loadOlderMessages();
     if (mirrorOlderPending === sessionId) { mirrorOlderPending = ''; void mirrorMessages({ sessionId, older: true }); }
   }
 }
@@ -10329,6 +10413,8 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
   await showChoices(anchor, { title: 'Task actions', actions: true, items: [
     { id: 'pin-task', label: s.pinned ? 'Unpin task' : 'Pin task', icon: 'pin', disabled: orderingBusy },
     { id: 'rename', label: 'Rename task', icon: 'edit' },
+    ...!webMode && !s.remoteDevice && !s.cloud && !state.sharedChannelId && transcriptVisible() && !s.draft && !state.messagesLoading
+      ? [{ id: 'prompt-outline', label: 'Prompt outline', icon: 'thread' }] : [],
     { id: 'jev-tests', label: 'Browser tests with Jev', icon: 'spark' },
     ...jevDecisionsEnabled ? [{ id: 'jev-assist', label: 'Jev assistance', icon: 'spark' }] : [],
     taskStage(s) === 'completed' ? { id: 'board-reopen', label: 'Reopen task', icon: 'undo' } : { id: 'board-complete', label: 'Settle task', icon: 'check', disabled: isRunning(s.id) || configuringSessions.has(s.id) },
@@ -10339,7 +10425,13 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
     { id: 'delete-task', label: 'Delete task…', icon: 'trash', danger: true, disabled: isRunning(s.id) || configuringSessions.has(s.id) || finishingStreams.has(s.id), description: isRunning(s.id) ? 'Stop the agent before deleting this task.' : undefined },
   ], onSelect: id => {
     if (s.id !== state.sessionId || generation !== state.generation) return;
-    closeChoiceMenu(); run(action(id, anchor));
+    closeChoiceMenu();
+    if (id === 'prompt-outline') {
+      run(showChoices(anchor, () => promptChoices(s.id, call, messageId => {
+        closeChoiceMenu();
+        if (s.id === state.sessionId && generation === state.generation) jumpToPrompt(messageId);
+      })));
+    } else run(action(id, anchor));
   } });
 }
 async function pinTask(id: string): Promise<void> {

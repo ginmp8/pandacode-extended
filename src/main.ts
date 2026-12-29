@@ -6174,7 +6174,7 @@ async function changeBoardStage(stage: 'review' | 'completed'): Promise<void> {
 }
 /** Settle or reopen any task. Settling a worktree task first offers to remove its clean checkout
  * (unless `offer` is false: the caller already dealt with it). */
-async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Promise<void> {
+async function changeTaskStage(s: Session, stage: TaskStage, offer = true, automatic = false): Promise<void> {
   if (isRunning(s.id) || configuringSession(s.id)) return;
   let removedWorktree = false;
   if (stage === 'completed' && offer && s.worktreePath) {
@@ -6188,7 +6188,7 @@ async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Prom
   try {
     // There is no archive any more: an archived task left over (old data, a mirror) is settled, and reopening clears the flag.
     if (stage !== 'completed' && s.archived) await call('update_session', { attended: true, sessionId: s.id, archived: false });
-    const changed = await call<Session>('set_task_stage', { sessionId: s.id, stage });
+    const changed = await call<Session>('set_task_stage', { sessionId: s.id, stage, ...(automatic ? { automatic } : {}) });
     const index = state.sessions.findIndex(task => task.id === s.id); if (index >= 0) state.sessions[index] = changed;
     if (removedWorktree) {
       retagDesignOwners();
@@ -6262,7 +6262,7 @@ async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | n
     const before = taskStage(task);
     // Settle first: the offer is suppressed, so no dialog can come from this automatic path, and the
     // Rust guards (running agent, active team) may still refuse. A refused settle keeps the worktree.
-    await changeTaskStage(task, 'completed', false);
+    await changeTaskStage(task, 'completed', false, true);
     const settled = taskOf(id);
     if (!settled || before === 'completed' || taskStage(settled) !== 'completed') return;
     // Second opt-in: remove the worktree only once settled, and only when it is clean, merged and published.

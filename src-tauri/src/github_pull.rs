@@ -8,12 +8,12 @@
 //! environment while "Full access for remote tasks" is off (docs/remote-access.md, Round-9 gates).
 //! The `_as` variants also take the repository to pin (`owner/name`, passed as `--repo=…`):
 //! phone paths must give one ([`pinned_repo`]), so in a fork checkout `gh` never picks
-//! `upstream` or a `gh-resolved` remote (Round 21); the desktop passes `None`.
+//! `upstream` or a `gh-resolved` remote (Round 21); desktop linked actions pin the saved URL independently.
 use serde::Serialize;
-use std::{path::Path, time::Duration};
+use std::{path::{Path, PathBuf}, sync::Mutex, time::Duration};
 
 use crate::github::{excerpt, flag, json, names, run_gh_as, state_of, text, view_in_as, Repository, TIMEOUT};
-use crate::storage::TaskLink;
+use crate::storage::{Session, Store, TaskLink};
 use crate::workspace::Trust;
 
 const DETAIL_FIELDS: &str = "number,title,body,state,isDraft,url,author,baseRefName,headRefName,additions,deletions,changedFiles,createdAt,updatedAt,mergedAt,mergeable,reviewDecision,labels,statusCheckRollup,files,commits,comments,reviews";
@@ -240,25 +240,135 @@ fn pr_args(command: &str, number: i64, extra: &[&str], repo: Option<&str>) -> Ve
     args
 }
 
-fn gh_pr(root: &Path, args: &[String], timeout: Duration, trust: Trust) -> Result<crate::workspace::Capture, String> {
+pub(crate) fn gh_pr(root: &Path, args: &[String], timeout: Duration, trust: Trust) -> Result<crate::workspace::Capture, String> {
     run_gh_as(root, &args.iter().map(String::as_str).collect::<Vec<_>>(), timeout, trust)
 }
 
-pub fn detail(root: &Path, number: i64) -> Result<PullDetail, String> {
-    detail_as(root, None, number, Trust::Desktop)
+const CHANGED: &str = "The linked pull request or checkout changed. Refresh before continuing.";
+
+#[derive(serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExpectedPull {
+    project_id: String,
+    worktree_path: Option<String>,
+    worktree_branch: Option<String>,
+    url: String,
+    number: i64,
 }
 
-/// [`detail`] with the caller's trust, in repository `repo` (required for a phone).
+// Parse the raw spelling: URL normalization could hide dot segments, escapes or credentials.
+fn linked_repo(link: &TaskLink) -> Option<String> {
+    let mut parts = link.url.strip_prefix("https://github.com/")?.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if link.kind != "pull" || link.number <= 0 || parts.next()? != "pull"
+        || parts.next()? != link.number.to_string() || parts.next().is_some()
+        || owner.is_empty() || owner.len() > 39 || owner.starts_with('-') || owner.ends_with('-')
+        || !owner.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        || matches!(name, "" | "." | "..") || name.len() > 100 || name.to_ascii_lowercase().ends_with(".git")
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return None;
+    }
+    // gh accepts [HOST/]OWNER/REPO. Never inherit GH_HOST for a github.com link.
+    Some(format!("github.com/{owner}/{name}"))
+}
+
+#[derive(PartialEq)]
+pub(crate) struct LinkedPull {
+    sid: String,
+    expected: ExpectedPull,
+    root: PathBuf,
+    repo: String,
+}
+
+type Runner<'a> = dyn FnMut(&Path, &[String], Duration, Trust) -> Result<crate::workspace::Capture, String> + 'a;
+
+impl LinkedPull {
+    pub(crate) fn capture(store: &Mutex<Store>, sid: String, expected: ExpectedPull) -> Result<Self, String> {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        let saved = Self::read(&store, &sid)?;
+        if saved.expected != expected {
+            return Err(CHANGED.into());
+        }
+        Ok(saved)
+    }
+
+    fn read(store: &Store, sid: &str) -> Result<Self, String> {
+        let task = store.session(sid)?;
+        let link = task.pull_request.ok_or("This task has no linked pull request.")?;
+        let repo = linked_repo(&link).ok_or("Invalid linked pull request.")?;
+        let root = store.workspace_root(&task.project_id, Some(sid))?;
+        let expected = ExpectedPull {
+            project_id: task.project_id, worktree_path: task.worktree_path, worktree_branch: task.worktree_branch,
+            number: link.number, url: link.url,
+        };
+        Ok(Self { sid: sid.into(), expected, root, repo })
+    }
+
+    fn check(&self, store: &Store) -> Result<(), String> {
+        if &Self::read(store, &self.sid)? != self {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn run(&self, gh: &mut Runner<'_>, command: &str, extra: &[&str]) -> Result<crate::workspace::Capture, String> {
+        let args = pr_args(command, self.expected.number, extra, Some(&self.repo));
+        let timeout = if command == "view" { TIMEOUT } else { Duration::from_secs(60) };
+        gh(&self.root, &args, timeout, Trust::Desktop)
+    }
+
+    fn view(&self, gh: &mut Runner<'_>, fields: &str) -> Result<serde_json::Value, String> {
+        let value = json(&self.run(gh, "view", &["--json", fields])?)?;
+        if value["number"].as_i64() != Some(self.expected.number) || value["url"].as_str() != Some(self.expected.url.as_str()) {
+            return Err("GitHub returned a different pull request.".into());
+        }
+        Ok(value)
+    }
+
+    fn check_current(&self, store: &Mutex<Store>) -> Result<(), String> {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        self.check(&store)
+    }
+
+    pub(crate) fn detail(&self, store: &Mutex<Store>, gh: &mut Runner<'_>) -> Result<PullDetail, String> {
+        self.check_current(store)?;
+        let detail = parse_detail(&self.view(gh, DETAIL_FIELDS)?)?;
+        self.check_current(store)?;
+        Ok(detail)
+    }
+
+    pub(crate) fn diff(&self, store: &Mutex<Store>, gh: &mut Runner<'_>) -> Result<PullDiff, String> {
+        self.check_current(store)?;
+        // A pinned repository may have been renamed or redirected; verify the live PR before its diff.
+        self.view(gh, LINK_FIELDS)?;
+        self.check_current(store)?;
+        let output = self.run(gh, "diff", &["--color=never"])?;
+        self.check_current(store)?;
+        Ok(PullDiff { patch: String::from_utf8_lossy(&output.bytes).into_owned(), truncated: output.truncated })
+    }
+
+    pub(crate) fn merge(&self, store: &Mutex<Store>, method: &str, gh: &mut Runner<'_>) -> Result<Session, String> {
+        let method_flag = merge_flag(method)?;
+        crate::workspace::refuse_untrusted_programs(&self.root, Trust::Desktop)?;
+        self.view(gh, LINK_FIELDS)?;
+        // Never hold the store across gh. Check again after the network round trip.
+        self.check_current(store)?;
+        self.run(gh, "merge", &[method_flag])?;
+        let link = link_from(&self.view(gh, LINK_FIELDS)?).ok_or("Unexpected pull request.")?;
+        let store = store.lock().map_err(|e| e.to_string())?;
+        self.check(&store)?;
+        store.set_task_link(&self.sid, "pull", Some(&link))
+    }
+}
+
+/// Phone detail with the caller's trust.
 pub(crate) fn detail_as(root: &Path, repo: Option<&str>, number: i64, trust: Trust) -> Result<PullDetail, String> {
     parse_detail(&view_in_as(root, pin(repo, trust)?, "pull", number, DETAIL_FIELDS, trust)?)
 }
 
-/// The PR's unified diff; a very large one is cut and flagged rather than refused.
-pub fn diff(root: &Path, number: i64) -> Result<PullDiff, String> {
-    diff_as(root, None, number, Trust::Desktop)
-}
-
-/// [`diff`] with the caller's trust, in repository `repo` (required for a phone).
+/// Phone diff with the caller's trust.
 pub(crate) fn diff_as(root: &Path, repo: Option<&str>, number: i64, trust: Trust) -> Result<PullDiff, String> {
     let args = pr_args("diff", number, &["--color=never"], pin(repo, trust)?);
     let output = gh_pr(root, &args, Duration::from_secs(60), trust)?;
@@ -420,13 +530,7 @@ pub fn merge_flag(method: &str) -> Result<&'static str, String> {
     }
 }
 
-/// Merge the pull request on GitHub, then read it back so the task's link shows it merged.
-/// Local branches and worktrees are left alone; GitHub's branch settings decide the rest.
-pub fn merge(root: &Path, number: i64, method: &str) -> Result<TaskLink, String> {
-    merge_as(root, None, number, method, Trust::Desktop)
-}
-
-/// [`merge`] with the caller's trust. `gh pr merge` may run `git` in the checkout (it updates
+/// Phone merge with the caller's trust. `gh pr merge` may run `git` in the checkout (it updates
 /// the local branch when it can), so a phone with the switch off is refused first when the
 /// checkout's config names a program or it has submodules, as for the phone's own merges.
 /// `repo` (required for a phone) pins the repository for the merge and the read-back.
@@ -441,6 +545,150 @@ pub(crate) fn merge_as(root: &Path, repo: Option<&str>, number: i64, method: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const UPSTREAM: &str = "https://github.com/upstream/repo/pull/7";
+    const FORK: &str = "https://github.com/fork/repo/pull/7";
+
+    fn saved_link(url: &str) -> TaskLink {
+        TaskLink { kind: "pull".into(), number: 7, url: url.into(), title: "original".into(), state: "open".into(), checked_at: 0 }
+    }
+
+    #[test]
+    fn only_canonical_matching_pull_links_are_targets() {
+        assert_eq!(linked_repo(&saved_link(FORK)).as_deref(), Some("github.com/fork/repo"));
+        for url in ["", "http://github.com/o/r/pull/7", "https://github.com@other/o/r/pull/7",
+            "https://github.com:443/o/r/pull/7", "https://github.com/o/../pull/7",
+            "https://github.com/o/r.git/pull/7", "https://github.com/o/%72/pull/7", "https://github.com/o/r/issues/7",
+            "https://github.com/o/r/pull/07", "https://github.com/o/r/pull/+7",
+            "https://github.com/o/r/pull/8", "https://github.com/o/r/pull/7/files",
+            "https://github.com/o/r/pull/7#x", "https://github.com/o/r/pull/7?x"] {
+            assert!(linked_repo(&saved_link(url)).is_none(), "{url}");
+        }
+        assert!(linked_repo(&TaskLink { kind: "issue".into(), ..saved_link(FORK) }).is_none());
+        assert!(linked_repo(&TaskLink { number: 0, ..saved_link("https://github.com/o/r/pull/0") }).is_none());
+    }
+
+    fn fixture() -> (Mutex<Store>, LinkedPull) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        let expected = || ExpectedPull {
+            project_id: project.id.clone(), worktree_path: None, worktree_branch: None, url: UPSTREAM.into(), number: 7,
+        };
+        let store = Mutex::new(store);
+        assert!(LinkedPull::capture(&store, sid.clone(), expected()).is_err());
+        store.lock().unwrap().set_task_link(&sid, "pull", Some(&saved_link(FORK))).unwrap();
+        assert!(LinkedPull::capture(&store, sid.clone(), expected()).is_err());
+        store.lock().unwrap().set_task_link(&sid, "pull", Some(&saved_link(UPSTREAM))).unwrap();
+        let pull = LinkedPull::capture(&store, sid, expected()).unwrap();
+        (store, pull)
+    }
+
+    fn response(url: &str, number: i64) -> Result<crate::workspace::Capture, String> {
+        let value = serde_json::json!({"number": number, "url": url, "state": "MERGED"});
+        Ok(crate::workspace::Capture { bytes: value.to_string().into_bytes(), truncated: false })
+    }
+
+    #[test]
+    fn linked_commands_pin_host_repo_and_number_through_readback() {
+        let (store, pull) = fixture();
+        let mut calls = Vec::new();
+        let mut gh = |root: &Path, args: &[String], _: Duration, trust: Trust| {
+            assert_eq!(root, pull.root.as_path());
+            assert_eq!(trust, Trust::Desktop);
+            calls.push(args.join(" "));
+            response(UPSTREAM, 7)
+        };
+        assert_eq!(pull.detail(&store, &mut gh).unwrap().url, UPSTREAM);
+        pull.diff(&store, &mut gh).unwrap();
+        let saved = pull.merge(&store, "rebase", &mut gh).unwrap();
+        assert_eq!(saved.pull_request.unwrap().state, "merged");
+        let pin = "--repo=github.com/upstream/repo";
+        assert_eq!(calls, [
+            format!("pr view 7 --json {DETAIL_FIELDS} {pin}"),
+            format!("pr view 7 --json {LINK_FIELDS} {pin}"),
+            format!("pr diff 7 --color=never {pin}"),
+            format!("pr view 7 --json {LINK_FIELDS} {pin}"),
+            format!("pr merge 7 --rebase {pin}"),
+            format!("pr view 7 --json {LINK_FIELDS} {pin}"),
+        ]);
+    }
+
+    #[test]
+    fn wrong_live_identity_never_reaches_merge_or_replaces_the_link() {
+        let (store, pull) = fixture();
+        for (url, number) in [(FORK, 7), (UPSTREAM, 8), ("https://github.com/upstream/repo/pull/7/", 7)] {
+            let mut wrong = |_: &Path, args: &[String], _: Duration, _: Trust| {
+                assert_eq!(args[1], "view");
+                response(url, number)
+            };
+            assert!(pull.detail(&store, &mut wrong).is_err());
+            assert!(pull.diff(&store, &mut wrong).is_err());
+            assert!(pull.merge(&store, "merge", &mut wrong).is_err());
+            let mut calls = 0;
+            assert!(pull.merge(&store, "merge", &mut |_, _, _, _| {
+                calls += 1;
+                if calls == 3 { response(url, number) } else { response(UPSTREAM, 7) }
+            }).is_err());
+            assert_eq!(calls, 3);
+            assert_eq!(store.lock().unwrap().session(&pull.sid).unwrap().pull_request.unwrap().state, "open");
+        }
+    }
+
+    #[test]
+    fn relink_or_root_change_during_view_stops_dispatch_or_save() {
+        for change_root in [false, true] {
+            for change_at in [1, 3] {
+                let (store, pull) = fixture();
+                let mut calls = Vec::new();
+                let result = pull.merge(&store, "squash", &mut |_, args, _, _| {
+                    calls.push(args[1].clone());
+                    if calls.len() == change_at {
+                        let store = store.lock().unwrap();
+                        if change_root {
+                            store.relink_project(&pull.expected.project_id, &pull.root.join("src")).unwrap();
+                        } else {
+                            store.set_task_link(&pull.sid, "pull", Some(&saved_link(FORK))).unwrap();
+                        }
+                    }
+                    response(UPSTREAM, 7)
+                });
+                assert!(result.is_err());
+                if change_at == 1 { assert_eq!(calls, ["view"]); } else { assert_eq!(calls, ["view", "merge", "view"]); }
+                let saved = store.lock().unwrap().session(&pull.sid).unwrap().pull_request.unwrap();
+                assert_eq!(saved.url, if change_root { UPSTREAM } else { FORK });
+                assert_eq!(saved.state, "open");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_reads_never_dispatch_a_diff_or_return_old_detail_or_patch() {
+        for (is_diff, change_at) in [(false, 1), (true, 1), (true, 2)] {
+            for change_root in [false, true] {
+                let (store, pull) = fixture();
+                let mut calls = Vec::new();
+                let mut gh = |_: &Path, args: &[String], _: Duration, _: Trust| {
+                    calls.push(args[1].clone());
+                    if calls.len() == change_at {
+                        let store = store.lock().unwrap();
+                        if change_root {
+                            store.relink_project(&pull.expected.project_id, &pull.root.join("src")).unwrap();
+                        } else {
+                            store.set_task_link(&pull.sid, "pull", Some(&saved_link(FORK))).unwrap();
+                        }
+                    }
+                    response(UPSTREAM, 7)
+                };
+                if is_diff {
+                    assert!(pull.diff(&store, &mut gh).is_err());
+                } else {
+                    assert!(pull.detail(&store, &mut gh).is_err());
+                }
+                if change_at == 1 { assert_eq!(calls, ["view"]); } else { assert_eq!(calls, ["view", "diff"]); }
+            }
+        }
+    }
 
     /// A call's arguments: `rest` (after the opening parenthesis) up to its matching `)`.
     fn call_args(rest: &str) -> &str {

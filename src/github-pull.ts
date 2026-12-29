@@ -145,7 +145,7 @@ export function createPullView(host: PullHost) {
     if (hit) { await render(view, hit.detail); view.root.setAttribute('aria-busy', 'true'); }
     else { unobserveCodeScrollIn(view.root); view.root.innerHTML = `<div class="inspector-empty" role="status">${icon('pull')}<p>Loading pull request #${view.session.pullRequest?.number ?? ''}…</p></div>`; }
     try {
-      const detail = await host.call<PullDetail>('github_pull_request', view.args);
+      const detail = await host.call<PullDetail>('github_pull_request', { ...view.args, attended: true });
       if (mounted !== view || view.request !== request) return;
       if (detail.number !== view.args.expected.number || detail.url !== view.args.expected.url) throw new Error('GitHub returned a different pull request.');
       if (view.merge === 'confirm') { view.merge = 'idle'; view.confirming = undefined; }
@@ -190,7 +190,7 @@ export function createPullView(host: PullHost) {
       return;
     }
     try {
-      const saved = await host.call<Session>('github_merge_pull_request', { ...view.args, method: view.method });
+      const saved = await host.call<Session>('github_merge_pull_request', { ...view.args, method: view.method, attended: true });
       if (mounted === view) { view.session = saved; view.merge = 'idle'; }
       host.notify(`Merged pull request #${detail.number}`);
       host.merged(saved);
@@ -317,7 +317,7 @@ export function createPullView(host: PullHost) {
       const key = view.key;
       let cached = recall(diffs, key);
       if (!cached) {
-        const entry = { pending: host.call<PullDiff>('github_pull_request_diff', view.args), bytes: 0 };
+        const entry = { pending: host.call<PullDiff>('github_pull_request_diff', { ...view.args, attended: true }), bytes: 0 };
         cached = entry;
         void entry.pending.then(diff => {
           if (diffs.get(key) !== entry) return;

@@ -264,6 +264,11 @@ test('a pull request the agent opens is linked after the turn and opens as a vie
   await expect(view.locator('.pull-file-diff[data-diff-path="src/lib/search-index.ts"]')).not.toBeEmpty();
   await expect(view.locator('.pull-file-diff[data-diff-path="src/lib/search-index.ts"]')).not.toContainText('Loading diff');
   expect(await calls(page, 'github_pull_request_diff')).toHaveLength(1);
+  const pullArgs = { sessionId: 'session-1', attended: true, expected: {
+    projectId: 'project-1', worktreePath: null, worktreeBranch: null, url: 'https://github.com/orbit-labs/orbit/pull/130', number: 130,
+  } };
+  expect((await calls(page, 'github_pull_request'))[0].args).toEqual(pullArgs);
+  expect((await calls(page, 'github_pull_request_diff'))[0].args).toEqual(pullArgs);
   await view.getByRole('tab', { name: /Commits/ }).click();
   await expect(view.locator('.pull-commits li').first()).toContainText('Debounce search input');
   // Re-rendering the inspector keeps the view; refresh asks GitHub again.

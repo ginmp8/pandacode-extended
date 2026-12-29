@@ -1,4 +1,18 @@
-import { expect, test, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import { createServer, type ServerResponse } from 'node:http';
+import { expect, test as base, type Page } from '@playwright/test';
+import {
+  CAPTURE_HEALTH_NAME, attachCaptureHealth, collectCaptureHealth, markReady, trackCapture, validateCaptureHealth,
+} from './helpers/capture-health';
+
+// Failure-only: attaches capture-health.json after an unexpected failure; the result is never altered.
+const test = base.extend<{ captureHealth: void }>({
+  captureHealth: [async ({ page }, use, testInfo) => {
+    trackCapture(page);
+    await use();
+    await attachCaptureHealth(testInfo, page);
+  }, { auto: true }],
+});
 
 const sidebar = (page: Page) => page.getByRole('region', { name: 'Bots', exact: true });
 
@@ -7,6 +21,29 @@ async function showBots(page: Page): Promise<void> {
   const bar = page.locator('.sidebar-bots-bar');
   if (await bar.getAttribute('aria-pressed') !== 'true') await bar.click();
   await expect(sidebar(page)).toBeVisible();
+  markReady(page);
+}
+
+const PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
+
+async function serveSynthetic(page: Page, sheetStatus: number | 'abort', healthy = false): Promise<void> {
+  trackCapture(page);
+  await page.route('http://capture.test/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body:
+      '<link rel="stylesheet" href="/a.css"><style>' +
+      (healthy ? 'body{font-family:sans-serif}' : '@font-face{font-family:"Probe";src:url(/f.woff2)}body{font-family:"Probe"}') +
+      '</style><img src="/ok.png"><img src="/bad.png"><p>synthetic-only</p>' });
+    if (path === '/a.css') return sheetStatus === 'abort' ? route.abort() :
+      route.fulfill({ status: sheetStatus, contentType: 'text/css', body: 'p{color:red}' });
+    if (path === '/ok.png') return route.fulfill({ contentType: 'image/png', body: PNG_1X1 });
+    if (path === '/bad.png') return route.fulfill({ contentType: 'image/png', body: healthy ? PNG_1X1 : 'not an image' });
+    return route.fulfill({ status: 404, body: '' });
+  });
+  await page.goto('http://capture.test/');
+  if (!healthy) await page.evaluate(() => document.fonts.load('16px Probe').catch(() => undefined));
+  markReady(page);
 }
 
 test.describe('shared bot channels', () => {
@@ -1117,5 +1154,148 @@ test.describe('shared bot channels', () => {
     await page.getByRole('textbox', { name: 'Message channel' }).press('Enter');
     await expect(channel.locator('.bc-assigned')).toHaveCount(1);
     await expect(channel.locator('.bc-assigned')).toContainText('Assigned to Scout');
+  });
+});
+
+test.describe('capture-health helper (synthetic fixtures, local only)', () => {
+  test('healthy observed resources are distinguishable from an assertion failure', async ({ page }) => {
+    await serveSynthetic(page, 200, true);
+    const h = await collectCaptureHealth(page);
+    expect(validateCaptureHealth(h)).toBe(true);
+    expect(h.phase).toBe('ready');
+    expect(h.stylesheets).toMatchObject({ ok: 1, httpError: 0, requestFailed: 0, pending: 0, loaded: 1, unknown: 0 });
+    expect(h.images).toEqual({ loaded: 2, broken: 0, pending: 0, unknown: 0 });
+    expect(h.fonts.requested).toBe(0); // generic family, no named web font requested
+    expect(h.verdict).toBe('healthy');
+    // The resource result doesn't pass or reclassify a failing assertion.
+    expect(() => expect('observed', 'synthetic regression witness').toBe('expected')).toThrow('synthetic regression witness');
+    expect(JSON.stringify(h)).not.toMatch(/capture\.test|synthetic-only|a\.css|ok\.png/);
+  });
+
+  test('blocked assets: 404 stylesheet, broken complete image and requestfailed are distinct', async ({ page, context }) => {
+    await serveSynthetic(page, 404);
+    const h = await collectCaptureHealth(page);
+    expect(h.verdict).toBe('unhealthy');
+    // Chromium can emit requestfailed as well as response for a 404; one request, one outcome.
+    expect(h.stylesheets).toMatchObject({ httpError: 1, requestFailed: 0, ok: 0, pending: 0 });
+    expect(await page.locator('img').last().evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth === 0)).toBe(true);
+    expect(h.images).toMatchObject({ broken: 1, loaded: 1 });
+    expect(h.fonts.failed).toBe(1);
+    const aborted = await context.newPage();
+    await serveSynthetic(aborted, 'abort');
+    const a = await collectCaptureHealth(aborted);
+    expect(a.stylesheets).toMatchObject({ requestFailed: 1, httpError: 0 });
+    await aborted.close();
+  });
+
+  test('stylesheet redirect counts one successful outcome; in-flight request remains unconfirmed', async ({ page }) => {
+    // Real loopback redirects, since Playwright route interception does not
+    // guarantee interception of a redirected URL. No external host or asset.
+    let pendingResponse: ServerResponse | undefined;
+    const server = createServer((request, response) => {
+      if (request.url === '/') {
+        response.writeHead(200, { 'content-type': 'text/html' });
+        return response.end('<link rel="stylesheet" href="/initial.css"><style>body{font-family:sans-serif}</style><p>x</p>');
+      }
+      if (request.url === '/initial.css') {
+        response.writeHead(200, { 'content-type': 'text/css' });
+        return response.end('p { color: red; }');
+      }
+      if (request.url === '/redirect.css') {
+        response.writeHead(302, { location: '/pending.css' });
+        return response.end();
+      }
+      if (request.url === '/pending.css') {
+        pendingResponse = response;
+        return;
+      }
+      response.writeHead(404);
+      response.end();
+    });
+    try {
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected ephemeral loopback port');
+      await page.goto(`http://127.0.0.1:${address.port}/`);
+      markReady(page);
+      await page.evaluate(() => {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = '/redirect.css';
+        document.head.append(link);
+      });
+      await expect.poll(() => Boolean(pendingResponse)).toBe(true);
+      const pending = await collectCaptureHealth(page);
+      expect(pending.stylesheets).toMatchObject({ ok: 1, pending: 1, loaded: 1, unknown: 1 });
+      expect(pending.verdict).toBe('unconfirmed');
+      pendingResponse!.writeHead(200, { 'content-type': 'text/css' });
+      pendingResponse!.end('p { color: black; }');
+      await expect.poll(async () => (await collectCaptureHealth(page)).stylesheets.ok).toBe(2);
+      await expect.poll(async () => (await collectCaptureHealth(page)).stylesheets.loaded).toBe(2);
+      expect((await collectCaptureHealth(page)).stylesheets).toMatchObject({ httpError: 0, requestFailed: 0, pending: 0, unknown: 0 });
+      await page.reload();
+      expect(await collectCaptureHealth(page)).toMatchObject({ verdict: 'not-checked', reason: 'navigation' });
+      markReady(page);
+      expect((await collectCaptureHealth(page)).stylesheets).toMatchObject({ ok: 1, pending: 0, loaded: 1, unknown: 0 });
+    } finally {
+      pendingResponse?.destroy();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  test('absent matching FontFace stays unconfirmed even though fonts.check is true', async ({ page }) => {
+    await page.setContent('<style>body{font-family:"Nowhere"}</style><p>x</p>');
+    expect(await page.evaluate(() => document.fonts.check('16px Nowhere'))).toBe(true);
+    markReady(page);
+    const h = await collectCaptureHealth(page);
+    expect(h.fonts).toMatchObject({ requested: 1, noMatchingFace: 1, loaded: 0 });
+    expect(h.verdict).toBe('unconfirmed');
+  });
+
+  test('navigation, malformed, absent, oversized, timed-out and gone probes are not-checked', async ({ page, context }) => {
+    expect(await collectCaptureHealth(page)).toMatchObject({ reason: 'navigation', verdict: 'not-checked' });
+    await page.setContent('<p>synthetic</p>');
+    markReady(page);
+    expect((await collectCaptureHealth(page, (() => ({})) as never)).reason).toBe('malformed');
+    expect((await collectCaptureHealth(page, () => null)).reason).toBe('absent');
+    const over = await collectCaptureHealth(page, (() => ({ sheets: { loaded: 0, unknown: 0 }, images: { loaded: 99999, broken: 0, pending: 0, unknown: 0 },
+      fonts: { requested: 0, loaded: 0, pending: 0, failed: 0, unknown: 0, noMatchingFace: 0 } })) as never);
+    expect(over).toMatchObject({ reason: 'malformed', verdict: 'not-checked', phase: 'ready' });
+    const hung = await collectCaptureHealth(page, (() => new Promise(() => undefined)) as never);
+    expect(hung).toMatchObject({ reason: 'timeout', verdict: 'not-checked' });
+    expect(validateCaptureHealth({ ...hung, extra: 'http://x' })).toBe(false);
+    expect(validateCaptureHealth({ ...hung, reason: 'none' })).toBe(false);
+    await page.setContent('<img>'.repeat(501));
+    expect(await collectCaptureHealth(page)).toMatchObject({ reason: 'oversized', verdict: 'not-checked' });
+    await page.goto('about:blank');
+    expect(await collectCaptureHealth(page)).toMatchObject({ reason: 'navigation', verdict: 'not-checked', phase: 'navigating' });
+    const gone = await context.newPage();
+    trackCapture(gone);
+    await gone.close();
+    expect(await collectCaptureHealth(gone)).toMatchObject({ reason: 'page-gone', verdict: 'not-checked' });
+  });
+
+  test('attachment is failure-only, named, bounded, written to output directory, and never throws', async ({ page }, testInfo) => {
+    const attached: { name: string; path: string }[] = [];
+    const fixtureInfo = (status: 'passed' | 'failed' | 'timedOut', index: number) => ({
+      status, expectedStatus: 'passed' as const,
+      outputPath: (name: string) => testInfo.outputPath(index + '-' + name),
+      attach: async (name: string, o: { path?: string }) => { if (o.path) attached.push({ name, path: o.path }); },
+    });
+    await attachCaptureHealth(fixtureInfo('passed', 0), page);
+    expect(attached).toEqual([]);
+    await attachCaptureHealth(fixtureInfo('failed', 1), page);
+    expect(attached.map(a => a.name)).toEqual([CAPTURE_HEALTH_NAME]);
+    const first = await readFile(attached[0].path, 'utf8');
+    expect(Buffer.byteLength(first)).toBeLessThanOrEqual(1024);
+    expect(validateCaptureHealth(JSON.parse(first))).toBe(true);
+    await page.close();
+    await attachCaptureHealth(fixtureInfo('timedOut', 2), page);
+    expect(JSON.parse(await readFile(attached[1].path, 'utf8')).reason).toBe('page-gone');
+    await expect(attachCaptureHealth({
+      status: 'failed', expectedStatus: 'passed', outputPath: name => testInfo.outputPath('failed-attach-' + name),
+      attach: async () => { throw new Error('x'); },
+    }, page)).resolves.toBeUndefined();
   });
 });

@@ -11719,19 +11719,12 @@ async fn github_refresh_links(state: State<'_, AppState>, project_id: String, at
         let store = state.store.clone();
         blocking(move || {
             let links = store.lock().map_err(|e| e.to_string())?.project_links(&project_id)?;
-            if !links.is_empty() {
-                let repo = github::repository(&root).map_err(|error| if error.is_empty() { "This project has no GitHub remote.".to_string() } else { error })?;
-                let wanted: Vec<(String, i64)> = links.iter().map(|(_, link)| (link.kind.clone(), link.number)).collect();
-                let states: Vec<(String, i64, String, String)> = github::link_states(&root, &repo, &wanted)?
-                    .into_iter()
-                    .map(|state| (state.kind, state.number, state.state, state.title))
-                    .collect();
-                store.lock().map_err(|e| e.to_string())?.update_link_states(&project_id, &states)?;
-            }
-            Ok(store
-                .lock()
-                .map_err(|e| e.to_string())?
-                .project_links(&project_id)?
+            if links.is_empty() { return Ok(Vec::new()); }
+            let updates = github::refresh_updates(links, &github_hub::refresh_remotes(&root), |repo, numbers| {
+                github::link_states(&root, repo, numbers)
+            });
+            let applied = store.lock().map_err(|e| e.to_string())?.update_link_states(&project_id, &updates)?;
+            Ok(applied
                 .into_iter()
                 .map(|(session_id, link)| LinkedTask { session_id, link })
                 .collect())

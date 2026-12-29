@@ -50,7 +50,7 @@ export function referenceContext(references: GithubReference[]): string {
 
 export function createGithub(host: GithubHost) {
   const statuses = new Map<string, { at: number; value: GithubStatus | null; pending?: Promise<GithubStatus | null> }>();
-  const refreshed = new Map<string, number>();
+  const refreshed = new Map<string, { at: number }>();
   const searchCache = new Map<string, { at: number; items: GithubItem[] }>();
 
   function setEnabled(value: boolean): void {
@@ -408,19 +408,34 @@ export function createGithub(host: GithubHost) {
   /** Refresh linked states for one project, at most every five minutes. */
   async function refreshLinks(projectId: string, force = false): Promise<void> {
     if (!projectId || !connected(projectId)) return;
-    if (!host.sessions().some(s => s.projectId === projectId && (s.issue || s.pullRequest))) return;
-    const last = refreshed.get(projectId) ?? 0;
+    const last = refreshed.get(projectId)?.at ?? 0;
     if (!force && Date.now() - last < REFRESH_INTERVAL) return;
-    refreshed.set(projectId, Date.now());
+    const before = new Map<string, TaskLink>();
+    for (const session of host.sessions()) {
+      if (session.projectId !== projectId) continue;
+      for (const link of [session.issue, session.pullRequest]) {
+        if (link) before.set(`${session.id}:${link.kind}`, { ...link });
+      }
+    }
+    if (!before.size) return;
+    const request = { at: Date.now() };
+    refreshed.set(projectId, request);
     try {
       const updates = await host.call<{ sessionId: string; link: TaskLink }[]>('github_refresh_links', { projectId, attended: true });
+      if (refreshed.get(projectId) !== request) return;
       let changed = false;
-      const merged: { session: Session; link: TaskLink; prevState: string | null }[] = [];
+      const merged: { session: Session; link: TaskLink; prevState: string }[] = [];
       for (const { sessionId, link } of updates) {
-        const session = host.sessions().find(s => s.id === sessionId); if (!session) continue;
+        const session = host.sessions().find(s => s.id === sessionId && s.projectId === projectId);
+        const old = before.get(`${sessionId}:${link.kind}`);
+        if (!session || !old || old.url !== link.url || old.number !== link.number || !Number.isFinite(link.checkedAt) || link.checkedAt < old.checkedAt) continue;
         const key = link.kind === 'pull' ? 'pullRequest' : 'issue';
-        const prevState = session[key]?.state ?? null;
-        if (session[key]?.state !== link.state || session[key]?.title !== link.title) { session[key] = link; changed = true; }
+        const current = session[key];
+        if (!current || current.kind !== old.kind || current.url !== old.url || current.number !== old.number ||
+            current.checkedAt !== old.checkedAt || current.state !== old.state || current.title !== old.title) continue;
+        const prevState = current.state;
+        if (prevState !== link.state || current.title !== link.title) changed = true;
+        session[key] = link;
         // Only the observed move into merged fires; closed-unmerged and already-merged links never do.
         if (link.kind === 'pull' && link.state === 'merged' && prevState !== 'merged') merged.push({ session, link, prevState });
       }

@@ -844,19 +844,51 @@ pub fn resolve(root: &Path, numbers: &[i64]) -> Result<Vec<Reference>, String> {
     Ok(results.into_iter().flatten().collect())
 }
 
-/// One GraphQL round trip for every linked number in a project.
-pub fn link_states(root: &Path, repo: &Repository, links: &[(String, i64)]) -> Result<Vec<LinkState>, String> {
-    let (owner, name) = repo
-        .name_with_owner
-        .split_once('/')
-        .ok_or("The repository name is incomplete.")?;
-    let mut numbers: Vec<i64> = links.iter().map(|(_, number)| *number).filter(|n| *n > 0).collect();
-    numbers.sort_unstable();
-    numbers.dedup();
-    numbers.truncate(100);
-    if numbers.is_empty() {
-        return Ok(vec![]);
+fn link_repo(url: &str, kind: &str, number: i64) -> Option<String> {
+    let path = match kind {
+        "issue" => "issues",
+        "pull" => "pull",
+        _ => return None,
+    };
+    let repo = url.strip_prefix("https://github.com/")?.strip_suffix(&format!("/{path}/{number}"))?;
+    if number <= 0 || number > i32::MAX as i64 || repo.trim() != repo { return None; }
+    crate::github_hub::valid_repo(repo).ok().map(|name| name.to_ascii_lowercase())
+}
+
+/// Keep the 100-number budget across repositories, and bound sequential CLI calls.
+pub(crate) fn refresh_updates(
+    links: Vec<(String, crate::storage::TaskLink)>,
+    remotes: &[String],
+    mut fetch: impl FnMut(&str, &[i64]) -> Result<Vec<LinkState>, String>,
+) -> Vec<crate::storage::LinkUpdate> {
+    let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
+    for (sid, link) in links {
+        let Some(repo) = link_repo(&link.url, &link.kind, link.number) else { continue };
+        if !remotes.contains(&repo) || (groups.len() >= 4 && !groups.contains_key(&repo)) { continue; }
+        groups.entry(repo).or_default().push((sid, link));
     }
+    let mut remaining = 100;
+    let mut updates = Vec::new();
+    for (repo, tasks) in groups {
+        if remaining == 0 { break; }
+        let mut numbers: Vec<_> = tasks.iter().map(|(_, link)| link.number).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers.truncate(remaining);
+        remaining -= numbers.len();
+        let Ok(states) = fetch(&repo, &numbers) else { continue };
+        for (sid, link) in tasks {
+            if let Some(state) = states.iter().find(|s| s.number == link.number && s.kind == link.kind) {
+                updates.push((sid, link, state.state.clone(), state.title.clone()));
+            }
+        }
+    }
+    updates
+}
+
+pub(crate) fn link_states(root: &Path, repo: &str, numbers: &[i64]) -> Result<Vec<LinkState>, String> {
+    let (owner, name) = repo.split_once('/').ok_or("The repository name is incomplete.")?;
+    if numbers.is_empty() { return Ok(vec![]); }
     let fields = numbers
         .iter()
         .map(|number| format!("n{number}: issueOrPullRequest(number: {number}) {{ __typename ... on Issue {{ number title state url }} ... on PullRequest {{ number title state url isDraft }} }}"))
@@ -873,25 +905,32 @@ pub fn link_states(root: &Path, repo: &Repository, links: &[(String, i64)]) -> R
         Ok(value) if value.pointer("/data/repository").is_some() => value,
         _ => return checked(output).and_then(|capture| json(&capture)).map(|_| vec![]),
     };
-    let repository = value.pointer("/data/repository").cloned().unwrap_or(serde_json::Value::Null);
-    Ok(numbers
-        .iter()
-        .filter_map(|number| {
-            let node = repository.get(format!("n{number}"))?;
-            let kind = match text(node, "__typename").as_str() {
-                "Issue" => "issue",
-                "PullRequest" => "pull",
-                _ => return None,
-            };
-            Some(LinkState {
-                kind: kind.into(),
-                number: *number,
-                state: state_of(node),
-                title: text(node, "title"),
-                url: text(node, "url"),
-            })
+    Ok(link_nodes(repo, numbers, &value["data"]["repository"]))
+}
+
+pub(crate) fn link_nodes(repo: &str, numbers: &[i64], repository: &serde_json::Value) -> Vec<LinkState> {
+    numbers.iter().filter_map(|number| {
+        let node = repository.get(format!("n{number}"))?;
+        if node.get("number")?.as_i64()? != *number { return None; }
+        let kind = match node.get("__typename")?.as_str()? {
+            "Issue" => "issue",
+            "PullRequest" => "pull",
+            _ => return None,
+        };
+        let url = node.get("url")?.as_str()?;
+        if link_repo(url, kind, *number)? != repo { return None; }
+        let state = match node.get("state")?.as_str()? {
+            "OPEN" if kind == "pull" && node.get("isDraft")?.as_bool()? => "draft",
+            "OPEN" => "open",
+            "CLOSED" => "closed",
+            "MERGED" if kind == "pull" => "merged",
+            _ => return None,
+        };
+        Some(LinkState {
+            kind: kind.into(), number: *number, state: state.into(),
+            title: node.get("title")?.as_str()?.into(), url: url.into(),
         })
-        .collect())
+    }).collect()
 }
 
 /// `gh pr create`'s arguments; user text goes as `--flag=value`. `repo` (`owner/name`, the
@@ -1318,6 +1357,57 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn refresh_skips_unconfigured_and_invalid_links_and_bounds_queries() {
+        let task = |owner: &str, number| (format!("{owner}-{number}"), crate::storage::TaskLink {
+            kind: "pull".into(), number, url: format!("https://github.com/{owner}/r/pull/{number}"),
+            state: "open".into(), title: String::new(), checked_at: 0,
+        });
+        let remotes = ["a", "b", "c", "d", "e"].map(|owner| format!("{owner}/r"));
+        let invalid = vec![task("unknown", 7), task("a", 0), task("a", i64::MAX)];
+        refresh_updates(invalid, &remotes, |_, _| panic!("no valid local links"));
+        let mut links = vec![task("a", 1), task("b", 1), task("c", 1), task("d", 1), task("e", 1)];
+        let mut calls = 0;
+        refresh_updates(links.clone(), &remotes, |_, _| {
+            calls += 1;
+            Ok(Vec::new())
+        });
+        assert_eq!(calls, 4);
+        links.extend((1..110).map(|n| task("d", n)));
+        let mut sizes = Vec::new();
+        refresh_updates(links, &remotes, |_, numbers| {
+            sizes.push(numbers.len());
+            Ok(Vec::new())
+        });
+        assert_eq!(sizes, [1, 1, 1, 97]);
+    }
+
+    #[test]
+    fn refresh_rejects_unbound_links_and_malformed_nodes() {
+        let url = "https://github.com/o/r/pull/7";
+        for bad in ["http://github.com/o/r/pull/7", "https://a@github.com/o/r/pull/7",
+            "https://github.com/o/%72/pull/7", "https://github.com/o/r/issues/7",
+            "https://github.com/o/r/pull/07", "https://github.com/o/r/pull/8"] {
+            assert!(link_repo(bad, "pull", 7).is_none());
+        }
+        for suffix in ["/", "/files", "?x", "#x"] {
+            assert!(link_repo(&format!("{url}{suffix}"), "pull", 7).is_none());
+        }
+        let mut data = serde_json::json!({
+            "n7":{"number":7,"__typename":"PullRequest","url":url,"state":"MERGED","title":""},
+            "n8":null, "n9":{"number":9,"__typename":"Issue","url":"https://github.com/o/r/issues/9","state":"OPEN","title":"ok"}
+        });
+        let parse = |data: &serde_json::Value| link_nodes("o/r", &[7, 8, 9], data);
+        assert_eq!(parse(&data).len(), 2);
+        for (key, bad) in [("url", "https://github.com/up/r/pull/7"), ("url", "https://github.com/o/r/pull/7#x"),
+            ("state", "UNKNOWN"), ("__typename", "Issue"), ("number", "7")] {
+            let mut wrong = data.clone();
+            wrong["n7"][key] = bad.into();
+            assert_eq!(parse(&wrong).len(), 1);
+        }
+        data["n7"]["number"] = 8.into();
+        assert_eq!(parse(&data)[0].number, 9);
+    }
 
     #[test]
     fn draft_pr_target_validation_rejects_unsafe_inputs_without_processes() {
@@ -1523,7 +1613,7 @@ mod tests {
         assert!(status.installed && status.authenticated, "{status:?}");
         let repo = status.repo.expect("this checkout has a GitHub remote");
         assert!(!repo.default_branch.is_empty());
-        let states = link_states(&root, &Repository { name_with_owner: "cli/cli".into(), default_branch: "trunk".into(), url: String::new() }, &[("issue".into(), 1), ("pull".into(), 999_999_999)]).unwrap();
+        let states = link_states(&root, "cli/cli", &[1, 999_999_999]).unwrap();
         assert_eq!(states.len(), 1, "a missing number is skipped, not fatal: {states:?}");
         assert_eq!(states[0].number, 1);
         assert!(["issue", "pull"].contains(&states[0].kind.as_str()));

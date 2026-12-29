@@ -351,21 +351,29 @@ impl Store {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
-    /// Record refreshed states without touching which task owns which link.
-    pub fn update_link_states(&self, project_id: &str, states: &[(String, i64, String, String)]) -> Result<()> {
-        if states.is_empty() {
-            return Ok(());
-        }
-        // One write transaction for the batch, unless the caller already holds one.
+    /// Only report writes whose original link still exists unchanged.
+    pub(crate) fn update_link_states(&self, project_id: &str, states: &[super::LinkUpdate]) -> Result<Vec<(String, TaskLink)>> {
+        if states.is_empty() { return Ok(Vec::new()); }
         self.in_transaction(|| {
-            let mut update = self
-                .db
-                .prepare_cached("UPDATE task_links SET state=?3,title=CASE WHEN ?4='' THEN title ELSE ?4 END,checked_at=?5 WHERE kind=?1 AND number=?2 AND session_id IN (SELECT id FROM sessions WHERE project_id=?6)")
-                .map_err(|e| e.to_string())?;
-            for (kind, number, state, title) in states {
-                update.execute(params![kind, number, state, title, now(), project_id]).map_err(|e| e.to_string())?;
+            let mut update = self.db.prepare_cached(
+                "UPDATE task_links SET state=?1,title=CASE WHEN ?2='' THEN title ELSE ?2 END,checked_at=?3
+                 WHERE session_id=?4 AND kind=?5 AND number=?6 AND url=?7 AND state=?8 AND title=?9 AND checked_at=?10
+                 AND EXISTS (SELECT 1 FROM sessions WHERE id=?4 AND project_id=?11)"
+            ).map_err(|e| e.to_string())?;
+            let mut applied = Vec::new();
+            for (sid, old, state, title) in states {
+                let checked_at = now();
+                let changed = update.execute(params![state, title, checked_at, sid, old.kind, old.number,
+                    old.url, old.state, old.title, old.checked_at, project_id]).map_err(|e| e.to_string())?;
+                if changed == 1 {
+                    let mut link = old.clone();
+                    link.state.clone_from(state);
+                    if !title.is_empty() { link.title.clone_from(title); }
+                    link.checked_at = checked_at;
+                    applied.push((sid.clone(), link));
+                }
             }
-            Ok(())
+            Ok(applied)
         })
     }
     /// How many messages the user has sent in a task, including the one being sent.

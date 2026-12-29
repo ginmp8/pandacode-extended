@@ -157,6 +157,9 @@ pub struct TaskLink {
     pub state: String,
     pub checked_at: i64,
 }
+/// Session, original link snapshot, refreshed state and title.
+pub(crate) type LinkUpdate = (String, TaskLink, String, String);
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {

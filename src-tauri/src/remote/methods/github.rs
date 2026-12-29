@@ -625,7 +625,7 @@ async fn solve_issue(app: &tauri::AppHandle, from: &str, full_access: bool, task
     let reply = super::super::start::run_cancellable(app, from, start, cancel).await?;
     // Named and linked like the desktop's Solve; the task already runs if this fails.
     if let Some(session_id) = reply["sessionId"].as_str().map(str::to_owned) {
-        let link = crate::storage::TaskLink { kind: "issue".into(), number, url: text(&issue, "url"), title: title.clone(), state: "open".into(), checked_at: crate::storage::now() };
+        let link = crate::storage::TaskLink { kind: "issue".into(), number, url: text(&issue, "url"), title: title.clone(), state: "open".into(), origin: None, head_repository: None, head_branch: None, checked_at: crate::storage::now() };
         let store = app.state::<AppState>().store.clone();
         let named = solve_title(number, &title);
         let saved = crate::blocking(move || {

@@ -2,7 +2,7 @@ import { copyToClipboard } from './clipboard.ts';
 import './worktrees.css';
 import { escape, icon } from './dom';
 import { toned } from './approval-modes';
-import { githubEnabled, linkChip } from './github-links';
+import { githubEnabled, linkChip, pullBranchMismatch } from './github-links';
 import type { BranchList, GitStatus, Project, Session, WorktreeMerge, WorktreeStatus, WorktreeRemoval } from './types';
 import { errorText } from './error-text';
 
@@ -86,7 +86,8 @@ export function createWorktrees(host: WorktreeHost) {
       : git?.isRepo || session.worktreePath
       ? `<button type="button" id="branch-chip" class="branch-chip ${missing ? 'branch-chip-missing' : ''}" data-action="branch-menu" aria-label="${escape(missing ? 'Worktree missing' : `Branch ${branch || 'detached HEAD'}`)}" aria-description="Branch and worktree actions" aria-haspopup="dialog" aria-expanded="false" data-tip="${escape(missing ? `Worktree missing · was at ${path}` : `Branch ${branch || 'detached HEAD'} · ${session.worktreePath ? 'worktree' : 'checkout'} at ${path}`)}">${icon(missing ? 'alert' : 'branch')}<span class="branch-chip-name">${escape(missing ? 'Worktree missing' : branch || 'Detached HEAD')}</span>${icon('down')}</button>`
       : '';
-    const links = [session.issue, session.pullRequest].filter(Boolean).map(link => linkChip(link!, session.id)).join('');
+    const checkoutBranch = !session.remoteDevice && !session.cloud && !missing && !host.gitError() && git?.isRepo ? git.branch : null;
+    const links = [session.issue, session.pullRequest].filter(Boolean).map(link => linkChip(link!, session.id, pullBranchMismatch(link, checkoutBranch))).join('');
     return `<div class="composer-context ${fresh ? '' : 'composer-context-compact'}">${host.computer(session, fresh)}<span class="composer-local" data-checkout="${session.worktreePath ? 'worktree' : 'local'}" role="img" tabindex="0" aria-label="${escape(`${checkoutLabel(session)}: ${path}`)}" data-tip="${escape(`${checkoutLabel(session)}: ${path}`)}">${icon(session.worktreePath ? 'worktree' : 'folder')}<span class="sr-only">${checkoutLabel(session)}</span></span>${chip}${links}</div>`;
   }
 

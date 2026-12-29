@@ -190,6 +190,7 @@ html[data-theme] .workspace .conversation-pane .composer-tray :is(#team-trigger,
 .composer-tray .composer-context>.link-chip-merged>.icon{color:var(--ds-info)}
 .composer-tray .composer-context>.link-chip-closed>.icon{color:var(--ds-danger)}
 .composer-tray .composer-context>.link-chip-draft>.icon{color:var(--muted)}
+.composer-tray .composer-context>.link-chip.link-branch-mismatch>.icon{color:var(--ds-danger)}
 .composer-tray .composer-context>.link-chip>.link-chip-state{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 /* While git status loads, the branch chip's place is held by a faint bar. */
 .composer-tray .composer-context>.branch-chip-pending{pointer-events:none}

@@ -85,7 +85,8 @@ mod tests {
     #[test]
     fn rejects_invalid_programs() {
         for (before, after, reason) in [
-            ("schema 72", "schema 73", "schema 72"),
+            ("schema 73", "schema 74", "schema 73"),
+            ("schema 73", "schema 72", "schema 73"),
             (
                 "resource Agents",
                 "resource Store < Agents\nresource Agents",
@@ -125,7 +126,7 @@ mod tests {
 
     #[test]
     fn partial_order_requires_a_declared_path() {
-        let spec = "schema 72
+        let spec = "schema 73
 resource Agents < Store
 resource TryModeWrite < Store
 projection Tail max_bytes 16

@@ -38,11 +38,17 @@ pub(super) fn team_active(store: &Store, id: &str) -> Result<bool> {
 pub(crate) struct Pull {
     pub number: i64,
     pub url: String,
-    pub state: String,
 }
 
 pub(crate) fn pull(store: &Store, id: &str) -> Result<Option<Pull>> {
-    store.db.prepare_cached("SELECT number,url,state FROM task_links WHERE session_id=?1 AND kind='pull'")
-        .and_then(|mut stmt| stmt.query_row([id], |r| Ok(Pull { number: r.get(0)?, url: r.get(1)?, state: r.get(2)? })))
+    store.prepare_link_read("SELECT number,url,state,origin,head_repository,head_branch FROM task_links WHERE session_id=?1 AND kind='pull'")
+        .and_then(|mut stmt| stmt.query_row([id], |r| {
+            // Routing needs only identity, but malformed state or evidence must still fail closed.
+            r.get::<_, String>(2)?;
+            for column in 3..=5 {
+                r.get::<_, Option<String>>(column)?;
+            }
+            Ok(Pull { number: r.get(0)?, url: r.get(1)? })
+        }))
         .optional().map_err(|e| e.to_string())
 }

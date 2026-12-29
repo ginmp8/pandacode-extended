@@ -1983,7 +1983,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 let _merging = merging;
                 // `merge_as` refuses a checkout whose config names a program while the switch is off.
                 let link = crate::github_pull::merge_as(&root, Some(&repo), number, &method, trust)?;
-                store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link)).map(|_| ())
+                store.lock().map_err(|e| e.to_string())?.record_merge(&session_id, &link).map(|_| ())
             })
             .await?;
             invalidate_pull_cache(&cache_session_id);
@@ -2838,16 +2838,13 @@ struct PullCacheEntry {
 enum PullFlightKey {
     Detail(PullIdentity),
     Diff(PullIdentity, String),
-    Detect(DetectIdentity),
 }
 type PullIdentity = (String, String, i64, crate::workspace::Trust);
-type DetectIdentity = (String, i64, Option<String>, Vec<String>, crate::workspace::Trust);
 
 #[derive(Default)]
 struct PullCache {
     details: HashMap<PullIdentity, PullCacheEntry>,
     diffs: HashMap<(PullIdentity, String), PullCacheEntry>,
-    detects: HashMap<DetectIdentity, PullCacheEntry>,
     flights: HashMap<PullFlightKey, Arc<tokio::sync::Mutex<()>>>,
     /// Per task, bumped by every [`invalidate_pull_cache`]: a fetch stores its result only if
     /// the generation it read before fetching is still current, so one that started before an
@@ -2865,7 +2862,6 @@ impl PullCache {
         *self.generations.entry(session_id.to_owned()).or_insert(0) += 1;
         self.details.retain(|(id, _, _, _), _| id != session_id);
         self.diffs.retain(|((id, _, _, _), _), _| id != session_id);
-        self.detects.retain(|(id, _, _, _, _), _| id != session_id);
     }
 
     /// Whether a fetch for `session_id` that read generation `started` may store its result.
@@ -2960,18 +2956,6 @@ async fn pull_diff_cached(session_id: &str, root: PathBuf, repo: String, number:
     Ok(value)
 }
 
-fn cached_pull_detect(key: &DetectIdentity) -> Option<Value> {
-    with_pull_cache(|cache| cached_pull_entry(&mut cache.detects, key))
-}
-
-fn store_pull_detect(key: DetectIdentity, started: u64, value: Value) {
-    with_pull_cache(|cache| {
-        if cache.may_store(&key.0, started) {
-            store_pull_entry(&mut cache.detects, key, value);
-        }
-    });
-}
-
 pub(crate) fn invalidate_pull_cache(session_id: &str) {
     with_pull_cache(|cache| cache.invalidate(session_id));
 }
@@ -2982,12 +2966,8 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
     let context = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
         let task = workspace_session_from(&store, &session_id_owned)?;
-        let pull = task_reads::pull(&store, &session_id_owned)?;
-        if pull.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
-            return Ok(None);
-        }
+        if !task.can_detect_pull() { return Ok(None); }
         let messages = store.messages(&session_id_owned, None)?;
-        let latest_message_id = messages.first().map(|message| message.id).unwrap_or_default();
         let mut turn = Vec::new();
         let mut started = 0;
         for message in messages {
@@ -3000,58 +2980,32 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
         if !turn.iter().any(|text| text.contains("/pull/")) {
             return Ok(None);
         }
-        let root = store.workspace_root(&task.project_id, Some(&session_id_owned))?;
-        Ok(Some((root, turn, started, pull.map(|link| link.url), latest_message_id)))
-    })
-    .await?;
-    let Some((root, turn, started, existing_url, latest_message_id)) = context else { return Ok(json!({"pull": null })) };
-    let repo_root = root.clone();
-    let repos = crate::blocking(move || Ok(crate::github_hub::github_remotes(&repo_root))).await?;
-    if repos.is_empty() { return Ok(json!({"pull": null})); }
-    let key = (session_id.to_owned(), latest_message_id, existing_url.clone(), repos.clone(), trust);
-    if let Some(value) = cached_pull_detect(&key) { return Ok(value); }
-    let flight = pull_flight(PullFlightKey::Detect(key.clone()));
-    let _flight = flight.lock().await;
-    let started_generation = match with_pull_cache(|cache| cached_pull_entry(&mut cache.detects, &key).ok_or_else(|| cache.generation(session_id))) {
-        Ok(value) => return Ok(value),
-        Err(generation) => generation,
-    };
-    let detect_root = root.clone();
-    let detection = crate::blocking_as(true, move || {
-        // Only the branch is needed; do not refresh the entire working tree.
-        let branch = crate::workspace::current_branch(&detect_root, trust).unwrap_or_default();
-        crate::github_pull::detect_in_as(&detect_root, &repos, &turn, &branch, started, trust)
+        Ok(Some((crate::storage::PullSnapshot::capture(&store, &task)?, turn, started)))
     }).await?;
-    let Some(link) = detection else {
-        let value = json!({"pull": null});
-        store_pull_detect(key, started_generation, value.clone());
-        return Ok(value);
-    };
-    if existing_url.as_deref() == Some(link.url.as_str()) {
-        let value = json!({"pull": null});
-        store_pull_detect(key, started_generation, value.clone());
-        return Ok(value);
-    }
-    let repo = crate::github_pull::pinned_repo(&root, Some(&link.url))?;
-    let pull = pull_detail_cached(session_id, root, repo, link.number, trust).await?;
+    let Some((snapshot, turn, started)) = context else { return Ok(json!({"pull": null})) };
     let store = state.store.clone();
     let session_id_owned = session_id.to_owned();
-    let saved_link = link.clone();
-    let saved = crate::blocking(move || {
+    // Detection depends on live checkout state and user selection. Never replay a cached decision.
+    let result = crate::blocking_as(true, move || {
+        let root = &snapshot.root;
+        let Some(checkout) = crate::github_pull::Checkout::read(root, trust) else { return Ok(None) };
+        if !checkout.may_replace(snapshot.original.as_ref()) { return Ok(None); }
+        let Some(mut link) = crate::github_pull::detect_in_as(root, &checkout.bases, &turn, &checkout.branch, started, trust)? else { return Ok(None) };
+        let repo = crate::github_pull::pinned_repo(root, Some(&link.url))?;
+        let detail = crate::github_pull::detail_as(root, Some(&repo), link.number, trust)?;
+        if !checkout.confirm_detail(&mut link, &detail) { return Ok(None); }
+        let mut pull = serde_json::to_value(detail)
+            .map_err(|e| e.to_string())?;
+        fit_pull_detail(&mut pull);
         let store = store.lock().map_err(|e| e.to_string())?;
-        if task_reads::pull(&store, &session_id_owned)?.map(|current| current.url) != existing_url {
-            return Ok(false);
-        }
-        store.set_task_link(&session_id_owned, "pull", Some(&saved_link))?;
-        Ok(true)
-    })
-    .await?;
-    if saved {
+        workspace_session_from(&store, &session_id_owned)?;
+        Ok(snapshot.save(&store, &checkout, &link, trust)?.map(|_| pull))
+    }).await?;
+    if result.is_some() {
+        invalidate_pull_cache(session_id);
         let _ = app.emit("sessions-changed", ());
     }
-    let value = if saved { json!({"pull": pull}) } else { json!({"pull": null}) };
-    store_pull_detect(key, started_generation, value.clone());
-    Ok(value)
+    Ok(json!({"pull": result}))
 }
 
 fn bots_list(state: &AppState) -> Result<Value> {

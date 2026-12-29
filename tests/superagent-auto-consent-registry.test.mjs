@@ -47,7 +47,8 @@ test('version 72 explicitly migrates only the new consent binding and leaves old
   db.exec("UPDATE sa_auto_source_grants SET revoked_at=15");
   assert.equal(db.prepare("SELECT revoked_at FROM sa_auto_source_grants").get().revoked_at,15);
   db.close();
-  assert.match(read('src-tauri/src/storage.rs'),/SCHEMA_VERSION: i64 = 72/);
+  assert.match(read('src-tauri/src/storage.rs'),/PRAGMA user_version=72;/);
+  assert.match(read('src-tauri/src/storage.rs'),/SCHEMA_VERSION: i64 = 73/);
   assert.match(migration,/version==71 \{PREVIOUS_FAMILY\}/);
   assert.match(read('src/superagent-ui.ts'),/!autoStatus\?\.grantActive \|\| autoStatus\.sourceId !== sourceId/);
 });

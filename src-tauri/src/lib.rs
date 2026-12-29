@@ -11774,7 +11774,7 @@ async fn github_create_pull_request(
     let store = state.store.clone();
     blocking_as(unattended(attended), move || {
         let link = push_and_open_pull(&root, &title, &body, &base, draft.unwrap_or(false), workspace::Trust::Desktop)?;
-        store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link))
+        store.lock().map_err(|e| e.to_string())?.save_created_pull(&session_id, &link)
     })
     .await
 }
@@ -11794,7 +11794,7 @@ pub(crate) fn push_and_open_pull(root: &std::path::Path, title: &str, body: &str
     }
     workspace::git_push(root, trust)?;
     let pull = github::create_pull_request_as(root, title, body, base, &status.branch, draft, trust)?;
-    Ok(storage::TaskLink { kind: "pull".into(), number: pull.number, url: pull.url, title: pull.title, state: pull.state, checked_at: 0 })
+    Ok(storage::TaskLink { kind: "pull".into(), number: pull.number, url: pull.url, title: pull.title, state: pull.state, origin: None, head_repository: None, head_branch: None, checked_at: 0 })
 }
 /// The task's checkout and its linked pull request number.
 fn linked_pull(state: &AppState, session_id: &str) -> Result<(PathBuf, i64)> {
@@ -11831,7 +11831,7 @@ async fn github_merge_pull_request(state: State<'_, AppState>, session_id: Strin
     let store = state.store.clone();
     blocking_as(unattended(attended), move || {
         let link = github_pull::merge(&root, number, &method)?;
-        store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link))
+        store.lock().map_err(|e| e.to_string())?.record_merge(&session_id, &link)
     })
     .await
 }
@@ -11840,13 +11840,10 @@ async fn github_merge_pull_request(state: State<'_, AppState>, session_id: Strin
 #[tauri::command]
 async fn github_detect_pull_request(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<Option<Session>> {
     tab_scoped(attended, async move {
-        let (root, turn, started) = {
+        let (snapshot, turn, started) = {
             let store = state.store.lock().map_err(|e| e.to_string())?;
             let task = store.session(&session_id)?;
-            // An open link stays: the user or an earlier turn chose it.
-            if task.pull_request.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
-                return Ok(None);
-            }
+            if !task.can_detect_pull() { return Ok(None); }
             let mut turn = Vec::new();
             let mut started = 0;
             for message in store.messages(&session_id, None)? {
@@ -11859,22 +11856,22 @@ async fn github_detect_pull_request(state: State<'_, AppState>, session_id: Stri
             if !turn.iter().any(|text| text.contains("/pull/")) {
                 return Ok(None);
             }
-            (store.workspace_root(&task.project_id, Some(&session_id))?, turn, started)
+            (storage::PullSnapshot::capture(&store, &task)?, turn, started)
         };
         let store = state.store.clone();
         blocking(move || {
-            let repo = match github::repository(&root) {
+            let root = &snapshot.root;
+            let trust = workspace::Trust::Desktop;
+            let Some(checkout) = github_pull::Checkout::read(root, trust) else { return Ok(None) };
+            if !checkout.may_replace(snapshot.original.as_ref()) { return Ok(None); }
+            let repo = match github::repository(root) {
                 Ok(repo) => repo,
                 Err(error) if error.is_empty() => return Ok(None),
                 Err(error) => return Err(error),
             };
-            let branch = workspace::git_status(&root, workspace::Trust::Desktop).map(|status| status.branch).unwrap_or_default();
-            let Some(link) = github_pull::detect(&root, &repo, &turn, &branch, started)? else { return Ok(None) };
+            let Some(link) = github_pull::detect(root, &repo, &turn, &checkout.branch, started)? else { return Ok(None) };
             let store = store.lock().map_err(|e| e.to_string())?;
-            if store.session(&session_id)?.pull_request.is_some_and(|current| current.number == link.number) {
-                return Ok(None);
-            }
-            store.set_task_link(&session_id, "pull", Some(&link)).map(Some)
+            snapshot.save(&store, &checkout, &link, trust)
         })
         .await
     })
@@ -11896,8 +11893,9 @@ async fn github_link_pull_request(state: State<'_, AppState>, session_id: String
         let store = state.store.clone();
         blocking(move || {
             let repo = github::repository(&root).map_err(|error| if error.is_empty() { "This project has no GitHub remote.".to_string() } else { error })?;
-            let link = github_pull::lookup(&root, github_pull::parse_reference(&reference, &repo.name_with_owner)?)?;
-            store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link))
+            let number = github_pull::parse_reference(&reference, &repo.name_with_owner)?;
+            let link = github_pull::lookup(&root, &repo.name_with_owner, number)?;
+            store.lock().map_err(|e| e.to_string())?.save_lookup_pull(&session_id, &link)
         })
         .await
     })

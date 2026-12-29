@@ -184,7 +184,7 @@ import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost } from './app-ment
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, decorateFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import './worktrees.css';
-import { githubEnabled, referenceNumbers } from './github-links';
+import { githubEnabled, pullBranchMismatch, referenceNumbers } from './github-links';
 // The board heading draws GitHub's Import button, so its sheet stays in the shell.
 import './github.css';
 import { autoSettleEnabled, autoSettleRemoveEnabled, mergedTransition, shouldAutoSettle, shouldRemoveWorktree } from './auto-settle';
@@ -3115,8 +3115,11 @@ function renderNavigation(): void {
       ? `<span class="task-status ${status}" aria-hidden="true">${escape(decision)}${reset ? `<span class="task-reset"> · ${escape(reset)}</span>` : ''}</span>`
       : `<span class="task-age${elapsed ? ' task-runtime' : ''}"${elapsed ? ` data-started-at="${startedAt}" title="Working for ${elapsed}"` : ` title="${lastActivity(s) == null ? 'Created' : 'Last message'}: ${escape(new Date(last).toLocaleString())}"`}>${age}</span>`;
     const link = s.pullRequest ?? s.issue;
-    const linkLabel = link ? `${link.kind === 'pull' ? 'Pull request' : 'Issue'} #${link.number}: ${link.title}` : '';
-    const linkMark = link ? `<span class="task-link ${link.kind === 'pull' ? 'pull' : 'issue'}" title="${escape(linkLabel)}">#${link.number}</span>` : '';
+    const activeCheckout = s.id === state.sessionId && !s.remoteDevice && !s.cloud;
+    const knownBranch = activeCheckout ? (!state.gitError && state.git?.isRepo ? state.git.branch : null) : (s.worktreePath ? s.worktreeBranch : null);
+    const mismatch = pullBranchMismatch(link, knownBranch, !activeCheckout);
+    const linkLabel = link ? `${link.kind === 'pull' ? 'Pull request' : 'Issue'} #${link.number}: ${link.title}${mismatch ? ` · ${mismatch}` : ''}` : '';
+    const linkMark = link ? `<span class="task-link ${link.kind === 'pull' ? 'pull' : 'issue'}${mismatch ? ' link-branch-mismatch' : ''}" title="${escape(linkLabel)}">#${link.number}${mismatch ? ' !' : ''}</span>` : '';
     const worktreeMark = (s.worktreePath ? `<span class="task-worktree" role="img" aria-label="Worktree" title="${escape(s.worktreePath)}">${icon('worktree')}</span>` : '')
       + (s.cloud ? `<span class="task-cloud" role="img" aria-label="Runs on ${escape(s.cloud.label)}" title="Runs on a ${escape(s.cloud.label)} cloud machine">${cloudIcon()}</span>` : '')
       + (s.remoteDevice ? `<span class="task-cloud task-remote" role="img" aria-label="Runs on ${escape(s.remoteDevice.name)}" title="Runs on ${escape(s.remoteDevice.name)}">${icon('monitor')}</span>` : '');
@@ -8915,11 +8918,13 @@ async function refreshInspector(): Promise<void> {
   state.inspectorLoading = false;
   // An unchanged status keeps its object, so the Changes view does not refetch every loaded diff for nothing.
   const git = results[0].status === 'fulfilled' ? results[0].value : null;
+  const priorPullBranch = !state.gitError && state.git?.isRepo ? state.git.branch : null;
   state.git = git && state.git && JSON.stringify(git) === JSON.stringify(state.git) ? state.git : git;
   inspectorLoaded = results.every(result => result.status === 'fulfilled') ? { key, at: Date.now() } : undefined;
   // The diff engine's pool warms these files' grammars first when something starts it.
   noteChangedPaths(state.git?.files.map(file => file.path) ?? []);
   state.gitError = results[0].status === 'rejected' ? errorText(results[0].reason) || 'Git status could not be loaded.' : '';
+  if (pullBranchMismatch(session()?.pullRequest, priorPullBranch) !== pullBranchMismatch(session()?.pullRequest, !state.gitError && state.git?.isRepo ? state.git.branch : null)) renderNavigation();
   if (worktreeMissing(session(), state.gitError)) refreshCheckoutDesign(id);
   state.files = results[1].status === 'fulfilled' ? results[1].value : [];
   state.jj = results[2].status === 'fulfilled' ? results[2].value : null;

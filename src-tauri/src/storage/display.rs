@@ -241,6 +241,9 @@ fn link(row: &Row<'_>, at: usize) -> Result<ListedLink> {
     let title = fields.text(row, at + 3, "title", "Unavailable")?;
     let state = fields.text(row, at + 4, "state", "unavailable")?;
     let checked_at = fields.required(row, at + 5, "checkedAt", 0)?;
+    let origin = fields.optional(row, at + 6, "origin")?;
+    let head_repository = fields.optional(row, at + 7, "headRepository")?;
+    let head_branch = fields.optional(row, at + 8, "headBranch")?;
     let unreadable_field =
         (kind.is_none() || number.is_none() || !fields.0.is_empty()).then_some(match kind {
             Some("issue") => "issue",
@@ -254,6 +257,9 @@ fn link(row: &Row<'_>, at: usize) -> Result<ListedLink> {
         title,
         state,
         checked_at,
+        origin,
+        head_repository,
+        head_branch,
     });
     Ok(ListedLink {
         link,
@@ -309,9 +315,7 @@ impl Store {
     fn attach_display_links(&self, tasks: &mut [Session]) -> StoreResult<()> {
         if let [task] = tasks {
             if !task.unreadable_fields.contains(&"id") {
-                let mut stmt = self
-                    .db
-                    .prepare_cached("SELECT kind,number,url,title,state,checked_at FROM task_links WHERE session_id=?1")
+                let mut stmt = self.prepare_link_read("SELECT kind,number,url,title,state,checked_at,origin,head_repository,head_branch FROM task_links WHERE session_id=?1")
                     .map_err(|error| error.to_string())?;
                 let links = stmt.query_map([&task.id], |row| link(row, 0))
                     .map_err(|error| error.to_string())?;
@@ -332,9 +336,7 @@ impl Store {
             if by_id.is_empty() {
                 return Ok(());
             }
-            let mut stmt = self
-                .db
-                .prepare_cached("SELECT session_id,kind,number,url,title,state,checked_at FROM task_links")
+            let mut stmt = self.prepare_link_read("SELECT session_id,kind,number,url,title,state,checked_at,origin,head_repository,head_branch FROM task_links")
                 .map_err(|error| error.to_string())?;
             let mut rows = stmt.query([]).map_err(|error| error.to_string())?;
             let mut links = Vec::new();

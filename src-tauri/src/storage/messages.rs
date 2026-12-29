@@ -256,6 +256,9 @@ impl Store {
                 title: r.get(at + 3)?,
                 state: r.get(at + 4)?,
                 checked_at: r.get(at + 5)?,
+                origin: r.get(at + 6)?,
+                head_repository: r.get(at + 7)?,
+                head_branch: r.get(at + 8)?,
             })
         };
         let place = |session: &mut Session, link: TaskLink| {
@@ -267,9 +270,7 @@ impl Store {
         };
         if let [session] = sessions {
             // One task (`session`): a primary-key seek instead of reading every link.
-            let mut stmt = self
-                .db
-                .prepare_cached("SELECT kind,number,url,title,state,checked_at FROM task_links WHERE session_id=?1")
+            let mut stmt = self.prepare_link_read("SELECT kind,number,url,title,state,checked_at,origin,head_repository,head_branch FROM task_links WHERE session_id=?1")
                 .map_err(|e| e.to_string())?;
             let links = stmt
                 .query_map([&session.id], |r| link(r, 0))
@@ -287,9 +288,7 @@ impl Store {
             for (at, session) in sessions.iter().enumerate() {
                 index.entry(session.id.as_str()).or_insert(at);
             }
-            let mut stmt = self
-                .db
-                .prepare_cached("SELECT session_id,kind,number,url,title,state,checked_at FROM task_links")
+            let mut stmt = self.prepare_link_read("SELECT session_id,kind,number,url,title,state,checked_at,origin,head_repository,head_branch FROM task_links")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, link(r, 1)?)))
@@ -310,6 +309,26 @@ impl Store {
     }
     /// Replace the task's link of one kind; `None` removes it.
     pub fn set_task_link(&self, sid: &str, kind: &str, link: Option<&TaskLink>) -> Result<Session> {
+        // Hub and IPC input is never evidence, even when it echoes an existing auto link.
+        self.write_link(sid, kind, link, (kind == "pull").then_some("manual"), false)
+    }
+
+    pub(crate) fn save_created_pull(&self, sid: &str, link: &TaskLink) -> Result<Session> {
+        self.write_link(sid, "pull", Some(link), Some("created"), false)
+    }
+
+    pub(crate) fn save_lookup_pull(&self, sid: &str, link: &TaskLink) -> Result<Session> {
+        self.write_link(sid, "pull", Some(link), Some("manual"), true)
+    }
+
+    pub(crate) fn record_merge(&self, sid: &str, link: &TaskLink) -> Result<Session> {
+        self.db.execute("UPDATE task_links SET state=?1,title=?2,checked_at=?3
+            WHERE session_id=?4 AND kind='pull' AND number=?5 AND url=?6",
+            params![link.state, link.title, now(), sid, link.number, link.url]).map_err(|e| e.to_string())?;
+        self.session(sid)
+    }
+
+    pub(super) fn write_link(&self, sid: &str, kind: &str, link: Option<&TaskLink>, origin: Option<&str>, verified: bool) -> Result<Session> {
         if !["issue", "pull"].contains(&kind) {
             return Err("Unknown link kind.".into());
         }
@@ -319,8 +338,21 @@ impl Store {
                 if link.number <= 0 || link.url.len() > 2048 || link.title.len() > 1024 || link.state.len() > 32 {
                     return Err("Invalid GitHub link.".into());
                 }
-                self.db.execute("INSERT INTO task_links(session_id,kind,number,url,title,state,checked_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_id,kind) DO UPDATE SET number=excluded.number,url=excluded.url,title=excluded.title,state=excluded.state,checked_at=excluded.checked_at",
-                    params![sid, kind, link.number, link.url, link.title, link.state, now()]).map_err(|e| e.to_string())?;
+                // Identity writes clear evidence, including on downgrade. Restore only trusted
+                // fields atomically. A same-millisecond manual reselection still advances the stamp.
+                super::run_savepoint(&self.db, "write_link", || {
+                    self.db.execute("INSERT INTO task_links(session_id,kind,number,url,title,state,checked_at)
+                        VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_id,kind) DO UPDATE SET
+                        number=excluded.number,url=excluded.url,title=excluded.title,state=excluded.state,
+                        checked_at=CASE WHEN ?8='manual' AND typeof(task_links.checked_at)='integer'
+                            THEN MAX(task_links.checked_at+1,excluded.checked_at) ELSE excluded.checked_at END",
+                        params![sid, kind, link.number, link.url, link.title, link.state, now(), origin])?;
+                    self.db.execute("UPDATE task_links SET origin=?3,head_repository=?4,head_branch=?5
+                        WHERE session_id=?1 AND kind=?2", params![sid, kind, origin,
+                        link.head_repository.as_deref().filter(|_| verified),
+                        link.head_branch.as_deref().filter(|_| verified)])?;
+                    Ok(())
+                }, |e| e).map_err(|e| e.to_string())?;
             }
             None => {
                 self.db
@@ -332,7 +364,7 @@ impl Store {
     }
     /// Linked numbers for one project, so states can be refreshed in one batch.
     pub fn project_links(&self, project_id: &str) -> Result<Vec<(String, TaskLink)>> {
-        let mut stmt = self.db.prepare_cached(PROJECT_LINKS_SQL).map_err(|e| e.to_string())?;
+        let mut stmt = self.prepare_link_read(PROJECT_LINKS_SQL).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([project_id], |r| {
                 Ok((
@@ -344,6 +376,9 @@ impl Store {
                         title: r.get(4)?,
                         state: r.get(5)?,
                         checked_at: r.get(6)?,
+                        origin: r.get(7)?,
+                        head_repository: r.get(8)?,
+                        head_branch: r.get(9)?,
                     },
                 ))
             })

@@ -597,15 +597,22 @@ pub fn base_repo(root: &Path) -> Option<String> {
     base_of(&remotes(&checkout_config(root)?))
 }
 
-/// Every GitHub repository the checkout's remotes name, [`base_repo`]'s first, without
-/// repeats; read like [`base_repo`]. `task.pullDetect` accepts pull request links in any of them.
+/// Every GitHub repository named by the checkout's actual remote URLs, without repeats;
+/// [`base_repo`]'s first only when it is a member. An explicit `gh-resolved` default can
+/// point elsewhere, which is valid for manual actions but not automatic task PR detection.
 pub fn github_remotes(root: &Path) -> Vec<String> {
     let Some(config) = checkout_config(root) else { return Vec::new() };
     let remotes = remotes(&config);
-    let mut repos: Vec<String> = base_of(&remotes).into_iter().collect();
+    let mut repos: Vec<String> = Vec::new();
     for repo in remotes.iter().filter_map(|remote| remote.url.as_deref().and_then(repo_from_remote)) {
-        if !repos.contains(&repo) {
+        if !repos.iter().any(|found| found.eq_ignore_ascii_case(&repo)) {
             repos.push(repo);
+        }
+    }
+    if let Some(base) = base_of(&remotes) {
+        if let Some(at) = repos.iter().position(|found| found.eq_ignore_ascii_case(&base)) {
+            let pinned = repos.remove(at);
+            repos.insert(0, pinned);
         }
     }
     repos
@@ -1392,6 +1399,9 @@ mod tests {
         std::fs::write(base.join(".git/config"), resolved).unwrap();
         assert_eq!(base_repo(&base).as_deref(), Some("me/fork"));
         assert_eq!(github_remotes(&base), ["me/fork", "up/stream"]);
+        std::fs::write(base.join(".git/config"), named).unwrap();
+        assert_eq!(base_repo(&base).as_deref(), Some("other/repo"), "manual default remains intact");
+        assert_eq!(github_remotes(&base), ["me/fork", "up/stream"], "auto detection only trusts actual remote URLs, not an unrelated gh-resolved default");
         assert_eq!(base_repo(&base.join("missing")), base_repo(&base), "found from inside the checkout");
         std::fs::remove_dir_all(&base).unwrap();
     }

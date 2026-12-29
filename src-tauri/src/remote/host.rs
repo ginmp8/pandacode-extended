@@ -3005,14 +3005,8 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
     })
     .await?;
     let Some((root, turn, started, existing_url, latest_message_id)) = context else { return Ok(json!({"pull": null })) };
-    let (repo_root, prior_url) = (root.clone(), existing_url.clone());
-    let repos = crate::blocking(move || {
-        let mut repos = crate::github_hub::github_remotes(&repo_root);
-        if let Ok(linked) = crate::github_pull::pinned_repo(&repo_root, prior_url.as_deref()) {
-            if !repos.contains(&linked) { repos.push(linked); }
-        }
-        Ok(repos)
-    }).await?;
+    let repo_root = root.clone();
+    let repos = crate::blocking(move || Ok(crate::github_hub::github_remotes(&repo_root))).await?;
     if repos.is_empty() { return Ok(json!({"pull": null})); }
     let key = (session_id.to_owned(), latest_message_id, existing_url.clone(), repos.clone(), trust);
     if let Some(value) = cached_pull_detect(&key) { return Ok(value); }

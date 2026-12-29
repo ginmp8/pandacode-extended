@@ -10538,6 +10538,15 @@ fn worktree_paths(
 }
 
 #[tauri::command]
+async fn worktree_cleanup_preview(state: State<'_, AppState>, project_id: String) -> Result<workspace::cleanup::Preview> {
+    let store = state.store.clone();
+    let agents = state.agents.clone();
+    blocking(move || workspace::cleanup::preview(&store, &agents, &project_id))
+    .await
+    .map_err(|_| "Worktree preview unavailable.".to_owned())
+}
+
+#[tauri::command]
 async fn worktree_status(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<workspace::WorktreeStatus> {
     tab_scoped(attended, async move {
         task_worktree_status(&state, session_id, workspace::Trust::Desktop).await
@@ -10887,7 +10896,7 @@ mod worktree_lock_tests {
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 
-    fn init_git_repo(name: &str) -> (PathBuf, PathBuf) {
+    pub(crate) fn init_git_repo(name: &str) -> (PathBuf, PathBuf) {
         let parent =
             std::env::temp_dir().join(format!("pandacode-{name}-{}", uuid::Uuid::new_v4()));
         let root = parent.join("repo");
@@ -15380,6 +15389,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         git_push,
         create_worktree,
         attach_worktree,
+        worktree_cleanup_preview,
         worktree_status,
         remove_worktree,
         merge_worktree,

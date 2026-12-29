@@ -279,3 +279,47 @@ test('a merge that conflicts says so and leaves the worktree alone', async ({ pa
   expect(await calls(page, 'remove_worktree')).toHaveLength(0);
   await expect(page.locator('.composer-local')).toHaveText('Worktree');
 });
+
+test('project cleanup is lazy, read-only and expands cached evidence', async ({ page }) => {
+  await probe(page, `if (command === 'worktree_cleanup_preview') return { truncated: true, items: [{
+    branch: 'pandacode/topic', head: 'a'.repeat(40), upstream: 'refs/remotes/team/stack',
+    upstreamOid: 'b'.repeat(40), ahead: 2, behind: 1, reasons: ['ignored', 'diverged', 'freshnessUnknown', 'unstagedUnknown']
+  }] };`);
+  await page.locator('.task-item.selected').click({ button: 'right' });
+  expect(await calls(page, 'worktree_cleanup_preview')).toEqual([]);
+  await page.getByRole('menuitem', { name: /Preview project cleanup/ }).click();
+  const review = page.locator('#dialog');
+  await expect(review).toContainText('Read-only');
+  await expect(review).toContainText('Partial');
+  expect((await calls(page, 'worktree_cleanup_preview')).map(c => c.args)).toEqual([{ projectId: 'project-1' }]);
+  const summary = review.locator('summary');
+  await expect(summary).toContainText('Keep');
+  await summary.press('Enter');
+  for (const label of ['Ignored files', 'Unstaged tracked status unknown', 'diverged', 'refs/remotes/team/stack', 'a'.repeat(40), 'b'.repeat(40), '2 ahead', '1 behind']) {
+    await expect(review.getByText(label, { exact: false }).first()).toBeVisible();
+  }
+  await expect(review.getByRole('button', { name: /remove|merge|stop|fetch|prune/i })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(review).not.toBeVisible();
+});
+
+test('project cleanup lists a preview worktree without changing its task', async ({ page }) => {
+  await probe(page);
+  await page.locator('.new-task-button').click();
+  await chip(page).click();
+  await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+  const dialog = page.locator('#dialog');
+  await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('review-me');
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await page.locator('.task-item[data-id="session-1"]').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: /Preview project cleanup/ }).click();
+  await expect(dialog.locator('summary')).toHaveText('Keep · pandacode/review-me');
+  await dialog.locator('summary').click();
+  await expect(dialog.getByText('Remote freshness unknown')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+  await expect(chip(page)).toContainText('pandacode/review-me');
+  for (const command of ['merge_worktree', 'remove_worktree', 'set_task_stage', 'stop_agent']) {
+    expect(await calls(page, command)).toEqual([]);
+  }
+});

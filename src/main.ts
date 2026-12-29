@@ -10410,6 +10410,7 @@ async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: num
     ...id === state.sessionId || tiles.has(id) ? [] : [{ id: 'beside', label: 'Open beside', icon: 'panel', separator: true }],
     { id: 'rename', label: 'Rename…', icon: 'edit', separator: id === state.sessionId || tiles.has(id) },
     ...userProjects().some(p => p.id === task.projectId) ? [{ id: 'project-icon', label: 'Project icon…', icon: 'images' }] : [],
+    ...cleanupActions(task.projectId),
     ...task.archived ? [] : [{ id: 'wake', label: 'Schedule a wake-up…', icon: 'clock' }],
     ...id === state.sessionId ? [] : [{ id: 'unread', label: unread ? 'Mark as read' : 'Mark as unread', icon: 'chat' }],
     ...branch && !task.archived && !task.remoteDevice ? [{ id: 'branch-task', label: `New task from ${branch}…`, icon: 'worktree' }] : [],
@@ -10426,6 +10427,7 @@ async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: num
     if (choice === 'stage' || choice === 'delete') { sidebarTaskAction(choice === 'stage' ? done ? 'reopen' : 'complete' : choice, id); return; }
     // Renames the row's task in place; the open thread stays open.
     if (choice === 'rename') { showRename(task); return; }
+    if (choice === 'cleanup') return previewCleanup(task.projectId);
     if (choice === 'project-icon') { run(showProjectIcon(anchor, task.projectId, point)); return; }
     if (choice === 'branch-task') { await selectSession(id); worktrees.openDialog('new'); return; }
     if (choice === 'unread') {
@@ -10451,6 +10453,14 @@ async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: num
 }
 // Match the viewer's platform wording without loading it for the project menu.
 const REVEAL_LABEL = isMac ? 'Reveal in Finder' : isWindows ? 'Show in Explorer' : 'Open folder';
+function cleanupActions(id: string) {
+  return !webMode && userProjects().some(p => p.id === id && !unreadableFields(p).length)
+    ? [{ id: 'cleanup', label: 'Preview project cleanup…', icon: 'worktree' }] : [];
+}
+async function previewCleanup(id: string) {
+  const project = projectOf(id);
+  if (project && !webMode) (await import('./worktree-cleanup')).showCleanup(id, projectTitle(project), modal);
+}
 /** A folder's menu (… or right-click): new task, collapse the others, reveal, remove. */
 async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: number }): Promise<void> {
   const id = heading.dataset.project!, project = projectOf(id);
@@ -10461,11 +10471,13 @@ async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: numb
     { id: 'new', label: 'New task', icon: 'plus' },
     { id: 'collapse', label: 'Collapse other projects', icon: 'folder' },
     ...(unreadableFields(project).includes('path') ? [] : [{ id: 'reveal', label: REVEAL_LABEL, icon: 'folder', separator: true }]),
+    ...cleanupActions(id),
     { id: 'remove', label: 'Remove project…', icon: 'trash', danger: true, separator: true },
   ], onSelect: async choice => {
     closeChoiceMenu();
     if (choice === 'new') { await createTask(id); return; }
     if (choice === 'reveal') { await call('reveal_path', { path: project.path }); return; }
+    if (choice === 'cleanup') return previewCleanup(id);
     if (choice === 'remove') { showRemoveProject(project); return; }
     for (const other of userProjects()) if (other.id !== id) state.collapsedFolders.add(other.id);
     state.collapsedFolders.delete(id); saveCollapsedFolders(); renderNavigation();

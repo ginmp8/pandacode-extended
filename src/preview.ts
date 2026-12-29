@@ -2910,6 +2910,23 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (branchSnapshot) previewDesignFor(args).swapBranchState(branchSnapshot);
       result = { current: checkout.branch, defaultBranch: 'main', branches }; break;
     }
+    case 'worktree_cleanup_preview': {
+      const project = projects.find(p => p.id === args.projectId);
+      const items = sessions.flatMap(s => {
+        const branch = s.worktreeBranch, path = s.worktreePath;
+        if (!project || s.projectId !== project.id || s.remoteDevice || s.cloud || !branch || !path ||
+            path !== project.path + '-worktrees/' + branch.replaceAll('/', '-') ||
+            sessions.filter(other => other.worktreePath === path).length !== 1) return [];
+        const checkout = worktreeGit.get(path);
+        if (checkout?.branch !== branch) return [];
+        const reasons = ['freshnessUnknown', 'unstagedUnknown', 'refsUnknown'];
+        if (s.status === 'running' || s.status === 'waiting') reasons.push('activeAgent');
+        if (checkout.files.some(file => file.index !== ' ' && file.index !== '?')) reasons.push('staged');
+        if (checkout.files.some(file => file.index === '?' && file.working === '?')) reasons.push('untracked');
+        return [{ branch, reasons }];
+      });
+      result = { items: items.slice(0, 24), truncated: items.length > 24 }; break;
+    }
     case 'worktree_status': {
       const s = session(args.sessionId); if (!s.worktreePath) throw new Error('This task uses the main checkout.');
       const checkout = worktreeGit.get(s.worktreePath);

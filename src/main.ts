@@ -3721,55 +3721,36 @@ const toReadingLine = (element: Element | null): number | null =>
 /** Focus left in a tool summary would hold the follow and pull the scroll back to it (WebKit). */
 function leaveToolFocus(viaKeyboard: boolean): void { if (!viaKeyboard && readingTranscriptTool()) transcriptScroller.focus({ preventScroll: true }); }
 // A detached slice never becomes part of the contiguous tail used by paging and live refresh.
-let promptSlice: (HTMLElement & { beforeId: number; lastId: number }) | undefined;
+let promptSlice: import('./prompt-outline').Slice | undefined;
 function clearPromptSlice(): void {
   promptSlice?.remove();
   promptSlice = undefined;
 }
-function jumpToPrompt(messageId: number, locatePrompt: typeof import('./prompt-outline').locatePrompt): void {
+function jumpToPrompt(messageId: number, locate: typeof import('./prompt-outline').locateTranscriptPrompt): void {
   const { sessionId, generation } = state;
   releaseTranscript(); stopTailEase();
   const controller = jumpAbort = new AbortController();
-  const row = () => transcriptScroller.querySelector<HTMLElement>(`.user-message[data-message-id="${messageId}"]`);
-  void locatePrompt(sessionId, messageId, {
+  void locate(sessionId, messageId, transcriptScroller, () => state.messages, {
     read: call,
     current: () => !controller.signal.aborted && state.sessionId === sessionId && state.generation === generation && !state.sharedChannelId && transcriptVisible(),
-    mounted: () => Boolean(row()),
-    loaded: () => state.messages.some(m => m.id === messageId && m.role === 'user'),
     reveal: () => transcriptView.revealTurn(String(messageId), controller.signal),
-    mount: rows => {
-      const first = state.messages.find(m => m.id > 0)?.id ?? Infinity;
-      const messages = rows.filter(m => m.id < first);
-      const slice = Object.assign(document.createElement('section'), {
-        beforeId: messages[0].id, lastId: messages[messages.length - 1].id,
-      });
-      slice.dataset.sessionId = sessionId;
-      slice.setAttribute('aria-label', 'Earlier conversation');
-      slice.innerHTML = turnRowsHtml(sessionId, messages, { ...shownThread(), messages });
-      const back = document.createElement('button');
-      back.className = 'ds-btn';
-      back.textContent = 'Return to recent messages';
-      back.onclick = () => jumpToLatest(true);
-      slice.append(back);
+    mount: (messages, build) => {
+      const slice = build(sessionId, messages, turnRowsHtml(sessionId, messages, { ...shownThread(), messages }), () => jumpToLatest(true));
       tagDesignOwner(slice, session());
       clearPromptSlice();
       promptSlice = slice;
       transcriptScroller.prepend(slice);
       paintSavedMarkdown(slice, messages, new Map(), workspaceContext(), followTranscript, transcriptScroller);
     },
-    land: () => {
-      const target = row()!;
+    prepareLand: target => {
       if (!promptSlice?.contains(target)) {
         clearPromptSlice();
         // A mounted row can still have deferred layout far outside the viewport.
         transcriptView.rowElementForMessage(String(messageId));
       }
-      target.tabIndex = -1;
-      target.focus({ preventScroll: true });
-      transcriptScroller.scrollTop = Math.max(0, toReadingLine(target) ?? 0);
-      promptLanding = transcriptScroller.scrollTop;
-      noteTranscriptTop(); scrollIndicator?.syncScroll();
     },
+    readingLine: toReadingLine,
+    landed: top => { promptLanding = top; noteTranscriptTop(); scrollIndicator?.syncScroll(); },
     unavailable: () => notify('Prompt unavailable'),
   }).finally(() => {
     if (jumpAbort === controller) jumpAbort = undefined;
@@ -6523,11 +6504,9 @@ async function loadOlderMessages(anywhere = false, whole = anywhere, prefetch = 
     if (slice) {
       if (!earlier.length) { slice.beforeId = 0; return; }
       const restore = captureTranscriptAnchor(transcript);
-      const fragment = document.createElement('template');
-      fragment.innerHTML = turnRowsHtml(sessionId, earlier, { ...shownThread(), messages: earlier });
-      paintSavedMarkdown(fragment.content, earlier, new Map(), workspaceContext(), followTranscript, transcript);
-      slice.prepend(fragment.content);
-      slice.beforeId = older.hasOlder ? earlier[0].id : 0;
+      slice.older(turnRowsHtml(sessionId, earlier, { ...shownThread(), messages: earlier }),
+        rows => paintSavedMarkdown(rows, earlier, new Map(), workspaceContext(), followTranscript, transcript),
+        older.hasOlder ? earlier[0].id : 0);
       restore();
       promptLanding = transcript.scrollTop;
       noteTranscriptTop();
@@ -10429,12 +10408,12 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
       run(showChoices(anchor, async signal => {
         const current = () => !signal.aborted && s.id === state.sessionId && generation === state.generation
           && !state.sharedChannelId && transcriptVisible();
-        const { promptChoices, locatePrompt } = await import('./prompt-outline');
+        const { promptChoices, locateTranscriptPrompt } = await import('./prompt-outline');
         if (!current()) return;
         const options = await promptChoices(s.id, call, messageId => {
           if (!current()) return;
           closeChoiceMenu();
-          jumpToPrompt(messageId, locatePrompt);
+          jumpToPrompt(messageId, locateTranscriptPrompt);
         });
         return current() ? options : undefined;
       }));

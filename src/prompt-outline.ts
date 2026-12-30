@@ -32,17 +32,43 @@ export async function promptChoices(sessionId: string, read: typeof call, jump: 
   };
 }
 
-// Each selection owns its signal, even a second selection that resolves synchronously.
-export async function locatePrompt(sessionId: string, messageId: number, host: {
+export type Slice = HTMLElement & { beforeId: number; lastId: number; older(html: string, paint: (rows: DocumentFragment) => void, beforeId: number): void };
+
+export function buildSlice(sessionId: string, messages: Message[], html: string, back: () => void): Slice {
+  const slice = Object.assign(document.createElement('section'), {
+    beforeId: messages[0].id, lastId: messages[messages.length - 1].id,
+    older(this: Slice, html: string, paint: (rows: DocumentFragment) => void, beforeId: number) {
+      const rows = document.createElement('template');
+      rows.innerHTML = html;
+      paint(rows.content);
+      this.prepend(rows.content);
+      this.beforeId = beforeId;
+    },
+  });
+  slice.dataset.sessionId = sessionId;
+  slice.setAttribute('aria-label', 'Earlier conversation');
+  slice.innerHTML = html;
+  const button = document.createElement('button');
+  button.className = 'ds-btn';
+  button.textContent = 'Return to recent messages';
+  button.onclick = back;
+  slice.append(button);
+  return slice;
+}
+
+type LocateHost = {
   read: typeof call;
   current(): boolean;
   mounted(): boolean;
   loaded(): boolean;
   reveal(): Promise<boolean>;
-  mount(rows: Message[]): void;
+  mount(rows: Message[], build: typeof buildSlice): void;
   land(): void;
   unavailable(): void;
-}): Promise<void> {
+};
+
+// Each selection owns its signal, even a second selection that resolves synchronously.
+export async function locatePrompt(sessionId: string, messageId: number, host: LocateHost): Promise<void> {
   try {
     const rows = !host.mounted() && !host.loaded()
       ? await host.read<Message[]>('prompt_window', { sessionId, messageId })
@@ -55,7 +81,7 @@ export async function locatePrompt(sessionId: string, messageId: number, host: {
           && rows.every((row, i) => row?.sessionId === sessionId && typeof row.content === 'string'
             && typeof row.role === 'string' && Number.isFinite(row.createdAt)
             && Number.isSafeInteger(row.id) && row.id > (rows[i - 1]?.id ?? 0))
-          && rows.some(row => row.id === messageId && row.role === 'user')) host.mount(rows);
+          && rows.some(row => row.id === messageId && row.role === 'user')) host.mount(rows, buildSlice);
     }
     if (!host.current()) return;
     if (host.mounted()) host.land();
@@ -63,4 +89,30 @@ export async function locatePrompt(sessionId: string, messageId: number, host: {
   } catch {
     if (host.current()) host.unavailable();
   }
+}
+
+
+export function locateTranscriptPrompt(sessionId: string, messageId: number, transcript: HTMLElement, messages: () => Message[], host: Pick<LocateHost, 'read' | 'current' | 'reveal' | 'mount' | 'unavailable'> & {
+  prepareLand(target: HTMLElement): void;
+  readingLine(target: HTMLElement): number | null;
+  landed(top: number): void;
+}): Promise<void> {
+  const row = () => transcript.querySelector<HTMLElement>(`.user-message[data-message-id="${messageId}"]`);
+  return locatePrompt(sessionId, messageId, {
+    ...host,
+    mounted: () => Boolean(row()),
+    loaded: () => messages().some(m => m.id === messageId && m.role === 'user'),
+    mount: (rows, build) => {
+      const first = messages().find(m => m.id > 0)?.id ?? Infinity;
+      host.mount(rows.filter(m => m.id < first), build);
+    },
+    land: () => {
+      const target = row()!;
+      host.prepareLand(target);
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      transcript.scrollTop = Math.max(0, host.readingLine(target) ?? 0);
+      host.landed(transcript.scrollTop);
+    },
+  });
 }

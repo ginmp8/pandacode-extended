@@ -51,3 +51,52 @@ test('Worktree checks only previews the selected task and ignores a late refresh
   const request = { command: 'preview_checks', args: binding };
   expect(await page.evaluate(() => (window as any).__checkCalls)).toEqual([request, request]);
 });
+
+for (const intent of ['close', 'refresh']) test(`a pending lazy preview loses to ${intent}`, async ({ page }) => {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace(/switch\s*\(command\)\s*\{/, `
+      if (window.__checkCalls && command === 'preview_checks') {
+        window.__checkCalls.push(structuredClone(args));
+        return { path: '.pandacode/checks.json', gates: [], status: 'unknown' };
+      }
+      switch (command) {`);
+    await route.fulfill({ response, body });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Make search feel instant\b/ }).click();
+  const open = async () => {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('tab', { name: 'Agents', exact: true }).click();
+  };
+  await open();
+  await page.evaluate(() => { (window as any).__checkCalls = []; });
+  const calls = () => page.evaluate(() => (window as any).__checkCalls);
+  expect(await calls()).toEqual([]);
+  let started!: () => void, resume!: () => void;
+  const requested = new Promise<void>(resolve => { started = resolve; });
+  const release = new Promise<void>(resolve => { resume = resolve; });
+  await page.route('**/src/check-preview.ts*', async route => {
+    started();
+    await release;
+    await route.continue();
+  });
+  const preview = page.getByRole('button', { name: 'Preview checks' });
+  await preview.click();
+  await requested;
+  const received = page.waitForResponse(response => response.url().includes('/src/check-preview.ts') && response.ok());
+  try {
+    if (intent === 'close') {
+      await page.getByRole('button', { name: 'Back to the workspace' }).click();
+      await expect(preview).toBeHidden();
+    } else await preview.click();
+    expect(await calls()).toEqual([]);
+  } finally { resume(); }
+  await received;
+  if (intent === 'close') {
+    await open();
+    await preview.click();
+  }
+  await expect(page.locator('#check-proposal')).toContainText('Missing or disabled');
+  expect(await calls()).toEqual([{ projectId: 'project-1', sessionId: 'session-1', worktreePath: null, checkout: '/Users/you/Projects/orbit' }]);
+});

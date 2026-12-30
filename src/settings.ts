@@ -40,6 +40,7 @@ import type { AgentsDockPreferences } from './agents-dock';
 import { SECTIONS, type SettingsPage, type SettingsSection } from './settings-sections';
 import { mountRecommended } from './recommended-settings';
 import { enabled as turnChecksEnabled } from './turn-checks';
+import type { checkPreview } from './check-preview';
 import { prewarmEnabled, prewarmPersistFailed, setPrewarmEnabled } from './prewarm';
 import { APPEARANCE_CHANGE_EVENT, setWindowGlass, WINDOW_GLASS_EVENT, windowAppearanceFailed, windowAppearancePending, windowGlassOn } from './appearance';
 import { isMac } from './platform';
@@ -60,6 +61,8 @@ interface SettingsOptions {
   preview: boolean;
   /** Runs the checkout's fast check after a clean turn and queues one repair on failure. */
   turnChecks: boolean;
+  checkSelection: Parameters<typeof checkPreview>[0];
+  generation(): number;
   section?: SettingsSection;
   discover(): Promise<Provider[]>;
   versionPending?(id: ProviderId): boolean;
@@ -87,7 +90,13 @@ interface SettingsOptions {
   /** Leaves Settings for the workspace. */
   close(): void;
 }
-export interface SettingsView { show(section: SettingsSection): void; providersChanged(providers: Provider[]): void; dispose(): void }
+export interface SettingsView {
+  show(section: SettingsSection): void;
+  providersChanged(providers: Provider[]): void;
+  previewChecks(): Promise<void>;
+  syncChecks(): void;
+  dispose(): void;
+}
 
 const sectionOf = (page: SettingsPage) => SECTIONS.find(section => section.pages.some(item => item.id === page))!;
 
@@ -271,6 +280,8 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   const cleanups: (() => void)[] = [];
   const mounted = new Set<SettingsPage>();
   let disposed = false;
+  let checksPreview: ReturnType<typeof checkPreview> | undefined;
+  let previewIntent = 0;
 
   const list = host.querySelector<HTMLElement>('.provider-diagnostics')!;
   const refreshButton = host.querySelector<HTMLButtonElement>('.settings-refresh')!;
@@ -646,10 +657,24 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   show(options.section ?? 'recommended', true);
   return {
     show: id => show(id, true),
+    syncChecks: () => checksPreview?.sync(),
+    async previewChecks() {
+      const output = host.querySelector<HTMLElement>('#check-proposal');
+      if (disposed || !output?.isConnected) return;
+      if (!checksPreview) {
+        const intent = ++previewIntent, generation = options.generation();
+        const key = JSON.stringify(options.checkSelection());
+        const { checkPreview } = await import('./check-preview');
+        if (disposed || !output.isConnected || intent !== previewIntent || generation !== options.generation()
+          || key !== JSON.stringify(options.checkSelection())) return;
+        checksPreview = checkPreview(options.checkSelection, call);
+      }
+      await checksPreview.show(output);
+    },
     providersChanged: providers => { if (!disposed) { updateProviders(providers); mountRouting(); mountTeams(); } },
     dispose: () => {
       if (disposed) return;
-      disposed = true; readinessCleanup.forEach(cleanup => cleanup());
+      disposed = true; checksPreview?.clear(); readinessCleanup.forEach(cleanup => cleanup());
       routing?.dispose(); teamsCleanup?.();
       cleanups.forEach(cleanup => cleanup());
       host.removeEventListener('click', click); host.removeEventListener('keydown', keydown);

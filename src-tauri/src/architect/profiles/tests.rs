@@ -93,6 +93,91 @@ fn library_json(store: &Store) -> serde_json::Value {
 }
 
 #[test]
+fn mcp_team_selections_roundtrip_through_task_settings_without_changing_defaults() {
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let (client, _) =
+        crate::local_mcp::pairing::store::issue_pending(&mut store.db, "Fixture", 1).unwrap();
+    let db = &store.db;
+    db.execute(
+        "INSERT INTO projects(id,name,path) VALUES ('a','A','fixture-a')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE local_mcp_clients SET granted=1 WHERE id=?1",
+        [&client],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO local_mcp_client_projects VALUES (?1,'a')",
+        [&client],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO local_mcp_client_capabilities VALUES (?1,'read'),(?1,'teams')",
+        [&client],
+    )
+    .unwrap();
+    let task = store
+        .create_session("a", "codex", "original", "ask")
+        .unwrap();
+    remember(&store, Some(setup()), None).unwrap();
+    let defaults = library_json(&store);
+    let before = crate::local_mcp::task_settings::execute(
+        &store.db,
+        &client,
+        "get_task_settings",
+        &serde_json::json!({"task_id": task.id}),
+    )
+    .unwrap();
+    assert_eq!(before["effective"]["coordinator"]["state"], "not_configured");
+    assert_eq!(before["effective"]["team"]["state"], "not_configured");
+    let state = state(store);
+
+    let mut selected = setup();
+    selected.architect.model = "coordinator-model".into();
+    selected.config.workers[0].model = "quick-model".into();
+    selected.config.workers[1].provider = "codex".into();
+    selected.config.workers[1].model = "builder-model".into();
+    selected.config.workers[1].reasoning_effort = Some("low".into());
+    architect::configure_state_inner(
+        &state,
+        &task.id,
+        Some(selected.config),
+        Some(selected.architect),
+        None,
+        Some(&client),
+    )
+    .unwrap();
+
+    let store = state.store.lock().unwrap();
+    let settings = crate::local_mcp::task_settings::execute(
+        &store.db,
+        &client,
+        "get_task_settings",
+        &serde_json::json!({"task_id": task.id}),
+    )
+    .unwrap();
+    let effective = &settings["effective"];
+    let coordinator = &effective["coordinator"];
+    assert_eq!(coordinator["state"], "saved_configuration");
+    assert_eq!(coordinator["provider"], "codex");
+    assert_eq!(coordinator["model"], "coordinator-model");
+    assert_eq!(coordinator["reasoningEffort"], "high");
+    let workers = effective["team"]["config"]["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 2);
+    assert_eq!(workers[0]["id"], "quick");
+    assert_eq!(workers[0]["provider"], "claude");
+    assert_eq!(workers[0]["model"], "quick-model");
+    assert_eq!(workers[0]["reasoningEffort"], "medium");
+    assert_eq!(workers[1]["id"], "builder");
+    assert_eq!(workers[1]["provider"], "codex");
+    assert_eq!(workers[1]["model"], "builder-model");
+    assert_eq!(workers[1]["reasoningEffort"], "low");
+    assert_eq!(library_json(&store), defaults);
+}
+
+#[test]
 fn saved_profiles_and_applied_defaults_survive_reopen_without_rewriting_existing_tasks() {
     let disk = Disk::new();
     let store = Store::open(&disk.database()).unwrap();

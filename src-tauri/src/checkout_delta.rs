@@ -153,6 +153,16 @@ pub(crate) struct Binding {
     file: PathBuf,
 }
 
+pub(crate) struct Settlement<'a> {
+    pub(crate) task: &'a str,
+    pub(crate) token: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) successful: bool,
+    pub(crate) was_stopped: bool,
+    pub(crate) limited: bool,
+    pub(crate) is_bot: bool,
+}
+
 // Keep the entry reserved while Git runs. Only the settling thread can publish,
 // including the unavailable marker on timeout. A late worker loses its receiver.
 fn settle_reserved<'a>(
@@ -224,16 +234,19 @@ impl Binding {
     pub(crate) fn settle<'a>(
         &self,
         store: &Mutex<Store>,
-        task: &str,
-        token: &str,
-        successful: bool,
-        was_stopped: bool,
-        limited: bool,
-        is_bot: bool,
+        settlement: Settlement<'_>,
         agents: &'a Agents,
         registry: RegistryGuard<'a>,
-        run_id: &str,
     ) -> Option<RegistryGuard<'a>> {
+        let Settlement {
+            task,
+            token,
+            run_id,
+            successful,
+            was_stopped,
+            limited,
+            is_bot,
+        } = settlement;
         let current_run = registry.get(task)?.run_id == run_id;
         if successful && !was_stopped && !limited && !is_bot && current_run {
             return crate::blocking_snapshot(|| {
@@ -453,7 +466,18 @@ mod tests {
                 String::new()
             };
             let result = binding.settle(
-                &store, id, token, success, stopped, limited, bot, &agents, registry, &run_id,
+                &store,
+                Settlement {
+                    task: id,
+                    token,
+                    run_id: &run_id,
+                    successful: success,
+                    was_stopped: stopped,
+                    limited,
+                    is_bot: bot,
+                },
+                &agents,
+                registry,
             );
             assert_eq!(result.is_some(), current);
         };

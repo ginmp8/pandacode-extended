@@ -14,5 +14,9 @@ export function checkoutNotice(current: () => string) {
       ? ['Checkout changed since last turn', delta.commit && 'Commit changed', delta.tracked && 'Tracked files changed (metadata only)'].filter(Boolean).join(' · ')
       : 'Checkout comparison unavailable';
   }
-  return { open, text, dismiss };
+  function html(escape: (text: string) => string, close: () => string) {
+    const shown = text();
+    return shown ? `<div class="ds-row" role="status"><span>${escape(shown)}</span><button type="button" class="icon-button" data-action="dismiss-checkout-change" aria-label="Dismiss checkout notice">${close()}</button></div>` : '';
+  }
+  return { open, text, dismiss, html };
 }

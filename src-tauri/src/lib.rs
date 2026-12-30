@@ -9384,8 +9384,18 @@ async fn start_prepared_run(
         if let Some((binding, token)) = baseline {
             debug_assert!(mode_gate.is_none());
             registry = Some(binding.settle(
-                &store, &session_id, &token, successful, was_stopped, limited, is_bot,
-                &agents, registry.take()?, &settle_id,
+                &store,
+                checkout_delta::Settlement {
+                    task: &session_id,
+                    token: &token,
+                    run_id: &settle_id,
+                    successful,
+                    was_stopped,
+                    limited,
+                    is_bot,
+                },
+                &agents,
+                registry.take()?,
             )?);
         }
         if let Some(reason) = headless::run_end_hold_reason(successful, was_stopped, limited, is_bot) {

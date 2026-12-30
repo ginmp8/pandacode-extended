@@ -184,7 +184,7 @@ import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost } from './app-ment
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, decorateFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import './worktrees.css';
-import { checkoutNotice, type CheckoutDelta } from './checkout-notice';
+import type { CheckoutDelta, checkoutNotice } from './checkout-notice';
 import { githubEnabled, referenceNumbers } from './github-links';
 // The board heading draws GitHub's Import button, so its sheet stays in the shell.
 import './github.css';
@@ -2118,7 +2118,7 @@ function syncSkyCrowd(count: number): void {
   if (thinned) { sky.refresh(); tiles.refreshScenes(); }
 }
 function setLiveStream(id: string, live?: Stream): void {
-  if (live && id === state.sessionId) checkoutChange.dismiss();
+  if (live && id === state.sessionId) dismissCheckoutChange();
   if (live) state.streams.set(id, live);
   else if (!state.streams.delete(id)) return;
   const count = state.streams.size;
@@ -2175,11 +2175,11 @@ window.addEventListener('pagehide', () => {
 function projectOf(id?: string | null): Project | undefined { return state.projects.find(p => p.id === id); }
 function project(): Project | undefined { return projectOf(state.projectId); }
 function workspaceContext(s = session()): { projectId: string; sessionId?: string } { return { projectId: s?.projectId ?? state.projectId, ...(s && !isPendingDraft(s.id) ? { sessionId: s.id } : {}) }; }
-const checkoutChange = checkoutNotice(() => JSON.stringify([state.generation, state.sessionId, workspaceKey(), workspacePath()]));
-function checkoutNoticeHtml(): string {
-  const message = checkoutChange.text();
-  return message ? `<div class="ds-row" role="status"><span>${escape(message)}</span><button type="button" class="icon-button" data-action="dismiss-checkout-change" aria-label="Dismiss checkout notice">${icon('close')}</button></div>` : '';
-}
+const checkoutKey = () => JSON.stringify([state.generation, state.sessionId, workspaceKey(), workspacePath()]);
+/** The checkout notice module loads only after an eligible reopened task has painted; `checkoutIntent` voids a pending import or reply. */
+let checkoutChange: ReturnType<typeof checkoutNotice> | undefined, checkoutIntent = 0;
+function dismissCheckoutChange(): void { checkoutIntent++; checkoutChange?.dismiss(); }
+function checkoutNoticeHtml(): string { return checkoutChange?.html(escape, () => icon('close')) ?? ''; }
 function workspaceKey(): string { return `${state.projectId}:${session()?.worktreePath ?? ''}`; }
 /** PDFs and images open in a file tab like other documents; the tab still offers the browser preview. */
 const OPENS_IN_TAB = /\.(?:pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
@@ -7007,9 +7007,22 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   applyTaskDetails(id, details, asked, steady && state.streams.get(id) === requestedStream && finishingStreams.get(id) === requestedFinishing);
   // The fresh draft already drew the saved task with its team known and no loading state.
   if (!freshDraft || details !== askedTask) { renderHeader(); renderComposer(); }
-  if (!webMode && !placeholder && !details.draft && !details.remoteDevice && !details.cloud && !botProjects.has(details.projectId) && !teams.get(id) && !isRunning(id)) {
-    void checkoutChange.open(() => call<CheckoutDelta>('checkout_delta', { projectId: details.projectId, sessionId: id }))
-      .then(() => { if (generation === state.generation && checkoutChange.text()) renderComposer(); });
+  const checkoutEligible = () => {
+    const task = session();
+    return !webMode && !placeholder && task?.id === id && task.projectId === details.projectId && !task.draft && !task.remoteDevice && !task.cloud && !botProjects.has(task.projectId) && !teams.get(id) && !isRunning(id);
+  };
+  if (checkoutEligible()) {
+    dismissCheckoutChange();
+    const intent = checkoutIntent, key = checkoutKey();
+    const current = () => intent === checkoutIntent && generation === state.generation && key === checkoutKey() && checkoutEligible();
+    run(nextFrame().then(async () => {
+      if (!current()) return;
+      const { checkoutNotice } = await import('./checkout-notice');
+      if (!current()) return;
+      const notice = checkoutChange ??= checkoutNotice(checkoutKey);
+      await notice.open(() => call<CheckoutDelta>('checkout_delta', { projectId: details.projectId, sessionId: id }));
+      if (current() && notice.text()) renderComposer();
+    }));
   }
   if (changingTask) prewarmAfterDwell(id);
   scheduleLimitResumes();
@@ -12252,7 +12265,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'pin-task': if (session()) await pinTask(session()!.id); break;
     case 'rename': showRename(); break;
     case 'worktree': if (!isPendingDraft(state.sessionId)) worktrees.openDialog(newTaskView() ? 'attach' : 'new'); break;
-    case 'dismiss-checkout-change': checkoutChange.dismiss(); renderComposer(); break;
+    case 'dismiss-checkout-change': dismissCheckoutChange(); renderComposer(); break;
     case 'branch-menu': if (!isPendingDraft(state.sessionId)) await worktrees.showMenu(element); break;
     case 'open-url': if (element.dataset.url) await openExternalUrl(element.dataset.url); break;
     case 'board-import': github.showImport(state.projectFilter || project()?.id || state.projects[0]?.id || ''); break;

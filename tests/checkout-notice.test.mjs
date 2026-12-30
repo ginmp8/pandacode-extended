@@ -50,7 +50,7 @@ test('checkout settlement follows final persistence and returns the revalidated 
   const settlement = run.slice(run.indexOf('let current_run = registry'), settle);
   assert.match(settlement, /run\.run_id == settle_id/);
   assert.doesNotMatch(settlement, /\.await|drop\(registry\)/);
-  assert.match(run, /registry = Some\(binding\.settle\(\s*&store, &session_id, &token, successful, was_stopped, limited, is_bot,\s*&agents, registry\.take\(\)\?, &settle_id,\s*\)\?\)/);
+  assert.match(run, /registry = Some\(binding\.settle\(\s*&store,\s*checkout_delta::Settlement \{\s*task: &session_id,\s*token: &token,\s*run_id: &settle_id,\s*successful,\s*was_stopped,\s*limited,\s*is_bot,\s*\},\s*&agents,\s*registry\.take\(\)\?,\s*\)\?\)/);
   const delta = native('checkout_delta');
   const gate = delta.slice(delta.indexOf('fn settle<'), delta.indexOf('fn publish('));
   assert.match(gate, /if !self\.current\(store, task, token\)[\s\S]*settle_reserved\([\s\S]*snapshot\(root, &expected, None\)[\s\S]*if self\.current\(store, task, token\) \{\s*self\.publish\(value\)/);

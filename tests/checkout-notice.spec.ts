@@ -8,7 +8,7 @@ const notice = (page: Page) => page.locator('#composer [role="status"]').filter(
 const heading = 'Checkout changed since last turn';
 const tracked = 'Tracked files changed (metadata only)';
 
-async function mount(page: Page, defer = false) {
+async function installFixture(page: Page, defer = false) {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch(), source = await response.text();
     const marker = /async function invoke\(command, args\) \{/;
@@ -30,6 +30,10 @@ async function mount(page: Page, defer = false) {
       }
     `) });
   });
+}
+
+async function mount(page: Page, defer = false) {
+  await installFixture(page, defer);
   await page.goto('/');
   await expect.poll(() => calls(page)).toEqual([search]);
   const a = page.getByRole('button', { name: /^Refine the navigation\b/ });
@@ -72,4 +76,34 @@ test('a late checkout response cannot replace the current task’s notice', asyn
   expect(replaced).toBe(true);
   await expect(notice(page)).toHaveText(`${heading} · ${tracked}`);
   expect(await calls(page)).toEqual([search, navigation, search]);
+});
+
+
+test('switching tasks during the deferred module load only compares the current checkout', async ({ page }) => {
+  await installFixture(page);
+  let started!: () => void, resume!: () => void;
+  const requested = new Promise<void>(resolve => { started = resolve; });
+  const released = new Promise<void>(resolve => { resume = resolve; });
+  await page.route('**/src/checkout-notice.ts*', async route => {
+    started();
+    await released;
+    await route.continue();
+  });
+  await page.goto('/');
+  await requested;
+  const received = page.waitForResponse(response => response.url().includes('/src/checkout-notice.ts') && response.ok());
+  const a = page.getByRole('button', { name: /^Refine the navigation\b/ });
+  const b = page.getByRole('button', { name: /^Make search feel instant\b/ });
+  try {
+    expect(await calls(page)).toEqual([]);
+    await a.click();
+    await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-2');
+  } finally { resume(); }
+  await received;
+  await expect.poll(() => calls(page)).toEqual([navigation]);
+  await b.click();
+  await expect.poll(() => calls(page)).toEqual([navigation, search]);
+  await a.click();
+  await expect(notice(page)).toHaveText(`${heading} · Commit changed · ${tracked}`);
+  expect(await calls(page)).toEqual([navigation, search, navigation]);
 });

@@ -4234,6 +4234,203 @@ fn legacy_worker_snapshots_and_writer_request_keys_keep_their_original_meaning()
     let parsed: Assignment = serde_json::from_value(assignment("writer", "fast", "src")).unwrap();
     let normalized = serde_json::to_value(parsed).unwrap();
     assert!(normalized.get("readOnly").is_none(), "default access must not change persisted idempotency request content");
+    assert!(normalized.get("verification").is_none(), "omitted verification must not change persisted idempotency request content");
+    let verified: Assignment = serde_json::from_value(json!({
+        "key":"writer","profileId":"fast","name":"writer","prompt":"Check it","files":["src"],"verification":"command"
+    })).unwrap();
+    assert_eq!(serde_json::to_value(verified).unwrap()["verification"], json!("command"));
+}
+#[test]
+fn team_tools_expose_verification_methods_and_optional_field() {
+    let expected = json!(["content-inspection", "command"]);
+    let dispatch = dispatch_tool(false);
+    let props = &dispatch["inputSchema"]["properties"]["assignments"]["items"]["properties"];
+    assert_eq!(props["verification"]["enum"], expected);
+    assert!(!dispatch["inputSchema"]["properties"]["assignments"]["items"]["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("verification")), "verification must stay optional");
+    assert_eq!(dispatch_tool(true)["inputSchema"]["properties"]["assignments"]["items"]["properties"]["verification"]["enum"], expected);
+    let followup = catalog().into_iter().find(|tool| tool["name"] == "pandacode_followup_worker").unwrap();
+    assert_eq!(followup["inputSchema"]["properties"]["verification"]["enum"], expected);
+    let sub_workers = sub_worker_catalog().into_iter().find(|tool| tool["name"] == "pandacode_sub_workers").unwrap();
+    assert_eq!(sub_workers["inputSchema"]["properties"]["verification"]["enum"], expected);
+    for schema in [
+        &props["verification"],
+        &followup["inputSchema"]["properties"]["verification"],
+        &sub_workers["inputSchema"]["properties"]["verification"],
+    ] {
+        let description = schema["description"].as_str().unwrap();
+        assert!(description.contains("content-inspection") && description.contains("command"), "{description}");
+    }
+}
+#[test]
+fn read_only_opencode_content_inspection_verification_is_accepted() {
+    let (state, sid) = auto_state();
+    let task = auto_assignment("bytes", json!({
+        "provider":"opencode",
+        "model":"openrouter/google/gemini-4-neon",
+        "readOnly":true,
+        "verification":"content-inspection",
+        "prompt":"Compare src/left.bin and src/right.bin byte-for-byte by native file read/search inspection; do not run shell commands."
+    }));
+    let result = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[task]})).unwrap();
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    assert_eq!(team.workers.len(), 1);
+    let worker = &team.workers[0];
+    assert_eq!(result["workerIds"], json!([worker.id.clone()]));
+    assert!(worker.read_only);
+    assert_eq!((worker.provider.as_str(), worker.model.as_str()), ("opencode", "openrouter/google/gemini-4-neon"));
+    assert_eq!(store.session(&worker.session_id).unwrap().mode, "plan");
+    let content: String = store.db.query_row(
+        "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND kind='dispatch'",
+        [&sid], |row| row.get(0),
+    ).unwrap();
+    assert!(content.contains("\"verification\":\"content-inspection\""), "{content}");
+}
+#[test]
+fn command_verification_on_read_only_opencode_is_rejected_atomically_before_allocation() {
+    let (state, sid) = auto_state();
+    let snapshot = |state: &AppState| {
+        let store = state.store.lock().unwrap();
+        let counts = ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+        });
+        (counts, serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap())
+    };
+    let before = snapshot(&state);
+    assert_eq!(before.0, [("sessions", 1), ("architect_workers", 0), ("architect_requests", 0)]);
+    let bad = auto_assignment("bytes-command", json!({
+        "provider":"opencode",
+        "model":"openrouter/google/gemini-4-neon",
+        "readOnly":true,
+        "verification":"command",
+        "prompt":"Run sha256sum src/left.bin src/right.bin and compare the digests."
+    }));
+    let good = auto_assignment("writer", json!({
+        "provider":"codex",
+        "model":"gpt-6.1-sol",
+        "prompt":"Implement the unrelated change."
+    }));
+    let error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[good, bad]})).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("opencode"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert!(error.contains("writable worker"), "{error}");
+    assert!(error.contains("architect"), "{error}");
+    assert_eq!(snapshot(&state), before, "rejected batch must not allocate a session, worker, or request");
+}
+#[test]
+fn issue_236_command_verification_on_read_only_opencode_tsc_playwright_is_rejected_pre_allocation() {
+    let (state, sid) = auto_state();
+    let task = auto_assignment("verify-commands", json!({
+        "provider":"opencode",
+        "model":"openrouter/google/gemini-4-neon",
+        "readOnly":true,
+        "verification":"command",
+        "prompt":"Verify with `npx tsc --noEmit` and `npx playwright test`; report exact output and exit status."
+    }));
+    let error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[task]})).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("opencode/openrouter/google/gemini-4-neon"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    assert!(team.workers.is_empty(), "no worker may be created for unsupported command verification");
+    for (table, expected) in [("sessions", 1), ("architect_workers", 0), ("architect_requests", 0)] {
+        let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+        assert_eq!(count, expected, "{table}");
+    }
+}
+#[test]
+fn followup_verification_respects_effective_worker_mode_and_rejects_command_before_mutation() {
+    // A writable worker accepts command verification and records the declaration.
+    let (state, sid) = state_fixture();
+    let mut writer = assignment("writer", "fast", "src");
+    writer["verification"] = json!("content-inspection");
+    let writer_id = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[writer]})).unwrap()["workerIds"][0].clone();
+    let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+    finish(&state, &run, "Done", true);
+    let result = call(&state, &sid, "pandacode_followup_worker", json!({
+        "workerId":writer_id, "key":"command-followup", "prompt":"Run cargo check and report exact output.", "verification":"command"
+    })).unwrap();
+    assert_eq!(result["queued"], true);
+    assert_eq!(team_of(&state, &sid).workers[0].attempt, 2);
+    {
+        let store = state.store.lock().unwrap();
+        let content: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key='command-followup'",
+            [&sid], |row| row.get(0),
+        ).unwrap();
+        assert!(content.contains("\"verification\":\"command\""), "{content}");
+    }
+
+    // A read-only worker rejects command verification before any mutation.
+    let (state, sid) = state_fixture();
+    let mut reader = assignment("reader", "fast", "src");
+    reader["readOnly"] = json!(true);
+    reader["verification"] = json!("content-inspection");
+    let reader_id = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[reader]})).unwrap()["workerIds"][0].clone();
+    let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+    finish(&state, &run, "Reviewed", true);
+    let before_team = serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before_counts = {
+        let store = state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+        })
+    };
+    let error = call(&state, &sid, "pandacode_followup_worker", json!({
+        "workerId":reader_id, "key":"readonly-command", "prompt":"Run npx tsc --noEmit.", "verification":"command"
+    })).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team, "refused follow-up must not mutate worker state");
+    let store = state.store.lock().unwrap();
+    let after_counts = ["sessions", "architect_workers", "architect_requests"].map(|table| {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+    });
+    assert_eq!(after_counts, before_counts);
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND key='readonly-command'", [&sid], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    drop(store);
+
+    // A Plan-mode parent makes a writable worker's follow-up effectively read-only.
+    let (state, sid) = state_fixture();
+    let writer_id = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[assignment("plan-writer", "fast", "src")]})).unwrap()["workerIds"][0].clone();
+    let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+    finish(&state, &run, "Done", true);
+    let worker_session = team_of(&state, &sid).workers[0].session_id.clone();
+    state.store.lock().unwrap().db.execute("UPDATE sessions SET mode='plan' WHERE id=?1", [&sid]).unwrap();
+    let before_team = serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before_counts = {
+        let store = state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+        })
+    };
+    let error = call(&state, &sid, "pandacode_followup_worker", json!({
+        "workerId":writer_id, "key":"plan-command", "prompt":"Run cargo test.", "verification":"command"
+    })).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team, "Plan parent refusal must not mutate the worker");
+    let store = state.store.lock().unwrap();
+    assert_eq!(store.session(&worker_session).unwrap().mode, "ask", "refused follow-up must not update the session mode");
+    let after_counts = ["sessions", "architect_workers", "architect_requests"].map(|table| {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+    });
+    assert_eq!(after_counts, before_counts);
+    drop(store);
+    // Content inspection stays accepted even in Plan mode.
+    call(&state, &sid, "pandacode_followup_worker", json!({
+        "workerId":writer_id, "key":"plan-inspect", "prompt":"Inspect the files and report findings.", "verification":"content-inspection"
+    })).unwrap();
+    assert_eq!(team_of(&state, &sid).workers[0].attempt, 2);
 }
 #[test]
 fn unlimited_team_launches_more_than_four_agents_without_bypassing_scope_ownership() {

@@ -354,7 +354,7 @@ fn ipc_set_advance_accept_mirror_refusal_and_profile_stripping() {
 
 #[test]
 fn dispatch_schema_validation_and_critique_forces_read_only() {
-    assert_eq!(TOOL_CATALOG_VERSION, 16);
+    assert_eq!(TOOL_CATALOG_VERSION, 17);
     let schema = dispatch_tool(false);
     let props = &schema["inputSchema"]["properties"]["assignments"]["items"]["properties"];
     assert_eq!(
@@ -362,6 +362,10 @@ fn dispatch_schema_validation_and_critique_forces_read_only() {
         json!(["philosophy", "system", "variation", "critique", "implement"])
     );
     assert_eq!(props["designLabel"]["type"], json!("string"));
+    assert_eq!(
+        props["verification"]["enum"],
+        json!(["content-inspection", "command"])
+    );
 
     let dir = TempCheckout::new();
     // Design Mode off -> refuses designPhase & designLabel.

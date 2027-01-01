@@ -424,6 +424,19 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
   and PandaCode Studio tools check each mutation against the calling worker's scope and
   `readOnly` setting. Provider-native shell and file tools run under the worker's harness
   permissions, typically full access as described above.
+- **Verification declarations.** `pandacode_dispatch_workers`, `pandacode_followup_worker` and
+  `sub_workers` follow-ups accept an optional structured `verification` field:
+  `content-inspection` for native file read/search inspection, or `command` for shell
+  commands and tests (name the exact command in the prompt). Before any worker or session is
+  allocated (and before follow-up mutation), native validates the declaration against the
+  worker's effective mode: `readOnly`, a Plan-mode lead or a non-implement Design phase runs
+  a read-only Plan worker. Read-only/Plan workers support `content-inspection` only;
+  declaring `command` there is refused with `verification_unsupported`, naming the
+  harness/provider and the available `content-inspection` method, and suggesting
+  `content-inspection`, a writable worker for the command, or running the command as the
+  architect. Read-only access is never widened to satisfy verification, and prompts are not
+  parsed for methods. Writable workers accept both methods. Omitting the field leaves legacy
+  assignments and follow-ups unchanged with no declared verification.
 - Dependencies refer to already-created assignments. The scheduler launches work
   only when its dependencies have completed. Assignment keys prevent a retried
   tool call from creating the same worker twice within one objective; a new

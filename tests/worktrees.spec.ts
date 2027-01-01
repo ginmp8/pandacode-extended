@@ -217,21 +217,95 @@ test('the branch menu switches the checkout to main or another local branch', as
 });
 
 for (const theme of ['dark', 'light'] as const) {
-  // One box: the composer and its input's inner card carry the reference's hairline; the context line has none.
-  test(`the prompt box and its input carry a hairline in ${theme} mode, solid under increased contrast`, async ({ page }) => {
+  // src/redesign/conversation.css keeps both 1px edges for layout on one sheet.
+  // Only keyboard navigation rings the input, even when a click matches :focus-visible.
+  test(`the prompt keeps its layout edges and keyboard-only ring in ${theme} mode and increased contrast`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: theme });
     await page.addInitScript(value => localStorage.setItem('pandacode.theme', value), theme);
     await probe(page);
-    await page.locator('#prompt').focus();
-    const border = (selector: string) => page.locator(selector).evaluate(el => getComputedStyle(el).borderTopColor);
-    // A hairline: visible but faint (alpha well under the solid border).
-    const alpha = (value: string) => Number(/\/\s*([\d.]+)\)$/.exec(value)?.[1] ?? (value.startsWith('rgba(0, 0, 0, 0)') ? 0 : 1));
-    for (const selector of ['#composer-area .composer', '#composer-area .composer-input']) {
-      await expect.poll(async () => alpha(await border(selector))).toBeGreaterThan(0);
-      await expect.poll(async () => alpha(await border(selector))).toBeLessThan(0.2);
-    }
+    const field = page.locator('#prompt');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    const check = async (mode: 'pointer' | 'keyboard', more = false) => {
+      const keyboard = mode === 'keyboard';
+      await expect(field).toBeFocused();
+      await expect(async () => {
+        const state = await field.evaluate(el => {
+          const root = document.documentElement;
+          const outer = el.closest('#composer-area .composer')!;
+          const inner = el.closest('.composer-input')!;
+          const input = getComputedStyle(inner);
+          const tokens = getComputedStyle(root);
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 1;
+          const ctx = canvas.getContext('2d')!;
+          const rgba = (color: string) => {
+            if (!CSS.supports('color', color)) throw new Error(`Invalid color ${color}`);
+            ctx.clearRect(0, 0, 1, 1);
+            ctx.fillStyle = color;
+            ctx.fillRect(0, 0, 1, 1);
+            return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+          };
+          const edge = (style: CSSStyleDeclaration) => ({
+            width: style.borderTopWidth, style: style.borderTopStyle, color: rgba(style.borderTopColor),
+          });
+          return {
+            focused: document.activeElement === el,
+            keyboard: root.hasAttribute('data-keyboard-focus'),
+            transitioning: [outer, inner].some(node => node.getAnimations().some(a => a instanceof CSSTransition)),
+            outer: edge(getComputedStyle(outer)), inner: edge(input),
+            outline: { width: input.outlineWidth, style: input.outlineStyle, color: rgba(input.outlineColor) },
+            foreground: rgba(tokens.getPropertyValue('--text')), focus: rgba(tokens.getPropertyValue('--focus')),
+            background: rgba(input.backgroundColor),
+          };
+        });
+        expect(state).toMatchObject({ focused: true, keyboard, transitioning: false });
+        for (const edge of [state.outer, state.inner]) {
+          expect(edge).toMatchObject({ width: '1px', style: 'solid' });
+          if (more) {
+            expect(edge.color[3]).toBe(255);
+            expect(edge.color).toEqual(state.foreground);
+          }
+        }
+        const luminance = (color: number[]) => color.slice(0, 3).map(channel => {
+          const c = channel / 255;
+          return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        }).reduce((sum, channel, i) => sum + channel * [0.2126, 0.7152, 0.0722][i], 0);
+        const contrastAgainstInput = (color: number[]) => {
+          expect(state.background[3]).toBe(255);
+          const a = luminance(color), b = luminance(state.background);
+          return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        };
+        if (more) expect(contrastAgainstInput(state.inner.color)).toBeGreaterThanOrEqual(3);
+        if (!more) {
+          const alpha = state.outer.color[3] / 255;
+          expect(alpha).toBeGreaterThan(0.1);
+          expect(alpha).toBeLessThan(0.2);
+          if (keyboard) expect(state.inner.color).toEqual(state.outline.color);
+          else expect(state.inner.color[3]).toBe(0);
+        }
+        if (keyboard) {
+          expect(state.outline).toEqual({ width: '2px', style: 'solid', color: state.focus });
+          expect(state.outline.color[3]).toBe(255);
+          expect(contrastAgainstInput(state.outline.color)).toBeGreaterThanOrEqual(3);
+          expect(state.outline.color).not.toEqual(state.outer.color);
+        } else {
+          expect(state.outline.style).toBe('none');
+        }
+      }).toPass({ timeout: 5000 });
+    };
+
+    await field.click();
+    // A nonempty draft keeps the real caret focused, rather than triggering the 2 s idle-empty park.
+    await field.fill('Contrast fixture');
+    await check('pointer');
+    await page.keyboard.press('Tab');
+    await expect(field).not.toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await check('keyboard');
     await page.emulateMedia({ colorScheme: theme, contrast: 'more' });
-    await expect.poll(async () => alpha(await border('#composer-area .composer'))).toBe(1);
+    await check('keyboard', true);
+    await field.click();
+    await check('pointer', true);
   });
 }
 

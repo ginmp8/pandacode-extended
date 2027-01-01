@@ -2,16 +2,22 @@
 import type { WebServerStatus } from './web-server-settings';
 
 const LOCAL_HOST = '127.0.0.1', DEFAULT_PORT = 47322, AUTO_PORT = 54321, MAX_TRUSTED = 8;
-let tokenGeneration = 0, host = LOCAL_HOST, enabled = false, cliStarted = false, configuredHost = LOCAL_HOST, configuredPort = DEFAULT_PORT, allowedHosts: string[] = [], port = 0, clients = 0, serial = 0, token = nextToken();
+let tokenGeneration = 0, host = LOCAL_HOST, enabled = false, cliStarted = false, configuredHost = LOCAL_HOST, configuredPort = DEFAULT_PORT, allowedHosts: string[] = [], port = 0, clients = 0, localSessions = 0, serial = 0, pairSerial = 0, token = nextToken();
 
 function nextToken(): string {
   serial += 1;
   return `preview-token-${serial.toString(36).padStart(4, '0')}`;
 }
+function nextPairTicket(): string {
+  pairSerial += 1;
+  return `preview-pair-${pairSerial.toString(36).padStart(4, '0')}`;
+}
 function loopback(address: string): boolean {
   const text = address.trim().toLowerCase();
   const bare = text.startsWith('[') && text.endsWith(']') ? text.slice(1, -1) : text;
-  return bare === '::1' || bare === 'localhost' || bare === '0:0:0:0:0:0:0:1' || /^127(?:\.|$)/.test(bare);
+  // IPv4-mapped IPv6 (::ffff:127.x.y.z) is loopback too, as Rust's to_canonical().is_loopback() sees it.
+  const canonical = bare.replace(/^::ffff:/, '');
+  return canonical === '::1' || canonical === 'localhost' || canonical === '0:0:0:0:0:0:0:1' || /^127(?:\.|$)/.test(canonical);
 }
 function displayHost(address: string): string {
   const text = address.trim();
@@ -24,7 +30,7 @@ function sessionBase(): string {
 function status(): WebServerStatus {
   const running = (enabled || cliStarted) && port > 0;
   const url = running ? sessionBase() : null;
-  return { enabled, running, host, port: running ? port : 0, configuredPort, configuredHost, allowedHosts: [...allowedHosts], url, tokenUrl: url ? `${url}/#token=${token}` : null, clients: running ? clients : 0, error: null, tokenGeneration: running ? tokenGeneration : 0 };
+  return { enabled, running, host, port: running ? port : 0, configuredPort, configuredHost, allowedHosts: [...allowedHosts], url, tokenUrl: url ? `${url}/#token=${token}` : null, clients: running ? clients : 0, localSessions, error: null, tokenGeneration: running ? tokenGeneration : 0 };
 }
 /** What `web-server-changed` carries: like Rust's status_redacted(), never the token link. */
 function redacted(): WebServerStatus { return { ...status(), tokenUrl: null }; }
@@ -72,6 +78,7 @@ export function invokeWebServer<T>(command: string, args: Record<string, any>, e
 function handle(command: string, args: Record<string, any>, emit: (name: string, payload: unknown) => void): unknown {
   const w = window as any;
   w.__webServerClients ??= (count: number) => { clients = Math.max(0, Math.floor(count)); emit('web-server-changed', redacted()); return status(); };
+  w.__webServerLocalSessions ??= (count: number) => { localSessions = Math.max(0, Math.floor(count)); emit('web-server-changed', redacted()); return status(); };
   // A server started by `pandacode --port N`: live, while the saved setting stays off.
   w.__webServerCliStart ??= (cliPort: number, cliHost = LOCAL_HOST) => { if (!status().running) tokenGeneration = 1; cliStarted = true; host = validHost(cliHost); port = validPort(cliPort) || AUTO_PORT; emit('web-server-changed', redacted()); return status(); };
   switch (command) {
@@ -105,6 +112,16 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
     }
     case 'web_server_rotate_token':
       token = nextToken(); clients = 0; tokenGeneration += 1;
+      emit('web-server-changed', redacted());
+      return status();
+    case 'web_server_local_launch': {
+      if (!status().running) throw new Error('The web server is not running.');
+      if (!loopback(host)) throw new Error('Local browser pairing is only available on a loopback bind address.');
+      const authority = `${displayHost(host)}:${port}`;
+      return `http://${authority}/#pair=${nextPairTicket()}`;
+    }
+    case 'web_server_revoke_local':
+      localSessions = 0;
       emit('web-server-changed', redacted());
       return status();
     default: throw new Error(`Unknown web server command: ${command}`);

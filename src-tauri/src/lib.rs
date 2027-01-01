@@ -15590,6 +15590,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         web_server::web_server_status,
         web_server::web_server_configure,
         web_server::web_server_rotate_token,
+        web_server::web_server_local_launch,
+        web_server::web_server_revoke_local,
         web_server::app_version,
         early_startup::boot_painted,
         cloud::commands::cloud_colab_uv_install,

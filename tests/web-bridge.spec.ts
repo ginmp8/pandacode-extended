@@ -12,20 +12,40 @@ type Controls = {
   fail: Map<string, { status: number; body: unknown; closeFirst?: number }>;
   refuseSockets: boolean;
   beforeReply?: (command: string, args: Record<string, unknown>) => Promise<void> | void;
+  pairRequests: { ticket?: string; hashAtRequest: string }[];
 };
-type WebPage = { page: Page; subscriptions: Set<string>; commands: string[]; socket: () => WebSocketRoute; controls: Controls };
+type OpenOptions = { local?: boolean; hash?: string; pairStatus?: number; ready?: boolean };
+type WebPage = { page: Page; subscriptions: Set<string>; commands: string[]; invokeAuth: (string | undefined)[]; authFrames: { type: string; token?: string; local?: boolean }[]; socket: () => WebSocketRoute; controls: Controls };
 
-async function openWebMode(page: Page, host = page): Promise<WebPage> {
+async function openWebMode(page: Page, host = page, options: OpenOptions = {}): Promise<WebPage> {
   await page.route(url => url.pathname === '/', async route => {
     const response = await route.fetch();
     const html = (await response.text()).replace('<head>', '<head><meta name="pandacode-web" content="1"/>');
     await route.fulfill({ response, body: html });
   });
-  await page.route('**/api/auth', route => route.fulfill({ status: 200, body: '' }));
+  await page.route('**/api/auth', route => route.fulfill({ status: options.pairStatus === 401 ? 401 : 200, body: '' }));
   const commands: string[] = [];
-  const controls: Controls = { fail: new Map(), refuseSockets: false };
+  const invokeAuth: (string | undefined)[] = [];
+  const controls: Controls = { fail: new Map(), refuseSockets: false, pairRequests: [] };
+  if (options.local || options.pairStatus !== undefined) {
+    await page.route('**/api/local/pair', async route => {
+      const body = route.request().postDataJSON() as { ticket?: string } | null;
+      controls.pairRequests.push({ ticket: body?.ticket, hashAtRequest: new URL(page.url()).hash });
+      if (options.pairStatus && options.pairStatus !== 200) {
+        await route.fulfill({ status: options.pairStatus, contentType: 'application/json', body: JSON.stringify({ error: 'Pairing expired or revoked.' }) });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'set-cookie': 'pandacode_local=test-local-session; HttpOnly; SameSite=Strict; Path=/' },
+        body: JSON.stringify({ ok: true, local: true }),
+      });
+    });
+  }
   let current: WebSocketRoute | undefined;
   await page.route('**/api/invoke', async route => {
+    invokeAuth.push(route.request().headers()['authorization']);
     const { command, args } = route.request().postDataJSON() as { command: string; args: Record<string, unknown> };
     commands.push(command);
     const failure = controls.fail.get(command);
@@ -43,22 +63,29 @@ async function openWebMode(page: Page, host = page): Promise<WebPage> {
     await route.fulfill({ status: 200, contentType: 'application/json', body: reply.value === undefined ? '' : JSON.stringify(reply.value) });
   });
   const subscriptions = new Set<string>();
+  const authFrames: { type: string; token?: string; local?: boolean }[] = [];
   await page.routeWebSocket(/\/api\/events$/, ws => {
     if (controls.refuseSockets) { void ws.close({ code: 4000, reason: 'Unavailable' }); return; }
     current = ws;
     subscriptions.clear();
     ws.onMessage(message => {
-      const frame = JSON.parse(String(message)) as { type: string; token?: string; event?: string };
-      if (frame.type === 'auth') ws.send(JSON.stringify({ type: frame.token === 'test-token' ? 'ready' : 'error' }));
+      const frame = JSON.parse(String(message)) as { type: string; token?: string; local?: boolean; event?: string };
+      if (frame.type === 'auth') {
+        authFrames.push(frame);
+        const ok = frame.local === true ? Boolean(options.local) : frame.token === 'test-token';
+        ws.send(JSON.stringify({ type: ok ? 'ready' : 'error' }));
+      }
       else if (frame.type === 'subscribe' && frame.event) subscriptions.add(frame.event);
       else if (frame.type === 'unsubscribe' && frame.event) subscriptions.delete(frame.event);
     });
   });
-  await page.goto('/#token=test-token');
-  await page.locator('#navigation .task-item').first().waitFor();
-  // Once the app has subscribed to the session list, the startup subscriptions are in.
-  await expect.poll(() => subscriptions.has('sessions-changed')).toBe(true);
-  return { page, subscriptions, commands, socket: () => current!, controls };
+  await page.goto(options.hash ? `/${options.hash}` : '/#token=test-token');
+  if (options.ready !== false) {
+    await page.locator('#navigation .task-item').first().waitFor();
+    // Once the app has subscribed to the session list, the startup subscriptions are in.
+    await expect.poll(() => subscriptions.has('sessions-changed')).toBe(true);
+  }
+  return { page, subscriptions, commands, invokeAuth, authFrames, socket: () => current!, controls };
 }
 
 const selected = (page: Page) => page.locator('#navigation .task-item.selected');
@@ -803,6 +830,58 @@ test.describe('web mode', () => {
     expect(new URL(page.url()).hash).toBe('');
     await expect(page.locator('.web-auth-gate')).toHaveCount(0);
     expect(await page.evaluate(() => sessionStorage.getItem('pandacode.web.token'))).toBe('test-token');
+  });
+
+  test('local pairing exchanges the ticket for an HttpOnly cookie session, strips it and reconnects by cookie', async ({ page }) => {
+    const logs: string[] = [];
+    page.on('console', message => logs.push(message.text()));
+    const web = await openWebMode(page, page, { local: true, hash: '#pair=test-pair-ticket' });
+    expect(new URL(page.url()).hash).toBe('');
+    expect(web.controls.pairRequests).toHaveLength(1);
+    expect(web.controls.pairRequests[0]).toEqual({ ticket: 'test-pair-ticket', hashAtRequest: '' });
+    await expect(page.locator('dialog.web-auth-gate')).toHaveCount(0);
+    expect(web.authFrames[0]).toEqual({ type: 'auth', local: true });
+    expect(web.invokeAuth.length).toBeGreaterThan(0);
+    expect(web.invokeAuth.every(auth => auth === undefined)).toBe(true);
+    const stored = await page.evaluate(() => ({
+      token: sessionStorage.getItem('pandacode.web.token'),
+      session: JSON.stringify(Object.fromEntries(Object.entries(sessionStorage))),
+      local: JSON.stringify(Object.fromEntries(Object.entries(localStorage))),
+    }));
+    expect(stored.token).toBeNull();
+    expect(stored.session).not.toContain('test-pair-ticket');
+    expect(stored.local).not.toContain('test-pair-ticket');
+    expect(logs.join('\n')).not.toContain('test-pair-ticket');
+    expect(logs.join('\n')).not.toContain('test-local-session');
+    const cookie = (await page.context().cookies()).find(item => item.name === 'pandacode_local');
+    expect(cookie).toMatchObject({ httpOnly: true, sameSite: 'Strict' });
+
+    // Reload with no fragment/token: the browser sends its cookie and reconnects locally.
+    await page.reload();
+    await page.locator('#navigation .task-item').first().waitFor();
+    await expect.poll(() => web.subscriptions.has('sessions-changed')).toBe(true);
+    expect(web.controls.pairRequests).toHaveLength(1);
+    await expect(page.locator('dialog.web-auth-gate')).toHaveCount(0);
+    await expect.poll(() => web.authFrames.at(-1)).toEqual({ type: 'auth', local: true });
+  });
+
+  test('an expired local pair ticket opens the gate with a clear notice and is never retried or stored', async ({ page }) => {
+    const web = await openWebMode(page, page, { local: true, hash: '#pair=expired-ticket', pairStatus: 401, ready: false });
+    const gate = page.locator('dialog.web-auth-gate');
+    await expect(gate).toBeVisible();
+    await expect(gate).toContainText('expired or was revoked');
+    await expect(gate).toContainText('Open in PandaCode');
+    expect(new URL(page.url()).hash).toBe('');
+    expect(web.controls.pairRequests).toHaveLength(1);
+    expect(web.controls.pairRequests[0]).toEqual({ ticket: 'expired-ticket', hashAtRequest: '' });
+    const stored = await page.evaluate(() => ({
+      token: sessionStorage.getItem('pandacode.web.token'),
+      all: JSON.stringify(Object.fromEntries(Object.entries(sessionStorage))) + JSON.stringify(Object.fromEntries(Object.entries(localStorage))),
+    }));
+    expect(stored.token).toBeNull();
+    expect(stored.all).not.toContain('expired-ticket');
+    await page.waitForTimeout(500);
+    expect(web.controls.pairRequests).toHaveLength(1);
   });
 
   test('desktop navigation events never switch the task open in a browser tab', async ({ page }) => {

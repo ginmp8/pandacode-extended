@@ -25,6 +25,8 @@ export interface WebServerStatus {
   error: string | null;
   /** Bumps on every start and token rotation; events carry it so a rotation elsewhere is noticed. */
   tokenGeneration?: number;
+  /** Active local browser sessions paired through Open in the desktop app. */
+  localSessions?: number;
 }
 
 export interface WebServerHost {
@@ -42,7 +44,7 @@ export type AllowedHostsParse = { ok: true; hosts: string[] } | { ok: false; err
 export const MAX_PORT = 65535;
 export const MAX_ALLOWED_HOSTS = 8;
 const PORT_RANGE_ERROR = `Enter a port between 0 and ${MAX_PORT} (0 picks an open port automatically).`;
-const SERVE_TIP = 'Serves this live PandaCode session to a browser with a secret access token. By default it listens only on 127.0.0.1; to reach it from another machine, forward the port over an SSH tunnel or add a trusted host name.';
+const SERVE_TIP = 'Serves this live PandaCode session to a browser with a secret access token. By default it listens only on 127.0.0.1; Open in the desktop app pairs this computer automatically without a token, while other devices, trusted host names and tunnels still need the token link. To reach it from another machine, forward the port over an SSH tunnel or add a trusted host name.';
 const PORT_TIP = 'Any open port from 1 to 65535, or 0 to let the system choose one. A browser tab that applies the change moves to the new port; other connected browsers disconnect and need the new link.';
 const HOST_TIP = 'The IP address the web server binds to. 127.0.0.1 accepts connections from this computer only; 0.0.0.0 or a private Tailscale address lets other machines reach it. The secret access token is still required.';
 const ALLOWED_HOSTS_TIP = 'Host names the server accepts in a browser address, such as a Tailscale MagicDNS name (my-mac.tail1234.ts.net). Enter up to 8, lowercase, separated by commas. With a loopback bind, the session link uses https://<first name> and still needs the access token.';
@@ -63,6 +65,11 @@ export function isLoopbackHost(host: string): boolean {
   const text = String(host ?? '').trim().toLowerCase();
   // IPv4-mapped IPv6 (::ffff:127.x.y.z) is loopback too, as Rust's to_canonical().is_loopback() sees it.
   return LOOPBACK_HOSTS.has(text) || LOOPBACK_V4.test(text.replace(/^::ffff:/, ''));
+}
+
+/** Desktop Open on a running loopback server launches a paired local browser tab instead of a token link. */
+export function usesDesktopLocalLaunch(status: Pick<WebServerStatus, 'running' | 'host'>, inBrowser: boolean): boolean {
+  return !inBrowser && status.running && isLoopbackHost(status.host);
 }
 
 /** Set from `bridge.webMode` at mount (loaded lazily so the pure helpers stay importable in Node tests). */
@@ -261,15 +268,18 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
   }
   function linkBlock(s: WebServerStatus): string {
     if (!(s.running && s.url)) return '';
-    // Events carry no token link; until web_server_status returns it, Open and Copy wait.
-    const linkWait = s.tokenUrl ? '' : 'disabled aria-busy="true"';
-    return `<div class="web-server-link" data-row="link"><div class="web-server-link-head"><code class="web-server-url">${escape(reachableDisplayUrl(s.url, location.origin, inWebBrowser()))}</code><span class="remote-badge">Token in link</span></div><div class="web-server-link-actions"><button type="button" class="primary-button" data-web-open ${linkWait}>Open</button><button type="button" class="secondary-button" data-web-copy ${linkWait}>${icon('copy')}Copy link</button><button type="button" class="secondary-button" data-web-rotate ${saving ? 'disabled' : ''}>New token</button></div>${reachNote(s)}${trustedNote(s)}</div>`;
+    // Events carry no token link; until web_server_status returns it, Open and Copy wait (local Open needs no token link).
+    const copyWait = s.tokenUrl ? '' : 'disabled aria-busy="true"';
+    const openWait = s.tokenUrl || usesDesktopLocalLaunch(s, inWebBrowser()) ? '' : 'disabled aria-busy="true"';
+    const revoke = (s.localSessions ?? 0) > 0
+      ? `<button type="button" class="secondary-button" data-web-revoke-local ${saving ? 'disabled' : ''}>Revoke local browsers</button>` : '';
+    return `<div class="web-server-link" data-row="link"><div class="web-server-link-head"><code class="web-server-url">${escape(reachableDisplayUrl(s.url, location.origin, inWebBrowser()))}</code><span class="remote-badge">Token in link</span></div><div class="web-server-link-actions"><button type="button" class="primary-button" data-web-open ${openWait}>Open</button><button type="button" class="secondary-button" data-web-copy ${copyWait}>${icon('copy')}Copy link</button><button type="button" class="secondary-button" data-web-rotate ${saving ? 'disabled' : ''}>New token</button>${revoke}</div>${reachNote(s)}${trustedNote(s)}</div>`;
   }
   function reachNote(s: WebServerStatus): string {
     const displayHost = escape(formatHost(s.host || LOCAL_HOST));
     // A browser tab may be on another machine (SSH tunnel), so it names the machine running PandaCode.
     const machine = inWebBrowser() ? 'the PandaCode machine' : 'this computer';
-    if (isLoopbackHost(s.host)) return `<p class="web-server-note">Only reachable from ${machine} (${displayHost}). From another machine, forward with <code>ssh -L ${s.port}:${displayHost}:${s.port} &lt;host&gt;</code>.</p>`;
+    if (isLoopbackHost(s.host)) return `<p class="web-server-note">Only reachable from ${machine} (${displayHost}). Open from PandaCode on ${machine} pairs that browser automatically without a token; other devices need the token link. From another machine, forward with <code>ssh -L ${s.port}:${displayHost}:${s.port} &lt;host&gt;</code>.</p>`;
     return `<p class="web-server-note web-server-note-warn"><span class="web-server-note-icon" data-state-tone="warn" aria-hidden="true">${icon('alert')}</span><span>Listening on ${escape(formatHost(s.host))} over plain HTTP — traffic and the access token are unencrypted unless on a private Tailscale/WireGuard network. Prefer 127.0.0.1 with an SSH tunnel.</span></p>`;
   }
   /** With trusted names saved, say which names they are and, on loopback, that the link uses the first one. */
@@ -295,7 +305,10 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
   function rotateConfirm(): string {
     if (!confirmingRotate || !status?.running) return '';
     const others = otherClients(status), noun = others === 1 ? 'browser' : 'browsers';
-    const detail = inWebBrowser() ? `${others} other connected ${noun} will disconnect and need the new link. This tab stays signed in.` : `${others} connected ${noun} will disconnect and need the new link.`;
+    const local = (status.localSessions ?? 0) > 0;
+    const detail = local
+      ? `${others} connected ${noun} may disconnect; token-authenticated browsers will need the new link. Locally paired browsers stay connected until you choose Revoke local browsers.`
+      : inWebBrowser() ? `${others} other connected ${noun} will disconnect and need the new link. This tab stays signed in.` : `${others} connected ${noun} will disconnect and need the new link.`;
     return `<div class="setting-row web-server-confirm" role="group" aria-label="Generate a new access token?"><div><strong>Generate a new access token?</strong><small>${escape(detail)}</small></div><div class="web-server-confirm-actions"><button type="button" class="secondary-button" data-web-cancel-rotate>Cancel</button><button type="button" class="secondary-button" data-web-confirm-rotate><span class="web-server-confirm-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span>New token</button></div></div>`;
   }
   function cancelRotate(): void {
@@ -344,6 +357,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
       // Older/partial replies (and test events) predate these fields: keep the last known saved values.
       configuredHost: typeof next.configuredHost === 'string' && next.configuredHost.trim() ? next.configuredHost.trim() : hostSaved(),
       allowedHosts: Array.isArray(next.allowedHosts) ? allowedHostsOf(next) : allowedHostsOf(status),
+      localSessions: typeof next.localSessions === 'number' ? next.localSessions : status?.localSessions,
     };
     // A stopped server (here or elsewhere) has nothing left to confirm.
     if (!next.running) { confirmingStop = false; confirmingRotate = false; confirmingPort = null; }
@@ -383,6 +397,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     if (active.hasAttribute('data-web-apply-hosts')) return '#web-server-allowed-hosts';
     if (active.hasAttribute('data-web-apply')) return '#web-server-port';
     if (active.hasAttribute('data-web-rotate')) return '[data-web-rotate]';
+    if (active.hasAttribute('data-web-revoke-local')) return '[data-web-rotate]';
     if (active.hasAttribute('data-web-stop-confirm')) return '#web-server-enabled';
     return '';
   }
@@ -448,27 +463,72 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     const before = status.running ? status.port : 0;
     void save('web_server_configure', configureArgs({ port }), 'port', next => { settlePort(); followPort(before, next); });
   }
-  /** A browser tab served on the old port follows the server to the new one. */
+  /** A browser tab served on the old port follows the server to the new one. A locally paired
+   *  tab stays on its cookie session and moves to the bare new origin; token tabs carry the link. */
   function followPort(before: number, next: WebServerStatus): void {
-    if (!inWebBrowser() || !before || !next.running || next.port === before || !next.tokenUrl) return;
-    const target = movedSessionUrl(next.port, next.tokenUrl, location);
-    host.notify(`Moving to port ${next.port}…`);
-    if ((window as any).__webServerTestInWebMode) (window as any).__webServerLastRedirect = target;
-    else window.location.assign(target);
+    if (!inWebBrowser() || !before || !next.running || next.port === before) return;
+    const move = (local: boolean) => {
+      if (disposed) return;
+      const tokenTarget = next.tokenUrl ? movedSessionUrl(next.port, next.tokenUrl, location) : '';
+      const target = local ? `${location.protocol}//${formatHost(location.hostname)}:${next.port}/` : tokenTarget;
+      if (!target) return;
+      host.notify(`Moving to port ${next.port}…`);
+      if ((window as any).__webServerTestInWebMode) (window as any).__webServerLastRedirect = target;
+      else window.location.assign(target);
+    };
+    void import('./web-bridge')
+      .then(bridge => move(Boolean((bridge as { isLocalWebAuth?: () => boolean }).isLocalWebAuth?.())))
+      .catch(() => move(false));
+  }
+  /** Opens the running server in a browser. On a desktop loopback bind, launches a paired local tab
+   *  (the returned launch URL is passed straight to the host and never displayed, copied or logged). */
+  async function openSession(): Promise<void> {
+    const current = status;
+    if (!current || !current.running) return;
+    if (usesDesktopLocalLaunch(current, inWebBrowser())) {
+      try {
+        const launch = await host.call<string>('web_server_local_launch');
+        if (disposed) return;
+        await host.openUrl(launch);
+      } catch (e) { if (!disposed) fail(e, 'link'); }
+      return;
+    }
+    if (inWebBrowser() && isLoopbackHost(current.host)) {
+      try {
+        const bridge = await import('./web-bridge') as { isLocalWebAuth?: () => boolean };
+        if (bridge.isLocalWebAuth?.()) {
+          const origin = httpOrigin(location.origin) ?? location.origin;
+          await host.openUrl(`${origin.replace(/\/$/, '')}/`);
+          return;
+        }
+      } catch { /* fall back to the token link */ }
+    }
+    if (!current.tokenUrl) return;
+    await host.openUrl(sessionLink(current)).catch(e => { if (!disposed) fail(e, 'link'); });
+  }
+  /** Signs out every locally paired browser (keeps token-authenticated tabs as they are). */
+  async function revokeLocal(): Promise<void> {
+    await save('web_server_revoke_local', undefined, 'link', () => {
+      host.notify('Local browsers signed out');
+    });
   }
   /** New token. In a browser tab, the bridge is told a rotation is under way (so the old token's 4001 close
    *  does not flash the sign-in gate, even over a slow tunnel) until this tab has adopted the new token. */
   async function rotateToken(): Promise<void> {
-    type Bridge = typeof import('./web-bridge') & { beginWebTokenRotation?: () => () => void };
-    let bridge: Bridge | undefined, release: (() => void) | undefined;
+    type Bridge = typeof import('./web-bridge') & { beginWebTokenRotation?: () => () => void; isLocalWebAuth?: () => boolean };
+    let bridge: Bridge | undefined, release: (() => void) | undefined, local = false;
     if (webMode) {
-      try { bridge = await import('./web-bridge') as Bridge; release = bridge.beginWebTokenRotation?.(); }
-      catch (e) { fail(e, 'link'); return; }
+      try {
+        bridge = await import('./web-bridge') as Bridge;
+        local = Boolean(bridge.isLocalWebAuth?.());
+        if (!local) release = bridge.beginWebTokenRotation?.();
+      } catch (e) { fail(e, 'link'); return; }
     }
     try {
       await save('web_server_rotate_token', undefined, 'link', next => {
         host.notify('Access token rotated');
-        if (bridge && next.tokenUrl && !bridge.adoptWebToken(next.tokenUrl)) throw new Error('The new access token could not be read. Copy the link from the desktop app.');
+        // A locally paired tab keeps its cookie session and socket across token rotation.
+        if (bridge && !local && next.tokenUrl && !bridge.adoptWebToken(next.tokenUrl)) throw new Error('The new access token could not be read. Copy the link from the desktop app.');
       });
     } finally { release?.(); }
   }
@@ -532,8 +592,9 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     else if (button.hasAttribute('data-web-apply')) applyPort();
     else if (button.hasAttribute('data-web-apply-host')) applyHost();
     else if (button.hasAttribute('data-web-apply-hosts')) applyAllowedHosts();
-    else if (button.hasAttribute('data-web-open') && status?.tokenUrl) void host.openUrl(sessionLink(status)).catch(e => fail(e, 'link'));
+    else if (button.hasAttribute('data-web-open')) void openSession();
     else if (button.hasAttribute('data-web-copy')) copyLink();
+    else if (button.hasAttribute('data-web-revoke-local')) void revokeLocal();
     else if (button.hasAttribute('data-web-rotate')) {
       if (status && otherClients(status) > 0) { openConfirm('rotate'); error = ''; errorTarget = ''; render(); root.querySelector<HTMLElement>('[data-web-cancel-rotate]')?.focus(); }
       else void rotateToken();

@@ -14,7 +14,7 @@ export async function load(url, context, next) {
   return next(url, context);
 }`;
 register(`data:text/javascript,${encodeURIComponent(hooks)}`);
-const { parsePortInput, parseHostInput, parseAllowedHostsInput, MAX_PORT, MAX_ALLOWED_HOSTS, formatHost, isLoopbackHost, reachableSessionUrl, reachableDisplayUrl, movedSessionUrl } = await import('../src/web-server-settings.ts');
+const { parsePortInput, parseHostInput, parseAllowedHostsInput, MAX_PORT, MAX_ALLOWED_HOSTS, formatHost, isLoopbackHost, usesDesktopLocalLaunch, reachableSessionUrl, reachableDisplayUrl, movedSessionUrl } = await import('../src/web-server-settings.ts');
 
 test('accepts every port from 0 (automatic) to 65535', () => {
   for (const port of [0, 80, 3000, 47322, 65535]) assert.deepEqual(parsePortInput(String(port)), { ok: true, port });
@@ -81,6 +81,16 @@ test('isLoopbackHost accepts IPv4-mapped loopback (::ffff:127.x.y.z) like Rust',
 test('isLoopbackHost covers all of 127.0.0.0/8, like Rust is_loopback()', () => {
   for (const host of ['127.0.0.2', '127.255.255.254', '127.1.2.3', '0:0:0:0:0:0:0:1']) assert.equal(isLoopbackHost(host), true, host);
   for (const host of ['127.0.0.256', '127.0.1', '128.0.0.1', '127.0.0.1.5', '1127.0.0.1', '127.00.0.1x']) assert.equal(isLoopbackHost(host), false, host);
+});
+
+test('usesDesktopLocalLaunch only for a running desktop loopback server', () => {
+  assert.equal(usesDesktopLocalLaunch({ running: true, host: '127.0.0.1' }, false), true);
+  assert.equal(usesDesktopLocalLaunch({ running: true, host: '::1' }, false), true);
+  assert.equal(usesDesktopLocalLaunch({ running: true, host: '127.0.0.2' }, false), true);
+  assert.equal(usesDesktopLocalLaunch({ running: true, host: '127.0.0.1' }, true), false, 'a browser tab keeps the token link');
+  assert.equal(usesDesktopLocalLaunch({ running: true, host: '0.0.0.0' }, false), false);
+  assert.equal(usesDesktopLocalLaunch({ running: true, host: '100.64.0.7' }, false), false);
+  assert.equal(usesDesktopLocalLaunch({ running: false, host: '127.0.0.1' }, false), false);
 });
 
 test('reachableSessionUrl keeps the browser tab\'s origin (an SSH tunnel) with the token', () => {
@@ -178,4 +188,45 @@ test('parseAllowedHostsInput caps the list after de-duplicating', () => {
 
 test('parseAllowedHostsInput tolerates non-string input without throwing', () => {
   for (const raw of [undefined, null, 42, {}]) assert.equal(parseAllowedHostsInput(raw).ok, false, String(raw));
+});
+
+test('preview local launch issues a loopback pair link without opening a session and revoke clears paired local sessions', async () => {
+  const prior = globalThis.window;
+  globalThis.window = {};
+  try {
+    const { invokeWebServer } = await import(`../src/preview-web-server.ts?preview=${Date.now()}`);
+    const events = [];
+    const call = (command, args = {}) => invokeWebServer(command, args, (name, payload) => events.push({ name, payload }));
+    let status = await call('web_server_status');
+    assert.equal(status.localSessions, 0);
+    await call('web_server_configure', { enabled: true, port: 47322 });
+    events.length = 0;
+    const launch = await call('web_server_local_launch');
+    assert.match(launch, /^http:\/\/127\.0\.0\.1:47322\/#pair=preview-pair-/);
+    status = await call('web_server_status');
+    assert.equal(status.localSessions, 0);
+    assert.equal(events.length, 0, 'minting a pair ticket does not emit a session change');
+    // Simulate a browser completing pairing through the preview's existing local-session seam.
+    globalThis.window.__webServerLocalSessions(1);
+    status = await call('web_server_status');
+    assert.equal(status.localSessions, 1);
+    events.length = 0;
+    status = await call('web_server_revoke_local');
+    assert.equal(status.localSessions, 0);
+    assert.equal(status.tokenUrl.startsWith('http://127.0.0.1:47322/#token='), true, 'the token link still works');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].name, 'web-server-changed');
+    assert.equal(events[0].payload.localSessions, 0);
+    assert.equal(events[0].payload.tokenUrl, null, 'events stay redacted');
+    await call('web_server_configure', { enabled: true, host: '::ffff:127.0.0.1', port: 47322 });
+    const mappedLaunch = await call('web_server_local_launch');
+    assert.match(mappedLaunch, /^http:\/\/\[::ffff:127\.0\.0\.1\]:47322\/#pair=preview-pair-/);
+    await call('web_server_configure', { enabled: true, host: '0.0.0.0', port: 47322 });
+    await assert.rejects(call('web_server_local_launch'), /loopback/);
+    await call('web_server_configure', { enabled: false });
+    await assert.rejects(call('web_server_local_launch'), /not running/);
+  } finally {
+    if (prior === undefined) delete globalThis.window;
+    else globalThis.window = prior;
+  }
 });

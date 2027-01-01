@@ -12,8 +12,10 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -36,6 +38,14 @@ use gate::{forced_unattended, refused_while_computer_use, COMPUTER_USE_WEB_ERROR
 /// Port used until the user picks another (next to the bots' web chat on 47321).
 pub(crate) const DEFAULT_PORT: u16 = 47_322;
 const CONFIG_FILE: &str = "web-server.json";
+const LOCAL_SESSIONS_FILE: &str = "web-local-sessions.json";
+const MAX_LOCAL_SESSIONS: usize = 64;
+/// Upper bound on the persisted local-session file (64 hashes of 64 hex chars each stay well
+/// under this); loading reads at most this plus one byte and treats an oversize file as empty.
+const MAX_LOCAL_SESSIONS_FILE_BYTES: usize = 64 * 1024;
+const MAX_LAUNCH_TICKETS: usize = 16;
+const LOCAL_LAUNCH_TTL: Duration = Duration::from_secs(60);
+const LOCAL_COOKIE: &str = "pandacode_local";
 /// Emitted (with a [`WebServerStatus`]) whenever the server starts, stops, rotates its
 /// token or gains or loses a client.
 const CHANGED_EVENT: &str = "web-server-changed";
@@ -216,6 +226,118 @@ fn save_config(dir: &Path, config: Config) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         format!("Could not save the web server settings: {error}")
     })
+}
+
+// ---- Local browser sessions ----
+
+/// SHA-256 of a local session secret, as 64 lowercase hex characters. Only this hash is kept
+/// in memory and in `web-local-sessions.json`; the raw secret exists only in the HttpOnly
+/// session cookie sent to the browser that paired.
+fn hash_secret(secret: &str) -> String {
+    format!("{:x}", Sha256::digest(secret.as_bytes()))
+}
+
+/// A secret (launch ticket or local session cookie) is 64 lowercase hex characters.
+fn valid_secret(secret: &str) -> bool {
+    secret.len() == 64 && secret.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct LocalSessionsFile {
+    #[serde(default)]
+    sessions: Vec<String>,
+}
+
+/// App-owned local browser sessions: only SHA-256 hashes, bounded FIFO, persisted atomically
+/// (0600 on Unix) so a loopback browser stays paired across server restarts and new
+/// [`WebServer`] instances on the same directory. Missing, corrupt or oversize files load as empty.
+struct LocalSessions {
+    dir: PathBuf,
+    hashes: Vec<String>,
+    /// Lets a test pause a pair request after it consumed its ticket, before it commits the session.
+    #[cfg(test)]
+    pair_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+}
+
+impl LocalSessions {
+    fn load(dir: &Path) -> Self {
+        let mut hashes = Vec::new();
+        if let Ok(file) = std::fs::File::open(dir.join(LOCAL_SESSIONS_FILE)) {
+            let mut bytes = Vec::new();
+            if file.take((MAX_LOCAL_SESSIONS_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).is_ok()
+                && bytes.len() <= MAX_LOCAL_SESSIONS_FILE_BYTES
+            {
+                if let Ok(file) = serde_json::from_slice::<LocalSessionsFile>(&bytes) {
+                    for entry in file.sessions {
+                        if valid_secret(&entry) && !hashes.contains(&entry) {
+                            hashes.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        if hashes.len() > MAX_LOCAL_SESSIONS {
+            let skip = hashes.len() - MAX_LOCAL_SESSIONS;
+            hashes.drain(..skip);
+        }
+        Self {
+            dir: dir.to_path_buf(),
+            hashes,
+            #[cfg(test)]
+            pair_pause: None,
+        }
+    }
+
+    fn contains(&self, hash: &str) -> bool {
+        // Check every stored hash in constant time: no early exit leaks a slot.
+        self.hashes.iter().fold(false, |found, stored| same(stored, hash) | found)
+    }
+
+    fn add(&mut self, hash: String) {
+        if let Some(index) = self.hashes.iter().position(|stored| stored == &hash) {
+            self.hashes.remove(index);
+        }
+        while self.hashes.len() >= MAX_LOCAL_SESSIONS {
+            self.hashes.remove(0);
+        }
+        self.hashes.push(hash);
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let path = self.dir.join(LOCAL_SESSIONS_FILE);
+        let temp = self.dir.join(format!(".{LOCAL_SESSIONS_FILE}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let data = serde_json::to_vec_pretty(&LocalSessionsFile { sessions: self.hashes.clone() })
+            .map_err(|error| error.to_string())?;
+        let written = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&temp)?;
+            std::io::Write::write_all(&mut file, &data)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, &path)
+        })();
+        written.map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            format!("Could not save local browser sessions: {error}")
+        })
+    }
+
+    fn clear_and_save(&mut self) -> Result<(), String> {
+        let previous = std::mem::take(&mut self.hashes);
+        if let Err(error) = self.save() {
+            self.hashes = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// A pending one-time local launch ticket: only the hash and its expiry are stored.
+struct LaunchTicket {
+    hash: String,
+    expires: Instant,
 }
 
 // ---- CLI ----
@@ -516,6 +638,8 @@ pub struct WebServerStatus {
     /// tabs (which only see redacted statuses) know to fetch the new link.
     pub token_generation: u64,
     pub clients: usize,
+    /// Active app-owned local browser sessions (non-secret count; hashes only on disk).
+    pub local_sessions: usize,
     pub error: Option<String>,
 }
 
@@ -523,6 +647,10 @@ struct Running {
     shutdown_tx: watch::Sender<bool>,
     /// Fires [`ROTATE_DELAY`] after a rotation to close sockets on the retired token.
     rotate_tx: Arc<watch::Sender<u64>>,
+    /// Bumped on local-session revocation so active local sockets close.
+    revoke_tx: Arc<watch::Sender<u64>>,
+    /// Pending one-time local launch tickets (hashes and expiries only).
+    tickets: Arc<Mutex<Vec<LaunchTicket>>>,
     /// Bumped at once on rotation (see [`WebServerStatus::token_generation`]).
     token_generation: u64,
     bound_addr: SocketAddr,
@@ -577,9 +705,19 @@ pub struct WebServer {
     /// Serializes start/stop so a port switch never races another.
     ops: tokio::sync::Mutex<()>,
     hub: Arc<EventHub>,
+    /// App-owned local browser session hashes (shared across server restarts/replacements).
+    local_sessions: Arc<Mutex<LocalSessions>>,
+    /// Bumped under the session lock on local revocation so an in-flight pair cannot commit after it.
+    local_epoch: Arc<AtomicU64>,
+    /// Serializes pair ticket consumption with local revocation so a pair cannot consume an old
+    /// ticket after revocation bumps the epoch but before it clears pending tickets.
+    pairing: Arc<Mutex<()>>,
     /// Runs once right after the next settings save (tests land a rotation there).
     #[cfg(test)]
     after_save: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test pause held across revocation's session-clear and ticket-clear steps.
+    #[cfg(test)]
+    revoke_pause: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
 }
 
 /// Whether `expected` (a tab's token; `None` from the desktop) still belongs to the running
@@ -597,6 +735,7 @@ fn caller_current(state: &State, expected: Option<&str>) -> bool {
 fn take_running(state: &mut State) -> Option<oneshot::Receiver<()>> {
     let running = state.running.take()?;
     running.retired.store(true, Ordering::Release);
+    lock(&running.tickets).clear();
     let _ = running.shutdown_tx.send(true);
     Some(running.listener_dropped)
 }
@@ -704,11 +843,17 @@ impl WebServer {
     pub fn new(dir: PathBuf) -> Self {
         let config = load_config(&dir);
         let host = config.bind_host();
+        let local_sessions = Arc::new(Mutex::new(LocalSessions::load(&dir)));
         Self {
             dir,
             state: Mutex::new(State { config, host, running: None, last_error: None, next_token_generation: 0 }),
             ops: tokio::sync::Mutex::new(()),
             hub: Arc::new(EventHub::new()),
+            local_sessions,
+            local_epoch: Arc::new(AtomicU64::new(0)),
+            pairing: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            revoke_pause: Mutex::new(None),
             #[cfg(test)]
             after_save: Mutex::new(None),
         }
@@ -730,8 +875,13 @@ impl WebServer {
         }
     }
 
+    fn local_session_count(&self) -> usize {
+        lock(&self.local_sessions).hashes.len()
+    }
+
     pub fn status(&self) -> WebServerStatus {
-        status_of(&lock(&self.state), None)
+        let sessions = self.local_session_count();
+        status_of(&lock(&self.state), None, sessions)
     }
 
     /// What computer use walls (`computer::policy::web_access`), read per web-area check, so
@@ -857,7 +1007,8 @@ impl WebServer {
                 *running.allowed.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = allowed;
             }
             state.last_error = None;
-            return Ok(status_of(&state, None));
+            let sessions = lock(&self.local_sessions).hashes.len();
+            return Ok(status_of(&state, None, sessions));
         }
         // Bind the new address and save the setting first, so a busy port or a failed save
         // leaves the running server alone. Only a host change on the same port must release
@@ -908,7 +1059,7 @@ impl WebServer {
         let running = {
             let mut state = lock(&self.state);
             let generation = state.next_generation();
-            launch(listener, bound_addr, backend, self.hub.clone(), generation, allowed)
+            launch(listener, bound_addr, backend, self.hub.clone(), self.local_sessions.clone(), self.local_epoch.clone(), self.pairing.clone(), generation, allowed)
         };
         let token = running.token.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         let mut state = lock(&self.state);
@@ -918,9 +1069,10 @@ impl WebServer {
             state.config = config;
         }
         state.last_error = None;
+        let sessions = lock(&self.local_sessions).hashes.len();
         // Built before the lock goes, from this start's own token: a rotation right after
         // can't put a newer token in this reply.
-        Ok(status_of(&state, Some(&token)))
+        Ok(status_of(&state, Some(&token), sessions))
     }
 
     /// Stops the server; `persist` saves `enabled: false` with `port`.
@@ -968,7 +1120,8 @@ impl WebServer {
         let mut state = lock(&self.state);
         state.host = state.config.bind_host();
         state.last_error = None;
-        Ok(status_of(&state, None))
+        let sessions = lock(&self.local_sessions).hashes.len();
+        Ok(status_of(&state, None, sessions))
     }
 
     /// A Settings change. `expected`: from a tab, the caller's token, checked against the
@@ -1033,10 +1186,17 @@ impl WebServer {
             // The old token stops working now, for every new request and every event.
             let fresh = new_token();
             *token = fresh.clone();
+            // Pending local launch tickets are invalidated by rotation; active local sessions
+            // and local sockets survive it.
+            lock(&running.tickets).clear();
             {
                 let mut viewers = lock(&running.web_viewers);
-                viewers.active_sockets.clear();
-                viewers.sessions.clear();
+                let local = viewers.local_sockets.clone();
+                viewers.active_sockets.retain(|id| local.contains(id));
+                viewers.sessions.retain(|key, _| match key {
+                    Some(id) => local.contains(id),
+                    None => !local.is_empty(),
+                });
             }
             drop(token);
             running.token_generation = generation;
@@ -1048,16 +1208,81 @@ impl WebServer {
                 rotate_tx.send_modify(|generation| *generation += 1);
             });
             state.next_token_generation = generation;
+            let sessions = lock(&self.local_sessions).hashes.len();
             // Built before the lock goes, from the token this call wrote: a rotation right
             // after can't put its newer token in this caller's reply.
-            Ok(status_of(&state, Some(&fresh)))
+            Ok(status_of(&state, Some(&fresh), sessions))
         }
+    }
+
+    /// Mints a one-time local launch URL for a loopback-bound running server. The ticket is a
+    /// fresh 256-bit secret; only its SHA-256 hash is stored, briefly, and it is cleared by
+    /// rotation, revocation, stop or replacement. Never log or persist the returned URL.
+    pub fn create_local_launch(&self) -> Result<String, String> {
+        let state = lock(&self.state);
+        let running = state.running.as_ref().ok_or_else(|| NOT_RUNNING.to_owned())?;
+        if running.retired.load(Ordering::Acquire) {
+            return Err(NOT_RUNNING.to_owned());
+        }
+        if !running.bound_addr.ip().to_canonical().is_loopback() {
+            return Err("Local browser launch is only available when the web server is bound to a loopback address.".to_owned());
+        }
+        let now = Instant::now();
+        let ticket = new_token();
+        {
+            let mut tickets = lock(&running.tickets);
+            tickets.retain(|entry| entry.expires > now);
+            while tickets.len() >= MAX_LAUNCH_TICKETS {
+                tickets.remove(0);
+            }
+            tickets.push(LaunchTicket { hash: hash_secret(&ticket), expires: now + LOCAL_LAUNCH_TTL });
+        }
+        Ok(format!("http://{}/#pair={ticket}", url_authority(running.bound_addr)))
+    }
+
+    /// Revokes every app-owned local browser session and pending launch ticket: clears and
+    /// persists an empty session list, closes active local sockets, and leaves the master
+    /// token and token-authenticated sockets alone. A persistence failure leaves the sessions
+    /// intact and returns the error instead of reporting a revocation that would not survive restart.
+    pub fn revoke_local(&self) -> Result<WebServerStatus, String> {
+        // Hold pairing across clear+save, epoch bump and ticket clear so a pairing request
+        // cannot read the new epoch while consuming a not-yet-cleared old ticket.
+        let pairing = lock(&self.pairing);
+        {
+            let mut sessions = lock(&self.local_sessions);
+            sessions.clear_and_save()?;
+            self.local_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        #[cfg(test)]
+        {
+            let pause = lock(&self.revoke_pause).take();
+            if let Some((entered, release)) = pause {
+                entered.wait();
+                release.wait();
+            }
+        }
+        let state = lock(&self.state);
+        if let Some(running) = state.running.as_ref() {
+            lock(&running.tickets).clear();
+            running.revoke_tx.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        let sessions = lock(&self.local_sessions).hashes.len();
+        let status = status_of(&state, None, sessions);
+        drop(pairing);
+        Ok(status)
+    }
+
+    /// Alias for callers/tests naming the revoked credential explicitly.
+    #[allow(dead_code)]
+    pub fn revoke_local_sessions(&self) -> Result<WebServerStatus, String> {
+        self.revoke_local()
     }
 
     /// On app exit: stop listening and close every client; never blocks.
     pub fn shutdown(&self) {
         if let Some(running) = lock(&self.state).running.take() {
             running.retired.store(true, Ordering::Release);
+            lock(&running.tickets).clear();
             let _ = running.shutdown_tx.send(true);
         }
     }
@@ -1078,7 +1303,7 @@ fn status_url(bound: SocketAddr, allowed: &[String]) -> String {
 
 /// The status as of `state` (whose lock the caller holds). `token`: the exact token a
 /// rotation just wrote, so its reply never shows a later one; else the current token.
-fn status_of(state: &State, token: Option<&str>) -> WebServerStatus {
+fn status_of(state: &State, token: Option<&str>, local_sessions: usize) -> WebServerStatus {
     let running = state.running.as_ref();
     let allowed_hosts = match running {
         Some(running) => running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
@@ -1101,6 +1326,7 @@ fn status_of(state: &State, token: Option<&str>) -> WebServerStatus {
         token_url,
         token_generation: running.map_or(0, |running| running.token_generation),
         clients: running.map_or(0, |running| running.clients.load(Ordering::SeqCst)),
+        local_sessions,
         error: state.last_error.clone(),
     }
 }
@@ -1110,11 +1336,16 @@ fn launch(
     bound_addr: SocketAddr,
     backend: Arc<dyn Backend>,
     hub: Arc<EventHub>,
+    local_sessions: Arc<Mutex<LocalSessions>>,
+    local_epoch: Arc<AtomicU64>,
+    pairing: Arc<Mutex<()>>,
     token_generation: u64,
     allowed: Vec<String>,
 ) -> Running {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (rotate_tx, rotate_rx) = watch::channel(0u64);
+    let (revoke_tx, revoke_rx) = watch::channel(0u64);
+    let tickets = Arc::new(Mutex::new(Vec::new()));
     let token = Arc::new(RwLock::new(new_token()));
     let clients = Arc::new(AtomicUsize::new(0));
     let web_viewers = Arc::new(Mutex::new(WebViewers::default()));
@@ -1128,14 +1359,19 @@ fn launch(
         retired: retired.clone(),
         clients: clients.clone(),
         web_viewers: web_viewers.clone(),
+        local_sessions,
+        local_epoch,
+        pairing,
+        tickets: tickets.clone(),
         bound: bound_addr,
         limiter: Limiter::default(),
         shutdown: shutdown_rx,
         rotate: rotate_rx,
+        revoke: revoke_rx,
     });
     let (dropped_tx, listener_dropped) = oneshot::channel();
     tokio::spawn(accept_loop(listener, shared, dropped_tx));
-    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, allowed, retired, clients, web_viewers, listener_dropped }
+    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), revoke_tx: Arc::new(revoke_tx), tickets, token_generation, bound_addr, token, allowed, retired, clients, web_viewers, listener_dropped }
 }
 
 // ---- Tauri side ----
@@ -1368,6 +1604,18 @@ pub(crate) fn web_server_rotate_token(app: tauri::AppHandle, state: tauri::State
 }
 
 #[tauri::command]
+pub(crate) fn web_server_local_launch(state: tauri::State<'_, WebServer>) -> Result<String, String> {
+    state.create_local_launch()
+}
+
+#[tauri::command]
+pub(crate) fn web_server_revoke_local(app: tauri::AppHandle, state: tauri::State<'_, WebServer>) -> Result<WebServerStatus, String> {
+    let status = state.revoke_local()?;
+    emit_changed(&app);
+    Ok(status)
+}
+
+#[tauri::command]
 pub(crate) fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
@@ -1434,10 +1682,27 @@ struct Shared {
     retired: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
     web_viewers: Arc<Mutex<WebViewers>>,
+    /// App-owned local browser session hashes (shared across server replacements).
+    local_sessions: Arc<Mutex<LocalSessions>>,
+    /// Bumped under the session lock on local revocation so an in-flight pair cannot commit after it.
+    local_epoch: Arc<AtomicU64>,
+    /// Serializes pair ticket consumption with local revocation (shared across server replacements).
+    pairing: Arc<Mutex<()>>,
+    /// Pending local launch tickets for this running server.
+    tickets: Arc<Mutex<Vec<LaunchTicket>>>,
     bound: SocketAddr,
     limiter: Limiter,
     shutdown: watch::Receiver<bool>,
     rotate: watch::Receiver<u64>,
+    revoke: watch::Receiver<u64>,
+}
+
+/// A credential that authenticated a request or WebSocket. `Local` holds the SHA-256 hash of
+/// the cookie secret, never the raw secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Credential {
+    Token(String),
+    Local(String),
 }
 
 impl Shared {
@@ -1449,14 +1714,99 @@ impl Shared {
         given.is_some_and(|given| same(given, &token))
     }
 
-    fn report_visibility(&self, given: Option<&str>, report: VisibilityReport) -> bool {
-        // Hold the token read lock through the write so a report cannot cross a rotation.
-        let token = self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.retired.load(Ordering::Acquire) || !given.is_some_and(|given| same(given, &token)) {
+    fn current_token(&self) -> Option<String> {
+        if self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone())
+    }
+
+    fn local_hash_in_store(&self, hash: &str) -> bool {
+        let sessions = lock(&self.local_sessions);
+        sessions.contains(hash)
+    }
+
+    fn local_hash_active(&self, hash: &str) -> bool {
+        if self.retired.load(Ordering::Acquire) {
             return false;
         }
-        lock(&self.web_viewers).report(report);
-        true
+        self.local_hash_in_store(hash)
+    }
+
+    /// The SHA-256 hash of an active local session cookie when the request is in the strict
+    /// same-machine loopback context (loopback bind and peer, exact loopback Host and bound
+    /// port, no forwarding headers). Never valid off loopback, through a trusted proxy name,
+    /// a tunnel's different Host port, or with forwarded headers.
+    fn local_credential(&self, request: &Request, peer: IpAddr) -> Option<String> {
+        if self.retired.load(Ordering::Acquire) || !local_context(request, peer, self.bound) {
+            return None;
+        }
+        let secret = local_cookie(request)?;
+        if !valid_secret(secret) {
+            return None;
+        }
+        let hash = hash_secret(secret);
+        self.local_hash_active(&hash).then_some(hash)
+    }
+
+    fn credential(&self, request: &Request, peer: IpAddr) -> Option<Credential> {
+        // An Authorization header is authoritative: a wrong or rotated Bearer never falls
+        // back to a local cookie, so token verification cannot succeed on a bad token.
+        if request.header("authorization").is_some() {
+            let token = request.bearer()?;
+            return self.token_ok(Some(token)).then(|| Credential::Token(token.to_owned()));
+        }
+        self.local_credential(request, peer).map(Credential::Local)
+    }
+
+    fn credential_current(&self, credential: &Credential) -> bool {
+        match credential {
+            Credential::Token(token) => self.token_ok(Some(token)),
+            Credential::Local(hash) => self.local_hash_active(hash),
+        }
+    }
+
+    fn consume_ticket(&self, ticket: &str, now: Instant) -> bool {
+        if self.retired.load(Ordering::Acquire) || !valid_secret(ticket) {
+            return false;
+        }
+        let hash = hash_secret(ticket);
+        let mut tickets = lock(&self.tickets);
+        let mut valid = false;
+        let mut kept = Vec::with_capacity(tickets.len());
+        for entry in tickets.drain(..) {
+            if !valid && same(&entry.hash, &hash) {
+                // Consumed even when expired: a ticket can never be tried twice.
+                valid = entry.expires > now;
+            } else if entry.expires > now {
+                kept.push(entry);
+            }
+        }
+        *tickets = kept;
+        valid
+    }
+
+    fn report_visibility(&self, credential: &Credential, report: VisibilityReport) -> bool {
+        match credential {
+            Credential::Token(given) => {
+                // Hold the token read lock through the write so a report cannot cross a rotation.
+                let token = self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.retired.load(Ordering::Acquire) || !same(given, &token) {
+                    return false;
+                }
+                lock(&self.web_viewers).report(report);
+                true
+            }
+            Credential::Local(hash) => {
+                // Hold the session lock through the write so a report cannot cross a revocation.
+                let sessions = lock(&self.local_sessions);
+                if self.retired.load(Ordering::Acquire) || !sessions.contains(hash) {
+                    return false;
+                }
+                lock(&self.web_viewers).report(report);
+                true
+            }
+        }
     }
 
     fn host_ok(&self, host: Option<&str>) -> bool {
@@ -1471,6 +1821,9 @@ static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct WebViewers {
     active_sockets: HashSet<String>,
+    /// Viewer IDs of sockets authenticated by a local session cookie; these survive token
+    /// rotation while token sockets close.
+    local_sockets: HashSet<String>,
     // Reports from older frontends share one slot when no viewer ID is supplied.
     sessions: HashMap<Option<String>, crate::VisibleSession>,
 }
@@ -1741,7 +2094,7 @@ async fn read_request_body<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u
 
 /// Headers that must appear once: a second copy could split what the checks and the
 /// handler see.
-const SINGLE_HEADERS: [&str; 6] = ["host", "origin", "authorization", "content-length", "upgrade", "sec-websocket-key"];
+const SINGLE_HEADERS: [&str; 7] = ["host", "origin", "authorization", "cookie", "content-length", "upgrade", "sec-websocket-key"];
 
 fn parse_head(head: &str) -> Result<Request, Response> {
     let bad = || Response::text(400, "Malformed request.");
@@ -1866,6 +2219,70 @@ fn origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
     }
 }
 
+/// Headers that indicate a proxy, tunnel or forwarding hop; none may be treated as local
+/// identity even on a loopback peer. Prefix families cover future forwarding variants.
+fn is_forwarding_header(name: &str) -> bool {
+    matches!(
+        name,
+        "forwarded"
+            | "via"
+            | "x-forwarded"
+            | "x-real-ip"
+            | "true-client-ip"
+            | "cf-connecting-ip"
+            | "client-ip"
+            | "fastly-client-ip"
+            | "proxy-client-ip"
+            | "wl-proxy-client-ip"
+            | "x-client-ip"
+            | "x-cluster-client-ip"
+            | "x-envoy-external-address"
+            | "x-proxyuser-ip"
+    ) || name.starts_with("x-forwarded-")
+        || name.starts_with("x-original-")
+        || name.starts_with("x-rewrite-")
+}
+
+/// The strict same-machine local-pairing/local-session context: loopback bind and peer, an
+/// exact loopback Host naming this listener's port (`localhost` or the bound canonical
+/// loopback address), and no forwarding headers. Trusted names, tunnels with a different
+/// Host port, off-loopback peers/binds and any forwarded request are never local identity.
+fn local_context(request: &Request, peer: IpAddr, bound: SocketAddr) -> bool {
+    let bound_ip = bound.ip().to_canonical();
+    if !bound_ip.is_loopback() || !peer.to_canonical().is_loopback() {
+        return false;
+    }
+    if request.headers.keys().any(|name| is_forwarding_header(name)) {
+        return false;
+    }
+    let Some((name, port)) = request.header("host").and_then(split_host) else { return false };
+    let port_ok = match port {
+        Some(port) => port == bound.port(),
+        None => bound.port() == 80,
+    };
+    if !port_ok {
+        return false;
+    }
+    name == "localhost" || host_literal(&name) == Some(bound_ip)
+}
+
+/// The `pandacode_local` cookie value, ready to be shape-checked and hashed. Other cookies
+/// and other cookie attributes are ignored.
+fn local_cookie(request: &Request) -> Option<&str> {
+    let header = request.header("cookie")?;
+    let mut found = None;
+    for part in header.split(';') {
+        let Some((name, value)) = part.split_once('=') else { continue };
+        if name.trim() == LOCAL_COOKIE {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value.trim());
+        }
+    }
+    found
+}
+
 struct Response {
     status: u16,
     content_type: String,
@@ -1873,11 +2290,13 @@ struct Response {
     /// For HTML: the authority its CSP lets sockets reach.
     html: Option<String>,
     no_store: bool,
+    /// Extra response headers (for example the local session `Set-Cookie`).
+    headers: Vec<(String, String)>,
 }
 
 impl Response {
     fn new(status: u16, content_type: &str, body: Vec<u8>) -> Self {
-        Self { status, content_type: content_type.to_owned(), body, html: None, no_store: false }
+        Self { status, content_type: content_type.to_owned(), body, html: None, no_store: false, headers: Vec::new() }
     }
 
     fn text(status: u16, text: &str) -> Self {
@@ -1929,6 +2348,9 @@ fn response_head(response: &Response, keep_alive: bool) -> String {
         head.push_str("Cache-Control: no-cache\r\n");
         head.push_str(&format!("Content-Security-Policy: {}\r\n", csp(authority)));
     }
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
     head.push_str("\r\n");
     head
 }
@@ -1966,6 +2388,8 @@ enum Gate {
     Respond(Response),
     /// An authorized `POST /api/invoke` whose body may now be read.
     Invoke,
+    /// A local-context `POST /api/local/pair` whose body may now be read.
+    Pair,
 }
 
 async fn connection(mut stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
@@ -2007,6 +2431,18 @@ async fn connection(mut stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>
                     return;
                 }
                 let mut response = invoke(&request, ip, &shared).await;
+                response.no_store = true;
+                response
+            }
+            Gate::Pair => {
+                let body = tokio::select! {
+                    read = read_request_body(&mut stream, &mut buf, &mut request) => read,
+                    _ = stopped(&mut shutdown) => return,
+                };
+                if !body {
+                    return;
+                }
+                let mut response = pair(&request, ip, &shared).await;
                 response.no_store = true;
                 response
             }
@@ -2067,6 +2503,15 @@ fn api(request: &Request, path: &str, ip: IpAddr, shared: &Shared) -> Gate {
             None => Gate::Invoke,
         };
     }
+    if (request.method.as_str(), path) == ("POST", "/api/local/pair") {
+        if shared.retired.load(Ordering::Acquire) || !local_context(request, ip, shared.bound) {
+            return Gate::Respond(Response::error(403, "Forbidden"));
+        }
+        if request.content_length > MAX_BODY {
+            return Gate::Respond(Response::error(413, "Request body is too large."));
+        }
+        return Gate::Pair;
+    }
     if request.content_length != 0 {
         return Gate::Respond(Response::error(400, "Unexpected request body."));
     }
@@ -2083,17 +2528,18 @@ fn api(request: &Request, path: &str, ip: IpAddr, shared: &Shared) -> Gate {
                 }),
             ),
         },
-        (_, "/api/auth" | "/api/invoke") => Response::error(405, "Use POST."),
+        (_, "/api/auth" | "/api/invoke" | "/api/local/pair") => Response::error(405, "Use POST."),
         (_, "/api/events") => Response::error(426, "WebSocket upgrade required."),
         _ => Response::error(404, "Not found."),
     })
 }
 
-/// `None` when the bearer token is right; otherwise the refusal (counted per address).
-/// The right token always passes, so failures from a page or process sharing the owner's
-/// address can never lock the owner out; only wrong guesses are throttled.
+/// `None` when the bearer token or an active local session cookie is right; otherwise the
+/// refusal (counted per address). The right credential always passes, so failures from a
+/// page or process sharing the owner's address can never lock the owner out; only wrong
+/// guesses are throttled.
 fn authorize(request: &Request, ip: IpAddr, shared: &Shared) -> Option<Response> {
-    if shared.token_ok(request.bearer()) {
+    if shared.credential(request, ip).is_some() {
         return None;
     }
     let now = Instant::now();
@@ -2102,6 +2548,77 @@ fn authorize(request: &Request, ip: IpAddr, shared: &Shared) -> Option<Response>
     }
     shared.limiter.fail(ip, now);
     Some(Response::error(401, "Invalid access token."))
+}
+
+/// Exchanges a one-time local launch ticket for an HttpOnly local session cookie. Only
+/// reachable in the strict same-machine loopback context (checked before the body is read).
+async fn pair(request: &Request, ip: IpAddr, shared: &Shared) -> Response {
+    #[derive(Deserialize)]
+    struct PairCall {
+        ticket: String,
+    }
+    let now = Instant::now();
+    let parsed = serde_json::from_slice::<PairCall>(&request.body).ok();
+    let (epoch, valid) = {
+        let _pairing = lock(&shared.pairing);
+        let epoch = shared.local_epoch.load(Ordering::Acquire);
+        let valid = parsed.as_ref().is_some_and(|call| shared.consume_ticket(&call.ticket, now));
+        (epoch, valid)
+    };
+    if !valid {
+        if shared.limiter.blocked(ip, now) {
+            return Response::error(429, "Too many failed attempts. Try again in a minute.");
+        }
+        shared.limiter.fail(ip, now);
+        return Response::error(401, "Invalid or expired pairing code.");
+    }
+    #[cfg(test)]
+    {
+        let pause = {
+            let mut sessions = lock(&shared.local_sessions);
+            sessions.pair_pause.take()
+        };
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+    let secret = new_token();
+    let hash = hash_secret(&secret);
+    {
+        let mut sessions = lock(&shared.local_sessions);
+        if shared.retired.load(Ordering::Acquire) || shared.local_epoch.load(Ordering::Acquire) != epoch {
+            return Response::error(401, "Invalid or expired pairing code.");
+        }
+        let previous = sessions.hashes.clone();
+        sessions.add(hash);
+        if let Err(error) = sessions.save() {
+            sessions.hashes = previous;
+            eprintln!("Web server: {error}");
+            return Response::error(503, "Could not save the local session.");
+        }
+        if shared.retired.load(Ordering::Acquire) || shared.local_epoch.load(Ordering::Acquire) != epoch {
+            sessions.hashes = previous;
+            let _ = sessions.save();
+            return Response::error(401, "Invalid or expired pairing code.");
+        }
+    }
+    shared.backend.changed();
+    let mut response = Response::json(
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "local": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "host": shared.bound.ip().to_canonical().to_string(),
+            "port": shared.bound.port(),
+        }),
+    );
+    response.headers.push((
+        "Set-Cookie".to_owned(),
+        format!("{LOCAL_COOKIE}={secret}; Path=/; HttpOnly; SameSite=Strict"),
+    ));
+    response
 }
 
 #[derive(Deserialize)]
@@ -2260,6 +2777,8 @@ fn web_blocked_command(command: &str) -> bool {
         // A connection's executable, arguments and environment, and Jev's Python and Chrome paths.
         "connection_save",
         "jev_save_configuration",
+        // Local launch tickets are minted only by the desktop window; tabs pair through /api/local/pair.
+        "web_server_local_launch",
         "computer_request_permission",
         "computer_approval_answer",
         "computer_handoff_answer",
@@ -2391,7 +2910,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "jev_configuration", "jev_decision_models", "jev_doctor", "jev_install_runtime",
     "jev_start", "jev_watch_run", "jev_cancel", "jev_list_runs", "jev_read_run", "jev_assist_prepare",
     "jev_assist_run", "jev_assist_list", "jev_assist_save_rules", "web_server_status", "web_server_configure",
-    "web_server_rotate_token", "app_version",
+    "web_server_rotate_token", "web_server_revoke_local", "app_version",
 ];
 
 fn web_allowed_command(command: &str) -> bool {
@@ -2487,18 +3006,44 @@ fn rotated_away() -> Response {
 ///
 /// That 401 says `"ran": true`, unlike a refusal before running: the command already took
 /// effect, so a client must not retry it (a resent `send_message` would send twice).
-fn guard_reply(token_current: bool, response: Response) -> Response {
-    if token_current {
+fn guard_reply_reason(current: bool, reason: &str, response: Response) -> Response {
+    if current {
         response
     } else {
-        Response::json(401, &serde_json::json!({ "error": "Access token rotated while request was running.", "ran": true }))
+        Response::json(401, &serde_json::json!({ "error": reason, "ran": true }))
     }
 }
 
-async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
-    if !shared.token_ok(request.bearer()) {
-        return rotated_away();
+fn guard_reply(current: bool, response: Response) -> Response {
+    guard_reply_reason(current, "Access token rotated while request was running.", response)
+}
+
+fn guard_reply_for(credential: &Credential, current: bool, response: Response) -> Response {
+    match credential {
+        Credential::Token(_) => guard_reply(current, response),
+        Credential::Local(_) => guard_reply_reason(current, "Local browser access was revoked while request was running.", response),
     }
+}
+
+/// A status reply carries the master token link for its authenticated owner. A local caller
+/// that just revoked its own session must not receive that token in the reply.
+fn without_token_url(response: Response) -> Response {
+    if response.status != 200 || !response.content_type.starts_with("application/json") {
+        return response;
+    }
+    let Ok(mut value) = serde_json::from_slice::<Value>(&response.body) else { return response };
+    let Some(object) = value.as_object_mut() else { return response };
+    if object.contains_key("tokenUrl") {
+        object.insert("tokenUrl".into(), Value::Null);
+        return Response::json(200, &value);
+    }
+    response
+}
+
+async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
+    let Some(credential) = shared.credential(request, peer) else {
+        return rotated_away();
+    };
     let Ok(call) = serde_json::from_slice::<InvokeCall>(&request.body) else {
         return Response::error(400, "Expected {\"command\": string, \"args\": object}.");
     };
@@ -2519,13 +3064,13 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
             let Ok(report) = serde_json::from_value(args) else {
                 return Response::error(400, "Invalid visibility report.");
             };
-            return guard_reply(shared.report_visibility(request.bearer(), report), Response::json(200, &Value::Null));
+            return guard_reply_for(&credential, shared.report_visibility(&credential, report), Response::json(200, &Value::Null));
         }
         "cancel_prewarm" => {
-            return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::Null));
+            return guard_reply_for(&credential, shared.credential_current(&credential), Response::json(200, &Value::Null));
         }
         "prewarm_claude" => {
-            return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::from(0u64)));
+            return guard_reply_for(&credential, shared.credential_current(&credential), Response::json(200, &Value::from(0u64)));
         }
         _ => {}
     }
@@ -2555,16 +3100,45 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
         return Response::error(403, HOST_FILE_ICON_ERROR);
     }
     // These replies carry a new token: the token check and the change must be one step,
-    // and the reply goes straight to the caller that made it.
-    let expected = request.bearer().unwrap_or_default().to_owned();
+    // and the reply goes straight to the caller that made it. A local browser session uses
+    // the current master token as its compare-and-swap basis, and revocation of the local
+    // session mid-command withholds a successful reply (`ran`), while keeping the server's
+    // rotation/stop reply intact on its own configure/rotate path.
+    let expected = match &credential {
+        Credential::Token(token) => token.clone(),
+        Credential::Local(_) => match shared.current_token() {
+            Some(token) => token,
+            None => return rotated_away(),
+        },
+    };
     let reply = if call.command == "web_server_rotate_token" {
-        return reply_response(shared.backend.rotate_if_token(expected).await);
+        let reply = shared.backend.rotate_if_token(expected).await;
+        if let Credential::Local(hash) = &credential {
+            if !shared.local_hash_in_store(hash) && !matches!(reply, Reply::Unauthorized) {
+                return guard_reply_for(&credential, false, reply_response(reply));
+            }
+        }
+        return reply_response(reply);
     } else if call.command == "web_server_configure" {
-        return reply_response(shared.backend.configure_if_token(expected, args).await);
+        let reply = shared.backend.configure_if_token(expected, args).await;
+        if let Credential::Local(hash) = &credential {
+            if !shared.local_hash_in_store(hash) && !matches!(reply, Reply::Unauthorized) {
+                return guard_reply_for(&credential, false, reply_response(reply));
+            }
+        }
+        return reply_response(reply);
+    } else if call.command == "web_server_revoke_local" {
+        let reply = shared.backend.invoke(call.command, args).await;
+        return match &credential {
+            // A token caller gets the normal in-flight guard; a local caller revoked itself,
+            // so its own status reply is redacted of the master token link.
+            Credential::Token(_) => guard_reply(shared.credential_current(&credential), reply_response(reply)),
+            Credential::Local(_) => without_token_url(reply_response(reply)),
+        };
     } else {
         shared.backend.invoke(call.command, args).await
     };
-    guard_reply(shared.token_ok(request.bearer()), reply_response(reply))
+    guard_reply_for(&credential, shared.credential_current(&credential), reply_response(reply))
 }
 
 fn reply_response(reply: Reply) -> Response {
@@ -2724,6 +3298,7 @@ async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, i
         let unread = !leftover.is_empty();
         return refuse(&mut stream, &response, unread).await;
     }
+    let local_hash = shared.local_credential(&request, ip);
     let accept = derive_accept_key(request.header("sec-websocket-key").unwrap_or_default().as_bytes());
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
     let handshake = async { stream.write_all(head.as_bytes()).await.and(stream.flush().await) };
@@ -2731,30 +3306,68 @@ async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, i
         return;
     }
     let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_config())).await;
-    session(ws, ip, shared).await;
+    session(ws, ip, shared, local_hash).await;
+}
+
+/// How a WebSocket authenticated: the session Bearer token or an active local session
+/// cookie extracted from the handshake in strict loopback context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WsAuth {
+    Token(String),
+    Local(String),
+}
+
+impl WsAuth {
+    fn current(&self, shared: &Shared) -> bool {
+        match self {
+            WsAuth::Token(token) => shared.token_ok(Some(token)),
+            WsAuth::Local(hash) => shared.local_hash_active(hash),
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self, WsAuth::Local(_))
+    }
 }
 
 /// Tracks the client and its visibility until the socket closes.
 struct ClientGuard {
     shared: Arc<Shared>,
     viewer_id: String,
+    local: bool,
 }
 
 impl ClientGuard {
-    fn new(shared: Arc<Shared>, given: &str) -> Option<Self> {
+    fn new(shared: Arc<Shared>, auth: &WsAuth) -> Option<Self> {
         let viewer_id = {
-            let token = shared.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if shared.retired.load(Ordering::Acquire) || !same(given, &token) {
-                return None;
+            match auth {
+                WsAuth::Token(given) => {
+                    let token = shared.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if shared.retired.load(Ordering::Acquire) || !same(given, &token) {
+                        return None;
+                    }
+                    let mut viewers = lock(&shared.web_viewers);
+                    let viewer_id = format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
+                    viewers.active_sockets.insert(viewer_id.clone());
+                    shared.clients.fetch_add(1, Ordering::SeqCst);
+                    viewer_id
+                }
+                WsAuth::Local(hash) => {
+                    let sessions = lock(&shared.local_sessions);
+                    if shared.retired.load(Ordering::Acquire) || !sessions.contains(hash) {
+                        return None;
+                    }
+                    let mut viewers = lock(&shared.web_viewers);
+                    let viewer_id = format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
+                    viewers.active_sockets.insert(viewer_id.clone());
+                    viewers.local_sockets.insert(viewer_id.clone());
+                    shared.clients.fetch_add(1, Ordering::SeqCst);
+                    viewer_id
+                }
             }
-            let mut viewers = lock(&shared.web_viewers);
-            let viewer_id = format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
-            viewers.active_sockets.insert(viewer_id.clone());
-            shared.clients.fetch_add(1, Ordering::SeqCst);
-            viewer_id
         };
         shared.backend.changed();
-        Some(Self { shared, viewer_id })
+        Some(Self { shared, viewer_id, local: auth.is_local() })
     }
 }
 
@@ -2762,6 +3375,9 @@ impl Drop for ClientGuard {
     fn drop(&mut self) {
         {
             let mut viewers = lock(&self.shared.web_viewers);
+            if self.local {
+                viewers.local_sockets.remove(&self.viewer_id);
+            }
             if viewers.active_sockets.remove(&self.viewer_id) {
                 viewers.sessions.remove(&Some(std::mem::take(&mut self.viewer_id)));
                 if viewers.active_sockets.is_empty() {
@@ -2781,7 +3397,12 @@ impl Drop for ClientGuard {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum ClientFrame {
-    Auth { token: String },
+    Auth {
+        #[serde(default)]
+        token: Option<String>,
+        #[serde(default)]
+        local: bool,
+    },
     Subscribe { event: String },
     Unsubscribe { event: String },
     Ping,
@@ -2839,19 +3460,24 @@ fn client_frame(text: &str, subscriptions: &mut Subscriptions) -> Option<String>
     }
 }
 
-async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, ip: IpAddr, shared: Arc<Shared>) {
+async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, ip: IpAddr, shared: Arc<Shared>, local_hash: Option<String>) {
     let mut rotate = shared.rotate.clone();
     let first = tokio::time::timeout(AUTH_TIMEOUT, first_text(&mut ws)).await.ok().flatten();
     rotate.mark_unchanged();
     // The right token always gets in (throttling never locks the owner out); only a wrong
     // or missing one counts, and a throttled address is refused without counting more.
     // Kept: once a rotation retires it, this socket gets no more events, even in the
-    // moment before its 4001 close goes out.
-    let authed_token = first.and_then(|text| match serde_json::from_str::<ClientFrame>(&text) {
-        Ok(ClientFrame::Auth { token }) if shared.token_ok(Some(&token)) => Some(token),
+    // moment before its 4001 close goes out. Local auth is only the active session cookie
+    // extracted from this handshake in strict loopback context, confirmed by `local: true`.
+    let authed = first.and_then(|text| match serde_json::from_str::<ClientFrame>(&text) {
+        Ok(ClientFrame::Auth { token: Some(token), local: false }) if shared.token_ok(Some(&token)) => Some(WsAuth::Token(token)),
+        Ok(ClientFrame::Auth { token: None, local: true }) => local_hash
+            .as_ref()
+            .filter(|hash| shared.local_hash_active(hash))
+            .map(|hash| WsAuth::Local(hash.clone())),
         _ => None,
     });
-    let Some(authed_token) = authed_token else {
+    let Some(auth) = authed else {
         let now = Instant::now();
         if shared.limiter.blocked(ip, now) {
             close(ws, CLOSE_UNAUTHORIZED, "Too many failed attempts").await;
@@ -2861,10 +3487,18 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
         close(ws, CLOSE_UNAUTHORIZED, "Unauthorized").await;
         return;
     };
-    let Some(client) = ClientGuard::new(shared.clone(), &authed_token) else {
-        close(ws, CLOSE_UNAUTHORIZED, "Token rotated").await;
+    let Some(client) = ClientGuard::new(shared.clone(), &auth) else {
+        let reason = if auth.is_local() { "Local access revoked" } else { "Token rotated" };
+        close(ws, CLOSE_UNAUTHORIZED, reason).await;
         return;
     };
+    let mut revoke = shared.revoke.clone();
+    if !auth.current(&shared) {
+        let reason = if auth.is_local() { "Local access revoked" } else { "Token rotated" };
+        drop(client);
+        close(ws, CLOSE_UNAUTHORIZED, reason).await;
+        return;
+    }
     let ready = serde_json::json!({ "type": "ready", "viewerId": client.viewer_id });
     if !send(&mut ws, Message::text(ready.to_string())).await {
         return;
@@ -2879,15 +3513,31 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
             changed = rotate.changed() => {
                 if changed.is_err() { break Some((CLOSE_AWAY, "Server stopped")); }
                 // Only sockets on a retired token go; one that already signed in with the new
-                // token (inside the delay before this signal) stays.
-                if !shared.token_ok(Some(&authed_token)) { break Some((CLOSE_UNAUTHORIZED, "Token rotated")); }
+                // token (inside the delay before this signal) stays. Local sessions survive
+                // token rotation.
+                if !auth.current(&shared) && !auth.is_local() { break Some((CLOSE_UNAUTHORIZED, "Token rotated")); }
+            }
+            changed = revoke.changed() => {
+                if changed.is_err() { break Some((CLOSE_AWAY, "Server stopped")); }
+                if auth.is_local() && !auth.current(&shared) {
+                    break Some((CLOSE_UNAUTHORIZED, "Local access revoked"));
+                }
             }
             _ = ping.tick() => {
+                if !auth.current(&shared) {
+                    let reason = if auth.is_local() { "Local access revoked" } else { "Token rotated" };
+                    break Some((CLOSE_UNAUTHORIZED, reason));
+                }
                 if !send(&mut ws, Message::Ping(Default::default())).await { break None; }
             }
             event = events.recv() => match event {
                 Ok(event) if subscriptions.contains(&event.0) => {
-                    if !shared.token_ok(Some(&authed_token)) { continue; }
+                    if !auth.current(&shared) {
+                        match &auth {
+                            WsAuth::Local(_) => break Some((CLOSE_UNAUTHORIZED, "Local access revoked")),
+                            WsAuth::Token(_) => continue,
+                        }
+                    }
                     if !send(&mut ws, Message::text(event_frame(&event.0, &event.1))).await { break None; }
                 }
                 Ok(_) => {}
@@ -3126,6 +3776,33 @@ mod tests {
 
     fn bearer(token: &str) -> (&'static str, String) {
         ("Authorization", format!("Bearer {token}"))
+    }
+
+    fn cookie_header(cookie: &str) -> (&'static str, String) {
+        ("Cookie", cookie.to_owned())
+    }
+
+    fn cookie_secret(reply: &HttpReply) -> (String, String) {
+        let set = reply.header("set-cookie").expect("Set-Cookie on pair success");
+        let cookie = set.split(';').next().unwrap().trim().to_owned();
+        let secret = cookie.strip_prefix("pandacode_local=").expect("pandacode_local cookie").to_owned();
+        (cookie, secret)
+    }
+
+    async fn pair_ticket(addr: SocketAddr, ticket: &str) -> HttpReply {
+        let body = serde_json::json!({ "ticket": ticket }).to_string();
+        request(addr, "POST", "/api/local/pair", &[host(addr)], &body).await
+    }
+
+    async fn local_pair(h: &Harness) -> (String, String, String) {
+        let launch = h.server.create_local_launch().expect("local launch ticket");
+        let prefix = format!("http://127.0.0.1:{}/#pair=", h.addr.port());
+        assert!(launch.starts_with(&prefix), "{launch}");
+        let ticket = launch.strip_prefix(&prefix).unwrap().to_owned();
+        let reply = pair_ticket(h.addr, &ticket).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let (cookie, secret) = cookie_secret(&reply);
+        (cookie, secret, ticket)
     }
 
     // ---- Pure checks ----
@@ -3406,9 +4083,10 @@ mod tests {
         assert_eq!((status.running, status.port, status.configured_port, status.url.clone(), status.token_url.clone()), (false, 0, DEFAULT_PORT, None, None));
         assert_eq!((status.configured_host.as_str(), status.allowed_hosts.clone()), ("127.0.0.1", Vec::new()));
         let json = serde_json::to_value(&status).unwrap();
-        for key in ["enabled", "running", "host", "port", "configuredPort", "configuredHost", "allowedHosts", "url", "tokenUrl", "clients", "error"] {
+        for key in ["enabled", "running", "host", "port", "configuredPort", "configuredHost", "allowedHosts", "url", "tokenUrl", "clients", "localSessions", "error"] {
             assert!(json.get(key).is_some(), "{key}");
         }
+        assert_eq!(status.local_sessions, 0);
     }
 
     #[test]
@@ -3456,6 +4134,600 @@ mod tests {
         let mut wrong = ws_connect(h.addr, None).await.unwrap();
         wrong.send(Message::text(r#"{"type":"auth","token":"nope"}"#)).await.unwrap();
         assert_eq!(close_code(&mut wrong).await.0, 4001);
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_launch_pairs_cookie_http_ws_and_visibility() {
+        let h = harness().await;
+        let launch = h.server.create_local_launch().unwrap();
+        let prefix = format!("http://127.0.0.1:{}/#pair=", h.addr.port());
+        assert!(launch.starts_with(&prefix), "{launch}");
+        let ticket = launch.strip_prefix(&prefix).unwrap().to_owned();
+        assert!(valid_secret(&ticket), "{ticket}");
+        {
+            let state = lock(&h.server.state);
+            let running = state.running.as_ref().unwrap();
+            let tickets = lock(&running.tickets);
+            assert_eq!(tickets.len(), 1);
+            assert_eq!(tickets[0].hash, hash_secret(&ticket));
+            assert_ne!(tickets[0].hash, ticket, "only the ticket hash is stored");
+        }
+        let reply = pair_ticket(h.addr, &ticket).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(reply.header("cache-control").as_deref(), Some("no-store"));
+        let set_cookie = reply.header("set-cookie").expect("Set-Cookie");
+        let (cookie, secret) = cookie_secret(&reply);
+        assert!(valid_secret(&secret));
+        let lower = set_cookie.to_ascii_lowercase();
+        assert!(lower.starts_with("pandacode_local="), "{set_cookie}");
+        assert!(lower.contains("; path=/"), "{set_cookie}");
+        assert!(lower.contains("; httponly"), "{set_cookie}");
+        assert!(lower.contains("; samesite=strict"), "{set_cookie}");
+        for absent in ["max-age", "expires", "domain"] {
+            assert!(!lower.contains(absent), "{set_cookie}");
+        }
+        let body_text = reply.text();
+        assert!(!body_text.contains(&secret) && !body_text.contains(&ticket), "{body_text}");
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["local"], true);
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["host"], "127.0.0.1");
+        assert_eq!(body["port"], h.addr.port());
+        // Only hash persisted, 0600 on Unix; never the raw secret or ticket.
+        let saved_path = h.server.dir.join(LOCAL_SESSIONS_FILE);
+        let saved_bytes = std::fs::read(&saved_path).unwrap();
+        let saved: Value = serde_json::from_slice(&saved_bytes).unwrap();
+        assert_eq!(saved, serde_json::json!({ "sessions": [hash_secret(&secret)] }));
+        let saved_text = String::from_utf8(saved_bytes).unwrap();
+        assert!(!saved_text.contains(&secret) && !saved_text.contains(&ticket), "{saved_text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // A ticket is single-use.
+        let reused = pair_ticket(h.addr, &ticket).await;
+        assert_eq!(reused.status, 401);
+        assert_eq!(reused.text(), r#"{"error":"Invalid or expired pairing code."}"#);
+        // Plain requests still get no credential; the cookie authenticates /api/auth and
+        // /api/invoke without any bearer token.
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr)], "").await.status, 401);
+        let auth = request(h.addr, "POST", "/api/auth", &[host(h.addr), cookie_header(&cookie)], "").await;
+        assert_eq!(auth.status, 200, "{}", auth.text());
+        let invoke = request(
+            h.addr,
+            "POST",
+            "/api/invoke",
+            &[host(h.addr), cookie_header(&cookie)],
+            r#"{"command":"echo","args":{"local":1}}"#,
+        )
+        .await;
+        assert_eq!((invoke.status, invoke.text().as_str()), (200, r#"{"local":1}"#));
+        // Local WebSocket auth needs the handshake cookie plus `local: true`.
+        let mut no_cookie = ws_connect(h.addr, Some(&format!("http://127.0.0.1:{}", h.addr.port()))).await.unwrap();
+        no_cookie.send(Message::text(r#"{"type":"auth","local":true}"#)).await.unwrap();
+        assert_eq!(close_code(&mut no_cookie).await, (4001, "Unauthorized".into()));
+        let (mut local_ws, viewer_id) = authed_local(h.addr, &cookie).await;
+        local_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut local_ws).await["type"], "pong");
+        let report = serde_json::json!({
+            "command": "set_visible_session",
+            "args": { "viewerId": viewer_id, "sessionId": "local-thread", "generation": 1 }
+        })
+        .to_string();
+        let visible = request(h.addr, "POST", "/api/invoke", &[host(h.addr), cookie_header(&cookie)], &report).await;
+        assert_eq!(visible.status, 200, "{}", visible.text());
+        assert!(h.server.is_viewing("local-thread"));
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_launch_tickets_are_bounded_single_use_and_cleared() {
+        let dir = temp_dir();
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(dir);
+        assert!(server.create_local_launch().is_err(), "stopped server cannot mint tickets");
+        let first = server.start(fake.clone(), LOCAL, 0, false).await.unwrap();
+        let addr = SocketAddr::new(LOCAL, first.port);
+        // A server whose bound address is not loopback cannot mint a local launch ticket.
+        let original = {
+            let mut state = lock(&server.state);
+            let running = state.running.as_mut().unwrap();
+            let original = running.bound_addr;
+            running.bound_addr = SocketAddr::new("0.0.0.0".parse().unwrap(), original.port());
+            original
+        };
+        assert!(server.create_local_launch().is_err());
+        lock(&server.state).running.as_mut().unwrap().bound_addr = original;
+        // Expired tickets are pruned, and the cap drops the oldest pending ticket.
+        let mut tickets = Vec::new();
+        for _ in 0..=MAX_LAUNCH_TICKETS {
+            let url = server.create_local_launch().unwrap();
+            tickets.push(url.split_once("#pair=").unwrap().1.to_owned());
+        }
+        {
+            let state = lock(&server.state);
+            let running = state.running.as_ref().unwrap();
+            let pending = lock(&running.tickets);
+            assert_eq!(pending.len(), MAX_LAUNCH_TICKETS);
+            assert_eq!(pending[0].hash, hash_secret(&tickets[1]));
+            for (entry, ticket) in pending.iter().zip(&tickets[1..]) {
+                assert_eq!(entry.hash, hash_secret(ticket));
+                assert_ne!(entry.hash, *ticket, "only the ticket hash is stored");
+            }
+            for entry in pending.iter() {
+                assert!(entry.expires > Instant::now() && entry.expires <= Instant::now() + LOCAL_LAUNCH_TTL + Duration::from_secs(1));
+            }
+        }
+        assert_eq!(pair_ticket(addr, &tickets[0]).await.status, 401, "oldest ticket was dropped");
+        assert_eq!(pair_ticket(addr, &tickets[1]).await.status, 200);
+        assert_eq!(pair_ticket(addr, &tickets[1]).await.status, 401, "reused ticket");
+        // Expiry is deterministic by moving the stored deadline into the past.
+        let expired = server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        {
+            let state = lock(&server.state);
+            let running = state.running.as_ref().unwrap();
+            let mut pending = lock(&running.tickets);
+            pending.last_mut().unwrap().expires = Instant::now() - Duration::from_secs(1);
+        }
+        let expired_reply = pair_ticket(addr, &expired).await;
+        assert_eq!(expired_reply.status, 401);
+        assert_eq!(expired_reply.text(), r#"{"error":"Invalid or expired pairing code."}"#);
+        // Missing, malformed and wrong tickets get the exact invalid-code reply.
+        let wrong_hex = serde_json::json!({ "ticket": "0".repeat(64) }).to_string();
+        for body in ["", "{}", r#"{"ticket":""}"#, r#"{"ticket":"not-a-ticket"}"#, wrong_hex.as_str()] {
+            let reply = request(addr, "POST", "/api/local/pair", &[host(addr)], body).await;
+            assert_eq!(reply.status, 401, "{body}");
+            assert_eq!(reply.text(), r#"{"error":"Invalid or expired pairing code."}"#, "{body}");
+        }
+        // Rotation clears pending tickets.
+        let rotated_away = server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        server.rotate().unwrap();
+        assert_eq!(pair_ticket(addr, &rotated_away).await.status, 401);
+        // Stop/replacement clears pending tickets.
+        let stopped = server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        server.stop().await;
+        server.start(fake.clone(), LOCAL, addr.port(), false).await.unwrap();
+        assert_eq!(pair_ticket(addr, &stopped).await.status, 401);
+        // Revocation clears pending tickets too.
+        let revoked = server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        let status = server.revoke_local().unwrap();
+        assert_eq!(status.local_sessions, 0);
+        assert_eq!(pair_ticket(addr, &revoked).await.status, 401);
+        server.stop().await;
+    }
+
+    #[test]
+    fn local_context_requires_exact_loopback_peer_host_port_and_no_forwarding() {
+        let request = |host: Option<&str>, extra: &[(&str, &str)]| -> Request {
+            let mut headers = HashMap::new();
+            if let Some(host) = host {
+                headers.insert("host".to_owned(), host.to_owned());
+            }
+            for (name, value) in extra {
+                headers.insert((*name).to_owned(), (*value).to_owned());
+            }
+            Request { method: "POST".into(), target: "/api/local/pair".into(), version: "HTTP/1.1".into(), headers, content_length: 0, body: Vec::new() }
+        };
+        let bound: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        assert!(local_context(&request(Some("127.0.0.1:8787"), &[]), LOCAL, bound));
+        assert!(local_context(&request(Some("LOCALHOST:8787"), &[]), LOCAL, bound));
+        assert!(local_context(&request(Some("[::ffff:127.0.0.1]:8787"), &[]), LOCAL, bound));
+        for host in ["127.0.0.1:9000", "localhost", "localhost:9000", "box.local:8787", "[::1]:8787", "evil.com:8787", "127.0.0.1:0", ""] {
+            assert!(!local_context(&request(Some(host), &[]), LOCAL, bound), "{host}");
+        }
+        assert!(!local_context(&request(None, &[]), LOCAL, bound));
+        for header in [
+            "forwarded", "via", "x-forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip", "x-client-ip", "x-cluster-client-ip",
+            "client-ip", "fastly-client-ip", "proxy-client-ip", "wl-proxy-client-ip", "x-envoy-external-address", "x-proxyuser-ip",
+            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-server", "x-forwarded-scheme",
+            "x-original-url", "x-rewrite-url",
+        ] {
+            assert!(!local_context(&request(Some("127.0.0.1:8787"), &[(header, "1")]), LOCAL, bound), "{header}");
+        }
+        // An omitted Host port means port 80; other omitted ports are not this listener.
+        let port80: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        assert!(local_context(&request(Some("127.0.0.1"), &[]), LOCAL, port80));
+        assert!(local_context(&request(Some("localhost"), &[]), LOCAL, port80));
+        assert!(!local_context(&request(Some("127.0.0.1:81"), &[]), LOCAL, port80));
+        assert!(!local_context(&request(Some("127.0.0.1"), &[]), LOCAL, bound));
+        // Non-loopback peer or bind is never local, even with a loopback Host.
+        assert!(!local_context(&request(Some("127.0.0.1:8787"), &[]), "192.168.1.5".parse().unwrap(), bound));
+        assert!(!local_context(&request(Some("127.0.0.1:8787"), &[]), LOCAL, "0.0.0.0:8787".parse().unwrap()));
+        // A different loopback bind address requires its own literal (localhost still works).
+        let v6: SocketAddr = "[::1]:8787".parse().unwrap();
+        assert!(local_context(&request(Some("[::1]:8787"), &[]), "::1".parse().unwrap(), v6));
+        assert!(local_context(&request(Some("localhost:8787"), &[]), "::1".parse().unwrap(), v6));
+        assert!(!local_context(&request(Some("127.0.0.1:8787"), &[]), "::1".parse().unwrap(), v6));
+    }
+
+    #[tokio::test]
+    async fn local_pairing_and_local_auth_reject_unsafe_requests() {
+        let h = harness().await;
+        let (cookie, _, _) = local_pair(&h).await;
+        let ticket = h.server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        let body = serde_json::json!({ "ticket": ticket }).to_string();
+        let port = h.addr.port();
+        let other_port = if port == 9000 { 9001 } else { 9000 };
+        // Host rebinding and cross-site Origin are refused by the existing guards.
+        assert_eq!(request(h.addr, "POST", "/api/local/pair", &[("Host", "evil.com".into())], &body).await.status, 403);
+        let cross = request(h.addr, "POST", "/api/local/pair", &[host(h.addr), ("Origin", "http://evil.com".into())], &body).await;
+        assert_eq!(cross.status, 403);
+        // A tunnel/proxy Host on another port passes host_allowed but is not local context.
+        let tunnel_host = ("Host", format!("127.0.0.1:{other_port}"));
+        assert_eq!(request(h.addr, "POST", "/api/local/pair", &[tunnel_host.clone()], &body).await.status, 403);
+        let tunnel_auth = request(h.addr, "POST", "/api/auth", &[tunnel_host, cookie_header(&cookie)], "").await;
+        assert_eq!(tunnel_auth.status, 401);
+        // Trusted host names never become local identity; token auth through them still works.
+        let names = vec!["box.local".to_owned()];
+        let change = Configure { enabled: true, port: Some(port), allowed_hosts: Some(names), persist: Some(false), ..Default::default() };
+        h.server.configure(h.fake.clone(), change, None).await.unwrap();
+        let trusted = ("Host", format!("box.local:{port}"));
+        assert_eq!(request(h.addr, "POST", "/api/local/pair", &[trusted.clone()], &body).await.status, 403);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[trusted.clone(), cookie_header(&cookie)], "").await.status, 401);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[trusted, bearer(&h.token)], "").await.status, 200);
+        // Invalid/missing/other cookies are refused (checked before the limiter fills in later cases).
+        let good_host = host(h.addr);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[good_host.clone()], "").await.status, 401);
+        for bad in ["pandacode_local=", "pandacode_local=nope", "pandacode_local=ZZZZ", "other=value"] {
+            assert_eq!(request(h.addr, "POST", "/api/auth", &[good_host.clone(), cookie_header(bad)], "").await.status, 401, "{bad}");
+        }
+        // Authorization is authoritative: a wrong/rotated Bearer never falls back to a valid cookie.
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[good_host.clone(), cookie_header(&cookie), bearer("wrong")], "").await.status, 401);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[good_host.clone(), cookie_header(&cookie), ("Authorization", "Basic eA==".into())], "").await.status, 401);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[good_host.clone(), cookie_header(&cookie), bearer(&h.token)], "").await.status, 200);
+        assert_eq!(request(h.addr, "POST", "/api/invoke", &[good_host.clone(), cookie_header(&cookie), bearer("wrong")], r#"{"command":"echo"}"#).await.status, 401);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[good_host.clone(), cookie_header(&cookie)], "").await.status, 200);
+        // Duplicate Cookie headers are refused before auth.
+        let raw = format!(
+            "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: a=b\r\nCookie: pandacode_local={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            cookie.split_once('=').unwrap().1
+        );
+        assert_eq!(send_raw(h.addr, raw.as_bytes()).await.status, 400);
+        h.server.stop().await;
+        // Any forwarding header (including added standard names) disqualifies both pairing and
+        // local-session auth; a fresh harness keeps the whole loop within the per-IP limiter.
+        let extra = harness().await;
+        let (extra_cookie, _, _) = local_pair(&extra).await;
+        let extra_ticket = extra.server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        let extra_body = serde_json::json!({ "ticket": extra_ticket }).to_string();
+        let extra_host = host(extra.addr);
+        for header in [
+            "forwarded", "via", "x-forwarded", "x-real-ip", "true-client-ip",
+            "client-ip", "fastly-client-ip", "proxy-client-ip", "wl-proxy-client-ip", "x-envoy-external-address", "x-proxyuser-ip",
+            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-server",
+            "x-original-url", "x-rewrite-url",
+        ] {
+            let forwarded = (header, "127.0.0.1".to_owned());
+            assert_eq!(request(extra.addr, "POST", "/api/local/pair", &[extra_host.clone(), forwarded.clone()], &extra_body).await.status, 403, "{header}");
+            let auth = request(extra.addr, "POST", "/api/auth", &[extra_host.clone(), cookie_header(&extra_cookie), forwarded], "").await;
+            assert_eq!(auth.status, 401, "{header}");
+        }
+        assert_eq!(request(extra.addr, "POST", "/api/auth", &[extra_host, cookie_header(&extra_cookie)], "").await.status, 200);
+        extra.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_cookie_survives_rotation_and_restart_and_token_rotation_keeps_local_socket() {
+        let h = harness_off_ephemeral_ports().await;
+        let (cookie, _, _) = local_pair(&h).await;
+        assert_eq!(h.server.status().local_sessions, 1);
+        let (mut local_ws, viewer_id) = authed_local(h.addr, &cookie).await;
+        local_ws.send(Message::text(r#"{"type":"subscribe","event":"local-event"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut local_ws).await["type"], "subscribed");
+        let mut token_ws = authed(h.addr, &h.token).await;
+        wait_clients(&h.server, 2).await;
+        let rotated = h.server.rotate().unwrap();
+        let fresh = token_of(&rotated);
+        assert_ne!(fresh, h.token);
+        assert_eq!(h.server.status().local_sessions, 1);
+        // Token sockets close and the old token is rejected.
+        assert_eq!(close_code(&mut token_ws).await, (4001, "Token rotated".into()));
+        drop(token_ws);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), bearer(&h.token)], "").await.status, 401);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), bearer(&fresh)], "").await.status, 200);
+        // The local cookie and its WebSocket survive token rotation, including events and
+        // viewer visibility reports.
+        let auth = request(h.addr, "POST", "/api/auth", &[host(h.addr), cookie_header(&cookie)], "").await;
+        assert_eq!(auth.status, 200);
+        local_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut local_ws).await["type"], "pong");
+        h.fake.emit("local-event", r#""after-rotation""#);
+        let frame = next_text(&mut local_ws).await;
+        assert_eq!((frame["type"].clone(), frame["name"].clone()), (Value::String("event".into()), Value::String("local-event".into())));
+        assert_eq!(frame["payload"], "after-rotation");
+        let report = serde_json::json!({
+            "command": "set_visible_session",
+            "args": { "viewerId": viewer_id, "sessionId": "after-rotate", "generation": 2 }
+        })
+        .to_string();
+        let visible = request(h.addr, "POST", "/api/invoke", &[host(h.addr), cookie_header(&cookie)], &report).await;
+        assert_eq!(visible.status, 200, "{}", visible.text());
+        assert!(h.server.is_viewing("after-rotate"));
+        wait_clients(&h.server, 1).await;
+        // Stop then restart the same server on the same port: local session still valid.
+        h.server.stop().await;
+        assert_eq!(close_code(&mut local_ws).await.0, 1001);
+        drop(local_ws);
+        h.server.start(h.fake.clone(), LOCAL, h.addr.port(), false).await.unwrap();
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), cookie_header(&cookie)], "").await.status, 200);
+        let (mut local_ws, _) = authed_local(h.addr, &cookie).await;
+        local_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut local_ws).await["type"], "pong");
+        // A fresh WebServer on the same directory loads the hash file and reconnects too.
+        h.server.stop().await;
+        let restarted = WebServer::new(h.server.dir.clone());
+        let status = restarted.start(h.fake.clone(), LOCAL, h.addr.port(), false).await.unwrap();
+        assert_eq!(status.local_sessions, 1);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), cookie_header(&cookie)], "").await.status, 200);
+        let (mut local_ws, _) = authed_local(h.addr, &cookie).await;
+        local_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut local_ws).await["type"], "pong");
+        restarted.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_auth_rotate_configure_and_revoke_commands() {
+        let (server, backend) = self_config();
+        let first = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
+        let addr = SocketAddr::new(LOCAL, first.port);
+        let launch = server.create_local_launch().unwrap();
+        let ticket = launch.split_once("#pair=").unwrap().1.to_owned();
+        let paired = pair_ticket(addr, &ticket).await;
+        assert_eq!(paired.status, 200);
+        let (cookie, _) = cookie_secret(&paired);
+        let mut old_token = token_of(&first);
+        // Local-auth rotation uses the current master token as its CAS basis and works.
+        let reply = request(addr, "POST", "/api/invoke", &[host(addr), cookie_header(&cookie)], r#"{"command":"web_server_rotate_token"}"#).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let rotated: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(rotated["tokenGeneration"], 2);
+        let fresh = token_of(&server.status());
+        assert_ne!(fresh, old_token);
+        assert_eq!(request(addr, "POST", "/api/auth", &[host(addr), bearer(&old_token)], "").await.status, 401);
+        assert_eq!(request(addr, "POST", "/api/auth", &[host(addr), cookie_header(&cookie)], "").await.status, 200);
+        old_token = fresh;
+        // Local-auth configure also works through the CAS path.
+        let body = format!(
+            r#"{{"command":"web_server_configure","args":{{"enabled":true,"port":{},"persist":false}}}}"#,
+            addr.port()
+        );
+        let reply = request(addr, "POST", "/api/invoke", &[host(addr), cookie_header(&cookie)], &body).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(token_of(&server.status()), old_token);
+        let mut local_ws = authed_local(addr, &cookie).await.0;
+        let mut token_ws = authed(addr, &old_token).await;
+        wait_clients(&server, 2).await;
+        let pending = server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        // Revoking the caller's own local session still returns its direct 200 status.
+        let reply = request(addr, "POST", "/api/invoke", &[host(addr), cookie_header(&cookie)], r#"{"command":"web_server_revoke_local"}"#).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let status: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(status["localSessions"], 0);
+        assert_eq!(status["tokenUrl"], Value::Null, "a revoked local caller never receives the master token link");
+        // Local cookie is gone, pending tickets are gone, local WS closes with the revoked
+        // reason; the master token and token socket are untouched.
+        assert_eq!(request(addr, "POST", "/api/auth", &[host(addr), cookie_header(&cookie)], "").await.status, 401);
+        assert_eq!(pair_ticket(addr, &pending).await.status, 401);
+        assert_eq!(close_code(&mut local_ws).await, (4001, "Local access revoked".into()));
+        drop(local_ws);
+        wait_clients(&server, 1).await;
+        token_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut token_ws).await["type"], "pong");
+        assert_eq!(token_of(&server.status()), old_token);
+        assert_eq!(request(addr, "POST", "/api/auth", &[host(addr), bearer(&old_token)], "").await.status, 200);
+        let saved: Value = serde_json::from_slice(&std::fs::read(server.dir.join(LOCAL_SESSIONS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({ "sessions": [] }));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_session_revoked_mid_command_reply_is_withheld_with_ran() {
+        let (server, backend) = self_config();
+        let first = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
+        let addr = SocketAddr::new(LOCAL, first.port);
+        let ticket = server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        let paired = pair_ticket(addr, &ticket).await;
+        assert_eq!(paired.status, 200);
+        let (cookie, _) = cookie_secret(&paired);
+        let pending = tokio::spawn({
+            let cookie = cookie.clone();
+            async move {
+                request(addr, "POST", "/api/invoke", &[host(addr), cookie_header(&cookie)], r#"{"command":"web_server_status","args":{"hold":true}}"#).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), backend.entered.notified()).await.expect("the local command is running");
+        server.revoke_local().unwrap();
+        backend.gate.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        assert_eq!(reply.status, 401, "{}", reply.text());
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["ran"], true);
+        assert!(!reply.text().contains("tokenUrl") && !reply.text().contains("token="), "{}", reply.text());
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn token_revoke_local_over_http_is_guarded_across_rotation() {
+        let (server, backend) = self_config();
+        let first = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
+        let addr = SocketAddr::new(LOCAL, first.port);
+        let old = token_of(&first);
+        let pending = tokio::spawn({
+            let old = old.clone();
+            async move {
+                request(addr, "POST", "/api/invoke", &[host(addr), bearer(&old)], r#"{"command":"web_server_revoke_local","args":{"hold":true}}"#).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), backend.entered.notified()).await.expect("the revoke command is running");
+        let fresh = token_of(&server.rotate().unwrap());
+        assert_ne!(fresh, old);
+        backend.gate.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        assert_eq!(reply.status, 401, "{}", reply.text());
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["ran"], true);
+        assert!(!reply.text().contains(&fresh) && !reply.text().contains("#token="), "{}", reply.text());
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn pair_in_flight_cannot_commit_after_revoke() {
+        let h = harness().await;
+        let ticket = h.server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        let (entered, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        {
+            let mut sessions = lock(&h.server.local_sessions);
+            sessions.pair_pause = Some((entered.clone(), release.clone()));
+        }
+        let addr = h.addr;
+        let pending = tokio::spawn(async move {
+            let body = serde_json::json!({ "ticket": ticket }).to_string();
+            request(addr, "POST", "/api/local/pair", &[host(addr)], &body).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("pair consumed its ticket");
+        let revoked = h.server.revoke_local().unwrap();
+        assert_eq!(revoked.local_sessions, 0);
+        release.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        assert_eq!(reply.status, 401, "{}", reply.text());
+        assert_eq!(reply.header("set-cookie"), None);
+        assert_eq!(reply.text(), r#"{"error":"Invalid or expired pairing code."}"#);
+        assert_eq!(h.server.status().local_sessions, 0);
+        let saved: Value = serde_json::from_slice(&std::fs::read(h.server.dir.join(LOCAL_SESSIONS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({ "sessions": [] }));
+        h.server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pair_started_during_revoke_cannot_mint_a_session() {
+        let h = harness().await;
+        let addr = h.addr;
+        let ticket = h.server.create_local_launch().unwrap().split_once("#pair=").unwrap().1.to_owned();
+        let (entered, release) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
+        *lock(&h.server.revoke_pause) = Some((entered.clone(), release.clone()));
+        let server = Arc::new(h.server);
+        let revoke = {
+            let server = server.clone();
+            tokio::task::spawn_blocking(move || server.revoke_local())
+        };
+        entered.wait();
+        let mut pair = tokio::spawn(async move {
+            let body = serde_json::json!({ "ticket": ticket }).to_string();
+            request(addr, "POST", "/api/local/pair", &[host(addr)], &body).await
+        });
+        let pair_timed_out = tokio::time::timeout(Duration::from_millis(100), &mut pair).await.is_err();
+        release.wait();
+        assert!(pair_timed_out, "pair must wait for revoke to clear tickets");
+        let revoked = revoke.await.unwrap().unwrap();
+        assert_eq!(revoked.local_sessions, 0);
+        let reply = tokio::time::timeout(Duration::from_secs(5), pair).await.unwrap().unwrap();
+        assert_eq!(reply.status, 401, "{}", reply.text());
+        assert_eq!(reply.header("set-cookie"), None);
+        assert_eq!(reply.text(), r#"{"error":"Invalid or expired pairing code."}"#);
+        assert_eq!(server.status().local_sessions, 0);
+        let saved: Value = serde_json::from_slice(&std::fs::read(server.dir.join(LOCAL_SESSIONS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({ "sessions": [] }));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn revoke_local_save_failure_keeps_sessions_and_reports_error() {
+        let h = harness().await;
+        let (cookie, _, _) = local_pair(&h).await;
+        let path = h.server.dir.join(LOCAL_SESSIONS_FILE);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error = h.server.revoke_local().unwrap_err();
+        assert!(error.contains("Could not save local browser sessions"), "{error}");
+        assert_eq!(h.server.status().local_sessions, 1);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), cookie_header(&cookie)], "").await.status, 200);
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_sessions_are_capped_fifo_and_survive_restart() {
+        let h = harness().await;
+        let mut cookies = Vec::new();
+        for _ in 0..=MAX_LOCAL_SESSIONS {
+            let (cookie, _, _) = local_pair(&h).await;
+            cookies.push(cookie);
+        }
+        assert_eq!(h.server.status().local_sessions, MAX_LOCAL_SESSIONS);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), cookie_header(&cookies[0])], "").await.status, 401, "oldest session evicted");
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), cookie_header(cookies.last().unwrap())], "").await.status, 200);
+        let saved: Value = serde_json::from_slice(&std::fs::read(h.server.dir.join(LOCAL_SESSIONS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["sessions"].as_array().unwrap().len(), MAX_LOCAL_SESSIONS);
+        h.server.stop().await;
+    }
+
+    #[test]
+    fn local_session_store_validates_corrupt_and_bounds_entries() {
+        let dir = temp_dir();
+        assert!(LocalSessions::load(&dir).hashes.is_empty(), "missing file is empty");
+        std::fs::write(dir.join(LOCAL_SESSIONS_FILE), b"{oops").unwrap();
+        assert!(LocalSessions::load(&dir).hashes.is_empty(), "corrupt file is empty");
+        let valid: Vec<String> = (0..70).map(|index| hash_secret(&format!("secret-{index}"))).collect();
+        let mut entries = vec!["not-hex".to_owned(), valid[0].clone(), valid[0].clone(), "A".repeat(64)];
+        entries.extend(valid.iter().cloned());
+        std::fs::write(dir.join(LOCAL_SESSIONS_FILE), serde_json::to_vec(&serde_json::json!({ "sessions": entries })).unwrap()).unwrap();
+        let loaded = LocalSessions::load(&dir);
+        assert_eq!(loaded.hashes.len(), MAX_LOCAL_SESSIONS);
+        assert_eq!(loaded.hashes.first(), Some(&valid[6]));
+        assert_eq!(loaded.hashes.last(), Some(&valid[69]));
+        assert!(loaded.hashes.iter().all(|entry| valid_secret(entry)));
+        let mut sessions = loaded;
+        let fresh = hash_secret("fresh");
+        sessions.add(fresh.clone());
+        assert_eq!(sessions.hashes.len(), MAX_LOCAL_SESSIONS);
+        assert!(!sessions.contains(&valid[6]), "oldest dropped FIFO");
+        assert!(sessions.contains(&fresh));
+        // Pretty JSON for a full 64-entry file stays under the bound and reloads intact.
+        sessions.save().unwrap();
+        let saved_size = std::fs::metadata(dir.join(LOCAL_SESSIONS_FILE)).unwrap().len() as usize;
+        assert!(saved_size < MAX_LOCAL_SESSIONS_FILE_BYTES);
+        assert_eq!(LocalSessions::load(&dir).hashes, sessions.hashes);
+        // A valid JSON file above the bound is ignored rather than parsed.
+        let oversized = vec![valid[0].clone(); (MAX_LOCAL_SESSIONS_FILE_BYTES / 60) + 100];
+        let oversized_json = serde_json::to_vec(&serde_json::json!({ "sessions": oversized })).unwrap();
+        assert!(oversized_json.len() > MAX_LOCAL_SESSIONS_FILE_BYTES);
+        std::fs::write(dir.join(LOCAL_SESSIONS_FILE), &oversized_json).unwrap();
+        assert!(LocalSessions::load(&dir).hashes.is_empty(), "oversize file is empty");
+        sessions.clear_and_save().unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(LOCAL_SESSIONS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({ "sessions": [] }));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join(LOCAL_SESSIONS_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_and_token_clients_work_concurrently() {
+        let h = harness().await;
+        let (cookie, _, _) = local_pair(&h).await;
+        let (mut local_ws, _) = authed_local(h.addr, &cookie).await;
+        let mut token_ws = authed(h.addr, &h.token).await;
+        wait_clients(&h.server, 2).await;
+        for round in 0..4 {
+            let body = format!(r#"{{"command":"echo","args":{{"round":{round}}}}}"#);
+            let local_headers = [host(h.addr), cookie_header(&cookie)];
+            let token_headers = [host(h.addr), bearer(&h.token)];
+            let (local_reply, token_reply) = tokio::join!(
+                request(h.addr, "POST", "/api/invoke", &local_headers, &body),
+                request(h.addr, "POST", "/api/invoke", &token_headers, &body),
+            );
+            assert_eq!(local_reply.status, 200);
+            assert_eq!(token_reply.status, 200);
+            assert_eq!(local_reply.text(), token_reply.text());
+        }
+        local_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        token_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut local_ws).await["type"], "pong");
+        assert_eq!(next_text(&mut token_ws).await["type"], "pong");
         h.server.stop().await;
     }
 
@@ -3815,6 +5087,8 @@ mod tests {
         crate::disclaim::set_computer_use(Some(false));
         assert!(WEB_ALLOWED_COMMANDS.iter().all(|command| !refused_while_computer_use(command)), "computer use off: nothing refused");
         crate::disclaim::set_computer_use(None);
+        assert!(WEB_SYNC_COMMANDS.contains(&"web_server_revoke_local"));
+        assert!(WEB_SYNC_COMMANDS.contains(&"web_server_rotate_token"));
         // The dispatch runs the gate before anything else reaches the backend.
         let source = include_str!("web_server.rs");
         let gate = source.find("    if refused_while_computer_use(&call.command) {").unwrap();
@@ -4535,6 +5809,26 @@ mod tests {
         }
     }
 
+    async fn ws_connect_cookie(addr: SocketAddr, cookie: &str, origin: Option<&str>) -> Result<Client, String> {
+        let mut request = format!("ws://127.0.0.1:{}/api/events", addr.port()).into_client_request().unwrap();
+        request.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        if let Some(origin) = origin {
+            request.headers_mut().insert("Origin", origin.parse().unwrap());
+        }
+        let stream = TcpStream::connect(addr).await.unwrap();
+        tokio_tungstenite::client_async(request, stream).await.map(|(ws, _)| ws).map_err(|error| error.to_string())
+    }
+
+    async fn authed_local(addr: SocketAddr, cookie: &str) -> (Client, String) {
+        let mut ws = ws_connect_cookie(addr, cookie, Some(&format!("http://127.0.0.1:{}", addr.port()))).await.unwrap();
+        ws.send(Message::text(r#"{"type":"auth","local":true}"#)).await.unwrap();
+        let ready = next_text(&mut ws).await;
+        assert_eq!(ready["type"], "ready", "{ready}");
+        let id = ready["viewerId"].as_str().expect("ready carries a viewer ID");
+        assert!(id.strip_prefix("ws-").is_some_and(|id| id.parse::<u64>().is_ok()));
+        (ws, id.to_owned())
+    }
+
     async fn authed(addr: SocketAddr, token: &str) -> Client {
         authed_viewer(addr, token).await.0
     }
@@ -4760,8 +6054,12 @@ mod tests {
         fn enforces_allowlist(&self) -> bool {
             false
         }
-        fn rotate_if_token(&self, _expected: String) -> BoxFuture<Reply> {
-            Box::pin(async { Reply::Unknown })
+        fn rotate_if_token(&self, expected: String) -> BoxFuture<Reply> {
+            let server = self.server.get().and_then(std::sync::Weak::upgrade);
+            Box::pin(async move {
+                let Some(server) = server else { return Reply::NotReady };
+                rotate_reply(server.rotate_if_token(&expected))
+            })
         }
         fn configure_if_token(&self, expected: String, args: Value) -> BoxFuture<Reply> {
             let server = self.server.get().and_then(std::sync::Weak::upgrade);
@@ -4782,6 +6080,7 @@ mod tests {
                 held(hold).await;
                 let result = match command.as_str() {
                     "web_server_status" => Ok(server.status()),
+                    "web_server_revoke_local" => server.revoke_local(),
                     "switch" => {
                         let port = args["port"].as_u64().unwrap_or(0) as u16;
                         server.start(me, LOCAL, port, false).await
@@ -5652,6 +6951,10 @@ mod tests {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(WEB_ALLOWED_COMMANDS.contains(&"tray_seen") && WEB_ALLOWED_COMMANDS.contains(&"send_message"));
+        assert!(web_blocked_command("web_server_local_launch") && !WEB_ALLOWED_COMMANDS.contains(&"web_server_local_launch"));
+        assert!(WEB_ALLOWED_COMMANDS.contains(&"web_server_revoke_local") && !web_blocked_command("web_server_revoke_local"));
+        assert!(commands.iter().any(|command| command == "web_server_local_launch"));
+        assert!(commands.iter().any(|command| command == "web_server_revoke_local"));
     }
 
     /// The fake's answers behind the trait's default allowlist, as every real backend runs.

@@ -21,6 +21,7 @@ export const OFFLINE_NOTICE_MS = 2000;
 /** WebSocket close code the server uses for a rotated or revoked token. */
 export const CLOSE_UNAUTHORIZED = 4001;
 const TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]+$/;
+const PAIR_FAILED_NOTICE = 'Local pairing expired or was revoked. Use Open in PandaCode on this computer to reconnect.';
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -36,6 +37,22 @@ export function extractTokenFromHash(hash: string): { token: string | null; clea
   params.delete('token');
   const rest = params.toString();
   return { token: value || null, cleanHash: rest ? `#${rest}` : '' };
+}
+
+/**
+ * Takes `pair` (and `token`, since a pair link wins over a token link) out of a URL fragment,
+ * keeping any other fragment params. Returns the one-time local pairing ticket, or null.
+ */
+export function extractPairFromHash(hash: string): { ticket: string | null; cleanHash: string } {
+  const raw = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!raw) return { ticket: null, cleanHash: '' };
+  const params = new URLSearchParams(raw);
+  if (!params.has('pair') && !params.has('token')) return { ticket: null, cleanHash: hash.startsWith('#') ? hash : `#${hash}` };
+  const value = (params.get('pair') ?? '').trim();
+  params.delete('pair');
+  params.delete('token');
+  const rest = params.toString();
+  return { ticket: value || null, cleanHash: rest ? `#${rest}` : '' };
 }
 
 /** Accepts a raw token or a pasted access link (`http://host:port/#token=…`); '' when neither. */
@@ -84,9 +101,15 @@ export function responseErrorMessage(body: unknown, status: number): string {
 // ---------------------------------------------------------------------------
 
 const inBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';
-let token: string | null = inBrowser ? initialToken() : null;
+let token: string | null = null;
 let authenticated = false;
+/** This tab was loaded with or adopted a token link: never fall back to local cookie auth after it fails. */
+let tokenMode = false;
+/** Signed in with the server-set local session cookie: no token, no Authorization header. */
+let localAuth = false;
 let authPromise: Promise<void> | null = null;
+let pairPromise: Promise<void> | null = null;
+let pairNotice: string | undefined;
 
 function storage(): Storage | null {
   try { return window.sessionStorage; } catch { return null; }
@@ -101,8 +124,76 @@ function initialToken(): string | null {
   return fromHash ?? storage()?.getItem(TOKEN_STORAGE_KEY) ?? null;
 }
 
+/** Exchanges a one-time local launch ticket for the HttpOnly session cookie. Never logs or stores the ticket. */
+async function exchangePair(ticket: string): Promise<boolean> {
+  try {
+    const res = await fetch('/api/local/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket }),
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    if (!res.ok) return false;
+    let body: unknown;
+    try { body = await res.json(); } catch { return false; }
+    return Boolean(body && typeof body === 'object' && (body as { ok?: unknown }).ok === true && (body as { local?: unknown }).local === true);
+  } catch {
+    return false;
+  }
+}
+
+function setupBrowserSession(): void {
+  const hash = location.hash;
+  const raw = hash.startsWith('#') ? hash.slice(1) : hash;
+  let hasPair = false;
+  if (raw) {
+    try { hasPair = new URLSearchParams(raw).has('pair'); } catch { hasPair = false; }
+  }
+  if (hasPair) {
+    // Strip the ticket from the address bar before any fetch, and never keep any token link from the same fragment.
+    const { ticket, cleanHash } = extractPairFromHash(hash);
+    history.replaceState(null, '', location.pathname + location.search + cleanHash);
+    token = null;
+    storage()?.removeItem(TOKEN_STORAGE_KEY);
+    if (!ticket) {
+      pairNotice = PAIR_FAILED_NOTICE;
+      return;
+    }
+    pairPromise = exchangePair(ticket).then(ok => {
+      if (ok) {
+        localAuth = true;
+        tokenMode = false;
+        token = null;
+        authenticated = true;
+        storage()?.removeItem(TOKEN_STORAGE_KEY);
+        pairNotice = undefined;
+        closedDuringRotation = null;
+        settleRotationWaiters();
+        dismissGate?.();
+        if (listeners.size) ensureSocket();
+      } else {
+        localAuth = false;
+        token = null;
+        authenticated = false;
+        storage()?.removeItem(TOKEN_STORAGE_KEY);
+        pairNotice = PAIR_FAILED_NOTICE;
+        if (typeof document.createElement === 'function') void ensureAuth().catch(error => console.warn('PandaCode web: sign-in prompt failed', error));
+      }
+    }).finally(() => { pairPromise = null; });
+    return;
+  }
+  token = initialToken();
+  tokenMode = Boolean(token);
+}
+
+if (inBrowser) setupBrowserSession();
+
 function storeToken(value: string): void {
   token = value;
+  tokenMode = true;
+  localAuth = false;
+  pairNotice = undefined;
   authenticated = true;
   storage()?.setItem(TOKEN_STORAGE_KEY, value);
 }
@@ -142,6 +233,21 @@ async function verifyToken(candidate: string): Promise<AuthResult> {
   }
 }
 
+/** Checks whether this browser already holds a valid local session cookie (no Authorization header). */
+async function verifyLocalCookie(): Promise<AuthResult> {
+  try {
+    const res = await fetch('/api/auth', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+    if (res.ok) return 'ok';
+    if (res.status === 401) return 'unauthorized';
+    if (res.status === 403) return 'forbidden';
+    if (res.status === 429) return 'rate-limited';
+    return 'error';
+  } catch (error) {
+    console.warn('PandaCode web: auth request failed', error);
+    return 'unreachable';
+  }
+}
+
 function authErrorText(result: AuthResult): string {
   switch (result) {
     case 'unauthorized': return 'That token was not accepted. Copy the current one from PandaCode and try again.';
@@ -152,28 +258,46 @@ function authErrorText(result: AuthResult): string {
   }
 }
 
-/** Resolves once a verified token is held. Concurrent callers share one check and one gate. */
+/** Resolves once a verified token or local session cookie is held. Concurrent callers share one check and one gate. */
 export function ensureAuth(reason?: string): Promise<void> {
-  if (authenticated && token) return Promise.resolve();
+  if (authenticated && (token || localAuth)) return Promise.resolve();
   if (authPromise) return authPromise;
   authPromise = (async () => {
-    let notice = reason;
+    if (pairPromise) await pairPromise;
+    if (authenticated && (token || localAuth)) return;
+    let notice = reason ?? pairNotice;
     if (token) {
       const result = await verifyToken(token);
       if (result === 'ok') { authenticated = true; return; }
       if (result === 'unauthorized') invalidateToken(token);
       else notice = authErrorText(result);
+    } else if (!localAuth && !pairNotice && !tokenMode) {
+      // A reload or new tab after local pairing still has the HttpOnly cookie: reconnect without a token.
+      const result = await verifyLocalCookie();
+      if (result === 'ok') {
+        localAuth = true;
+        token = null;
+        authenticated = true;
+        storage()?.removeItem(TOKEN_STORAGE_KEY);
+        return;
+      }
+      if (result === 'forbidden') notice = authErrorText(result);
     }
     await showAuthGate(notice);
   })().finally(() => { authPromise = null; });
   return authPromise;
 }
 
+/** Whether this tab is signed in with the local browser session cookie (no access token). */
+export function isLocalWebAuth(): boolean {
+  return localAuth;
+}
+
 async function showAuthGate(notice?: string): Promise<void> {
   await openPrompt({
     className: 'web-auth-gate',
     title: 'Connect to PandaCode',
-    description: 'Paste the access token or link from PandaCode Settings → Connections → Remote access → Web access, or from the output of pandacode --port or pandacode serve --port.',
+    description: 'Opening from PandaCode on this computer needs no token. For remote, trusted-name, proxy or tunnel access, paste the access token or link from PandaCode Settings → Connections → Remote access → Web access, or from the output of pandacode --port or pandacode serve --port.',
     label: 'Access token or link',
     placeholder: 'Token or http://…/#token=…',
     value: token ?? '',
@@ -232,12 +356,14 @@ export async function webInvoke<T>(command: string, args: Record<string, unknown
 async function invokeOnce<T>(command: string, args: Record<string, unknown>, retried: boolean): Promise<T> {
   await ensureAuth();
   const used = token;
+  const useLocal = localAuth && !token;
   let res: Response;
   try {
     res = await fetch('/api/invoke', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${used}`, 'Content-Type': 'application/json' },
+      headers: useLocal ? { 'Content-Type': 'application/json' } : { Authorization: `Bearer ${used}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ command, args }),
+      credentials: 'same-origin',
       cache: 'no-store',
     });
   } catch (error) {
@@ -246,6 +372,24 @@ async function invokeOnce<T>(command: string, args: Record<string, unknown>, ret
   }
   if (res.status === 401) {
     const body = await readBody(res);
+    if (useLocal) {
+      // The local session cookie is gone or revoked: never fall back to Bearer auth.
+      const reported = body && typeof body === 'object' ? (body as { error?: unknown }).error : body;
+      const message = typeof reported === 'string' && reported.trim() ? reported : '';
+      const ran = Boolean(body && typeof body === 'object' && (body as { ran?: unknown }).ran === true);
+      localAuth = false;
+      token = null;
+      authenticated = false;
+      storage()?.removeItem(TOKEN_STORAGE_KEY);
+      // The command already took effect before the session ended: never send it again.
+      if (ran) throw new Error(message || 'Access token rotated while request was running.');
+      if (command === ROTATE_COMMAND) {
+        throw new Error(message || 'Local browser access is no longer valid.');
+      }
+      if (retried) throw new Error('PandaCode did not accept the local browser session.');
+      await ensureAuth('Local browser access ended. Use Open in PandaCode on this computer to reconnect.');
+      return invokeOnce<T>(command, args, true);
+    }
     // Our own rotation request refused (another client rotated first): waiting for "our" rotation here would
     // wait on itself. Fail now, so the caller releases beginWebTokenRotation() and the new token is asked for.
     if (command === ROTATE_COMMAND) {
@@ -344,11 +488,12 @@ function ensureSocket(reason?: string): void {
 function openSocket(): void {
   const url = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/events`;
   // The token this socket authenticated with: a 4001 revokes this one, never a newer one.
-  const socketToken = token;
+  const localSocket = localAuth && !token;
+  const socketToken = localSocket ? null : token;
   const ws = new WebSocket(url);
   socket = ws;
   socketReady = false;
-  ws.addEventListener('open', () => ws.send(JSON.stringify({ type: 'auth', token: socketToken })));
+  ws.addEventListener('open', () => ws.send(JSON.stringify(localSocket ? { type: 'auth', local: true } : { type: 'auth', token: socketToken })));
   ws.addEventListener('message', event => { if (socket === ws) handleMessage(ws, event.data); });
   ws.addEventListener('close', event => { if (socket === ws) handleClose(event, socketToken); });
 }
@@ -435,6 +580,15 @@ export function handleClose(event: Pick<CloseEvent, 'code'>, socketToken: string
   socketReady = false;
   // The server was stopped on purpose: its closing socket is expected, and nothing reconnects.
   if (stoppedByUser) return;
+  if (event.code === CLOSE_UNAUTHORIZED && localAuth && socketToken === null) {
+    // Local session revoked on the server: clear local mode and ask again (no token needed after reopening from PandaCode).
+    localAuth = false;
+    token = null;
+    authenticated = false;
+    storage()?.removeItem(TOKEN_STORAGE_KEY);
+    ensureSocket('Local browser access was revoked. Use Open in PandaCode on this computer to reconnect.');
+    return;
+  }
   if (event.code === CLOSE_UNAUTHORIZED && rotatingToken > 0) {
     // Our own rotation: the server closed the old socket before the new token's reply arrived.
     // adoptWebToken() reconnects with it; if the rotation fails, endRotation() reconnects instead.

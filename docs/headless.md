@@ -287,6 +287,51 @@ signed in, Connect hosting runs alongside it.
   apply only together with `PANDACODE_WEB_PORT`: a `--port` passed on the command line
   binds loopback and trusts nothing unless `--host` / `--allowed-host` are given too. The
   browser and the desktop window then show the same live session.
+- **Local browser pairing (same computer).** When Web access is running on a loopback bind,
+  the desktop app's **Open** action and `web_server_local_launch` mint a one-time launch URL
+  `http://<loopback>:<port>/#pair=<ticket>`. The ticket is a fresh 256-bit secret with a
+  60-second lifetime, at most 16 pending, and only its SHA-256 hash is kept in memory. The
+  page takes it from the fragment (never sent to the server), strips it before fetching, and
+  posts it once to `POST /api/local/pair`; do not store launch URLs, tickets or cookies in
+  JS storage or history. Success consumes the ticket atomically and sets an `HttpOnly`,
+  `SameSite=Strict`, `Path=/` session cookie `pandacode_local` (no `Max-Age`, `Expires` or
+  `Domain`) carrying a fresh 256-bit secret, with `Cache-Control: no-store` and a JSON body
+  (`ok`, `local`, `version`, `host`, `port`) that never contains the secret or ticket. Only
+  the cookie's SHA-256 hash is kept, bounded FIFO to 64 sessions in
+  `<app data>/web-local-sessions.json` (mode 0600 on Unix, atomic temp+rename; loading is
+  bounded and missing, corrupt or oversize files load empty). Pairing and local-session auth
+  require strict same-machine context: a loopback bind and loopback peer, an exact loopback
+  `Host` (`localhost` or the bound loopback address) with the bound port (an omitted port
+  means 80), and no forwarding header (`Forwarded`, `Via`, `X-Forwarded`, `X-Forwarded-*`,
+  `X-Original-*`, `X-Rewrite-*`, `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP`,
+  `Client-IP`, `Fastly-Client-IP`, `Proxy-Client-IP`, `WL-Proxy-Client-IP`, `X-Client-IP`,
+  `X-Cluster-Client-IP`, `X-Envoy-External-Address` or `X-ProxyUser-Ip`). That
+  cookie authenticates `POST /api/auth`, `POST /api/invoke` and the `GET /api/events`
+  WebSocket (handshake cookie plus first frame `{type:"auth","local":true}`) only in that
+  same local context; it is never accepted off loopback, through a trusted host name, a
+  TLS proxy/Tailscale Serve `Host`, an SSH tunnel's different `Host` port, or any forwarded
+  request. A same-machine reverse proxy that rewrites `Host` to the loopback authority and
+  adds no forwarding header is indistinguishable from a local process: it still needs the
+  ticket or the paired cookie, and is covered by the same-machine trust limitation below.
+  The Bearer token, remote/trusted-host/tunnel flows, `Host`/`Origin`/CSRF/DNS
+  checks, command ACL and native approvals are unchanged. Local sessions survive token
+  rotation and server stop/start, and a fresh app process on the same data directory reloads
+  the hash file, so reopening the desktop app or browser reconnects without pasting a token.
+  Rotating the token clears pending launch tickets and closes token-authenticated sockets
+  while local sockets stay connected. **Revoke local browsers**
+  (`web_server_revoke_local`, allowed from a tab) clears and persists an empty session list,
+  clears pending launch tickets, closes active local sockets with close code `4001` and
+  reason `Local access revoked`, and leaves the master token and token sockets untouched;
+  it does not rotate the token. A tab's local-auth `web_server_rotate_token` and
+  `web_server_configure` use the current master token as their compare-and-swap basis and
+  keep working. `web_server_local_launch` is desktop-only and cannot be invoked from a tab;
+  it fails unless the server is running on a loopback bind. Raw tickets and raw session
+  secrets are never persisted, printed, logged, broadcast in status/events, or returned in
+  the pair response body. Same-machine trust limitation: loopback peer/`Host` checks and a
+  ticket or cookie are **not** a boundary against another local process or malware running
+  as the same OS user — any such process can reach loopback, control the app, or read its
+  data directory; loopback peer/`Host` alone is never identity, and local pairing is not
+  protection against a compromised local account or browser.
 
 Security:
 
@@ -295,11 +340,16 @@ Security:
   (`#token=…`), which browsers never send to the server. The page strips it from the address
   bar on load (`replaceState`) and keeps it in `sessionStorage`, but the browser's history
   may still record the first `#token=` URL: rotate the token (or clear that history) if
-  you ever share the browser profile.
-- Every API call carries it as a `Bearer` token, compared in constant time. Failed
-  attempts are counted per IPv4 address or IPv6 `/64` prefix and answered with `429` once
-  there are too many, while a request with the valid token always passes. The primary
-  defense against guessing is the 256-bit random token itself.
+  you ever share the browser profile. The local pairing URL's `#pair=` ticket is likewise a
+  single-use, 60-second fragment stripped before fetching and is never stored in JS storage,
+  but the browser's history may still record the initial launch URL; it is invalid after one
+  use or 60 seconds, and clear that history if you share the browser profile.
+- Every API call carries either the `Bearer` token or, from the same-machine loopback
+  context above, the local session cookie; both are compared in constant time (only hashes
+  of local secrets are stored). Failed attempts are counted per IPv4 address or IPv6 `/64`
+  prefix and answered with `429` once there are too many, while a request with a valid
+  credential always passes. The primary defense against guessing is the 256-bit random
+  secret itself.
 - Remote peers share a 256-slot connection pool, separate from the 128-slot loopback
   pool, so remote traffic cannot lock out local or SSH-tunnelled access. On an
   off-loopback bind, unauthenticated peers can still fill the remote pool.
@@ -319,11 +369,13 @@ Security:
   machine (voice input from its microphone, the embedded browser, the native clipboard,
   revealing or opening files, tray window controls) are refused over the web API.
 - The token can be rotated on demand (**New token** in Settings → Connections → Remote
-  access → Web access), which ends every other browser session immediately. Rotating from
-  a browser tab keeps that tab signed in and ends all the others. Rotation does **not**
-  undo lasting changes a previous token holder may have made: bots, schedules, Connect
-  device grants, saved Web access auto-start settings, or files and commands run through
-  agents or the terminal. Review those if a token leaked.
+  access → Web access), which ends every other token-authenticated browser session
+  immediately and clears pending local launch tickets; locally paired browser sessions
+  survive rotation and are ended by **Revoke local browsers** instead. Rotating from a
+  browser tab keeps that tab signed in and ends all the other token sessions. Rotation does
+  **not** undo lasting changes a previous token holder may have made: bots, schedules,
+  Connect device grants, saved Web access auto-start settings, or files and commands run
+  through agents or the terminal. Review those if a token leaked.
 
 ## Linux server
 

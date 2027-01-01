@@ -498,6 +498,88 @@ test.describe('web access', () => {
     await expect.poll(() => page.evaluate(() => (window as any).__copiedText as string)).toMatch(/^http:\/\/127\.0\.0\.1:47322\/#token=/);
   });
 
+  test('desktop Open on loopback launches a paired local tab and Revoke signs local browsers out', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#navigation .task-item').first().waitFor();
+    await page.evaluate(async () => {
+      const preview = await import('/src/preview.ts');
+      const { mountWebServerSettings } = await import('/src/web-server-settings.ts' as string);
+      const slot = document.createElement('div');
+      slot.id = 'web-access-test-slot';
+      document.body.append(slot);
+      (window as any).__opened = [];
+      (window as any).__notified = [];
+      (window as any).__webServerEvents = [];
+      preview.listen('web-server-changed', payload => { (window as any).__webServerEvents.push(payload); });
+      mountWebServerSettings(slot, {
+        call: (command: string, args?: Record<string, unknown>) => preview.invoke(command, args ?? {}),
+        listen: (name: string, callback: (payload: any) => void) => preview.listen(name, callback),
+        notify: (text: string) => { (window as any).__notified.push(text); },
+        openUrl: async (url: string) => { (window as any).__opened.push(url); },
+      });
+    });
+    const section = page.locator('#web-access-test-slot .web-server-settings');
+    await expect(section.getByRole('checkbox', { name: 'Serve in browser' })).toBeVisible();
+    await turnOn(section);
+    await section.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => ((window as any).__opened as string[]).length)).toBe(1);
+    const opened = await page.evaluate(() => (window as any).__opened as string[]);
+    expect(opened[0]).toMatch(/^http:\/\/127\.0\.0\.1:47322\/#pair=preview-pair-/);
+    // The returned launch URL (with its one-time ticket) is never shown in the UI.
+    await expect(section).not.toContainText('preview-pair-');
+    const status = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ localSessions?: number }>('web_server_status')));
+    expect(status.localSessions).toBe(0);
+    const revoke = section.getByRole('button', { name: 'Revoke local browsers', exact: true });
+    await expect(revoke).toHaveCount(0);
+    // Simulate a browser completing pairing through the preview's existing local-session seam.
+    await page.evaluate(() => (window as any).__webServerLocalSessions(1));
+    const paired = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ localSessions?: number }>('web_server_status')));
+    expect(paired.localSessions).toBe(1);
+    await expect(revoke).toBeVisible();
+    await page.evaluate(() => { (window as any).__webServerEvents.length = 0; });
+    await revoke.click();
+    await expect.poll(() => page.evaluate(() => (window as any).__notified.at(-1))).toBe('Local browsers signed out');
+    await expect(revoke).toHaveCount(0);
+    const after = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ localSessions?: number }>('web_server_status')));
+    expect(after.localSessions).toBe(0);
+    await expect.poll(() => page.evaluate(() => ((window as any).__webServerEvents as any[]).length)).toBeGreaterThan(0);
+    const event = await page.evaluate(() => (window as any).__webServerEvents.at(-1));
+    expect(event.localSessions).toBe(0);
+    expect(event.tokenUrl).toBeNull();
+  });
+
+  test('desktop Open on a non-loopback bind keeps using the token link', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#navigation .task-item').first().waitFor();
+    await page.evaluate(async () => {
+      const preview = await import('/src/preview.ts');
+      const { mountWebServerSettings } = await import('/src/web-server-settings.ts' as string);
+      const slot = document.createElement('div');
+      slot.id = 'web-access-test-slot';
+      document.body.append(slot);
+      (window as any).__opened = [];
+      mountWebServerSettings(slot, {
+        call: (command: string, args?: Record<string, unknown>) => preview.invoke(command, args ?? {}),
+        listen: (name: string, callback: (payload: any) => void) => preview.listen(name, callback),
+        notify: () => {},
+        openUrl: async (url: string) => { (window as any).__opened.push(url); },
+      });
+    });
+    const section = page.locator('#web-access-test-slot .web-server-settings');
+    await expect(section.getByRole('checkbox', { name: 'Serve in browser' })).toBeVisible();
+    await turnOn(section);
+    await hostOf(section).fill('100.101.102.103');
+    await hostOf(section).press('Enter');
+    await expect(section.getByText('Listening on 100.101.102.103:47322')).toBeVisible();
+    await section.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => ((window as any).__opened as string[]).length)).toBe(1);
+    const opened = await page.evaluate(() => (window as any).__opened as string[]);
+    expect(opened[0]).toMatch(/^http:\/\/100\.101\.102\.103:47322\/#token=/);
+    const status = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ localSessions?: number }>('web_server_status')));
+    expect(status.localSessions).toBe(0);
+    await expect(section.getByRole('button', { name: 'Revoke local browsers' })).toHaveCount(0);
+  });
+
   test('in a browser tab, the loopback note names the PandaCode machine', async ({ page }) => {
     const section = await openWebAccess(page);
     await page.evaluate(() => { (window as any).__webServerTestInWebMode = true; });

@@ -1957,7 +1957,14 @@ impl Protocol {
             return self.acp_effort(step);
         }
         if let Some(option) = options(&self.acp_config, "model") {
-            if self.unchanged(option, &self.config.model) {
+            // Copilot advertises `contextTier` after a model config request, and older
+            // CLIs could reset the chosen tier when that request repeated the current
+            // model (github/copilot-cli#4275). Skip the redundant same-model request so
+            // a resumed session keeps its advertised tier.
+            let copilot_same_model =
+                self.config.provider == "github-copilot"
+                    && option["currentValue"].as_str() == Some(self.config.model.as_str());
+            if self.unchanged(option, &self.config.model) || copilot_same_model {
                 return self.acp_effort(step);
             }
             step.write.push(choice_request(
@@ -3207,6 +3214,110 @@ mod tests {
                 {"id":"https://agentclientprotocol.com/protocol/session-modes#agent","name":"Agent"},
                 {"id":"https://agentclientprotocol.com/protocol/session-modes#plan","name":"Plan"},
                 {"id":"https://agentclientprotocol.com/protocol/session-modes#autopilot","name":"Autopilot"}]}})
+    }
+    fn copilot_session_10129() -> Value {
+        json!({"sessionId":"copilot-session","configOptions":[
+            {"type":"select","id":"mode","category":"mode","currentValue":"https://agentclientprotocol.com/protocol/session-modes#agent","options":[
+                {"value":"https://agentclientprotocol.com/protocol/session-modes#agent","name":"Agent"},
+                {"value":"https://agentclientprotocol.com/protocol/session-modes#plan","name":"Plan"},
+                {"value":"https://agentclientprotocol.com/protocol/session-modes#autopilot","name":"Autopilot"}]},
+            {"type":"select","id":"model","category":"model","currentValue":"claude-sonnet-5.5","options":[
+                {"value":"auto","name":"Auto"},
+                {"value":"claude-sonnet-5.5","name":"Claude Sonnet 5.5"}]},
+            {"type":"select","id":"reasoning_effort","currentValue":"medium","options":[
+                {"value":"low"},{"value":"medium"},{"value":"high"}]},
+            {"type":"select","id":"contextTier","name":"Context Size","currentValue":"long_context","options":[
+                {"value":"default","name":"200K"},{"value":"long_context","name":"936K"}]},
+            {"type":"select","id":"allow_all","category":"permissions","currentValue":"off","options":[{"value":"on"},{"value":"off"}]}],
+            "modes":{"availableModes":[
+                {"id":"https://agentclientprotocol.com/protocol/session-modes#agent","name":"Agent"},
+                {"id":"https://agentclientprotocol.com/protocol/session-modes#plan","name":"Plan"},
+                {"id":"https://agentclientprotocol.com/protocol/session-modes#autopilot","name":"Autopilot"}]}})
+    }
+    #[test]
+    fn copilot_skips_redundant_same_model_config_and_preserves_context_tier() {
+        let mut cfg = config("github-copilot");
+        cfg.model = "claude-sonnet-5.5".into();
+        cfg.mode = "ask".into();
+        let mut p = Protocol::new(cfg);
+        p.remote_id = "copilot-session".into();
+        p.acp_config = copilot_session_10129();
+        assert_eq!(p.initial()["method"], "initialize");
+        assert_eq!(
+            p.receive(capabilities()).unwrap().write[0]["method"],
+            "session/load"
+        );
+        let mode = p.receive(response(2, copilot_session_10129())).unwrap();
+        assert_eq!(mode.write[0]["params"]["configId"], "mode");
+        let permissions = p.receive(response(4, json!({}))).unwrap();
+        assert_eq!(permissions.write[0]["params"]["configId"], "allow_all");
+        let prompt = p.receive(response(8, json!({}))).unwrap();
+        assert_eq!(prompt.write[0]["id"], 3);
+        assert_eq!(prompt.write[0]["method"], "session/prompt");
+        let mut writes = Vec::new();
+        for write in [mode.write, permissions.write, prompt.write] {
+            writes.extend(write);
+        }
+        assert!(!writes.iter().any(|request| {
+            request["method"] == "session/set_config_option"
+                && request["params"]["configId"] == "model"
+        }));
+        assert!(!writes
+            .iter()
+            .any(|request| request["params"]["configId"] == "contextTier"));
+        assert_eq!(
+            options(&p.acp_config, "contextTier").unwrap()["currentValue"],
+            "long_context"
+        );
+    }
+    #[test]
+    fn copilot_model_change_keeps_advertised_long_context_tier() {
+        let mut cfg = config("github-copilot");
+        cfg.model = "claude-sonnet-5.5".into();
+        cfg.mode = "ask".into();
+        let mut p = Protocol::new(cfg);
+        p.remote_id = "copilot-session".into();
+        p.acp_config = copilot_session_10129();
+        let mut initial = copilot_session_10129();
+        for option in initial["configOptions"].as_array_mut().unwrap() {
+            if option["id"] == "model" {
+                option["currentValue"] = json!("auto");
+            }
+        }
+        assert_eq!(p.initial()["method"], "initialize");
+        assert_eq!(
+            p.receive(capabilities()).unwrap().write[0]["method"],
+            "session/load"
+        );
+        let mode = p.receive(response(2, initial)).unwrap();
+        assert_eq!(mode.write[0]["params"]["configId"], "mode");
+        let permissions = p.receive(response(4, json!({}))).unwrap();
+        assert_eq!(permissions.write[0]["params"]["configId"], "allow_all");
+        let model = p.receive(response(8, json!({}))).unwrap();
+        assert_eq!(model.write[0]["method"], "session/set_config_option");
+        assert_eq!(model.write[0]["id"], 5);
+        assert_eq!(model.write[0]["params"]["configId"], "model");
+        assert_eq!(model.write[0]["params"]["value"], "claude-sonnet-5.5");
+        let updated = copilot_session_10129();
+        let prompt = p
+            .receive(response(
+                5,
+                json!({"configOptions": updated["configOptions"].clone()}),
+            ))
+            .unwrap();
+        assert_eq!(prompt.write[0]["id"], 3);
+        assert_eq!(prompt.write[0]["method"], "session/prompt");
+        let mut writes = Vec::new();
+        for write in [mode.write, permissions.write, model.write, prompt.write] {
+            writes.extend(write);
+        }
+        assert!(!writes
+            .iter()
+            .any(|request| request["params"]["configId"] == "contextTier"));
+        assert_eq!(
+            options(&p.acp_config, "contextTier").unwrap()["currentValue"],
+            "long_context"
+        );
     }
     #[test]
     fn copilot_initializes_via_acp_and_applies_only_advertised_mode_and_permission_values() {

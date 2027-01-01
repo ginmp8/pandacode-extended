@@ -15590,8 +15590,6 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         web_server::web_server_status,
         web_server::web_server_configure,
         web_server::web_server_rotate_token,
-        web_server::web_server_local_launch,
-        web_server::web_server_revoke_local,
         web_server::app_version,
         early_startup::boot_painted,
         cloud::commands::cloud_colab_uv_install,
@@ -15607,8 +15605,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
     handler(invoke)
 }
 
-/// Says where a command-line web UI start is listening (warning when that is plain HTTP
-/// off loopback), or why it isn't. Returns the status on success.
+/// Says where a command-line web UI start is listening (plain loopback URL in local-only,
+/// token link in Remote mode, with an off-loopback warning), or why it isn't.
 fn report_web_start(
     result: std::result::Result<web_server::WebServerStatus, String>,
     host: Option<std::net::IpAddr>,
@@ -15621,6 +15619,30 @@ fn report_web_start(
         Err(error) => {
             eprintln!("PandaCode web UI could not start: {error}");
             None
+        }
+    }
+}
+
+/// Starts the local web UI at launch for the desktop and headless host paths: explicit
+/// command-line/environment flags start/move the server (local-only unless `--remote`),
+/// otherwise the saved/default local-only listener starts by default.
+pub(crate) fn start_web_ui_at_launch(app: &tauri::AppHandle) {
+    match web_server::cli_from_env() {
+        Ok(Some(web)) => {
+            let result = tauri::async_runtime::block_on(web_server::start_cli_web(app, &web));
+            if let Err(error) = &result {
+                if let Some(server) = app.try_state::<web_server::WebServer>() {
+                    server.record_error(error.clone());
+                }
+            }
+            report_web_start(result, web.host);
+        }
+        Ok(None) => web_server::start_if_saved(app),
+        Err(error) => {
+            eprintln!("PandaCode web UI: {error}");
+            if let Some(server) = app.try_state::<web_server::WebServer>() {
+                server.record_error(error);
+            }
         }
     }
 }
@@ -15751,12 +15773,13 @@ pub fn run() {
         .manage(StartupMain::launching())
         // First, as its docs require: a second launch focuses this window instead of opening another.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
-            // `pandacode --port N` while PandaCode runs: serve the running session there.
+            // `pandacode --port N` / `--remote` while PandaCode runs: serve the running
+            // session there (local-only by default, or explicitly Remote).
             match web_server::parse_cli(&args, None, None, None) {
                 Ok(Some(web)) => {
                     let app = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        let result = web_server::start_cli(&app, web.port, web.host, &web.allowed_hosts).await;
+                        let result = web_server::start_cli_web(&app, &web).await;
                         let failure = result.as_ref().err().cloned();
                         if let Some(status) = report_web_start(result, web.host) {
                             // Never the token: app events reach every subscribed WebSocket.
@@ -15837,20 +15860,9 @@ pub fn run() {
                 eprintln!("Could not restore the local monitor: {error}");
             }
             vm::watch_idle(app.handle().clone());
-            // The local web UI binds a port only when asked: a flag, the environment, or a saved "on".
-            match web_server::cli_from_env() {
-                Ok(Some(web)) => {
-                    report_web_start(web_server::start_from_cli(app.handle(), web.port, web.host, &web.allowed_hosts), web.host);
-                }
-                Ok(None) => web_server::start_if_saved(app.handle()),
-                Err(error) => {
-                    eprintln!("PandaCode web UI: {error}");
-                    // A GUI launch has no terminal: Settings -> Web access shows it instead.
-                    if let Some(server) = app.try_state::<web_server::WebServer>() {
-                        server.record_error(error);
-                    }
-                }
-            }
+            // The local web UI runs by default: local-only loopback unless CLI/env or saved
+            // Remote access explicitly asks for authenticated Remote mode.
+            start_web_ui_at_launch(app.handle());
             // Before the first notification shows: the plugin reports clicks only for
             // notifications shown while its action handler exists.
             notifications::setup(app.handle());

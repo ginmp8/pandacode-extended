@@ -1378,9 +1378,10 @@ function copyInGesture(text: string | Promise<string | null>, done: string, fail
 async function webServerCliStarted(event: unknown): Promise<void> {
   // Loaded on demand: the helpers live with the Settings section, outside the startup bundle.
   const { formatHost, isLoopbackHost, reachableDisplayUrl, reachableSessionUrl } = await import('./web-server-settings');
-  const status = (event && typeof event === 'object' ? event : {}) as { url?: unknown; tokenUrl?: unknown; host?: unknown };
+  const status = (event && typeof event === 'object' ? event : {}) as { url?: unknown; tokenUrl?: unknown; host?: unknown; remote?: unknown };
   const url = typeof event === 'string' ? event : typeof status.url === 'string' ? status.url : '';
   const host = typeof status.host === 'string' ? status.host : '';
+  const remote = status.remote === true;
   const shown = url ? reachableDisplayUrl(url, location.origin, webMode) : '';
   const where = shown ? `Web access listening on ${shown}` : 'Web access started';
   const exposed = Boolean(host) && !isLoopbackHost(host);
@@ -1390,19 +1391,16 @@ async function webServerCliStarted(event: unknown): Promise<void> {
       : (await call<{ tokenUrl?: string | null }>('web_server_status')).tokenUrl;
     return link ? reachableSessionUrl(link, location.origin, webMode) : null;
   };
-  const sessionUrl = await fetchLink().catch(error => { console.warn('Could not read the web access status:', error); return null; });
-  /** Mint a fresh local launch only on the Open click; the ticket never sits in a toast variable. */
-  const localLaunch = async (): Promise<string | null> => {
-    if (webMode || !isLoopbackHost(host)) return null;
-    try { return await call<string>('web_server_local_launch'); } catch { return null; }
+  const sessionUrl = remote ? await fetchLink().catch(error => { console.warn('Could not read the web access status:', error); return null; }) : (url || null);
+  const openTarget = async (): Promise<string | null> => {
+    if (!remote) return sessionUrl;
+    return (await fetchLink().catch(error => { console.warn('Could not read the web access status:', error); return null; })) ?? sessionUrl;
   };
   const actions: ToastAction[] = [
-    { label: 'Copy link', run: () => copyInGesture(sessionUrl ?? fetchLink(), 'Session link copied', COPY_LINK_FAILED) },
+    { label: 'Copy link', run: () => copyInGesture(sessionUrl ?? openTarget(), 'Session link copied', COPY_LINK_FAILED) },
     { label: 'Open', run: () => {
       (async () => {
-        const local = await localLaunch();
-        if (local) { await openExternalUrl(local); return; }
-        const link = sessionUrl ?? await fetchLink();
+        const link = await openTarget();
         if (!link) { notifyError('Web access is not running.'); return; }
         await openExternalUrl(link);
       })().catch(error => notifyError(errorText(error)));

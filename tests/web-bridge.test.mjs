@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BACKOFF_BASE_MS, BACKOFF_JITTER_MS, BACKOFF_MAX_MS,
-  backoffDelay, extractTokenFromHash, extractPairFromHash, parseTokenInput, responseErrorMessage, splitPaths,
+  backoffDelay, extractTokenFromHash, parseTokenInput, responseErrorMessage, splitPaths,
 } from '../src/web-bridge.ts';
 
 test('extractTokenFromHash takes a lone token and leaves an empty hash', () => {
@@ -22,26 +22,6 @@ test('extractTokenFromHash decodes URL-encoded tokens', () => {
 });
 test('extractTokenFromHash strips an empty token but reports none', () => {
   assert.deepEqual(extractTokenFromHash('#token=&x=1'), { token: null, cleanHash: '#x=1' });
-});
-
-test('extractPairFromHash takes a lone pairing ticket and leaves an empty hash', () => {
-  assert.deepEqual(extractPairFromHash('#pair=ticket-1'), { ticket: 'ticket-1', cleanHash: '' });
-  assert.deepEqual(extractPairFromHash('pair=ticket-1'), { ticket: 'ticket-1', cleanHash: '' });
-  assert.deepEqual(extractPairFromHash('#pair=a%2Bb%2Fc%3D'), { ticket: 'a+b/c=', cleanHash: '' });
-});
-test('extractPairFromHash keeps other fragment params', () => {
-  assert.deepEqual(extractPairFromHash('#foo=1&pair=ticket-1&bar=2'), { ticket: 'ticket-1', cleanHash: '#foo=1&bar=2' });
-});
-test('extractPairFromHash strips both pair and token and prefers pair', () => {
-  assert.deepEqual(extractPairFromHash('#pair=ticket-1&token=old'), { ticket: 'ticket-1', cleanHash: '' });
-  assert.deepEqual(extractPairFromHash('#token=old&pair=ticket-1&x=1'), { ticket: 'ticket-1', cleanHash: '#x=1' });
-  assert.deepEqual(extractPairFromHash('#token=only'), { ticket: null, cleanHash: '' });
-});
-test('extractPairFromHash leaves unrelated hashes alone and strips an empty pair', () => {
-  assert.deepEqual(extractPairFromHash('#other'), { ticket: null, cleanHash: '#other' });
-  assert.deepEqual(extractPairFromHash(''), { ticket: null, cleanHash: '' });
-  assert.deepEqual(extractPairFromHash('#'), { ticket: null, cleanHash: '' });
-  assert.deepEqual(extractPairFromHash('#pair=&x=1'), { ticket: null, cleanHash: '#x=1' });
 });
 
 test('parseTokenInput accepts raw and trimmed tokens', () => {
@@ -139,6 +119,7 @@ async function load(routes, initialToken = 'tok1', options = {}) {
 }
 
 const okAuth = { '/api/auth': () => new Response('', { status: 200 }) };
+const localOk = () => json({ ok: true, local: true });
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 
 test('the token moves from the fragment to sessionStorage and out of the address bar', async () => {
@@ -147,65 +128,114 @@ test('the token moves from the fragment to sessionStorage and out of the address
   assert.equal(globalThis.location.hash, '');
 });
 
-const pairOk = () => json({ ok: true, local: true });
-
-test('local pairing strips the ticket before fetch, never stores or logs it, and uses cookie auth', async () => {
-  let atPair = null;
+test('a fresh local-only browser authenticates without a token, cookie, pair URL or Authorization header', async () => {
   const routes = {
-    '/api/local/pair': request => {
-      atPair = { hash: globalThis.location.hash, token: globalThis.window.sessionStorage.getItem('pandacode.web.token') };
-      assert.deepEqual(request.body, { ticket: 'ticket-secret-1' });
-      return pairOk();
-    },
-    '/api/auth': () => new Response('', { status: 200 }),
+    '/api/auth': localOk,
     '/api/invoke': () => json({ pong: true }),
   };
-  const logs = [];
-  const original = { log: console.log, warn: console.warn, error: console.error, info: console.info };
-  for (const level of Object.keys(original)) console[level] = (...args) => logs.push(args.map(String).join(' '));
-  try {
-    const { mod, requests, store, local } = await load(routes, null, { hash: '#pair=ticket-secret-1&keep=1', session: { 'pandacode.web.token': 'old-token' } });
-    assert.equal(globalThis.location.hash, '#keep=1', 'the ticket is stripped synchronously, keeping other params');
-    assert.equal(atPair.hash, '#keep=1', 'the address bar is clean before the pair request is sent');
-    assert.equal(atPair.token, null, 'any stored token is removed before pairing');
-    assert.deepEqual(await mod.webInvoke('list_sessions'), { pong: true });
-    assert.equal(mod.isLocalWebAuth(), true);
-    assert.equal(store.get('pandacode.web.token'), undefined);
-    assert.equal(local.size, 0);
-
-    const pair = requests.find(request => request.path === '/api/local/pair');
-    assert.equal(pair.method, 'POST');
-    assert.equal(pair.headers['Content-Type'], 'application/json');
-    assert.equal(pair.auth, undefined);
-    assert.equal(pair.credentials, 'same-origin');
-    assert.equal(pair.cache, 'no-store');
-    const invoke = requests.find(request => request.path === '/api/invoke');
-    assert.equal(invoke.auth, undefined);
-    assert.equal(invoke.headers.Authorization, undefined);
-    assert.equal(invoke.credentials, 'same-origin');
-    assert.equal(invoke.cache, 'no-store');
-    assert.equal(requests.filter(request => request.path === '/api/auth').length, 0, 'pairing already authenticated the tab');
-    for (const key of store.keys()) assert.doesNotMatch(key, /pair|ticket/i);
-    for (const line of logs) assert.doesNotMatch(line, /ticket-secret-1/);
-  } finally {
-    Object.assign(console, original);
-  }
-});
-
-test('a failed pair discards the ticket, does not retry and leaves no credentials stored', async () => {
-  const routes = { '/api/local/pair': () => json({ error: 'Pairing expired.' }, 401), '/api/auth': () => new Response('', { status: 200 }) };
-  const { mod, requests, store, local } = await load(routes, null, { hash: '#pair=ticket-bad', session: { 'pandacode.web.token': 'old-token' } });
+  const { mod, requests, store, local } = await load(routes, null, { hash: '' });
+  assert.deepEqual(await mod.webInvoke('list_sessions'), { pong: true });
+  assert.equal(mod.isLocalWebAuth(), true);
   assert.equal(globalThis.location.hash, '');
-  await flush();
-  assert.equal(requests.filter(request => request.path === '/api/local/pair').length, 1);
-  assert.equal(mod.isLocalWebAuth(), false);
   assert.equal(store.get('pandacode.web.token'), undefined);
   assert.equal(local.size, 0);
+  const auth = requests.find(request => request.path === '/api/auth');
+  assert.equal(auth.method, 'POST');
+  assert.equal(auth.auth, undefined);
+  assert.equal(auth.credentials, 'same-origin');
+  assert.equal(auth.cache, 'no-store');
+  const invoke = requests.find(request => request.path === '/api/invoke');
+  assert.equal(invoke.auth, undefined);
+  assert.equal(invoke.headers.Authorization, undefined);
+  assert.equal(invoke.credentials, 'same-origin');
+  assert.equal(invoke.cache, 'no-store');
+  assert.equal(requests.filter(request => request.path === '/api/local/pair').length, 0);
 });
 
-test('a reload with the local session cookie reconnects without a token or Authorization header', async () => {
+test('a stale stored token in local-only mode is cleared and reconnects locally without the gate', async () => {
+  const routes = {
+    '/api/auth': request => {
+      assert.equal(request.auth, 'Bearer old-token');
+      return json({ ok: true, local: true });
+    },
+    '/api/invoke': () => json({ pong: true }),
+  };
+  const { mod, requests, store, local } = await load(routes, null, { hash: '', session: { 'pandacode.web.token': 'old-token' } });
+  assert.deepEqual(await mod.webInvoke('list_sessions'), { pong: true });
+  assert.equal(mod.isLocalWebAuth(), true);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  assert.equal(local.size, 0);
+  const invoke = requests.find(request => request.path === '/api/invoke');
+  assert.equal(invoke.auth, undefined);
+  assert.equal(invoke.headers.Authorization, undefined);
+  await mod.webListen('agent-event', () => {});
+  await flush();
+  const ws = FakeSocket.all[0];
+  ws.serverOpen();
+  assert.deepEqual(ws.sent[0], { type: 'auth', local: true });
+});
+
+test('an old #token link on a local-only server is cleared and connects locally without the gate', async () => {
+  const routes = {
+    '/api/auth': localOk,
+    '/api/invoke': () => json({ pong: true }),
+  };
+  const { mod, store } = await load(routes, null, { hash: '#token=old-link-token' });
+  assert.equal(globalThis.location.hash, '');
+  assert.deepEqual(await mod.webInvoke('ping'), { pong: true });
+  assert.equal(mod.isLocalWebAuth(), true);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+});
+
+test('a remote-mode token reply still requires the token and keeps sessionStorage auth', async () => {
+  const routes = {
+    '/api/auth': request => request.auth === 'Bearer tok1' ? json({ ok: true, local: false, remote: true }) : json({ error: 'Invalid access token.' }, 401),
+    '/api/invoke': () => json({ ok: true }),
+  };
+  const { mod, store, requests } = await load(routes, 'tok1');
+  assert.deepEqual(await mod.webInvoke('ping'), { ok: true });
+  assert.equal(mod.isLocalWebAuth(), false);
+  assert.equal(store.get('pandacode.web.token'), 'tok1');
+  assert.equal(requests.find(request => request.path === '/api/invoke').auth, 'Bearer tok1');
+});
+
+test('a token-mode socket receiving 4001 from a now-local-only server reconnects with local auth without the gate', async () => {
+  let localOnly = false;
+  const authCalls = [];
+  const routes = {
+    '/api/auth': request => {
+      authCalls.push(request.auth);
+      if (localOnly) return json({ ok: true, local: true });
+      return request.auth === 'Bearer tok1' ? json({ ok: true, local: false, remote: true }) : json({ error: 'Invalid access token.' }, 401);
+    },
+    '/api/invoke': () => json(true),
+  };
+  const { mod, store } = await load(routes, 'tok1');
+  await mod.webInvoke('ping');
+  assert.equal(mod.isLocalWebAuth(), false);
+  await mod.webListen('agent-event', () => {});
+  await flush();
+  const first = FakeSocket.all[0];
+  first.serverOpen();
+  assert.deepEqual(first.sent[0], { type: 'auth', token: 'tok1' });
+  first.serverSend({ type: 'ready' });
+  // The server restarts in local-only mode: the old token socket gets 4001.
+  localOnly = true;
+  first.serverClose(4001);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  await flush();
+  const second = FakeSocket.all.at(-1);
+  assert.notEqual(second, first, 'it reconnects');
+  second.serverOpen();
+  assert.deepEqual(second.sent[0], { type: 'auth', local: true });
+  assert.equal(mod.isLocalWebAuth(), true);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  assert.equal(authCalls.at(-1), undefined, 'the local-only probe sent no Bearer token');
+});
+
+test('a reload with local-only mode reconnects without a token or Authorization header', async () => {
   const { mod, requests, store } = await load({
-    '/api/auth': () => new Response('', { status: 200 }),
+    '/api/auth': localOk,
     '/api/invoke': () => json({ ok: true }),
   }, null, { hash: '' });
   assert.deepEqual(await mod.webInvoke('list_sessions'), { ok: true });
@@ -222,8 +252,8 @@ test('a reload with the local session cookie reconnects without a token or Autho
   assert.equal(requests.filter(request => request.path === '/api/local/pair').length, 0);
 });
 
-test('local mode authenticates the event stream with {type:"auth",local:true} and reconnects the same way', async t => {
-  const { mod } = await load({ '/api/local/pair': pairOk, '/api/auth': () => new Response('', { status: 200 }), '/api/invoke': () => json(true) }, null, { hash: '#pair=ticket-ws' });
+test('local-only mode authenticates the event stream with {type:"auth",local:true} and reconnects the same way', async t => {
+  const { mod } = await load({ '/api/auth': localOk, '/api/invoke': () => json(true) }, null, { hash: '' });
   await mod.webInvoke('ping');
   assert.equal(mod.isLocalWebAuth(), true);
   await mod.webListen('agent-event', () => {});
@@ -246,8 +276,8 @@ test('local mode authenticates the event stream with {type:"auth",local:true} an
   } finally { t.mock.timers.reset(); }
 });
 
-test('a 4001 on a local socket clears local auth and does not reuse the ticket', async () => {
-  const { mod, requests, store } = await load({ '/api/local/pair': pairOk, '/api/auth': () => new Response('', { status: 200 }), '/api/invoke': () => json(true) }, null, { hash: '#pair=ticket-once' });
+test('a 4001 on a local socket clears local auth, rechecks the current mode, and never reuses a credential', async () => {
+  const { mod, requests, store } = await load({ '/api/auth': localOk, '/api/invoke': () => json(true) }, null, { hash: '' });
   await mod.webInvoke('ping');
   const off = await mod.webListen('agent-event', () => {});
   await flush();
@@ -255,22 +285,21 @@ test('a 4001 on a local socket clears local auth and does not reuse the ticket',
   ws.serverOpen();
   assert.deepEqual(ws.sent[0], { type: 'auth', local: true });
   ws.serverSend({ type: 'ready' });
-  off();
   ws.serverClose(4001);
   assert.equal(mod.isLocalWebAuth(), false);
   assert.equal(store.get('pandacode.web.token'), undefined);
   await flush();
-  assert.equal(requests.filter(request => request.path === '/api/local/pair').length, 1, 'the one-time ticket is never retried');
-  assert.equal(FakeSocket.all.length, 1, 'no reconnect with a revoked local session');
+  assert.equal(requests.filter(request => request.path === '/api/local/pair').length, 0, 'no pairing endpoint or ticket is involved');
+  assert.equal(requests.filter(request => request.path === '/api/auth').length >= 2, true, 'it rechecks the current server mode');
+  off();
 });
 
-test('a local session 401 on token rotation fails at once and clears local mode', async () => {
+test('a local-only 401 on token rotation fails at once and clears local mode', async () => {
   const { mod, requests, store } = await load({
-    '/api/local/pair': pairOk,
-    '/api/auth': () => new Response('', { status: 200 }),
-    '/api/invoke': () => json({ error: 'Local session revoked.' }, 401),
-  }, null, { hash: '#pair=ticket-rotate' });
-  await assert.rejects(mod.webInvoke('web_server_rotate_token'), /Local session revoked\./);
+    '/api/auth': localOk,
+    '/api/invoke': () => json({ error: 'Local access ended.' }, 401),
+  }, null, { hash: '' });
+  await assert.rejects(mod.webInvoke('web_server_rotate_token'), /Local access ended\./);
   assert.equal(mod.isLocalWebAuth(), false);
   assert.equal(store.get('pandacode.web.token'), undefined);
   const invokes = requests.filter(request => request.path === '/api/invoke');
@@ -278,24 +307,24 @@ test('a local session 401 on token rotation fails at once and clears local mode'
   assert.equal(invokes[0].auth, undefined);
 });
 
-test('a local 401 marked ran never resends a command that already took effect', async () => {
+test('a local-only 401 marked ran never resends a command that already took effect', async () => {
   let invokes = 0;
   const { mod, requests } = await load({
-    '/api/local/pair': pairOk,
-    '/api/auth': () => new Response('', { status: 200 }),
+    '/api/auth': localOk,
     '/api/invoke': () => {
       invokes++;
-      return json({ error: 'Local browser access was revoked while request was running.', ran: true }, 401);
+      return json({ error: 'Local access ended while request was running.', ran: true }, 401);
     },
-  }, null, { hash: '#pair=ticket-ran' });
-  await assert.rejects(mod.webInvoke('send_message', { text: 'hi' }), /Local browser access was revoked while request was running\./);
+  }, null, { hash: '' });
+  await assert.rejects(mod.webInvoke('send_message', { text: 'hi' }), /Local access ended while request was running\./);
   assert.equal(invokes, 1, 'send_message ran once and was never retried');
   assert.equal(requests.filter(request => request.path === '/api/invoke' && request.body.command === 'send_message').length, 1);
   assert.equal(mod.isLocalWebAuth(), false);
 });
 
-test('adoptWebToken switches a local tab to token auth and Bearer requests', async () => {
-  const { mod, store, requests } = await load({ '/api/local/pair': pairOk, '/api/auth': () => new Response('', { status: 200 }), '/api/invoke': () => json(true) }, null, { hash: '#pair=ticket-switch' });
+test('adoptWebToken switches a local-only tab to token auth and Bearer requests', async () => {
+  const { mod, store, requests } = await load({ '/api/auth': localOk, '/api/invoke': () => json(true) }, null, { hash: '' });
+  await mod.webInvoke('ping');
   await mod.webListen('agent-event', () => {});
   await flush();
   const old = FakeSocket.all[0];

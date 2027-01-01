@@ -2,15 +2,11 @@
 import type { WebServerStatus } from './web-server-settings';
 
 const LOCAL_HOST = '127.0.0.1', DEFAULT_PORT = 47322, AUTO_PORT = 54321, MAX_TRUSTED = 8;
-let tokenGeneration = 0, host = LOCAL_HOST, enabled = false, cliStarted = false, configuredHost = LOCAL_HOST, configuredPort = DEFAULT_PORT, allowedHosts: string[] = [], port = 0, clients = 0, localSessions = 0, serial = 0, pairSerial = 0, token = nextToken();
+let tokenGeneration = 1, host = LOCAL_HOST, enabled = true, cliStarted = false, remote = false, configuredHost = LOCAL_HOST, configuredPort = DEFAULT_PORT, allowedHosts: string[] = [], port = DEFAULT_PORT, clients = 0, serial = 0, token = nextToken();
 
 function nextToken(): string {
   serial += 1;
   return `preview-token-${serial.toString(36).padStart(4, '0')}`;
-}
-function nextPairTicket(): string {
-  pairSerial += 1;
-  return `preview-pair-${pairSerial.toString(36).padStart(4, '0')}`;
 }
 function loopback(address: string): boolean {
   const text = address.trim().toLowerCase();
@@ -23,14 +19,28 @@ function displayHost(address: string): string {
   const text = address.trim();
   return text.includes(':') && !text.startsWith('[') ? `[${text}]` : text;
 }
-/** The Rust rule: a loopback bind with trusted names serves its link through the first name over https. */
+/** The Rust rule: a Remote-enabled loopback bind with trusted names serves its link through the first name over https. */
 function sessionBase(): string {
-  return loopback(host) && allowedHosts.length > 0 ? `https://${displayHost(allowedHosts[0])}` : `http://${displayHost(host)}:${port}`;
+  return remote && loopback(host) && allowedHosts.length > 0 ? `https://${displayHost(allowedHosts[0])}` : `http://${displayHost(host)}:${port}`;
 }
 function status(): WebServerStatus {
   const running = (enabled || cliStarted) && port > 0;
   const url = running ? sessionBase() : null;
-  return { enabled, running, host, port: running ? port : 0, configuredPort, configuredHost, allowedHosts: [...allowedHosts], url, tokenUrl: url ? `${url}/#token=${token}` : null, clients: running ? clients : 0, localSessions, error: null, tokenGeneration: running ? tokenGeneration : 0 };
+  return {
+    enabled,
+    running,
+    remote,
+    host,
+    port: running ? port : 0,
+    configuredPort,
+    configuredHost,
+    allowedHosts: remote ? [...allowedHosts] : [],
+    url,
+    tokenUrl: url && remote ? `${url}/#token=${token}` : null,
+    clients: running ? clients : 0,
+    error: null,
+    tokenGeneration: running ? tokenGeneration : 0,
+  };
 }
 /** What `web-server-changed` carries: like Rust's status_redacted(), never the token link. */
 function redacted(): WebServerStatus { return { ...status(), tokenUrl: null }; }
@@ -65,10 +75,11 @@ function validAllowedHosts(value: unknown): string[] {
   if (hosts.length > MAX_TRUSTED) throw new Error(`Enter at most ${MAX_TRUSTED} trusted host names.`);
   return hosts;
 }
-function start(wanted: number): void {
+function start(wanted: number, hostMode: string): void {
   const busy = (window as any).__webServerBusyPort;
   if (wanted !== 0 && busy === wanted) throw new Error(`Port ${wanted} is already in use.`);
   if (!status().running) tokenGeneration = 1;
+  host = hostMode;
   port = wanted === 0 ? AUTO_PORT : wanted;
 }
 
@@ -78,50 +89,56 @@ export function invokeWebServer<T>(command: string, args: Record<string, any>, e
 function handle(command: string, args: Record<string, any>, emit: (name: string, payload: unknown) => void): unknown {
   const w = window as any;
   w.__webServerClients ??= (count: number) => { clients = Math.max(0, Math.floor(count)); emit('web-server-changed', redacted()); return status(); };
-  w.__webServerLocalSessions ??= (count: number) => { localSessions = Math.max(0, Math.floor(count)); emit('web-server-changed', redacted()); return status(); };
-  // A server started by `pandacode --port N`: live, while the saved setting stays off.
-  w.__webServerCliStart ??= (cliPort: number, cliHost = LOCAL_HOST) => { if (!status().running) tokenGeneration = 1; cliStarted = true; host = validHost(cliHost); port = validPort(cliPort) || AUTO_PORT; emit('web-server-changed', redacted()); return status(); };
+  // A server started by `pandacode --port N`: live, while the saved setting stays untouched.
+  w.__webServerCliStart ??= (cliPort: number, cliHost = LOCAL_HOST, cliRemote = false) => {
+    if (!status().running) tokenGeneration = 1;
+    cliStarted = true;
+    remote = Boolean(cliRemote);
+    const requested = validHost(cliHost);
+    host = remote || loopback(requested) ? requested : LOCAL_HOST;
+    port = validPort(cliPort) || AUTO_PORT;
+    emit('web-server-changed', redacted());
+    return status();
+  };
   switch (command) {
     case 'app_version': return '0.3.129';
     case 'web_server_status': return status();
     case 'web_server_configure': {
-      // Test seam: the settings spec proves a browser tab never sends host/allowedHosts.
+      // Test seam: the settings spec proves a browser tab never sends remote/host/allowedHosts.
       w.__webServerLastConfigure = { ...args };
       const nextPort = args.port === undefined ? configuredPort : validPort(args.port);
       const nextHost = args.host === undefined ? undefined : validHost(args.host);
       const nextAllowed = args.allowedHosts === undefined ? undefined : validAllowedHosts(args.allowedHosts);
+      const nextRemote = args.remote === undefined ? remote : Boolean(args.remote);
       const nextEnabled = Boolean(args.enabled);
+      if (!nextRemote) {
+        if (nextHost !== undefined && !loopback(nextHost)) throw new Error('A non-loopback bind address requires Remote access.');
+        if (nextAllowed !== undefined && nextAllowed.length) throw new Error('Trusted host names require Remote access.');
+        if (remote && args.remote === false && status().running && !loopback(host)) throw new Error('Turn off Remote access only after changing the bind address to a loopback address (127.0.0.1 or ::1).');
+      }
       // persist: false restarts a one-off CLI session without turning on the saved setting.
       const persist = args.persist !== false;
       if (persist) {
         if (nextHost !== undefined) configuredHost = nextHost;
         if (nextAllowed !== undefined) allowedHosts = nextAllowed;
+        if (!nextRemote) allowedHosts = [];
         enabled = nextEnabled;
-        configuredPort = nextPort;
+        if (args.port !== undefined) configuredPort = nextPort;
         cliStarted = false;
       } else {
         cliStarted = nextEnabled;
       }
+      remote = nextRemote;
       if (nextEnabled) {
-        if (nextHost !== undefined) host = nextHost;
-        else if (persist) host = configuredHost;
-        start(nextPort);
+        const targetPort = args.port !== undefined ? nextPort : (status().running ? port : configuredPort);
+        const chosenHost = nextHost !== undefined ? nextHost : persist ? (nextRemote ? configuredHost : LOCAL_HOST) : host;
+        start(targetPort, nextRemote ? chosenHost : (loopback(chosenHost) ? chosenHost : LOCAL_HOST));
       } else { port = 0; clients = 0; host = LOCAL_HOST; }
       emit('web-server-changed', redacted());
       return status();
     }
     case 'web_server_rotate_token':
       token = nextToken(); clients = 0; tokenGeneration += 1;
-      emit('web-server-changed', redacted());
-      return status();
-    case 'web_server_local_launch': {
-      if (!status().running) throw new Error('The web server is not running.');
-      if (!loopback(host)) throw new Error('Local browser pairing is only available on a loopback bind address.');
-      const authority = `${displayHost(host)}:${port}`;
-      return `http://${authority}/#pair=${nextPairTicket()}`;
-    }
-    case 'web_server_revoke_local':
-      localSessions = 0;
       emit('web-server-changed', redacted());
       return status();
     default: throw new Error(`Unknown web server command: ${command}`);

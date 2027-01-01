@@ -14,32 +14,46 @@ async function openWebAccess(page: Page): Promise<Locator> {
   return section;
 }
 const toggleOf = (section: Locator) => section.getByRole('checkbox', { name: 'Serve in browser' });
+const remoteOf = (section: Locator) => section.getByRole('checkbox', { name: 'Remote access' });
 const portOf = (section: Locator) => section.getByRole('textbox', { name: 'Web server port' });
 const hostOf = (section: Locator) => section.getByRole('textbox', { name: 'Web server bind address' });
 const allowedHostsOf = (section: Locator) => section.getByRole('textbox', { name: 'Trusted host names' });
 
 async function turnOn(section: Locator) {
-  await toggleOf(section).check();
+  if (!(await toggleOf(section).isChecked())) await toggleOf(section).check();
   await expect(section.getByText(/Listening on 127\.0\.0\.1:\d+/)).toBeVisible();
+}
+async function turnOnRemote(section: Locator) {
+  await turnOn(section);
+  if (!(await remoteOf(section).isChecked())) await remoteOf(section).check();
+  await expect(section.locator('.remote-badge')).toHaveText('Token in link');
+  await expect(section.getByRole('button', { name: 'New token' })).toBeVisible();
 }
 
 test.describe('web access', () => {
   // Settings loads lazily; under heavy parallel load the first open can take most of the default 20 s.
   test.describe.configure({ timeout: 40_000 });
-  test('is off by default with the default port', async ({ page }) => {
+  test('is local-only on by default with the default port and no token link', async ({ page }) => {
     const section = await openWebAccess(page);
-    await expect(toggleOf(section)).not.toBeChecked();
-    await expect(section).toContainText('Off · binds only to 127.0.0.1');
+    await expect(toggleOf(section)).toBeChecked();
+    await expect(remoteOf(section)).not.toBeChecked();
+    await expect(section).toContainText('Off · local-only loopback, no token required');
+    await expect(section.getByText('Listening on 127.0.0.1:47322')).toBeVisible();
     await expect(portOf(section)).toHaveValue('47322');
-    await expect(hostOf(section)).toHaveValue('127.0.0.1');
-    await expect(allowedHostsOf(section)).toHaveValue('');
+    await expect(hostOf(section)).toHaveCount(0);
+    await expect(allowedHostsOf(section)).toHaveCount(0);
+    await expect(section).toContainText('Turn on Remote access to change the bind address or trusted host names.');
     await expect(section.locator('[data-web-apply]')).toBeDisabled();
-    await expect(section.locator('[data-web-apply-host]')).toBeDisabled();
-    await expect(section.locator('[data-web-apply-hosts]')).toBeDisabled();
-    await expect(section.locator('.web-server-link')).toHaveCount(0);
+    const link = section.locator('.web-server-link');
+    await expect(link.locator('code.web-server-url')).toHaveText('http://127.0.0.1:47322');
+    await expect(link.locator('.remote-badge')).toHaveText('Local only');
+    await expect(link.getByRole('button', { name: 'Open' })).toBeEnabled();
+    await expect(link.getByRole('button', { name: 'Copy link' })).toBeEnabled();
+    await expect(link.getByRole('button', { name: 'New token' })).toHaveCount(0);
+    await expect(section.getByRole('button', { name: 'Revoke local browsers' })).toHaveCount(0);
   });
 
-  test('serving shows the session link, actions and SSH hint', async ({ page }) => {
+  test('local-only link is plain; Remote access shows the token link, rotation and SSH hint', async ({ page }) => {
     const section = await openWebAccess(page);
     await turnOn(section);
     await expect(toggleOf(section)).toBeChecked();
@@ -47,11 +61,18 @@ test.describe('web access', () => {
     await expect(section.getByRole('img', { name: 'Running' })).toBeVisible();
     const link = section.locator('.web-server-link');
     await expect(link.locator('code.web-server-url')).toHaveText('http://127.0.0.1:47322');
-    await expect(link).toContainText('Token in link');
+    await expect(link.locator('.remote-badge')).toHaveText('Local only');
     await expect(link.getByRole('button', { name: 'Open' })).toBeVisible();
     await expect(link.getByRole('button', { name: 'Copy link' })).toBeVisible();
+    await expect(link.getByRole('button', { name: 'New token' })).toHaveCount(0);
+
+    await turnOnRemote(section);
+    await expect(link.locator('code.web-server-url')).toHaveText('http://127.0.0.1:47322');
+    await expect(link).toContainText('Token in link');
     await expect(link.getByRole('button', { name: 'New token' })).toBeVisible();
     await expect(link).toContainText('ssh -L 47322:127.0.0.1:47322 <host>');
+    await expect(hostOf(section)).toBeVisible();
+    await expect(allowedHostsOf(section)).toBeVisible();
 
     await page.evaluate(() => (window as any).__webServerClients(2));
     await expect(section).toContainText('2 browsers connected');
@@ -76,30 +97,32 @@ test.describe('web access', () => {
     await expect(portOf(section)).toHaveValue('3000');
   });
 
-  test('a port typed while off is used when the switch turns on', async ({ page }) => {
+  test('a port typed while stopped is used when the switch turns on', async ({ page }) => {
     const section = await openWebAccess(page);
+    await toggleOf(section).uncheck();
+    await expect(section).toContainText('Off');
     await portOf(section).fill('9100');
     await toggleOf(section).check();
     await expect(section.getByText('Listening on 127.0.0.1:9100')).toBeVisible();
     await expect(portOf(section)).toHaveValue('9100');
   });
 
-  test('a bind address typed while off is used on the next start and survives a stop', async ({ page }) => {
+  test('a bind address requires Remote access and survives a stop', async ({ page }) => {
     const section = await openWebAccess(page);
+    await turnOnRemote(section);
     await hostOf(section).fill('100.101.102.103');
-    await toggleOf(section).check();
+    await hostOf(section).press('Enter');
     await expect(section.getByText('Listening on 100.101.102.103:47322')).toBeVisible();
     await expect(hostOf(section)).toHaveValue('100.101.102.103');
     await toggleOf(section).uncheck();
     await expect(section).toContainText('Off · binds only to 127.0.0.1');
-    await expect(hostOf(section)).toHaveValue('100.101.102.103');
     await toggleOf(section).check();
     await expect(section.getByText('Listening on 100.101.102.103:47322')).toBeVisible();
   });
 
-  test('changing the bind address updates the subtitle, link and plain-HTTP warning', async ({ page }) => {
+  test('changing the bind address while Remote is on updates subtitle, link and warning', async ({ page }) => {
     const section = await openWebAccess(page);
-    await turnOn(section);
+    await turnOnRemote(section);
     await hostOf(section).fill('100.101.102.103');
     await expect(section.locator('[data-web-apply-host]')).toBeEnabled();
     await hostOf(section).press('Enter');
@@ -115,6 +138,7 @@ test.describe('web access', () => {
 
   test('a bad bind address shows an inline error bound to its field and clears when valid', async ({ page }) => {
     const section = await openWebAccess(page);
+    await turnOnRemote(section);
     const host = hostOf(section);
     await host.fill('nope');
     await section.locator('[data-web-apply-host]').click();
@@ -134,7 +158,7 @@ test.describe('web access', () => {
 
   test('trusted host names switch the link to https and add a note that the token is still needed', async ({ page }) => {
     const section = await openWebAccess(page);
-    await turnOn(section);
+    await turnOnRemote(section);
     const names = allowedHostsOf(section);
     await names.fill('My-Mac.Tail1234.ts.net');
     await expect(section.locator('[data-web-apply-hosts]')).toBeEnabled();
@@ -192,8 +216,10 @@ test.describe('web access', () => {
     await expect(section.getByText('Listening on 127.0.0.1:9001')).toBeVisible();
   });
 
-  test('a busy port while off leaves the switch off', async ({ page }) => {
+  test('a busy port while stopped leaves the switch off', async ({ page }) => {
     const section = await openWebAccess(page);
+    await toggleOf(section).uncheck();
+    await expect(section).toContainText('Off');
     await page.evaluate(() => { (window as any).__webServerBusyPort = 47322; });
     // The switch reverts when the server cannot start, so click rather than check().
     await toggleOf(section).click();
@@ -202,9 +228,11 @@ test.describe('web access', () => {
     await expect(section).toContainText('Off · binds only to 127.0.0.1');
   });
 
-  test('New token rotates the link; turning off hides it', async ({ page }) => {
+  test('New token appears only with Remote access on; rotating updates the link and stopping hides it', async ({ page }) => {
     const section = await openWebAccess(page);
     await turnOn(section);
+    await expect(section.getByRole('button', { name: 'New token' })).toHaveCount(0);
+    await turnOnRemote(section);
     const tokenUrl = () => page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ tokenUrl: string }>('web_server_status')).then(s => s.tokenUrl));
     const before = await tokenUrl();
     expect(before).toMatch(/^http:\/\/127\.0\.0\.1:47322\/#token=/);
@@ -270,13 +298,13 @@ test.describe('web access', () => {
     await expect(portOf(section)).toHaveValue('8888');
   });
 
-  test('loopback says local only; a non-loopback host warns about plain HTTP', async ({ page }) => {
+  test('loopback says local only; a Remote non-loopback host warns about plain HTTP', async ({ page }) => {
     const section = await openWebAccess(page);
     await turnOn(section);
-    await expect(section.locator('.web-server-note')).toContainText('Only reachable from this computer (127.0.0.1)');
+    await expect(section.locator('.web-server-note')).toContainText('Only reachable from this computer (127.0.0.1); local-only access needs no token.');
     await expect(section.locator('.web-server-note-warn')).toHaveCount(0);
 
-    await page.evaluate(() => (window as any).__webServerCliStart(8080, '0.0.0.0'));
+    await page.evaluate(() => (window as any).__webServerCliStart(8080, '0.0.0.0', true));
     await expect(section.getByText('Listening on 0.0.0.0:8080').first()).toBeVisible();
     const warn = section.locator('.web-server-note-warn');
     await expect(warn).toContainText('Listening on 0.0.0.0 over plain HTTP');
@@ -341,7 +369,7 @@ test.describe('web access', () => {
     await section.locator('[data-web-apply]').click();
     await confirm.getByRole('button', { name: 'Change port' }).click();
     await expect(section.getByText('Listening on 127.0.0.1:9200')).toBeVisible();
-    await expect.poll(() => page.evaluate(() => (window as any).__webServerLastRedirect)).toMatch(/:9200\/#token=/);
+    await expect.poll(() => page.evaluate(() => (window as any).__webServerLastRedirect)).toBe(`${await page.evaluate(() => location.protocol)}//${await page.evaluate(() => location.hostname)}:9200/`);
     await expect(page.getByText('Moving to port 9200…')).toBeVisible();
   });
 
@@ -355,20 +383,26 @@ test.describe('web access', () => {
     await expect(confirm).toBeVisible();
     await confirm.getByRole('button', { name: 'Change port' }).click();
     await expect(section.getByText('Listening on 127.0.0.1:54321')).toBeVisible();
-    await expect.poll(() => page.evaluate(() => (window as any).__webServerLastRedirect)).toMatch(/:54321\/#token=/);
+    await expect.poll(() => page.evaluate(() => (window as any).__webServerLastRedirect)).toMatch(/:54321\/$/);
   });
 
-  test('in a browser tab, the bind address and trusted names are read-only notes and are never sent', async ({ page }) => {
+  test('in a browser tab, Remote access and exposure fields cannot be changed and are never sent', async ({ page }) => {
+    await page.addInitScript(() => { (window as any).__webServerTestInWebMode = true; });
     const section = await openWebAccess(page);
-    await page.evaluate(() => { (window as any).__webServerTestInWebMode = true; });
     await turnOn(section);
+    await expect(section.getByRole('checkbox', { name: 'Remote access' })).toHaveCount(0);
+    await expect(section).toContainText('Remote access can only be changed on the PandaCode machine.');
+    await expect(section).toContainText('Turn on Remote access to change the bind address or trusted host names.');
     await expect(hostOf(section)).toHaveCount(0);
     await expect(allowedHostsOf(section)).toHaveCount(0);
-    await expect(section.getByText('The bind address and trusted host names can only be changed on the PandaCode machine.')).toBeVisible();
-    await expect(portOf(section)).toBeVisible();
+    await portOf(section).fill('47400');
+    await portOf(section).press('Enter');
+    await section.getByRole('button', { name: 'Change port', exact: true }).click();
+    await expect(section.getByText('Listening on 127.0.0.1:47400')).toBeVisible();
     const sent = await page.evaluate(() => (window as any).__webServerLastConfigure as Record<string, unknown>);
     expect(sent).toBeTruthy();
     expect(sent.enabled).toBe(true);
+    expect(sent).not.toHaveProperty('remote');
     expect(sent).not.toHaveProperty('host');
     expect(sent).not.toHaveProperty('allowedHosts');
   });
@@ -377,7 +411,7 @@ test.describe('web access', () => {
     const section = await openWebAccess(page);
     const events: { tokenUrl: unknown }[] = await page.evaluate(() => { const seen: { tokenUrl: unknown }[] = []; (window as any).__webEvents = seen; return import('/src/bridge.ts' as string).then(b => b.subscribe('web-server-changed', (e: { tokenUrl: unknown }) => seen.push(e))).then(() => seen); });
     expect(events).toEqual([]);
-    await page.evaluate(() => (window as any).__webServerCliStart(8787));
+    await page.evaluate(() => (window as any).__webServerCliStart(8787, '127.0.0.1', true));
     const link = section.locator('.web-server-link');
     await expect(link.getByRole('button', { name: 'Copy link' })).toBeEnabled();
     await expect(link.getByRole('button', { name: 'Open' })).toBeEnabled();
@@ -394,7 +428,7 @@ test.describe('web access', () => {
 
   test('without a clipboard (plain HTTP), Copy link falls back to a selection copy', async ({ page }) => {
     const section = await openWebAccess(page);
-    await turnOn(section);
+    await turnOnRemote(section);
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.evaluate(() => {
@@ -435,7 +469,7 @@ test.describe('web access', () => {
 
   test('an IPv6 loopback host is written in brackets', async ({ page }) => {
     const section = await openWebAccess(page);
-    await page.evaluate(() => (window as any).__webServerCliStart(8787, '::1'));
+    await page.evaluate(() => (window as any).__webServerCliStart(8787, '::1', true));
     await expect(section.getByText('Listening on [::1]:8787')).toBeVisible();
     await expect(section.locator('.web-server-note')).toContainText('Only reachable from this computer ([::1])');
     await expect(section.locator('.web-server-note code')).toHaveText('ssh -L 8787:[::1]:8787 <host>');
@@ -444,11 +478,11 @@ test.describe('web access', () => {
 
   test('a non-loopback warning matches the CLI wording', async ({ page }) => {
     const section = await openWebAccess(page);
-    await page.evaluate(() => (window as any).__webServerCliStart(8080, '::'));
+    await page.evaluate(() => (window as any).__webServerCliStart(8080, '::', true));
     await expect(section.locator('.web-server-note-warn')).toHaveText('Listening on [::] over plain HTTP — traffic and the access token are unencrypted unless on a private Tailscale/WireGuard network. Prefer 127.0.0.1 with an SSH tunnel.');
   });
 
-  test('changing the port of a CLI session keeps it one-off', async ({ page }) => {
+  test('changing the port of a running session applies and saves it', async ({ page }) => {
     const section = await openWebAccess(page);
     await page.evaluate(() => (window as any).__webServerCliStart(8787));
     await expect(portOf(section)).toHaveValue('8787');
@@ -458,12 +492,12 @@ test.describe('web access', () => {
     await expect(toggleOf(section)).toBeChecked();
     await expect(portOf(section)).toHaveValue('8890');
     const saved = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call('web_server_status'))) as { enabled: boolean; running: boolean; port: number; configuredPort: number };
-    expect(saved).toMatchObject({ enabled: false, running: true, port: 8890, configuredPort: 47322 });
+    expect(saved).toMatchObject({ enabled: true, running: true, port: 8890, configuredPort: 8890 });
   });
 
   test('stopping resets the listen host to 127.0.0.1', async ({ page }) => {
     const section = await openWebAccess(page);
-    await page.evaluate(() => (window as any).__webServerCliStart(8080, '0.0.0.0'));
+    await page.evaluate(() => (window as any).__webServerCliStart(8080, '0.0.0.0', true));
     await expect(section.locator('.web-server-note-warn')).toBeVisible();
     await toggleOf(section).click();
     await expect(section).toContainText('Off · binds only to 127.0.0.1');
@@ -472,10 +506,10 @@ test.describe('web access', () => {
     await expect(section.locator('.web-server-note-warn')).toHaveCount(0);
   });
 
-  test('in a browser tab, the link uses the tab\'s own address', async ({ page }) => {
+  test('in a browser tab, the local-only link uses the tab\'s own address and copies no token', async ({ page }) => {
+    await page.addInitScript(() => { (window as any).__webServerTestInWebMode = true; });
     const section = await openWebAccess(page);
     await page.evaluate(() => {
-      (window as any).__webServerTestInWebMode = true;
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { (window as any).__copiedText = text; } } });
     });
     await turnOn(section);
@@ -485,70 +519,21 @@ test.describe('web access', () => {
     await section.getByRole('button', { name: 'Copy link' }).click();
     await expect(page.getByText('Session link copied')).toBeVisible();
     const copied = await page.evaluate(() => (window as any).__copiedText as string);
-    expect(copied.startsWith(`${origin}/#token=`)).toBe(true);
+    expect(copied).toBe(origin);
     expect(copied).not.toContain(':47322');
+    expect(copied).not.toContain('#token=');
   });
 
-  test('in the desktop app, the link is the server\'s own address', async ({ page }) => {
+  test('in the desktop app, the Remote link is the server\'s own address with its token', async ({ page }) => {
     const section = await openWebAccess(page);
     await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { (window as any).__copiedText = text; } } }); });
-    await turnOn(section);
+    await turnOnRemote(section);
     await expect(section.locator('code.web-server-url')).toHaveText('http://127.0.0.1:47322');
     await section.getByRole('button', { name: 'Copy link' }).click();
     await expect.poll(() => page.evaluate(() => (window as any).__copiedText as string)).toMatch(/^http:\/\/127\.0\.0\.1:47322\/#token=/);
   });
 
-  test('desktop Open on loopback launches a paired local tab and Revoke signs local browsers out', async ({ page }) => {
-    await page.goto('/');
-    await page.locator('#navigation .task-item').first().waitFor();
-    await page.evaluate(async () => {
-      const preview = await import('/src/preview.ts');
-      const { mountWebServerSettings } = await import('/src/web-server-settings.ts' as string);
-      const slot = document.createElement('div');
-      slot.id = 'web-access-test-slot';
-      document.body.append(slot);
-      (window as any).__opened = [];
-      (window as any).__notified = [];
-      (window as any).__webServerEvents = [];
-      preview.listen('web-server-changed', payload => { (window as any).__webServerEvents.push(payload); });
-      mountWebServerSettings(slot, {
-        call: (command: string, args?: Record<string, unknown>) => preview.invoke(command, args ?? {}),
-        listen: (name: string, callback: (payload: any) => void) => preview.listen(name, callback),
-        notify: (text: string) => { (window as any).__notified.push(text); },
-        openUrl: async (url: string) => { (window as any).__opened.push(url); },
-      });
-    });
-    const section = page.locator('#web-access-test-slot .web-server-settings');
-    await expect(section.getByRole('checkbox', { name: 'Serve in browser' })).toBeVisible();
-    await turnOn(section);
-    await section.getByRole('button', { name: 'Open', exact: true }).click();
-    await expect.poll(() => page.evaluate(() => ((window as any).__opened as string[]).length)).toBe(1);
-    const opened = await page.evaluate(() => (window as any).__opened as string[]);
-    expect(opened[0]).toMatch(/^http:\/\/127\.0\.0\.1:47322\/#pair=preview-pair-/);
-    // The returned launch URL (with its one-time ticket) is never shown in the UI.
-    await expect(section).not.toContainText('preview-pair-');
-    const status = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ localSessions?: number }>('web_server_status')));
-    expect(status.localSessions).toBe(0);
-    const revoke = section.getByRole('button', { name: 'Revoke local browsers', exact: true });
-    await expect(revoke).toHaveCount(0);
-    // Simulate a browser completing pairing through the preview's existing local-session seam.
-    await page.evaluate(() => (window as any).__webServerLocalSessions(1));
-    const paired = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ localSessions?: number }>('web_server_status')));
-    expect(paired.localSessions).toBe(1);
-    await expect(revoke).toBeVisible();
-    await page.evaluate(() => { (window as any).__webServerEvents.length = 0; });
-    await revoke.click();
-    await expect.poll(() => page.evaluate(() => (window as any).__notified.at(-1))).toBe('Local browsers signed out');
-    await expect(revoke).toHaveCount(0);
-    const after = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ localSessions?: number }>('web_server_status')));
-    expect(after.localSessions).toBe(0);
-    await expect.poll(() => page.evaluate(() => ((window as any).__webServerEvents as any[]).length)).toBeGreaterThan(0);
-    const event = await page.evaluate(() => (window as any).__webServerEvents.at(-1));
-    expect(event.localSessions).toBe(0);
-    expect(event.tokenUrl).toBeNull();
-  });
-
-  test('desktop Open on a non-loopback bind keeps using the token link', async ({ page }) => {
+  test('desktop Open in local-only opens the plain loopback URL without pairing or revoke controls', async ({ page }) => {
     await page.goto('/');
     await page.locator('#navigation .task-item').first().waitFor();
     await page.evaluate(async () => {
@@ -567,7 +552,39 @@ test.describe('web access', () => {
     });
     const section = page.locator('#web-access-test-slot .web-server-settings');
     await expect(section.getByRole('checkbox', { name: 'Serve in browser' })).toBeVisible();
-    await turnOn(section);
+    await expect(section.getByRole('button', { name: 'Revoke local browsers' })).toHaveCount(0);
+    await expect(section.locator('.remote-badge')).toHaveText('Local only');
+    await section.getByRole('button', { name: 'Open', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => ((window as any).__opened as string[]).length)).toBe(1);
+    const opened = await page.evaluate(() => (window as any).__opened as string[]);
+    expect(opened[0]).toBe('http://127.0.0.1:47322');
+    expect(opened[0]).not.toContain('#pair=');
+    expect(opened[0]).not.toContain('#token=');
+    const status = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<Record<string, unknown>>('web_server_status')));
+    expect(status.remote).toBe(false);
+    expect(status).not.toHaveProperty('localSessions');
+  });
+
+  test('desktop Open on a Remote non-loopback bind uses the token link', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('#navigation .task-item').first().waitFor();
+    await page.evaluate(async () => {
+      const preview = await import('/src/preview.ts');
+      const { mountWebServerSettings } = await import('/src/web-server-settings.ts' as string);
+      const slot = document.createElement('div');
+      slot.id = 'web-access-test-slot';
+      document.body.append(slot);
+      (window as any).__opened = [];
+      mountWebServerSettings(slot, {
+        call: (command: string, args?: Record<string, unknown>) => preview.invoke(command, args ?? {}),
+        listen: (name: string, callback: (payload: any) => void) => preview.listen(name, callback),
+        notify: () => {},
+        openUrl: async (url: string) => { (window as any).__opened.push(url); },
+      });
+    });
+    const section = page.locator('#web-access-test-slot .web-server-settings');
+    await expect(section.getByRole('checkbox', { name: 'Serve in browser' })).toBeVisible();
+    await turnOnRemote(section);
     await hostOf(section).fill('100.101.102.103');
     await hostOf(section).press('Enter');
     await expect(section.getByText('Listening on 100.101.102.103:47322')).toBeVisible();
@@ -575,19 +592,17 @@ test.describe('web access', () => {
     await expect.poll(() => page.evaluate(() => ((window as any).__opened as string[]).length)).toBe(1);
     const opened = await page.evaluate(() => (window as any).__opened as string[]);
     expect(opened[0]).toMatch(/^http:\/\/100\.101\.102\.103:47322\/#token=/);
-    const status = await page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ localSessions?: number }>('web_server_status')));
-    expect(status.localSessions).toBe(0);
     await expect(section.getByRole('button', { name: 'Revoke local browsers' })).toHaveCount(0);
   });
 
   test('in a browser tab, the loopback note names the PandaCode machine', async ({ page }) => {
+    await page.addInitScript(() => { (window as any).__webServerTestInWebMode = true; });
     const section = await openWebAccess(page);
-    await page.evaluate(() => { (window as any).__webServerTestInWebMode = true; });
     await turnOn(section);
     const note = section.locator('.web-server-note');
     await expect(note).toContainText('Only reachable from the PandaCode machine (127.0.0.1)');
+    await expect(note).toContainText('local-only access needs no token');
     await expect(note).not.toContainText('this computer');
-    await expect(note.locator('code')).toHaveText('ssh -L 47322:127.0.0.1:47322 <host>');
   });
 
   test('Stop server keeps normal ink with a danger icon', async ({ page }) => {
@@ -606,7 +621,7 @@ test.describe('web access', () => {
   test('external token rotation updates Copy link', async ({ page }) => {
     const section = await openWebAccess(page);
     await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { (window as any).__copiedText = text; } } }); });
-    await turnOn(section);
+    await turnOnRemote(section);
     const copy = section.getByRole('button', { name: 'Copy link' });
     await copy.click();
     await expect.poll(() => page.evaluate(() => (window as any).__copiedText as string)).toMatch(/#token=/);
@@ -665,7 +680,7 @@ test.describe('web access', () => {
 
   test('rotating the token asks first when browsers are connected', async ({ page }) => {
     const section = await openWebAccess(page);
-    await turnOn(section);
+    await turnOnRemote(section);
     const tokenUrl = () => page.evaluate(() => import('/src/bridge.ts' as string).then(b => b.call<{ tokenUrl: string }>('web_server_status')).then(s => s.tokenUrl));
     const before = await tokenUrl();
     await page.evaluate(() => (window as any).__webServerClients(2));
@@ -696,18 +711,15 @@ test.describe('web access', () => {
     await expect(confirm).toHaveCount(0);
   });
 
-  test('in a browser tab, a new token with only this tab connected rotates at once', async ({ page }) => {
+  test('in a browser tab, local-only has no token rotation control or exposure controls', async ({ page }) => {
     const section = await openWebAccess(page);
-    await turnOn(section);
     await page.evaluate(() => { (window as any).__webServerTestInWebMode = true; (window as any).__webServerClients(1); });
+    await turnOn(section);
     await expect(section).toContainText('1 browser connected');
-    await section.locator('[data-web-rotate]').click();
-    await expect(page.getByText('Access token rotated')).toBeVisible();
-    await expect(section.getByRole('group', { name: 'Generate a new access token?' })).toHaveCount(0);
-
-    await page.evaluate(() => (window as any).__webServerClients(3));
-    await section.locator('[data-web-rotate]').click();
-    await expect(section.getByRole('group', { name: 'Generate a new access token?' })).toContainText('2 other connected browsers will disconnect and need the new link. This tab stays signed in.');
+    await expect(section.locator('[data-web-rotate]')).toHaveCount(0);
+    await expect(section.getByRole('button', { name: 'New token' })).toHaveCount(0);
+    await expect(section.getByRole('checkbox', { name: 'Remote access' })).toHaveCount(0);
+    await expect(portOf(section)).toBeVisible();
   });
 
   test('web-bridge modal respects increased contrast over global dialog styles', async ({ page }) => {
@@ -766,7 +778,7 @@ test.describe('web access', () => {
 
   test('the plain-HTTP warning puts the warn tone on its icon, not its text', async ({ page }) => {
     const section = await openWebAccess(page);
-    await page.evaluate(() => (window as any).__webServerCliStart(8080, '0.0.0.0'));
+    await page.evaluate(() => (window as any).__webServerCliStart(8080, '0.0.0.0', true));
     const warn = section.locator('.web-server-note-warn');
     await expect(warn).toBeVisible();
     const icon = warn.locator('.web-server-note-icon[data-state-tone="warn"][aria-hidden="true"] svg');
@@ -861,7 +873,7 @@ test.describe('web access', () => {
 
   test('only one confirmation is open at a time', async ({ page }) => {
     const section = await openWebAccess(page);
-    await turnOn(section);
+    await turnOnRemote(section);
     await page.evaluate(() => (window as any).__webServerClients(2));
     await toggleOf(section).click();
     await expect(section.getByRole('group', { name: 'Stop the web server?' })).toBeVisible();
@@ -914,8 +926,10 @@ test.describe('web access', () => {
 
   test('row headings stay short; the long tips live on the info marks', async ({ page }) => {
     const section = await openWebAccess(page);
+    await turnOnRemote(section);
     for (const [heading, mark, tip] of [
       ['Serve in browser', 'About serving in a browser', /secret access token/],
+      ['Remote access', 'About Remote access', /local-only loopback access with no token/],
       ['Port', 'About the web server port', /A browser tab that applies the change moves to the new port; other connected browsers disconnect and need the new link\./],
       ['Bind address', 'About the web server bind address', /127\.0\.0\.1 accepts connections from this computer only/],
       ['Trusted host names', 'About trusted host names', /Tailscale MagicDNS name/],

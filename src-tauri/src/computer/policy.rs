@@ -718,6 +718,7 @@ mod tests {
         use crate::web_server::WebAccessWalls;
         let walls = |configured_host: &str, bound_host: &str, configured_port, bound_port, names: &[&str]| WebAccessWalls {
             enabled: true,
+            remote: false,
             configured_port,
             bound_port,
             configured_host: configured_host.parse().unwrap(),
@@ -753,6 +754,7 @@ mod tests {
     fn a_disabled_stopped_server_walls_only_the_default_port() {
         let off = crate::web_server::WebAccessWalls {
             enabled: false,
+            remote: false,
             configured_port: 3000,
             bound_port: 0,
             configured_host: "0.0.0.0".parse().unwrap(),

@@ -1,7 +1,7 @@
 import { copyToClipboard } from './clipboard.ts';
-/* Settings → Connections → Remote access → Web access: serve this live PandaCode session to a browser on a
- * chosen port and bind address. The server binds to 127.0.0.1 by default, optional trusted host names let a
- * named address (a Tailscale MagicDNS name) reach it, and every link carries a secret access token. */
+/* Settings → Connections → Remote access → Web access: this live PandaCode session is served local-only on
+ * loopback by default (no token or pairing); the explicit Remote access switch requires the bearer token for
+ * every new browser request, including localhost. Optional bind/trusted names apply only with Remote access. */
 import './web-server-settings.css';
 import { escape, icon, isImeKey, morph } from './dom';
 import { errorText } from './error-text';
@@ -10,6 +10,8 @@ import { infoMark } from './tooltip';
 export interface WebServerStatus {
   enabled: boolean;
   running: boolean;
+  /** Explicit Remote access: token required for every new request/WebSocket. */
+  remote: boolean;
   host: string;
   /** The bound port while running, 0 when stopped. */
   port: number;
@@ -25,8 +27,6 @@ export interface WebServerStatus {
   error: string | null;
   /** Bumps on every start and token rotation; events carry it so a rotation elsewhere is noticed. */
   tokenGeneration?: number;
-  /** Active local browser sessions paired through Open in the desktop app. */
-  localSessions?: number;
 }
 
 export interface WebServerHost {
@@ -44,10 +44,11 @@ export type AllowedHostsParse = { ok: true; hosts: string[] } | { ok: false; err
 export const MAX_PORT = 65535;
 export const MAX_ALLOWED_HOSTS = 8;
 const PORT_RANGE_ERROR = `Enter a port between 0 and ${MAX_PORT} (0 picks an open port automatically).`;
-const SERVE_TIP = 'Serves this live PandaCode session to a browser with a secret access token. By default it listens only on 127.0.0.1; Open in the desktop app pairs this computer automatically without a token, while other devices, trusted host names and tunnels still need the token link. To reach it from another machine, forward the port over an SSH tunnel or add a trusted host name.';
+const SERVE_TIP = 'Serves this live PandaCode session to a browser on 127.0.0.1 by default, local-only with no token or pairing. Turn on Remote access to require the secret access token for every browser, including this computer.';
+const REMOTE_TIP = 'Off: local-only loopback access with no token or pairing. On: every new browser request and WebSocket requires the access token, including on this computer. Remote access does not bind to the LAN unless you explicitly change the bind address.';
 const PORT_TIP = 'Any open port from 1 to 65535, or 0 to let the system choose one. A browser tab that applies the change moves to the new port; other connected browsers disconnect and need the new link.';
-const HOST_TIP = 'The IP address the web server binds to. 127.0.0.1 accepts connections from this computer only; 0.0.0.0 or a private Tailscale address lets other machines reach it. The secret access token is still required.';
-const ALLOWED_HOSTS_TIP = 'Host names the server accepts in a browser address, such as a Tailscale MagicDNS name (my-mac.tail1234.ts.net). Enter up to 8, lowercase, separated by commas. With a loopback bind, the session link uses https://<first name> and still needs the access token.';
+const HOST_TIP = 'The IP address the server binds to while Remote access is on. 127.0.0.1 accepts connections from this computer only; 0.0.0.0 or a private Tailscale address lets other machines reach it. The access token is always required.';
+const ALLOWED_HOSTS_TIP = 'Host names the server accepts in a browser address while Remote access is on, such as a Tailscale MagicDNS name (my-mac.tail1234.ts.net). Enter up to 8, lowercase, separated by commas. With a loopback bind, the session link uses https://<first name> and still needs the access token.';
 const BROWSER_HOST_NOTE = 'The bind address and trusted host names can only be changed on the PandaCode machine.';
 const MOVE_DETAIL = 'This tab will try to open the new port. If you connected through an SSH tunnel or port forward, update it to point to the new port.';
 const STOP_TITLE = 'Stop the web server?';
@@ -58,18 +59,13 @@ const LOOPBACK_HOSTS = new Set(['', '::1', '[::1]', '0:0:0:0:0:0:0:1', 'localhos
 /** Any address in 127.0.0.0/8, as Rust's `IpAddr::is_loopback()` counts it. */
 const LOOPBACK_V4 = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const LOCAL_HOST = '127.0.0.1';
-type Target = '' | 'enabled' | 'port' | 'host' | 'hosts' | 'link';
+type Target = '' | 'enabled' | 'remote' | 'port' | 'host' | 'hosts' | 'link';
 
 /** Whether `host` only accepts connections from this computer. */
 export function isLoopbackHost(host: string): boolean {
   const text = String(host ?? '').trim().toLowerCase();
   // IPv4-mapped IPv6 (::ffff:127.x.y.z) is loopback too, as Rust's to_canonical().is_loopback() sees it.
   return LOOPBACK_HOSTS.has(text) || LOOPBACK_V4.test(text.replace(/^::ffff:/, ''));
-}
-
-/** Desktop Open on a running loopback server launches a paired local browser tab instead of a token link. */
-export function usesDesktopLocalLaunch(status: Pick<WebServerStatus, 'running' | 'host'>, inBrowser: boolean): boolean {
-  return !inBrowser && status.running && isLoopbackHost(status.host);
 }
 
 /** Set from `bridge.webMode` at mount (loaded lazily so the pure helpers stay importable in Node tests). */
@@ -207,6 +203,8 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
   let allowedHostsDraft = '', allowedHostsDirty = false;
   /** The switch's value while a toggle is saving, so the redraw does not flip it back before the reply. */
   let pendingEnabled: boolean | undefined;
+  /** The Remote access switch's value while a toggle is saving. */
+  let pendingRemote: boolean | undefined;
   /** Asking before a browser tab stops the server that serves it. */
   let confirmingStop = false;
   /** Asking before a browser tab moves the server it is served from to another port. */
@@ -223,6 +221,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
   let fetchSerial = 0;
   // The switch shows whether the server is live: a CLI start (--port) runs without the saved setting on.
   const shownEnabled = () => pendingEnabled ?? Boolean(status?.running);
+  const shownRemote = () => pendingRemote ?? Boolean(status?.remote);
 
   /** The port the field stands for: the live port when the CLI chose it (a one-off `--port` session, or
    *  `--port N` moving a running server), otherwise the saved one (0 = automatic stays 0). */
@@ -253,6 +252,18 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
       : s.error ? `<span class="web-server-state-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span>${escape(s.error)}</span>` : `Off · binds only to ${LOCAL_HOST}`;
     return `<div class="setting-row web-server-row" data-row="enabled"><div><strong>Serve in browser</strong><small class="web-server-state">${subtitle}</small></div><input type="checkbox" class="settings-switch" id="web-server-enabled" aria-label="Serve in browser" ${shownEnabled() ? 'checked' : ''} ${saving ? 'disabled' : ''}>${infoMark(SERVE_TIP, 'About serving in a browser')}</div>`;
   }
+  function remoteRow(s: WebServerStatus): string {
+    const note = shownRemote()
+      ? 'On · access token required for every browser, including this computer'
+      : 'Off · local-only loopback, no token required';
+    return `<div class="setting-row web-server-row" data-row="remote"><div><strong>Remote access</strong><small class="web-server-mode">${note}</small></div><input type="checkbox" class="settings-switch" id="web-server-remote" aria-label="Remote access" ${shownRemote() ? 'checked' : ''} ${saving ? 'disabled' : ''}>${infoMark(REMOTE_TIP, 'About Remote access')}</div>`;
+  }
+  function remoteHostNote(): string {
+    return `<div class="setting-row web-server-row" data-row="host-remote-only"><div><strong>Bind address &amp; trusted host names</strong><small>Turn on Remote access to change the bind address or trusted host names.</small></div></div>`;
+  }
+  function remoteReadonlyNote(): string {
+    return `<div class="setting-row web-server-row" data-row="remote-readonly"><div><strong>Remote access</strong><small>Remote access can only be changed on the PandaCode machine.</small></div></div>`;
+  }
   function portRow(): string {
     return `<div class="setting-row web-server-row" data-row="port"><div><strong>Port</strong><small>Any open port (1–65535), or 0 for automatic</small></div><span class="web-server-port-controls"><input type="text" id="web-server-port" class="web-server-port-input" inputmode="numeric" autocomplete="off" maxlength="5" aria-label="Web server port" value="${escape(portDraft)}"${error && errorTarget === 'port' ? ' aria-invalid="true" aria-describedby="web-server-port-error"' : ''} ${saving ? 'disabled' : ''}><button type="button" class="secondary-button" data-web-apply ${saving || !portDirty ? 'disabled' : ''}>Apply</button></span>${infoMark(PORT_TIP, 'About the web server port')}</div>`;
   }
@@ -268,18 +279,22 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
   }
   function linkBlock(s: WebServerStatus): string {
     if (!(s.running && s.url)) return '';
-    // Events carry no token link; until web_server_status returns it, Open and Copy wait (local Open needs no token link).
-    const copyWait = s.tokenUrl ? '' : 'disabled aria-busy="true"';
-    const openWait = s.tokenUrl || usesDesktopLocalLaunch(s, inWebBrowser()) ? '' : 'disabled aria-busy="true"';
-    const revoke = (s.localSessions ?? 0) > 0
-      ? `<button type="button" class="secondary-button" data-web-revoke-local ${saving ? 'disabled' : ''}>Revoke local browsers</button>` : '';
-    return `<div class="web-server-link" data-row="link"><div class="web-server-link-head"><code class="web-server-url">${escape(reachableDisplayUrl(s.url, location.origin, inWebBrowser()))}</code><span class="remote-badge">Token in link</span></div><div class="web-server-link-actions"><button type="button" class="primary-button" data-web-open ${openWait}>Open</button><button type="button" class="secondary-button" data-web-copy ${copyWait}>${icon('copy')}Copy link</button><button type="button" class="secondary-button" data-web-rotate ${saving ? 'disabled' : ''}>New token</button>${revoke}</div>${reachNote(s)}${trustedNote(s)}</div>`;
+    // Events carry no token link; in Remote mode until web_server_status returns it Open and Copy wait.
+    const wait = s.remote && !s.tokenUrl ? 'disabled aria-busy="true"' : '';
+    const badge = s.remote ? 'Token in link' : 'Local only';
+    const rotate = s.remote ? `<button type="button" class="secondary-button" data-web-rotate ${saving ? 'disabled' : ''}>New token</button>` : '';
+    return `<div class="web-server-link" data-row="link"><div class="web-server-link-head"><code class="web-server-url">${escape(reachableDisplayUrl(s.url, location.origin, inWebBrowser()))}</code><span class="remote-badge">${badge}</span></div><div class="web-server-link-actions"><button type="button" class="primary-button" data-web-open ${wait}>Open</button><button type="button" class="secondary-button" data-web-copy ${wait}>${icon('copy')}Copy link</button>${rotate}</div>${reachNote(s)}${trustedNote(s)}</div>`;
   }
   function reachNote(s: WebServerStatus): string {
     const displayHost = escape(formatHost(s.host || LOCAL_HOST));
     // A browser tab may be on another machine (SSH tunnel), so it names the machine running PandaCode.
     const machine = inWebBrowser() ? 'the PandaCode machine' : 'this computer';
-    if (isLoopbackHost(s.host)) return `<p class="web-server-note">Only reachable from ${machine} (${displayHost}). Open from PandaCode on ${machine} pairs that browser automatically without a token; other devices need the token link. From another machine, forward with <code>ssh -L ${s.port}:${displayHost}:${s.port} &lt;host&gt;</code>.</p>`;
+    if (isLoopbackHost(s.host) && !s.remote) {
+      return `<p class="web-server-note">Only reachable from ${machine} (${displayHost}); local-only access needs no token. Turn on Remote access to reach it from another device with the access token.</p>`;
+    }
+    if (isLoopbackHost(s.host)) {
+      return `<p class="web-server-note">Only reachable from ${machine} (${displayHost}). Remote access requires the access token for every browser, including this computer; other devices need the token link. From another machine, forward with <code>ssh -L ${s.port}:${displayHost}:${s.port} &lt;host&gt;</code>.</p>`;
+    }
     return `<p class="web-server-note web-server-note-warn"><span class="web-server-note-icon" data-state-tone="warn" aria-hidden="true">${icon('alert')}</span><span>Listening on ${escape(formatHost(s.host))} over plain HTTP — traffic and the access token are unencrypted unless on a private Tailscale/WireGuard network. Prefer 127.0.0.1 with an SSH tunnel.</span></p>`;
   }
   /** With trusted names saved, say which names they are and, on loopback, that the link uses the first one. */
@@ -305,10 +320,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
   function rotateConfirm(): string {
     if (!confirmingRotate || !status?.running) return '';
     const others = otherClients(status), noun = others === 1 ? 'browser' : 'browsers';
-    const local = (status.localSessions ?? 0) > 0;
-    const detail = local
-      ? `${others} connected ${noun} may disconnect; token-authenticated browsers will need the new link. Locally paired browsers stay connected until you choose Revoke local browsers.`
-      : inWebBrowser() ? `${others} other connected ${noun} will disconnect and need the new link. This tab stays signed in.` : `${others} connected ${noun} will disconnect and need the new link.`;
+    const detail = inWebBrowser() ? `${others} other connected ${noun} will disconnect and need the new link. This tab stays signed in.` : `${others} connected ${noun} will disconnect and need the new link.`;
     return `<div class="setting-row web-server-confirm" role="group" aria-label="Generate a new access token?"><div><strong>Generate a new access token?</strong><small>${escape(detail)}</small></div><div class="web-server-confirm-actions"><button type="button" class="secondary-button" data-web-cancel-rotate>Cancel</button><button type="button" class="secondary-button" data-web-confirm-rotate><span class="web-server-confirm-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span>New token</button></div></div>`;
   }
   function cancelRotate(): void {
@@ -327,10 +339,13 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
       if (loading) return '<p class="dialog-loading" role="status">Loading…</p>';
       return `<div class="remote-load-error" role="alert"><span class="web-server-state-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span><strong>Couldn’t load web access.</strong><small>${escape(loadError || 'Try again.')}</small></span><button type="button" class="secondary-button" data-web-retry>Retry</button></div>`;
     }
-    const hostRows = inWebBrowser()
-      ? browserHostNote()
-      : `${hostRow()}${after('host')}${allowedHostsRow()}${after('hosts')}`;
-    return `${serveRow(status)}${stopConfirm()}${after('enabled')}${portRow()}${portConfirm()}${after('port')}${hostRows}${linkBlock(status)}${rotateConfirm()}${after('link')}${errorTarget === '' ? banner() : ''}`;
+    const remoteControl = inWebBrowser() ? remoteReadonlyNote() : remoteRow(status);
+    const hostRows = !status.remote
+      ? remoteHostNote()
+      : inWebBrowser()
+        ? browserHostNote()
+        : `${hostRow()}${after('host')}${allowedHostsRow()}${after('hosts')}`;
+    return `${serveRow(status)}${remoteControl}${stopConfirm()}${after('enabled')}${after('remote')}${portRow()}${portConfirm()}${after('port')}${hostRows}${linkBlock(status)}${rotateConfirm()}${after('link')}${errorTarget === '' ? banner() : ''}`;
   }
 
   /** Redraws by morphing, so unchanged nodes keep focus, caret and the switch's data-armed. */
@@ -339,6 +354,8 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     morph(root, `<div class="settings-group web-server-settings">${body()}</div>`, 8);
     const toggle = root.querySelector<HTMLInputElement>('#web-server-enabled');
     if (toggle && status) toggle.checked = shownEnabled();
+    const remoteToggle = root.querySelector<HTMLInputElement>('#web-server-remote');
+    if (remoteToggle && status) remoteToggle.checked = shownRemote();
     syncField('#web-server-port', portDraft);
     syncField('#web-server-host', hostDraft);
     syncField('#web-server-allowed-hosts', allowedHostsDraft);
@@ -357,7 +374,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
       // Older/partial replies (and test events) predate these fields: keep the last known saved values.
       configuredHost: typeof next.configuredHost === 'string' && next.configuredHost.trim() ? next.configuredHost.trim() : hostSaved(),
       allowedHosts: Array.isArray(next.allowedHosts) ? allowedHostsOf(next) : allowedHostsOf(status),
-      localSessions: typeof next.localSessions === 'number' ? next.localSessions : status?.localSessions,
+      remote: typeof next.remote === 'boolean' ? next.remote : (status?.remote ?? false),
     };
     // A stopped server (here or elsewhere) has nothing left to confirm.
     if (!next.running) { confirmingStop = false; confirmingRotate = false; confirmingPort = null; }
@@ -386,7 +403,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
       done?.(next);
       apply(next);
     } catch (e) { if (disposed) return; error = errorText(e); errorTarget = target; }
-    saving = false; pendingEnabled = undefined; render();
+    saving = false; pendingEnabled = undefined; pendingRemote = undefined; render();
     if (back) root.querySelector<HTMLElement>(back)?.focus();
   }
   /** Where focus goes after a save: the same control, or the port field for Apply (which disables once saved). */
@@ -397,7 +414,6 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     if (active.hasAttribute('data-web-apply-hosts')) return '#web-server-allowed-hosts';
     if (active.hasAttribute('data-web-apply')) return '#web-server-port';
     if (active.hasAttribute('data-web-rotate')) return '[data-web-rotate]';
-    if (active.hasAttribute('data-web-revoke-local')) return '[data-web-rotate]';
     if (active.hasAttribute('data-web-stop-confirm')) return '#web-server-enabled';
     return '';
   }
@@ -442,13 +458,13 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     changePort(port);
   }
   function applyHost(): void {
-    if (!status || saving) return;
+    if (!status || saving || !status.remote) return;
     const next = draftHost();
     if (next === null || next === undefined) return;
     void save('web_server_configure', configureArgs({ host: next }), 'host', () => { hostDirty = false; });
   }
   function applyAllowedHosts(): void {
-    if (!status || saving) return;
+    if (!status || saving || !status.remote) return;
     const next = draftAllowedHosts();
     if (next === null || next === undefined) return;
     void save('web_server_configure', configureArgs({ allowedHosts: next }), 'hosts', () => { allowedHostsDirty = false; });
@@ -463,8 +479,8 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     const before = status.running ? status.port : 0;
     void save('web_server_configure', configureArgs({ port }), 'port', next => { settlePort(); followPort(before, next); });
   }
-  /** A browser tab served on the old port follows the server to the new one. A locally paired
-   *  tab stays on its cookie session and moves to the bare new origin; token tabs carry the link. */
+  /** A browser tab served on the old port follows the server to the new one. A local-only
+   *  tab moves to the bare new origin; Remote token tabs carry the link. */
   function followPort(before: number, next: WebServerStatus): void {
     if (!inWebBrowser() || !before || !next.running || next.port === before) return;
     const move = (local: boolean) => {
@@ -477,40 +493,25 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
       else window.location.assign(target);
     };
     void import('./web-bridge')
-      .then(bridge => move(Boolean((bridge as { isLocalWebAuth?: () => boolean }).isLocalWebAuth?.())))
-      .catch(() => move(false));
+      .then(bridge => move(!next.remote || Boolean((bridge as { isLocalWebAuth?: () => boolean }).isLocalWebAuth?.())))
+      .catch(() => move(!next.remote));
   }
-  /** Opens the running server in a browser. On a desktop loopback bind, launches a paired local tab
-   *  (the returned launch URL is passed straight to the host and never displayed, copied or logged). */
+  /** Opens the running server in a browser: plain loopback in local-only, the token link in Remote mode. */
   async function openSession(): Promise<void> {
     const current = status;
     if (!current || !current.running) return;
-    if (usesDesktopLocalLaunch(current, inWebBrowser())) {
-      try {
-        const launch = await host.call<string>('web_server_local_launch');
-        if (disposed) return;
-        await host.openUrl(launch);
-      } catch (e) { if (!disposed) fail(e, 'link'); }
+    if (!current.remote) {
+      let target = current.url ?? '';
+      if (inWebBrowser()) {
+        const origin = httpOrigin(location.origin);
+        if (origin) target = `${origin}/`;
+      }
+      if (!target) return;
+      await host.openUrl(target).catch(e => { if (!disposed) fail(e, 'link'); });
       return;
-    }
-    if (inWebBrowser() && isLoopbackHost(current.host)) {
-      try {
-        const bridge = await import('./web-bridge') as { isLocalWebAuth?: () => boolean };
-        if (bridge.isLocalWebAuth?.()) {
-          const origin = httpOrigin(location.origin) ?? location.origin;
-          await host.openUrl(`${origin.replace(/\/$/, '')}/`);
-          return;
-        }
-      } catch { /* fall back to the token link */ }
     }
     if (!current.tokenUrl) return;
     await host.openUrl(sessionLink(current)).catch(e => { if (!disposed) fail(e, 'link'); });
-  }
-  /** Signs out every locally paired browser (keeps token-authenticated tabs as they are). */
-  async function revokeLocal(): Promise<void> {
-    await save('web_server_revoke_local', undefined, 'link', () => {
-      host.notify('Local browsers signed out');
-    });
   }
   /** New token. In a browser tab, the bridge is told a rotation is under way (so the old token's 4001 close
    *  does not flash the sign-in gate, even over a slow tunnel) until this tab has adopted the new token. */
@@ -527,7 +528,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     try {
       await save('web_server_rotate_token', undefined, 'link', next => {
         host.notify('Access token rotated');
-        // A locally paired tab keeps its cookie session and socket across token rotation.
+        // A local-only tab keeps its socket across token rotation.
         if (bridge && !local && next.tokenUrl && !bridge.adoptWebToken(next.tokenUrl)) throw new Error('The new access token could not be read. Copy the link from the desktop app.');
       });
     } finally { release?.(); }
@@ -551,6 +552,14 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     const target: Target = hostValue !== undefined ? 'host' : port !== undefined ? 'port' : 'enabled';
     void save('web_server_configure', args, target, enabled ? settleAll : undefined);
   }
+  function setRemote(input: HTMLInputElement): void {
+    if (!status) return;
+    const remote = input.checked;
+    pendingRemote = remote;
+    void save('web_server_configure', configureArgs({ remote }), 'remote', () => {
+      if (!remote) { hostDirty = false; allowedHostsDirty = false; }
+    });
+  }
   async function load(): Promise<void> {
     loading = true; loadError = ''; render();
     try { apply(await host.call<WebServerStatus>('web_server_status')); }
@@ -558,8 +567,9 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     loading = false; render();
   }
   function copyLink(): void {
-    if (!status?.tokenUrl) return;
-    const link = sessionLink(status);
+    if (!status) return;
+    if (status.remote && !status.tokenUrl) return;
+    const link = status.remote ? sessionLink(status) : reachableDisplayUrl(status.url ?? '', location.origin, inWebBrowser());
     const copied = () => host.notify('Session link copied');
     const failed = () => (host.notifyError ?? host.notify)('Couldn’t copy the link; use Open instead');
     const fallback = () => { if (copyWithSelection(link)) copied(); else failed(); };
@@ -594,7 +604,6 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     else if (button.hasAttribute('data-web-apply-hosts')) applyAllowedHosts();
     else if (button.hasAttribute('data-web-open')) void openSession();
     else if (button.hasAttribute('data-web-copy')) copyLink();
-    else if (button.hasAttribute('data-web-revoke-local')) void revokeLocal();
     else if (button.hasAttribute('data-web-rotate')) {
       if (status && otherClients(status) > 0) { openConfirm('rotate'); error = ''; errorTarget = ''; render(); root.querySelector<HTMLElement>('[data-web-cancel-rotate]')?.focus(); }
       else void rotateToken();
@@ -679,6 +688,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
   const onChange = (event: Event) => {
     const input = event.target as HTMLInputElement;
     if (input.id === 'web-server-enabled') setEnabled(input);
+    else if (input.id === 'web-server-remote') setRemote(input);
   };
   root.addEventListener('click', onClick);
   root.addEventListener('input', onInput);
@@ -691,11 +701,12 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     const next = payload as WebServerStatus;
     // A new token generation means a rotation (here or in another window): the held link is retired. A
     // changed URL (a new bind address or trusted name) retires it too, since the token travels in that link.
-    const same = Boolean(status?.running && status.tokenUrl && status.port === next.port && status.host === next.host && status.url === next.url && status.tokenGeneration === next.tokenGeneration);
-    if (next.running && !next.tokenUrl && same) apply({ ...next, tokenUrl: status!.tokenUrl });
+    const same = Boolean(status?.running && status.port === next.port && status.host === next.host && status.url === next.url && status.tokenGeneration === next.tokenGeneration && status.remote === next.remote);
+    const keepToken = Boolean(status?.remote && status.tokenUrl && next.remote && next.running && same);
+    if (next.running && !next.tokenUrl && keepToken) apply({ ...next, tokenUrl: status!.tokenUrl });
     else apply(next);
     if (!saving) render();
-    if (next.running && !next.tokenUrl && !same) void refreshStatus();
+    if (next.running && !next.tokenUrl && next.remote && !keepToken) void refreshStatus();
   });
   /** Fetches the full status (with the token link) after an event that could not carry it. */
   async function refreshStatus(): Promise<void> {

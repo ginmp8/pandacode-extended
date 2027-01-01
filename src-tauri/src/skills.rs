@@ -437,6 +437,14 @@ fn invalid_revision_error() -> String {
 fn stale_revision_error() -> String {
     "This skill changed since it was reviewed; the expected revision is stale. Refresh and review the current version before continuing.".into()
 }
+/// Consent and options transported from the UI for a checked activation.
+pub struct ActivationConsent<'a> {
+    pub acknowledge: bool,
+    pub replace_existing: bool,
+    pub expected_sha256: &'a str,
+    pub expected_acknowledged: Option<&'a str>,
+}
+
 /// A reviewed snapshot transported from the UI consent/confirmation flow.
 struct ReviewedRevision {
     sha256: String,
@@ -474,6 +482,12 @@ pub(crate) struct SlashSkill {
     pub id: String,
     pub description: String,
     pub path: PathBuf,
+}
+
+struct ActivationOptions {
+    acknowledge: bool,
+    replace_existing: bool,
+    expected: Option<ReviewedRevision>,
 }
 
 impl Library {
@@ -876,7 +890,7 @@ impl Library {
     /// Legacy trusted internal entry point (remote no-ack activation, internal callers and
     /// tests). Web/native IPC uses `activate_checked` with the reviewed revision.
     pub fn activate_with_replacement(&self, id: &str, harness: &str, scope: Scope, root: Option<&Path>, acknowledge: bool, replace_existing: bool) -> Result<Change, String> {
-        self.activate_impl(id, harness, scope, root, acknowledge, replace_existing, None)
+        self.activate_impl(id, harness, scope, root, ActivationOptions { acknowledge, replace_existing, expected: None })
     }
 
     /// Only explicit consent allows replacement of an unmanaged skill directory. The exact
@@ -884,18 +898,21 @@ impl Library {
     /// any file, activation record or acknowledgement changes.
     pub fn activate_checked(
         &self, id: &str, harness: &str, scope: Scope, root: Option<&Path>,
-        acknowledge: bool, replace_existing: bool,
-        expected_sha256: &str, expected_acknowledged: Option<&str>,
+        consent: ActivationConsent<'_>,
     ) -> Result<Change, String> {
-        let expected = ReviewedRevision::parse(expected_sha256, expected_acknowledged)?;
-        self.activate_impl(id, harness, scope, root, acknowledge, replace_existing, Some(expected))
+        let expected = ReviewedRevision::parse(consent.expected_sha256, consent.expected_acknowledged)?;
+        self.activate_impl(id, harness, scope, root, ActivationOptions {
+            acknowledge: consent.acknowledge,
+            replace_existing: consent.replace_existing,
+            expected: Some(expected),
+        })
     }
 
     fn activate_impl(
         &self, id: &str, harness: &str, scope: Scope, root: Option<&Path>,
-        acknowledge: bool, replace_existing: bool,
-        expected: Option<ReviewedRevision>,
+        options: ActivationOptions,
     ) -> Result<Change, String> {
+        let ActivationOptions { acknowledge, replace_existing, expected } = options;
         if !adapter::known(harness) {
             return Err("Unknown harness.".into());
         }
@@ -1856,7 +1873,15 @@ pub async fn skills_import_github(
 pub async fn skills_activate(app: AppHandle, state: State<'_, AppState>, id: String, harness: String, scope: Scope, project_id: Option<String>, session_id: Option<String>, acknowledge: Option<bool>, replace_existing: Option<bool>, expected_sha256: String, expected_acknowledged: serde_json::Value) -> crate::Result<Change> {
     let expected_acknowledged = expected_acknowledged_from_command(&expected_acknowledged)?;
     let root = root(&state, project_id, session_id)?;
-    crate::blocking(move || library(&app)?.activate_checked(&id, &harness, scope, root.as_deref(), acknowledge.unwrap_or(false), replace_existing.unwrap_or(false), &expected_sha256, expected_acknowledged.as_deref())).await
+    crate::blocking(move || {
+        let consent = ActivationConsent {
+            acknowledge: acknowledge.unwrap_or(false),
+            replace_existing: replace_existing.unwrap_or(false),
+            expected_sha256: &expected_sha256,
+            expected_acknowledged: expected_acknowledged.as_deref(),
+        };
+        library(&app)?.activate_checked(&id, &harness, scope, root.as_deref(), consent)
+    }).await
 }
 #[tauri::command]
 pub async fn skills_deactivate(

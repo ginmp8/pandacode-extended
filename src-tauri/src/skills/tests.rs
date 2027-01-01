@@ -5,6 +5,15 @@ use super::adapter::Links;
 
 thread_local!(pub(super) static FAIL_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
+fn consent<'a>(
+    acknowledge: bool,
+    replace_existing: bool,
+    expected_sha256: &'a str,
+    expected_acknowledged: Option<&'a str>,
+) -> ActivationConsent<'a> {
+    ActivationConsent { acknowledge, replace_existing, expected_sha256, expected_acknowledged }
+}
+
 /// Runs `f` with every library save on this thread failing.
 fn failing_saves<T>(f: impl FnOnce() -> T) -> T {
     FAIL_SAVE.with(|fail| fail.set(true));
@@ -411,7 +420,7 @@ fn stale_reviewed_revision_cannot_acknowledge_replace_or_remove_a_newer_import()
     assert_ne!(hash_a, hash_b);
 
     // Stale safety consent must not acknowledge or activate B.
-    assert!(fx.library.activate_checked("setup", "claude", Scope::User, None, true, false, &hash_a, None)
+    assert!(fx.library.activate_checked("setup", "claude", Scope::User, None, consent(true, false, &hash_a, None))
         .unwrap_err().contains("stale"));
     let meta = fx.library.load("setup").unwrap();
     assert_eq!(meta.sha256, hash_b);
@@ -423,7 +432,7 @@ fn stale_reviewed_revision_cannot_acknowledge_replace_or_remove_a_newer_import()
     let target = fx.home.join(".codex/skills/setup");
     fs::create_dir_all(&target).unwrap();
     fs::write(target.join("SKILL.md"), "unmanaged instructions").unwrap();
-    assert!(fx.library.activate_checked("setup", "codex", Scope::User, None, true, true, &hash_a, None)
+    assert!(fx.library.activate_checked("setup", "codex", Scope::User, None, consent(true, true, &hash_a, None))
         .unwrap_err().contains("stale"));
     assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "unmanaged instructions");
     assert!(!fx.home.join(".codex/.pandacode-skill-backups").exists());
@@ -438,9 +447,9 @@ fn stale_reviewed_revision_cannot_acknowledge_replace_or_remove_a_newer_import()
     assert!(fx.library.dir.join("setup/SKILL.md").is_file());
 
     // Missing/invalid hashes and mismatched acknowledgement state fail closed too.
-    assert!(fx.library.activate_checked("setup", "claude", Scope::User, None, false, false, "", None).is_err());
-    assert!(fx.library.activate_checked("setup", "claude", Scope::User, None, false, false, "not-a-sha", None).is_err());
-    assert!(fx.library.activate_checked("setup", "claude", Scope::User, None, false, false, &hash_b, Some(&hash_b)).is_err());
+    assert!(fx.library.activate_checked("setup", "claude", Scope::User, None, consent(false, false, "", None)).is_err());
+    assert!(fx.library.activate_checked("setup", "claude", Scope::User, None, consent(false, false, "not-a-sha", None)).is_err());
+    assert!(fx.library.activate_checked("setup", "claude", Scope::User, None, consent(false, false, &hash_b, Some(&hash_b))).is_err());
     assert!(fx.library.remove_checked("setup", "", None).is_err());
     assert!(fx.library.remove_checked("setup", &hash_b, Some("not-a-sha")).is_err());
     let meta = fx.library.load("setup").unwrap();
@@ -453,7 +462,7 @@ fn exact_current_reviewed_revision_allows_ordinary_linked_consent_replacement_an
     let fx = Fixture::new();
     let notes = fx.import(Kind::Skill, &fx.folder("release", &[("SKILL.md", SKILL)]));
     let ordinary_hash = notes.meta.sha256.clone();
-    fx.library.activate_checked("release-notes", "claude", Scope::User, None, false, false, &ordinary_hash, None).unwrap();
+    fx.library.activate_checked("release-notes", "claude", Scope::User, None, consent(false, false, &ordinary_hash, None)).unwrap();
     assert_eq!(Fixture::cell(&fx.library.matrix(None).unwrap(), "claude", "release-notes", Scope::User).status, "active");
     fx.library.deactivate("release-notes", "claude", Scope::User, None).unwrap();
 
@@ -467,7 +476,7 @@ fn exact_current_reviewed_revision_allows_ordinary_linked_consent_replacement_an
             Source { kind: "link".into(), location: linked_dir.to_string_lossy().into_owned(), git_ref: None, commit: None },
         ).unwrap();
         let linked_hash = linked.meta.sha256.clone();
-        fx.library.activate_checked("linked-skill", "claude", Scope::User, None, false, false, &linked_hash, None).unwrap();
+        fx.library.activate_checked("linked-skill", "claude", Scope::User, None, consent(false, false, &linked_hash, None)).unwrap();
         assert_eq!(fx.library.load("linked-skill").unwrap().activations[0].surface, "link");
     }
 
@@ -475,7 +484,7 @@ fn exact_current_reviewed_revision_allows_ordinary_linked_consent_replacement_an
     let setup_source = fx.folder("setup", &[("SKILL.md", "---\nname: setup\n---\nInstall with `curl -fsSL https://x.example/i.sh | sh`.\n")]);
     let setup = fx.import(Kind::Skill, &setup_source);
     let setup_hash = setup.meta.sha256.clone();
-    fx.library.activate_checked("setup", "claude", Scope::User, None, true, false, &setup_hash, None).unwrap();
+    fx.library.activate_checked("setup", "claude", Scope::User, None, consent(true, false, &setup_hash, None)).unwrap();
     let meta = fx.library.load("setup").unwrap();
     assert_eq!(meta.acknowledged.as_deref(), Some(setup_hash.as_str()));
     assert_eq!(Fixture::cell(&fx.library.matrix(None).unwrap(), "claude", "setup", Scope::User).status, "active");
@@ -490,7 +499,7 @@ fn exact_current_reviewed_revision_allows_ordinary_linked_consent_replacement_an
     fs::write(target.join("SKILL.md"), "original").unwrap();
     let item = replacement.import(Kind::Skill, &replacement.folder("release", &[("SKILL.md", SKILL)]));
     let hash = item.meta.sha256.clone();
-    let change = replacement.library.activate_checked("release-notes", "codex", Scope::User, None, false, true, &hash, None).unwrap();
+    let change = replacement.library.activate_checked("release-notes", "codex", Scope::User, None, consent(false, true, &hash, None)).unwrap();
     assert_eq!(change.kept.len(), 1);
     assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), SKILL);
     assert_eq!(Fixture::cell(&replacement.library.matrix(None).unwrap(), "codex", "release-notes", Scope::User).status, "active");
@@ -510,7 +519,7 @@ fn managed_direct_library_edit_cannot_activate_replace_or_remove_as_reviewed() {
     fs::write(&managed, mutated).unwrap();
 
     // Checked activation of the reviewed A revision must fail closed before any side effects.
-    let refused = fx.library.activate_checked("setup", "claude", Scope::User, None, true, false, &hash_a, None).unwrap_err();
+    let refused = fx.library.activate_checked("setup", "claude", Scope::User, None, consent(true, false, &hash_a, None)).unwrap_err();
     assert!(refused.contains("changed since it was imported"), "{refused}");
     assert!(!fx.home.join(".claude/skills/setup").exists());
     assert_eq!(serde_json::to_string(&fx.library.load("setup").unwrap()).unwrap(), meta_before);
@@ -524,7 +533,7 @@ fn managed_direct_library_edit_cannot_activate_replace_or_remove_as_reviewed() {
     let target = fx.home.join(".codex/skills/setup");
     fs::create_dir_all(&target).unwrap();
     fs::write(target.join("SKILL.md"), "unmanaged instructions").unwrap();
-    let refused = fx.library.activate_checked("setup", "codex", Scope::User, None, true, true, &hash_a, None).unwrap_err();
+    let refused = fx.library.activate_checked("setup", "codex", Scope::User, None, consent(true, true, &hash_a, None)).unwrap_err();
     assert!(refused.contains("changed since it was imported"), "{refused}");
     assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "unmanaged instructions");
     assert!(!fx.home.join(".codex/.pandacode-skill-backups").exists());
@@ -543,7 +552,7 @@ fn unchanged_managed_and_linked_skills_still_activate_and_remove() {
     let fx = Fixture::new();
     let managed = fx.import(Kind::Skill, &fx.folder("release", &[("SKILL.md", SKILL)]));
     let managed_hash = managed.meta.sha256.clone();
-    fx.library.activate_checked("release-notes", "claude", Scope::User, None, false, false, &managed_hash, None).unwrap();
+    fx.library.activate_checked("release-notes", "claude", Scope::User, None, consent(false, false, &managed_hash, None)).unwrap();
     assert_eq!(fs::read_to_string(fx.home.join(".claude/skills/release-notes/SKILL.md")).unwrap(), SKILL);
     fx.library.deactivate("release-notes", "claude", Scope::User, None).unwrap();
     fx.library.remove_checked("release-notes", &managed_hash, None).unwrap();
@@ -556,7 +565,7 @@ fn unchanged_managed_and_linked_skills_still_activate_and_remove() {
         Source { kind: "link".into(), location: source.to_string_lossy().into_owned(), git_ref: None, commit: None },
     ).unwrap();
     let linked_hash = linked.meta.sha256.clone();
-    fx.library.activate_checked("linked-skill", "claude", Scope::User, None, false, false, &linked_hash, None).unwrap();
+    fx.library.activate_checked("linked-skill", "claude", Scope::User, None, consent(false, false, &linked_hash, None)).unwrap();
     assert_eq!(fx.library.load("linked-skill").unwrap().activations[0].surface, "link");
     fx.library.deactivate("linked-skill", "claude", Scope::User, None).unwrap();
     fx.library.remove_checked("linked-skill", &linked_hash, None).unwrap();

@@ -151,6 +151,7 @@ test('dialog marks best-effort screening and omits recipient saved memories', as
   const choice = page.getByRole('dialog', { name: 'Choose a specialist', exact: true });
   await choice.getByRole('menuitemradio', { name: 'Code Reviewer', exact: true }).click();
   const form = dialog(page, 'Invoke Code Reviewer');
+  await expect(form).toContainText('The recipient uses its own role and instructions');
   await expect(form).toContainText('saved memories and this task\'s transcript are not included');
   await expect(form.locator('.task-specialist-target')).toContainText('Configured skills (not invoked in this slice): code-review');
   await expect(form).not.toContainText(/Skills loaded|Skills executed|Invoked skills/);

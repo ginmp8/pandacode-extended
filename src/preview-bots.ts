@@ -288,10 +288,10 @@ function seedSampleTaskInvocation(host: PreviewTaskSpecialistsHost, source: Task
   });
 }
 
-export async function invokeTaskSpecialists<T>(command: string, args: Record<string, any>, host: PreviewTaskSpecialistsHost): Promise<T> {
+export async function invokeTaskSpecialists<T>(specialistCommand: string, args: Record<string, any>, host: PreviewTaskSpecialistsHost): Promise<T> {
   const changed = (sessionId: string, invocationId: string) => host.emit('task-specialists-changed', { sessionId, invocationId });
   let result: unknown = null;
-  switch (command) {
+  switch (specialistCommand) {
     case 'task_specialist_options': {
       await seedSamples(host);
       const sessionId = String(args.sessionId ?? '');
@@ -389,7 +389,7 @@ export async function invokeTaskSpecialists<T>(command: string, args: Record<str
       result = structuredClone(invocation);
       break;
     }
-    default: throw new Error(`Unknown task specialist command: ${command}`);
+    default: throw new Error(`Unknown task specialist command: ${specialistCommand}`);
   }
   return structuredClone(result) as T;
 }

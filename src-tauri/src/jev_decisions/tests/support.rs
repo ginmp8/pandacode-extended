@@ -49,6 +49,8 @@ pub(super) fn save_diff(store: &Store, sid: &str, files: usize) -> String {
                 truncated: false,
                 concurrent: false,
                 attributed: true,
+                captured_worktree_path: None,
+                captured_commit: None,
                 error: None,
             },
             details,

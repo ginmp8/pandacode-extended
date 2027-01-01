@@ -145,6 +145,17 @@ test('taskSpecialists feature control is visible, off by default, and toggles on
   expect(flags.taskSpecialists).toBe(true);
 });
 
+test('dialog marks best-effort screening and omits recipient saved memories', async ({ page }) => {
+  await open(page, '/?taskSpecialists=sample');
+  await specialistButton(page).click();
+  const choice = page.getByRole('dialog', { name: 'Choose a specialist', exact: true });
+  await choice.getByRole('menuitemradio', { name: 'Code Reviewer', exact: true }).click();
+  const form = dialog(page, 'Invoke Code Reviewer');
+  await expect(form).toContainText('saved memories and this task\'s transcript are not included');
+  await expect(form).toContainText('screened best-effort');
+  await expect(form).toContainText('not a guarantee that no secret remains');
+});
+
 test('the status strip never shows the raw task prompt or transcript', async ({ page }) => {
   const secret = 'RAW_TASK_PROMPT_SHOULD_NOT_APPEAR';
   await open(page, '/?taskSpecialists=sample');

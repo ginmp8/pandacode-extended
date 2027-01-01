@@ -15,7 +15,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 use tauri::{Emitter, Manager, State};
 
@@ -272,7 +272,9 @@ pub struct ContextPolicy {
     pub read_only: bool,
     pub source_transcript_included: bool,
     pub source_messages_included: bool,
-    pub secrets_included: bool,
+    pub secrets_screened: bool,
+    pub secrets_guaranteed_absent: bool,
+    pub screening_limitation: String,
     pub unrelated_files_included: bool,
     pub memory_policy: String,
 }
@@ -630,6 +632,153 @@ fn specialist_reason(
     Ok(None)
 }
 
+fn safe_artifact_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && !path.contains('\0')
+        && !path.contains('\\')
+        && Path::new(path).components().all(|part| {
+            matches!(part, Component::Normal(name) if !name.to_string_lossy().eq_ignore_ascii_case(".git"))
+        })
+}
+
+fn sensitive_artifact_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    let base = parts.last().copied().unwrap_or_default();
+    if parts.iter().any(|part| matches!(*part, ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker")) {
+        return true;
+    }
+    if base == ".env"
+        || base.starts_with(".env.")
+        || matches!(
+            base,
+            ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".git-credentials"
+                | ".yarnrc"
+                | "id_rsa"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | "known_hosts"
+                | "authorized_keys"
+                | ".htpasswd"
+                | "credentials"
+                | "credentials.json"
+                | "secrets.json"
+                | "service-account.json"
+        )
+    {
+        return true;
+    }
+    if [
+        "secret", "credential", "password", "passwd", "private_key", "private-key",
+        "api_key", "api-key", "apikey", "token",
+    ]
+    .iter()
+    .any(|word| base.contains(word))
+    {
+        return true;
+    }
+    let extension = Path::new(base).extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+    matches!(
+        extension,
+        "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "p8" | "asc" | "gpg" | "kdbx" | "ovpn"
+    )
+}
+
+fn sensitive_credential_value(run: &str) -> bool {
+    if run.len() < 8 {
+        return false;
+    }
+    let upper = run.to_ascii_uppercase();
+    let has_letters = run.bytes().any(|byte| byte.is_ascii_alphabetic());
+    let has_digits = run.bytes().any(|byte| byte.is_ascii_digit());
+    ["SECRET", "CREDENTIAL", "PASSWORD", "PASSWD", "TOKEN", "API_KEY", "APIKEY", "PRIVATE_KEY"]
+        .iter()
+        .any(|word| upper.contains(word))
+        || (run.len() >= 16 && has_letters && has_digits)
+}
+
+fn contains_sensitive_credential(patch: &str) -> bool {
+    let lower = patch.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "-----begin rsa private key-----",
+        "-----begin ec private key-----",
+        "-----begin openssh private key-----",
+        "-----begin dsa private key-----",
+        "-----begin private key-----",
+        "-----begin pgp private key block-----",
+        "aws_secret_access_key",
+        "aws_access_key_id",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "sk_live_",
+        "rk_live_",
+        "sk_test_",
+        "sk-proj-",
+        "aiza",
+    ];
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    for line in patch.lines() {
+        if line.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
+            part.len() == 20
+                && part.starts_with("AKIA")
+                && part[4..].bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        }) {
+            return true;
+        }
+        for part in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+            let upper = part.to_ascii_uppercase();
+            if part.len() >= 12
+                && ["SECRET", "CREDENTIAL", "PASSWORD", "API_KEY", "APIKEY"]
+                    .iter()
+                    .any(|word| upper.contains(word))
+            {
+                return true;
+            }
+        }
+        let lower_line = line.to_ascii_lowercase();
+        for key in [
+            "password", "passwd", "secret", "token", "api_key", "api-key", "apikey",
+            "credential", "private_key", "private-key", "access_key", "auth_key",
+        ] {
+            let Some(position) = lower_line.find(key) else { continue };
+            let tail = &lower_line[position + key.len()..];
+            let Some(start) = tail.find(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))
+            else {
+                continue;
+            };
+            let run: String = tail[start..]
+                .chars()
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.' | '+' | '=')
+                })
+                .collect();
+            let separator = &tail[..start];
+            let quoted = separator.contains('"') || separator.contains('\'') || separator.contains('`');
+            if (quoted && run.len() >= 8)
+                || (run.len() >= 16 && sensitive_credential_value(&run))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn build_artifact(
     store: &Store,
     source: &crate::storage::Session,
@@ -639,35 +788,96 @@ fn build_artifact(
 ) -> Result<ArtifactContext> {
     let change = crate::turn_changes::summary(store, &source.id, change_id)
         .map_err(|error| format!("specialist_change_invalid: {error}"))?;
+    if change.id != change_id {
+        return Err("specialist_change_invalid: selected change summary identity does not match the requested change.".into());
+    }
+    if !change.attributed {
+        return Err("specialist_change_invalid: selected change snapshot is legacy or unattributed.".into());
+    }
+    if change.concurrent {
+        return Err("specialist_change_invalid: selected change snapshot was captured concurrently with another task.".into());
+    }
+    if change.truncated || change.error.is_some() {
+        return Err("specialist_artifact_unsafe: selected change snapshot is truncated or incomplete.".into());
+    }
+    let captured_worktree = change
+        .captured_worktree_path
+        .as_deref()
+        .ok_or("specialist_change_invalid: selected change snapshot has no captured worktree identity.")?;
+    let captured_commit = change
+        .captured_commit
+        .as_deref()
+        .ok_or("specialist_change_invalid: selected change snapshot has no captured commit identity.")?;
+    let captured_worktree = std::fs::canonicalize(captured_worktree)
+        .map_err(|_| "specialist_change_invalid: captured worktree is unavailable.")?;
+    let current_worktree = std::fs::canonicalize(source_worktree_path)
+        .map_err(|_| "specialist_change_invalid: source worktree is unavailable.")?;
+    if captured_worktree != current_worktree {
+        return Err("specialist_change_invalid: selected change snapshot belongs to a different worktree.".into());
+    }
+    let captured_commit = captured_commit.to_ascii_lowercase();
+    let expected_commit = source_commit.to_ascii_lowercase();
+    if captured_commit.len() != 40
+        || !captured_commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || captured_commit != expected_commit
+    {
+        return Err("specialist_change_invalid: selected change snapshot is stale for the current source HEAD.".into());
+    }
     let mut files = Vec::with_capacity(change.files.len());
-    let mut patch_remaining = MAX_PATCH_BYTES;
+    let mut patch_bytes = 0usize;
     for file in &change.files {
+        if !safe_artifact_path(&file.path)
+            || file.old_path.as_deref().is_some_and(|path| !safe_artifact_path(path))
+        {
+            return Err("specialist_artifact_unsafe: selected change contains an unsupported or unsafe file path.".into());
+        }
+        if sensitive_artifact_path(&file.path)
+            || file.old_path.as_deref().is_some_and(sensitive_artifact_path)
+        {
+            return Err("specialist_artifact_unsafe: selected change contains a sensitive path and cannot be frozen for a specialist.".into());
+        }
+        if file.binary || file.truncated {
+            return Err("specialist_artifact_unsafe: selected change contains a binary or truncated file and cannot be frozen completely.".into());
+        }
+        if file.additions.is_none() || file.deletions.is_none() {
+            return Err("specialist_artifact_unsafe: selected change has unknown file change counts.".into());
+        }
+        if !matches!(file.status.as_str(), "added" | "modified" | "renamed" | "deleted") {
+            return Err("specialist_artifact_unsafe: selected change contains an unknown file status.".into());
+        }
         let detail = crate::turn_changes::detail(store, &source.id, change_id, &file.path)
-            .unwrap_or_else(|error| crate::turn_changes::TurnChangeDiff {
-                path: file.path.clone(),
-                old_path: file.old_path.clone(),
-                patch: String::new(),
-                binary: file.binary,
-                truncated: true,
-                error: Some(error),
-            });
-        let (patch, cut) = if patch_remaining == 0 {
-            (String::new(), !detail.patch.is_empty())
-        } else {
-            truncate_bytes(&detail.patch, patch_remaining)
-        };
-        patch_remaining = patch_remaining.saturating_sub(patch.len());
+            .map_err(|error| format!("specialist_artifact_unsafe: frozen patch is unavailable for {}: {error}", file.path))?;
+        if detail.error.is_some()
+            || detail.truncated
+            || detail.binary
+            || detail.path != file.path
+            || detail.old_path != file.old_path
+        {
+            return Err("specialist_artifact_unsafe: frozen patch is incomplete, truncated, binary or unknown.".into());
+        }
+        if detail.patch.is_empty() {
+            return Err("specialist_artifact_unsafe: frozen patch is empty or unknown.".into());
+        }
+        patch_bytes = patch_bytes.saturating_add(detail.patch.len());
+        if patch_bytes > MAX_PATCH_BYTES {
+            return Err(format!(
+                "specialist_over_budget: frozen patches exceed the {MAX_PATCH_BYTES}-byte specialist artifact budget."
+            ));
+        }
+        if contains_sensitive_credential(&detail.patch) {
+            return Err("specialist_artifact_unsafe: frozen patch contains a credential-like value; specialist handoff refused before provider execution.".into());
+        }
         files.push(FrozenFile {
             path: file.path.clone(),
             old_path: file.old_path.clone(),
             status: file.status.clone(),
             additions: file.additions,
             deletions: file.deletions,
-            binary: file.binary,
-            truncated: file.truncated,
-            error: detail.error.clone(),
-            patch,
-            patch_truncated: detail.truncated || cut,
+            binary: false,
+            truncated: false,
+            error: None,
+            patch: detail.patch,
+            patch_truncated: false,
         });
     }
     Ok(ArtifactContext {
@@ -675,8 +885,8 @@ fn build_artifact(
         source: ContextSource {
             session_id: source.id.clone(),
             project_id: source.project_id.clone(),
-            worktree_path: source_worktree_path.to_owned(),
-            commit: source_commit.to_owned(),
+            worktree_path: current_worktree.to_string_lossy().to_string(),
+            commit: expected_commit,
         },
         change_id: change_id.to_owned(),
         change,
@@ -688,9 +898,11 @@ fn build_artifact(
             read_only: true,
             source_transcript_included: false,
             source_messages_included: false,
-            secrets_included: false,
+            secrets_screened: true,
+            secrets_guaranteed_absent: false,
+            screening_limitation: "Best-effort path and credential-pattern screening only; it is not a guarantee that every secret is absent.".into(),
             unrelated_files_included: false,
-            memory_policy: "recipient_bot_brief".into(),
+            memory_policy: "recipient_role_and_instructions_only_no_saved_memory".into(),
         },
     })
 }
@@ -717,7 +929,8 @@ fn handoff_prompt(
         artifact.change.truncated,
         artifact.change.attributed
     ));
-    prompt.push_str("Context policy: minimal frozen artifacts only; no source transcript or source messages; native read-only policy applies and prompt text grants no tools or permissions.\n");
+    prompt.push_str("Context policy: minimal frozen artifacts only; no source transcript or source messages; no recipient saved memories; native read-only policy applies and prompt text grants no tools or permissions.\n");
+    prompt.push_str("Frozen artifact screening: best-effort path and credential-pattern screening only; not a guarantee that every secret is absent. Sensitive or unknown files are refused before provider execution.\n");
     prompt.push_str("\nAssignment:\n");
     prompt.push_str(assignment);
     prompt.push_str("\n\nAcceptance criteria:\n");
@@ -881,10 +1094,7 @@ pub(crate) fn prepare_invocation(
     let change_id = clean_field(&input.change_id, 64, "changeId", true)?;
     let idempotency = normalize_idempotency(input.idempotency_key.as_deref())?;
 
-    let source = match inspect_source(store, source_session_id)? {
-        Ok(source) => source,
-        Err(reason) => return Err(reason),
-    };
+    let source = inspect_source(store, source_session_id)??;
     let bot = resolve_bot(store, &input.bot_id)?;
     if let Some(key) = idempotency.as_deref() {
         if let Some(existing) = find_idempotent(store, source_session_id, key)? {
@@ -914,7 +1124,12 @@ pub(crate) fn prepare_invocation(
     let idempotency_key = idempotency.unwrap_or_else(crate::storage::id);
     let id = crate::storage::id();
     let correlation_id = crate::storage::id();
-    let prompt = handoff_prompt(&id, &assignment, &acceptance_criteria, &artifact);
+    let prompt = super::gateway::validate_exact_inbound(&handoff_prompt(
+        &id,
+        &assignment,
+        &acceptance_criteria,
+        &artifact,
+    ))?;
     let now = crate::storage::now();
     let title = format!("{} · Specialist", bot.name);
     let thread_external = format!("{THREAD_PREFIX}{id}");
@@ -1448,6 +1663,21 @@ mod tests {
         }
 
         fn add_change(&self, source_session_id: &str) -> String {
+            self.add_change_details(
+                source_session_id,
+                "src/review.rs",
+                "@@ -1 +1 @@\n-old line\n+new line\n",
+                json!({}),
+            )
+        }
+
+        fn add_change_details(
+            &self,
+            source_session_id: &str,
+            path: &str,
+            patch: &str,
+            summary_overrides: Value,
+        ) -> String {
             let at: i64 = self
                 .store
                 .db
@@ -1468,10 +1698,14 @@ mod tests {
                 )
                 .unwrap();
             let id = crate::storage::id();
-            let summary = json!({
+            let worktree = std::fs::canonicalize(&self.repo)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let mut summary = json!({
                 "id": id,
                 "files": [{
-                    "path": "src/review.rs",
+                    "path": path,
                     "status": "modified",
                     "additions": 1,
                     "deletions": 1,
@@ -1482,30 +1716,60 @@ mod tests {
                 "deletions": 1,
                 "truncated": false,
                 "concurrent": false,
-                "attributed": true
+                "attributed": true,
+                "capturedWorktreePath": worktree,
+                "capturedCommit": self.commit
             });
+            if let (Some(target), Some(overrides)) =
+                (summary.as_object_mut(), summary_overrides.as_object())
+            {
+                for (key, value) in overrides {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
             self.store
                 .db
                 .execute(
                     "INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes)
-                     VALUES(?1,?2,?3,?4,?5,10)",
-                    params![id, source_session_id, message_id, summary.to_string(), at],
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![id, source_session_id, message_id, summary.to_string(), at, patch.len() as i64],
                 )
                 .unwrap();
             let detail = json!({
-                "path": "src/review.rs",
-                "patch": "@@ -1 +1 @@\n-old line\n+new line\n",
+                "path": path,
+                "patch": patch,
                 "binary": false,
                 "truncated": false
             });
             self.store
                 .db
                 .execute(
-                    "INSERT INTO turn_change_files(change_id,path,detail) VALUES(?1,'src/review.rs',?2)",
-                    params![id, detail.to_string()],
+                    "INSERT INTO turn_change_files(change_id,path,detail) VALUES(?1,?2,?3)",
+                    params![id, path, detail.to_string()],
                 )
                 .unwrap();
             id
+        }
+
+        fn edit_change_summary(&self, change_id: &str, edit: impl FnOnce(&mut Value)) {
+            let raw: String = self
+                .store
+                .db
+                .query_row(
+                    "SELECT summary FROM turn_changes WHERE id=?1",
+                    [change_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            edit(&mut value);
+            self.store
+                .db
+                .execute(
+                    "UPDATE turn_changes SET summary=?2 WHERE id=?1",
+                    params![change_id, value.to_string()],
+                )
+                .unwrap();
         }
 
         fn bot(&self, name: &str, provider: &str, model: &str, mode: &str) -> Bot {
@@ -2636,5 +2900,354 @@ mod tests {
         assert_eq!(reconciled.result, None);
         let untouched = invocation_by_id(&f.store, &finished.id).unwrap();
         assert_eq!(untouched, completed);
+    }
+
+    fn specialist_row_counts(f: &Fixture) -> (i64, i64) {
+        let invocations: i64 = f
+            .store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM task_specialist_invocations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let recipients: i64 = f
+            .store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM bot_threads WHERE substr(external_id,1,11)='specialist:'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (invocations, recipients)
+    }
+
+    #[test]
+    fn gateway_inbound_boundary_rejects_overbound_handoff_with_zero_mutation_and_keeps_exact_positive() {
+        let max = crate::bots::gateway::MAX_INBOUND;
+        let ascii = "a".repeat(max);
+        assert_eq!(
+            crate::bots::gateway::validate_exact_inbound(&ascii).unwrap(),
+            ascii
+        );
+        assert!(crate::bots::gateway::validate_exact_inbound(&"a".repeat(max + 1))
+            .unwrap_err()
+            .contains("specialist_over_budget"));
+        let unicode = "é".repeat(max);
+        assert_eq!(
+            crate::bots::gateway::validate_exact_inbound(&unicode).unwrap(),
+            unicode,
+            "the gateway limit counts characters, not bytes"
+        );
+        assert!(crate::bots::gateway::validate_exact_inbound(&"é".repeat(max + 1)).is_err());
+
+        let f = fixture();
+        let source = f.source_task("ask");
+        let bot = f.bot_with_private_state();
+        let over_patch = format!("@@ -1 +1 @@\n-{}\n+ok\n", "a".repeat(40 * 1024));
+        let over_change = f.add_change_details(&source, "src/review.rs", &over_patch, json!({}));
+        let overbound = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &over_change, "Review the frozen diff."),
+            true,
+            false,
+        ));
+        assert!(overbound.contains("specialist_over_budget"), "{overbound}");
+        assert_eq!(specialist_row_counts(&f), (0, 0));
+
+        let positive_change = f.add_change(&source);
+        let prepared = prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &positive_change, "Review the frozen diff."),
+            true,
+            false,
+        )
+        .unwrap();
+        let invocation = &prepared.invocation;
+        assert_eq!(
+            invocation.artifact_sha256,
+            sha256_hex(invocation.context_json.as_bytes())
+        );
+        assert!(!invocation.context_json.is_empty());
+        assert_eq!(
+            crate::bots::gateway::validate_exact_inbound(&prepared.prompt).unwrap(),
+            prepared.prompt
+        );
+        assert_eq!(
+            crate::bots::gateway::bounded_inbound_text(&prepared.prompt),
+            prepared.prompt
+        );
+        assert!(prepared.prompt.chars().count() <= max);
+        assert_eq!(specialist_row_counts(&f), (1, 1));
+    }
+
+    #[test]
+    fn provenance_rejects_legacy_unattributed_concurrent_stale_and_wrong_worktree_before_admission() {
+        let f = fixture();
+        let source = f.source_task("ask");
+        let bot = f.bot_with_private_state();
+
+        let legacy = f.add_change(&source);
+        f.edit_change_summary(&legacy, |summary| {
+            let object = summary.as_object_mut().unwrap();
+            object.remove("capturedCommit");
+            object.remove("capturedWorktreePath");
+        });
+        let legacy_error = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &legacy, "Review legacy snapshot."),
+            true,
+            false,
+        ));
+        assert!(legacy_error.contains("specialist_change_invalid"), "{legacy_error}");
+
+        let unattributed = f.add_change_details(
+            &source,
+            "src/review.rs",
+            "@@ -1 +1 @@\n-old\n+new\n",
+            json!({"attributed": false}),
+        );
+        let unattributed_error = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &unattributed, "Review unattributed snapshot."),
+            true,
+            false,
+        ));
+        assert!(unattributed_error.contains("specialist_change_invalid"), "{unattributed_error}");
+
+        let concurrent = f.add_change_details(
+            &source,
+            "src/review.rs",
+            "@@ -1 +1 @@\n-old\n+new\n",
+            json!({"concurrent": true}),
+        );
+        let concurrent_error = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &concurrent, "Review concurrent snapshot."),
+            true,
+            false,
+        ));
+        assert!(concurrent_error.contains("specialist_change_invalid"), "{concurrent_error}");
+
+        let other_worktree = f.root.join("other-worktree");
+        std::fs::create_dir_all(&other_worktree).unwrap();
+        let other_worktree = std::fs::canonicalize(&other_worktree)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let wrong_worktree = f.add_change_details(
+            &source,
+            "src/review.rs",
+            "@@ -1 +1 @@\n-old\n+new\n",
+            json!({"capturedWorktreePath": other_worktree}),
+        );
+        let worktree_error = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &wrong_worktree, "Review wrong worktree snapshot."),
+            true,
+            false,
+        ));
+        assert!(worktree_error.contains("different worktree"), "{worktree_error}");
+        assert_eq!(specialist_row_counts(&f), (0, 0));
+
+        let stale = f.add_change(&source);
+        std::fs::write(f.repo.join("next.txt"), "advanced HEAD\n").unwrap();
+        git(&f.repo, &["add", "next.txt"]);
+        git(&f.repo, &["commit", "-q", "-m", "Advance HEAD"]);
+        let advanced = git(&f.repo, &["rev-parse", "HEAD"]);
+        assert_ne!(advanced, f.commit);
+        let stale_error = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &stale, "Review stale snapshot."),
+            true,
+            false,
+        ));
+        assert!(stale_error.contains("stale"), "{stale_error}");
+        assert_eq!(specialist_row_counts(&f), (0, 0));
+
+        let frozen = f.add_change_details(
+            &source,
+            "src/review.rs",
+            "@@ -1 +1 @@\n-old\n+new\n",
+            json!({"capturedCommit": advanced.clone()}),
+        );
+        let prepared = prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &frozen, "Review current frozen snapshot."),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(prepared.invocation.source_commit, advanced);
+        assert!(prepared.prompt.contains(&advanced));
+        assert!(prepared.prompt.contains(&std::fs::canonicalize(&f.repo).unwrap().to_string_lossy().to_string()));
+        assert_eq!(specialist_row_counts(&f), (1, 1));
+    }
+
+    #[test]
+    fn sensitive_patch_paths_and_private_recipient_memory_are_refused_or_omitted_before_provider() {
+        let f = fixture();
+        let source = f.source_task("ask");
+        let bot = f.bot_with_private_state();
+
+        let credential_patch = "@@ -1 +1 @@\n-old\n+const LEAK: &str = \"ghp_SYNTHETIC_CREDENTIAL_TOKEN_1234567890\";\n";
+        let credential_change =
+            f.add_change_details(&source, "src/review.rs", credential_patch, json!({}));
+        let credential_error = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &credential_change, "Review this diff."),
+            true,
+            false,
+        ));
+        assert!(credential_error.contains("specialist_artifact_unsafe"), "{credential_error}");
+
+        let sensitive_path = f.add_change_details(
+            &source,
+            ".env",
+            "@@ -1 +1 @@\n-A=1\n+B=2\n",
+            json!({}),
+        );
+        let path_error = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &sensitive_path, "Review this diff."),
+            true,
+            false,
+        ));
+        assert!(path_error.contains("sensitive path"), "{path_error}");
+
+        let oversized_patch = format!("@@ -1 +1 @@\n+{}\n", "a".repeat(MAX_PATCH_BYTES));
+        let oversized = f.add_change_details(&source, "src/review.rs", &oversized_patch, json!({}));
+        let oversized_error = error(prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &oversized, "Review this diff."),
+            true,
+            false,
+        ));
+        assert!(oversized_error.contains("specialist_over_budget"), "{oversized_error}");
+        assert_eq!(specialist_row_counts(&f), (0, 0));
+
+        let positive_change = f.add_change(&source);
+        let prepared = prepare_invocation(
+            &f.store,
+            &source,
+            input(&bot, &positive_change, "Review the frozen diff."),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(prepared.prompt.contains("not a guarantee"));
+        let context: Value = serde_json::from_str(&prepared.invocation.context_json).unwrap();
+        assert_eq!(context["contextPolicy"]["secretsScreened"], true);
+        assert_eq!(context["contextPolicy"]["secretsGuaranteedAbsent"], false);
+        assert!(context["contextPolicy"]["screeningLimitation"]
+            .as_str()
+            .unwrap()
+            .contains("not a guarantee"));
+        assert!(context["contextPolicy"].get("secretsIncluded").is_none());
+
+        let (desktop, _) =
+            crate::bots::thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Reviewer · You")
+                .unwrap();
+        let scoped = crate::bots::gateway::specialist_scoped_turn(
+            &f.store,
+            &bot,
+            &prepared.invocation.target_session_id,
+            "HANDOFF_ONLY_TEXT",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(scoped.contains("HANDOFF_ONLY_TEXT"));
+        for private in [
+            "BOT_PRIVATE_MEMORY",
+            "BOT_PRIVATE_GOALS",
+            "BOT_PRIVATE_SOUL",
+            "mcp-local",
+            "You have no saved memories yet",
+        ] {
+            assert!(!scoped.contains(private), "leaked private recipient context: {private}");
+        }
+        assert!(crate::bots::gateway::specialist_scoped_turn(
+            &f.store,
+            &bot,
+            &desktop,
+            "ordinary bot message",
+        )
+        .unwrap()
+        .is_none(), "ordinary bot paths keep their existing brief policy");
+        assert_eq!(specialist_row_counts(&f), (1, 1));
+    }
+
+    #[test]
+    fn unattended_web_headless_and_team_paths_omit_and_deny_specialist_tool_without_mutation() {
+        use crate::turn_origin::Origin;
+        assert!(crate::agent_tools::task_specialist_tool_allowed(
+            Origin::Attended,
+            false,
+            false
+        ));
+        for (origin, headless, excluded) in [
+            (Origin::Unattended, false, false),
+            (Origin::Attended, true, false),
+            (Origin::Attended, false, true),
+            (Origin::Unattended, true, true),
+        ] {
+            assert!(!crate::agent_tools::task_specialist_tool_allowed(
+                origin, headless, excluded
+            ));
+        }
+        let (denied_tools, denied_approvals) = crate::agent_tools::host_catalog_for(false);
+        assert!(denied_tools.iter().all(|tool| tool["name"] != TOOL_NAME));
+        assert!(!denied_approvals.contains(TOOL_NAME));
+        let (allowed_tools, allowed_approvals) = crate::agent_tools::host_catalog_for(true);
+        assert!(allowed_tools.iter().any(|tool| tool["name"] == TOOL_NAME));
+        assert!(allowed_approvals.contains(TOOL_NAME));
+
+        let f = fixture();
+        let source = f.source_task("ask");
+        let change_id = f.add_change(&source);
+        let bot = f.bot_with_private_state();
+        let args = json!({
+            "botId": bot.id,
+            "assignment": "Review the frozen diff.",
+            "changeId": change_id,
+            "acceptanceCriteria": "Return evidence."
+        });
+        let mut denied_args = args.clone();
+        let dispatch_error = crate::agent_tools::validate_dispatch_for(
+            TOOL_NAME,
+            &mut denied_args,
+            &source,
+            false,
+        )
+        .unwrap_err();
+        assert!(dispatch_error.contains("specialist_unavailable"), "{dispatch_error}");
+        let denied = error(crate::agent_tools::task_specialist_call(false, &args));
+        assert!(denied.contains("specialist_unavailable"), "{denied}");
+        assert_eq!(specialist_row_counts(&f), (0, 0));
+
+        let mut allowed_args = args.clone();
+        assert!(crate::agent_tools::validate_dispatch_for(
+            TOOL_NAME,
+            &mut allowed_args,
+            &source,
+            true
+        )
+        .is_ok());
+        let parsed = crate::agent_tools::task_specialist_call(true, &args).unwrap();
+        assert_eq!(parsed.bot_id, bot.id);
+        assert_eq!(parsed.change_id, change_id);
     }
 }

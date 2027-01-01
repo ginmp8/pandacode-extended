@@ -4259,19 +4259,30 @@ fn base_tool_host_with_design(
     team: Option<&architect::Admission>,
     cloud: bool,
     design_tools: design::DesignTools,
+    origin: turn_origin::Origin,
 ) -> (Option<providers::ToolHost>, bool) {
     let (app, session_id, stopped) = (app.clone(), session_id.to_owned(), stopped.clone());
+    let allow_specialist = team.is_none()
+        && agent_tools::task_specialist_tool_allowed(origin, headless::active(), cloud);
+    let app_host = || {
+        agent_tools::host_with_task_specialist(
+            app.clone(),
+            session_id.clone(),
+            stopped.clone(),
+            allow_specialist,
+        )
+    };
     let host = if let Some(admission) = team {
         architect::host(app.clone(), session_id.clone(), stopped.clone(), admission).map(|host| {
             // Workers keep their scoped team tools; only the lead may manage other tasks.
             if admission.parent == session_id {
-                agent_tools::with_app_host(host, agent_tools::host(app.clone(), session_id.clone(), stopped.clone()))
+                agent_tools::with_app_host(host, app_host())
             } else {
                 host
             }
         })
     } else {
-        Some(agent_tools::host(app.clone(), session_id.clone(), stopped.clone()))
+        Some(app_host())
     };
     let team_tools_missing = team.is_some() && host.is_none();
     let host = agent_tools::with_jev(host, app.clone(), session_id.clone(), stopped.clone());
@@ -8601,7 +8612,7 @@ async fn start_prepared_run(
         if config.reviewer_boundary || native_desktop.is_some() {
             (None, false)
         } else {
-            base_tool_host_with_design(&app, &session_id, &stopped, team.as_ref(), cloud, design_tools)
+            base_tool_host_with_design(&app, &session_id, &stopped, team.as_ref(), cloud, design_tools, origin)
         };
     // Unattended steers are refused into this run while it holds computer tools.
     // The host-based mark replaces the admission one, whose guard (an older run number) then clears nothing.

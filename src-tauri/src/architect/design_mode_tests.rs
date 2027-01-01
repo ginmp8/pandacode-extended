@@ -201,6 +201,8 @@ fn record_change(state: &AppState, sid: &str, paths: &[&str], at: i64) {
         truncated: false,
         concurrent: false,
         attributed: true,
+        captured_worktree_path: None,
+        captured_commit: None,
         error: None,
     };
     let checkout = {
@@ -3388,6 +3390,8 @@ fn refinement_timestamp_grounded_in_design_doc_write_time_and_rejects_pre_refine
                     truncated: false,
                     concurrent: false,
                     attributed: true,
+                    captured_worktree_path: None,
+                    captured_commit: None,
                     error: None,
                 },
                 details,

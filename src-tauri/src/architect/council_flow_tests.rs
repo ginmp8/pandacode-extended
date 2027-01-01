@@ -327,7 +327,7 @@ fn a_lead_change_is_dated_by_its_last_write() {
     store_team(&state, &mut team);
     std::thread::sleep(std::time::Duration::from_millis(3));
     // The lead edited, then convened, and its turn ended after the round started.
-    let summary = crate::turn_changes::TurnChanges { id: uuid::Uuid::new_v4().to_string(), files: vec![crate::turn_changes::ChangedFile { path: "index.html".into(), old_path: None, status: "modified".into(), additions: Some(1), deletions: Some(0), binary: false, truncated: false }], additions: 1, deletions: 0, truncated: false, concurrent: false, attributed: true, error: None };
+    let summary = crate::turn_changes::TurnChanges { id: uuid::Uuid::new_v4().to_string(), files: vec![crate::turn_changes::ChangedFile { path: "index.html".into(), old_path: None, status: "modified".into(), additions: Some(1), deletions: Some(0), binary: false, truncated: false }], additions: 1, deletions: 0, truncated: false, concurrent: false, attributed: true, captured_worktree_path: None, captured_commit: None, error: None };
     let detail = crate::turn_changes::TurnChangeDiff { path: "index.html".into(), old_path: None, patch: "+x\n".into(), binary: false, truncated: false, error: None };
     crate::turn_changes::persist_dated(&state.store.lock().unwrap(), &sid, crate::turn_changes::Captured { summary, details: vec![detail] }, wrote).unwrap();
     store_team(&state, &mut saved(&state, &sid));
@@ -787,7 +787,7 @@ fn a_reviewer_that_writes_the_work_outdates_its_round() {
     other.council.as_mut().unwrap().started_at = storage::now() - 100;
     team.workers.push(other);
     store_team(&state, &mut team);
-    let summary = crate::turn_changes::TurnChanges { id: uuid::Uuid::new_v4().to_string(), files: vec![crate::turn_changes::ChangedFile { path: "src/app.rs".into(), old_path: None, status: "modified".into(), additions: Some(1), deletions: Some(0), binary: false, truncated: false }], additions: 1, deletions: 0, truncated: false, concurrent: false, attributed: true, error: None };
+    let summary = crate::turn_changes::TurnChanges { id: uuid::Uuid::new_v4().to_string(), files: vec![crate::turn_changes::ChangedFile { path: "src/app.rs".into(), old_path: None, status: "modified".into(), additions: Some(1), deletions: Some(0), binary: false, truncated: false }], additions: 1, deletions: 0, truncated: false, concurrent: false, attributed: true, captured_worktree_path: None, captured_commit: None, error: None };
     let detail = crate::turn_changes::TurnChangeDiff { path: "src/app.rs".into(), old_path: None, patch: "+x\n".into(), binary: false, truncated: false, error: None };
     crate::turn_changes::persist_dated(&state.store.lock().unwrap(), &reviewer, crate::turn_changes::Captured { summary, details: vec![detail] }, storage::now()).unwrap();
     store_team(&state, &mut saved(&state, &sid));

@@ -524,8 +524,19 @@ pub fn catalog() -> Vec<Value> {
     ]
 }
 
-fn host_catalog() -> (Vec<Value>, HashSet<String>) {
-    let tools = catalog();
+pub(crate) const TASK_SPECIALIST_TURN_ERROR: &str =
+    "specialist_unavailable: task specialist invocation is only available from an attended ordinary desktop task turn.";
+
+fn catalog_with_task_specialist(allow_task_specialist: bool) -> Vec<Value> {
+    let mut tools = catalog();
+    if !allow_task_specialist {
+        tools.retain(|tool| tool["name"] != crate::bots::specialist::TOOL_NAME);
+    }
+    tools
+}
+
+pub(crate) fn host_catalog_for(task_specialist: bool) -> (Vec<Value>, HashSet<String>) {
+    let tools = catalog_with_task_specialist(task_specialist);
     // Host callbacks are outside the harness's sandbox. All mutations and browser
     // access require approval, except when the user explicitly chose Full access.
     let approval_tools = tools
@@ -550,6 +561,35 @@ fn host_catalog() -> (Vec<Value>, HashSet<String>) {
     (tools, approval_tools)
 }
 
+#[cfg(test)]
+fn host_catalog() -> (Vec<Value>, HashSet<String>) {
+    host_catalog_for(true)
+}
+
+/// The specialist tool is only for an attended ordinary local desktop task turn.
+/// Web tabs, headless hosts, unattended native runs (schedules, agent tools,
+/// paired devices) and team/reviewer paths fail closed here, independent of any
+/// model-supplied argument.
+pub(crate) fn task_specialist_tool_allowed(
+    origin: crate::turn_origin::Origin,
+    headless: bool,
+    team_or_reviewer: bool,
+) -> bool {
+    !origin.is_unattended() && !headless && !team_or_reviewer
+}
+
+/// Shared with the dispatcher arm: validate the strict arguments only after the
+/// native host policy has allowed this tool for the current turn.
+pub(crate) fn task_specialist_call(
+    task_specialist_allowed: bool,
+    args: &Value,
+) -> Result<crate::bots::specialist::InvokeInput> {
+    if !task_specialist_allowed {
+        return Err(TASK_SPECIALIST_TURN_ERROR.into());
+    }
+    crate::bots::specialist::InvokeInput::from_tool_args(args)
+}
+
 /// Team leads receive app tools without dropping the team's handlers or approval policy.
 pub fn with_app_host(base: ToolHost, app: ToolHost) -> ToolHost {
     let app_names: HashSet<String> = app.tools.iter()
@@ -568,18 +608,31 @@ pub fn with_app_host(base: ToolHost, app: ToolHost) -> ToolHost {
 }
 
 pub fn host(app: tauri::AppHandle, session_id: String, stopped: Arc<AtomicBool>) -> ToolHost {
-    let (tools, approval_tools) = host_catalog();
+    host_with_task_specialist(app, session_id, stopped, false)
+}
+
+pub(crate) fn host_with_task_specialist(
+    app: tauri::AppHandle,
+    session_id: String,
+    stopped: Arc<AtomicBool>,
+    task_specialist_allowed: bool,
+) -> ToolHost {
+    let (tools, approval_tools) = host_catalog_for(task_specialist_allowed);
     ToolHost {
         tools,
         approval_tools,
         handler: Arc::new(move |name, mut args| {
-            let (app, session_id, stopped) = (app.clone(), session_id.clone(), stopped.clone());
+            let (app, session_id, stopped) =
+                (app.clone(), session_id.clone(), stopped.clone());
             Box::pin(async move {
                 if stopped.load(Ordering::SeqCst) {
                     return Err("Task has stopped.".into());
                 }
-                validate_dispatch(&name, &mut args, &session_id)?;
-                dispatch(app, &session_id, &name, args, stopped).await
+                if name == crate::bots::specialist::TOOL_NAME && !task_specialist_allowed {
+                    return Err(TASK_SPECIALIST_TURN_ERROR.into());
+                }
+                validate_dispatch_for(&name, &mut args, &session_id, task_specialist_allowed)?;
+                dispatch(app, &session_id, &name, args, stopped, task_specialist_allowed).await
             })
         }),
     }
@@ -598,14 +651,28 @@ const STRING_ARGUMENT_BYTES: usize = 8 * 1024;
 /// no longer than its text says.
 const ARGUMENTS_BYTES: usize = 32 * 1024;
 
+#[cfg(test)]
 fn validate(name: &str, args: &Value) -> Result<()> {
     validate_spec(&catalog(), name, args)
 }
 
+#[cfg(test)]
 fn validate_dispatch(name: &str, args: &mut Value, session_id: &str) -> Result<()> {
+    validate_dispatch_for(name, args, session_id, true)
+}
+
+pub(crate) fn validate_dispatch_for(
+    name: &str,
+    args: &mut Value,
+    session_id: &str,
+    task_specialist_allowed: bool,
+) -> Result<()> {
+    if name == crate::bots::specialist::TOOL_NAME && !task_specialist_allowed {
+        return Err(TASK_SPECIALIST_TURN_ERROR.into());
+    }
     if !matches!(name, "pandacode_read_browser" | "pandacode_browser_click" | "pandacode_browser_type") {
         drop_nulls(args);
-        return validate(name, args);
+        return validate_spec(&catalog_with_task_specialist(task_specialist_allowed), name, args);
     }
 
     // The local runner adds these fields after approval. Validate them without advertising them.
@@ -944,6 +1011,7 @@ async fn dispatch(
     name: &str,
     args: Value,
     stopped: Arc<AtomicBool>,
+    task_specialist_allowed: bool,
 ) -> Result<Value> {
     let state = app.state::<AppState>();
     let current = state
@@ -1112,7 +1180,7 @@ async fn dispatch(
         }
         "pandacode_pin_task" => value(state.store.lock().map_err(|e| e.to_string())?.pin_session(&target.id, args["pinned"].as_bool().unwrap_or(false))?)?,
         "pandacode_invoke_task_specialist" => {
-            let input = crate::bots::specialist::InvokeInput::from_tool_args(&args)?;
+            let input = task_specialist_call(task_specialist_allowed, &args)?;
             value(crate::bots::specialist::invoke(&app, sid, input).await?)?
         }
         _ => {

@@ -30,6 +30,8 @@ pub(super) fn capture(path: &str, text: &str) -> Captured {
             truncated: false,
             concurrent: false,
             attributed: true,
+            captured_worktree_path: None,
+            captured_commit: None,
             error: None,
         },
         details: vec![TurnChangeDiff {

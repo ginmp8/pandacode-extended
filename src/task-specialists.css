@@ -42,8 +42,8 @@ html[data-theme] .workspace .conversation-pane .composer-tray .composer-speciali
 /* Invocation dialog and its selected-specialist summary. */
 .task-specialist-form .field-help{margin-block:6px}
 .task-specialist-target{display:grid;gap:2px;min-width:0;margin-bottom:10px;padding:8px 10px;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background-color:var(--ds-card-inner)}
-.task-specialist-target strong{color:var(--text);font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none)}
-.task-specialist-target span{color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading);overflow-wrap:anywhere}
+.task-specialist-target-name{color:var(--text);font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none)}
+.task-specialist-target-meta{color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading);overflow-wrap:anywhere}
 .task-specialist-form .task-specialist-error{color:var(--ds-danger)}
 .task-specialist-dialog{max-width:min(520px,calc(100vw - 32px))}
 

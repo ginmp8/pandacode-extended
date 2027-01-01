@@ -134,7 +134,7 @@ test('the panel shows measured usage since the packs changed', async ({ page }) 
   await page.keyboard.press('Escape');
 });
 
-test('the Gortex pack sends graph-first guidance when the CLI is found', async ({ page }) => {
+test('the Gortex pack sends graph-readiness guidance when the CLI is found', async ({ page }) => {
   await open(page);
   await saver(page).click();
   const panel = page.getByRole('dialog', { name: 'Token saver' });
@@ -145,5 +145,14 @@ test('the Gortex pack sends graph-first guidance when the CLI is found', async (
   await expect(gortex).toHaveAttribute('aria-checked', 'true');
   await page.keyboard.press('Escape');
   await send(page, 'Find the token saver callers');
-  expect((await sent(page)).at(-1)).toContain('Gortex has indexed this repository');
+  const block = (await sent(page)).at(-1)!;
+  expect(block).toContain('The gortex CLI is installed, but that does not mean this repository is indexed or its graph is fresh.');
+  expect(block).toContain('gortex status');
+  expect(block).toContain('gortex repos --json');
+  expect(block).toContain('gortex track . --wait');
+  expect(block).toContain('only add it from the current project root with `gortex track . --wait` when the repository already has an approved project- or agent-scoped Gortex configuration');
+  expect(block).toContain('do not start or wire a shared daemon or change global Gortex config');
+  expect(block).toContain('rg or ast-grep');
+  expect(block).not.toContain('Gortex has indexed this repository');
+  expect(block).not.toContain('gortex index');
 });

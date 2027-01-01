@@ -253,6 +253,10 @@ test('merges a worktree into main locally, then offers to remove it', async ({ p
   await dialog.getByRole('button', { name: 'Remove and settle', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('deleted pandacode/ship-it');
   expect((await calls(page, 'remove_worktree')).at(-1).args).toMatchObject({ deleteBranch: true, attended: true });
+  await expect.poll(async () => (await calls(page, 'set_task_stage')).length).toBeGreaterThan(0);
+  const settle = (await calls(page, 'set_task_stage')).at(-1).args;
+  expect(settle).toMatchObject({ stage: 'completed' });
+  expect(settle.automatic).not.toBe(true);
   // The settled draft is never reopened: New task, from here or elsewhere, starts a fresh one.
   for (const from of [null, 'session-1']) {
     if (from) await page.locator(`.task-item[data-id="${from}"]`).click();

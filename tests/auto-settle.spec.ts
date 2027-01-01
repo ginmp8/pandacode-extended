@@ -58,6 +58,7 @@ test('an accepted auto-settle removes the clean, merged worktree only after sett
   await expect.poll(async () => (await calls(page)).some(call => call.command === 'remove_worktree')).toBe(true);
   const commands = (await calls(page)).map(call => call.command).filter(command => command !== 'github_refresh_links');
   expect(commands).toEqual(['set_task_stage', 'worktree_status', 'remove_worktree']);
+  expect((await calls(page)).find(call => call.command === 'set_task_stage')!.args).toMatchObject({ sessionId: 'session-1', stage: 'completed', automatic: true });
   expect((await calls(page)).find(call => call.command === 'remove_worktree')!.args).toMatchObject({ sessionId: 'session-1', deleteBranch: true, attended: true });
   await expect(page.locator('#toast')).toContainText('#7 merged — task settled · worktree removed');
 });

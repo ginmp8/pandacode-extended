@@ -1261,8 +1261,24 @@ async function openPullRequest(sessionId: string): Promise<void> {
 /** After a turn, link the pull request the agent opened, if there is one. */
 async function detectPullRequest(sessionId: string): Promise<void> {
   const task = taskOf(sessionId);
-  if (!task || !githubEnabled() || !github.connected(task.projectId)) return;
+  if (!task || !githubEnabled()) return;
+  const { projectId, worktreePath, worktreeBranch } = task;
+  const remoteId = task.remoteDevice?.id, cloudProvider = task.cloud?.provider, cloudMachine = task.cloud?.machine;
   try {
+    // A turn can finish before lazy GitHub discovery resolves (for example, on reopening the app).
+    if (!github.connected(projectId)) {
+      const projectPath = projectOf(projectId)?.path;
+      if (projectPath === undefined) return;
+      const lastPromptAt = task.lastPromptAt ?? null;
+      const { number: pullNumber, url: pullUrl, checkedAt: pullCheckedAt } = task.pullRequest ?? {};
+      await github.status(projectId);
+      const current = taskOf(sessionId);
+      if (!current || current.projectId !== projectId || projectOf(projectId)?.path !== projectPath
+        || current.worktreePath !== worktreePath || (current.worktreeBranch ?? null) !== (worktreeBranch ?? null)
+        || current.remoteDevice?.id !== remoteId || current.cloud?.provider !== cloudProvider || current.cloud?.machine !== cloudMachine
+        || (current.lastPromptAt ?? null) !== lastPromptAt || current.pullRequest?.number !== pullNumber
+        || current.pullRequest?.url !== pullUrl || current.pullRequest?.checkedAt !== pullCheckedAt || !github.connected(projectId)) return;
+    }
     const saved = await call<Session | null>('github_detect_pull_request', { sessionId, attended: true });
     if (!saved?.pullRequest) return;
     upsertSession(saved); pullView.forget(sessionId);

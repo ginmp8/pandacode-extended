@@ -226,6 +226,161 @@ test('linked issue chips open GitHub and refresh their state on focus', async ({
   expect(await calls(page, 'github_refresh_links')).toHaveLength(1);
 });
 
+test('a turn finishing while GitHub discovery is pending still detects its PR when connected', async ({ page }) => {
+  await probe(page, `
+    window.__githubEmit ??= event => agent(event);
+    if (command === 'github_status' && args.projectId === 'project-1') {
+      await new Promise(resolve => { window.__releaseGithubDiscovery = resolve; });
+    }
+    if (command === 'github_detect_pull_request') {
+      const s = session(args.sessionId);
+      s.pullRequest = { kind: 'pull', number: 130, url: 'https://github.com/orbit-labs/orbit/pull/130', title: 'Debounce library search', state: 'open', checkedAt: Date.now() };
+      return s;
+    }
+  `);
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseGithubDiscovery)).toBe('function');
+  await expect(prompt(page)).not.toHaveAttribute('aria-description', /issue, or pull request/);
+  await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+  expect(await calls(page, 'github_detect_pull_request')).toHaveLength(0);
+  await page.evaluate(() => (window as any).__releaseGithubDiscovery());
+  await expect(prompt(page)).toHaveAttribute('aria-description', /issue, or pull request/);
+  await expect.poll(async () => (await calls(page, 'github_detect_pull_request')).length).toBe(1);
+  await expect(page.locator('.composer-context .link-chip')).toContainText('PR #130');
+});
+
+test('disabling GitHub while discovery is pending keeps finished turns from detecting PRs', async ({ page }) => {
+  await probe(page, `
+    window.__githubEmit ??= event => agent(event);
+    if (command === 'github_status' && args.projectId === 'project-1') {
+      await new Promise(resolve => { window.__releaseGithubDiscovery = resolve; });
+      window.__githubDiscoveryReleased = true;
+    }
+  `);
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseGithubDiscovery)).toBe('function');
+  await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+  await page.evaluate(() => {
+    localStorage.setItem('pandacode.github', 'off');
+    window.dispatchEvent(new Event('pandacode-github-change'));
+    (window as any).__releaseGithubDiscovery();
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__githubDiscoveryReleased)).toBe(true);
+  await page.locator('#branch-chip').click();
+  await expect(page.getByRole('dialog', { name: 'Branch and worktree', exact: true }).getByRole('menuitem', { name: /pull request/i })).toHaveCount(0);
+  expect(await calls(page, 'github_detect_pull_request')).toHaveLength(0);
+});
+
+test('a disconnected GitHub status does not detect a PR after a finished turn', async ({ page }) => {
+  await probe(page, `
+    window.__githubEmit ??= event => agent(event);
+    if (command === 'github_status' && args.projectId === 'project-1') {
+      await new Promise(resolve => { window.__releaseGithubDiscovery = resolve; });
+      window.__githubDiscoveryReleased = true;
+      return { installed: true, version: '2.0.0', authenticated: false, login: null, repo: null, error: null };
+    }
+  `);
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseGithubDiscovery)).toBe('function');
+  await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+  await page.evaluate(() => (window as any).__releaseGithubDiscovery());
+  await expect.poll(() => page.evaluate(() => (window as any).__githubDiscoveryReleased)).toBe(true);
+  await page.locator('#branch-chip').click();
+  await expect(page.getByRole('dialog', { name: 'Branch and worktree', exact: true }).getByRole('menuitem', { name: /pull request/i })).toHaveCount(0);
+  expect(await calls(page, 'github_detect_pull_request')).toHaveLength(0);
+});
+
+test('a changed checkout cannot receive a stale completed turn after GitHub discovery', async ({ page }) => {
+  await probe(page, `
+    window.__githubEmit ??= event => agent(event);
+    window.__changeGithubCheckout ??= () => {
+      const s = session('session-1');
+      Object.assign(s, { title: 'Changed checkout', worktreeBranch: 'topic/reopened' });
+      emit('sessions-changed', {});
+    };
+    if (command === 'github_status' && args.projectId === 'project-1') {
+      await new Promise(resolve => { window.__releaseGithubDiscovery = resolve; });
+    }
+    if (command === 'github_detect_pull_request') return null;
+  `);
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseGithubDiscovery)).toBe('function');
+  await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+  await page.evaluate(() => (window as any).__changeGithubCheckout());
+  await expect(page.locator('.task-item[data-id="session-1"]')).toContainText('Changed checkout');
+  await page.evaluate(() => (window as any).__releaseGithubDiscovery());
+  await expect(prompt(page)).toHaveAttribute('aria-description', /issue, or pull request/);
+  expect(await calls(page, 'github_detect_pull_request')).toHaveLength(0);
+  // A subsequent turn in the current checkout can detect normally; null cannot invent a link.
+  await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+  await expect.poll(async () => (await calls(page, 'github_detect_pull_request')).length).toBe(1);
+  await expect(page.locator('.composer-context .link-chip')).toHaveCount(0);
+});
+
+for (const removed of [false, true]) {
+  test(`pending GitHub discovery ${removed ? 'ignores a deleted task' : 'keeps the completed task rather than the newly selected one'}`, async ({ page }) => {
+    await probe(page, `
+      window.__githubEmit ??= event => agent(event);
+      window.__deleteGithubTask ??= () => {
+        sessions = sessions.filter(s => s.id !== 'session-1');
+        emit('sessions-deleted', { sessionIds: ['session-1'] });
+        emit('sessions-changed', {});
+      };
+      if (command === 'github_status' && args.projectId === 'project-1') {
+        await new Promise(resolve => { window.__releaseGithubDiscovery = resolve; });
+      }
+      if (command === 'github_detect_pull_request') return null;
+    `);
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseGithubDiscovery)).toBe('function');
+    await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+    await page.locator('.task-item[data-id="session-2"]').click();
+    await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-2');
+    if (removed) {
+      await page.evaluate(() => (window as any).__deleteGithubTask());
+      await expect(page.locator('.task-item[data-id="session-1"]')).toHaveCount(0);
+    }
+    await page.evaluate(() => (window as any).__releaseGithubDiscovery());
+    await expect(prompt(page)).toHaveAttribute('aria-description', /issue, or pull request/);
+    if (removed) expect(await calls(page, 'github_detect_pull_request')).toHaveLength(0);
+    else {
+      await expect.poll(async () => (await calls(page, 'github_detect_pull_request')).map(call => call.args.sessionId)).toEqual(['session-1']);
+      await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-2');
+    }
+  });
+}
+
+for (const mutation of ['project path', 'new prompt', 'manual link stamp']) {
+  test(`a changed ${mutation} invalidates detection waiting for GitHub discovery`, async ({ page }) => {
+    await probe(page, `
+      window.__githubEmit ??= event => agent(event);
+      const change = ${JSON.stringify(mutation)};
+      if (change === 'manual link stamp' && command === 'list_sessions' && !window.__initialGithubPin) {
+        window.__initialGithubPin = true;
+        session('session-1').pullRequest = { kind: 'pull', number: 130, url: 'https://github.com/orbit-labs/orbit/pull/130', title: 'Pinned work', state: 'open', checkedAt: 1 };
+      }
+      window.__mutatePendingGithub ??= () => {
+        const s = session('session-1');
+        if (change === 'project path') projects = projects.map(p => p.id === 'project-1' ? { ...p, path: '/Users/you/Projects/relinked-orbit' } : p);
+        if (change === 'new prompt') s.lastPromptAt = (s.lastPromptAt ?? 0) + 1;
+        if (change === 'manual link stamp') s.pullRequest.checkedAt += 1;
+        s.title = 'Changed pending target';
+        emit('sessions-changed', {});
+      };
+      if (command === 'github_status' && args.projectId === 'project-1') {
+        await new Promise(resolve => { window.__releaseGithubDiscovery = resolve; });
+      }
+      if (command === 'github_detect_pull_request') return null;
+    `);
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseGithubDiscovery)).toBe('function');
+    await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+    await page.evaluate(() => (window as any).__mutatePendingGithub());
+    await expect(page.locator('.task-item[data-id="session-1"]')).toContainText('Changed pending target');
+    if (mutation === 'project path') await expect(page.locator('#branch-chip')).toHaveAttribute('data-tip', /relinked-orbit/);
+    await page.evaluate(() => (window as any).__releaseGithubDiscovery());
+    await expect(prompt(page)).toHaveAttribute('aria-description', /issue, or pull request/);
+    expect(await calls(page, 'github_detect_pull_request')).toHaveLength(0);
+    // A fresh turn uses the current target, proving the previous result was discarded rather than disabled.
+    await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+    await expect.poll(async () => (await calls(page, 'github_detect_pull_request')).length).toBe(1);
+  });
+}
+
 test('a pull request the agent opens is linked after the turn and opens as a view in the inspector', async ({ page }) => {
   await probe(page, `
     window.__githubEmit ??= event => agent(event);

@@ -39,6 +39,12 @@ const now = Date.now();
 const sampleReadme = '<div align="center">\n\n<img src="docs/banner.png" alt="Orbit banner" width="100%" onerror="alert(1)"/>\n\n[![Build](https://img.shields.io/badge/build-passing-green)](https://example.com/ci)\n\n<script>alert(1)</script>\n\n<a href="https://example.com/x" download class="toast">Get</a>\n\n</div>\n\n# Orbit\n\nA tiny search index for the browser preview.\n\n## Usage\n\n- Build the index with `createSearchIndex`.\n- Call `search(query)`.\n\n> Results are case-insensitive.\n';
 const sampleSource = '// Browser preview — sample source\nexport function createSearchIndex(items) {\n  return {\n    search(query) {\n      return items.filter(item =>\n        item.title.toLowerCase().includes(query.toLowerCase())\n      );\n    }\n  };\n}\n';
 const previewWorkspaceFiles = ['index.html', '.gitignore', 'README.md', 'package.json', 'tsconfig.json', 'src/main.ts', 'src/style.css', 'src/components/search.ts', 'src/components/search.test.ts', 'src/lib/search-index.ts', 'public/favicon.svg', 'docs/design notes.md'];
+// Sample project-local Magic Prompts for the browser preview (list_files/read_file only).
+const previewMagicPrompts: Record<string, string> = {
+  '.github/prompts/review.prompt.md': '---\nname: Review changes\ndescription: Review the current diff for correctness, regressions and missing tests.\ncategory: Code review\n---\n\nReview the current changes. Point out concrete bugs and missing tests.\n',
+  'prompts/summarize.md': '---\ndescription: Summarize the current task in three concise bullets.\ncategory: Writing\n---\n\nSummarize the current task in three concise bullets.\n',
+  '.claude/commands/fix.md': '---\nname: Fix failing test\ndescription: Trace and fix the failing test without changing unrelated behavior.\ncategory: Testing\n---\n\nFind the failing test and fix its root cause without changing unrelated behavior.\n',
+};
 const sampleTestOutput = 'PASS src/components/search.test.ts\n  ✓ filters results as the query changes\n  ✓ preserves keyboard selection\n\nTests: 12 passed, 12 total\nTime: 0.8s\nSample output — no command was executed.';
 function encodeTool(tool: ToolActivity): string { return JSON.stringify({ type: 'tool_activity', version: 1, ...tool }); }
 let projects: Project[] = [{ id: 'project-1', name: 'orbit', path: '/Users/you/Projects/orbit' }, { id: 'project-2', name: 'pandacode', path: '/Users/you/Projects/pandacode' }];
@@ -3137,7 +3143,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'list_files': {
       if (args.sessionId && !sessions.some(s => s.id === args.sessionId)) throw new Error('Task not found.');
       recordPreviewFileRead(args.path === '');
-      const entries = previewExplorer.list(args);
+      const promptDir = typeof args.path === 'string' && Object.keys(previewMagicPrompts).some(path => path.startsWith(args.path + '/')) ? args.path : '';
+      const entries = promptDir
+        ? Object.entries(previewMagicPrompts).filter(([path]) => path.startsWith(promptDir + '/') && !path.slice(promptDir.length + 1).includes('/')).map(([path]) => ({ name: path.split('/').pop()!, path, isDir: false }))
+        : previewExplorer.list(args);
       // Browser tests can hold a response that was captured before a workspace mutation.
       const gate = (window as Window & { __previewFileListGate?: (args: Record<string, unknown>, entries: FileEntry[]) => Promise<void> | undefined }).__previewFileListGate;
       if (gate) {
@@ -3286,7 +3295,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         result = doc.designDoc ?? '';
         break;
       }
-      result = previewExplorer.read(args, /\.(md|markdown)$/i.test(args.path) ? sampleReadme : args.path.endsWith('.json') ? '{\n  "name": "orbit",\n  "private": true,\n  "type": "module"\n}' : args.path.endsWith('.html') ? '<!doctype html>\n<html><head><title>Orbit</title></head><body><h1>Orbit</h1></body></html>' : args.path.endsWith('.svg') ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>' : sampleSource);
+      const previewPrompt = typeof args.path === 'string' ? previewMagicPrompts[args.path] : undefined;
+      if (previewPrompt !== undefined) result = previewPrompt;
+      else result = previewExplorer.read(args, /\.(md|markdown)$/i.test(args.path) ? sampleReadme : args.path.endsWith('.json') ? '{\n  "name": "orbit",\n  "private": true,\n  "type": "module"\n}' : args.path.endsWith('.html') ? '<!doctype html>\n<html><head><title>Orbit</title></head><body><h1>Orbit</h1></body></html>' : args.path.endsWith('.svg') ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>' : sampleSource);
       break;
     }
     case 'workspace_file_stamp': {

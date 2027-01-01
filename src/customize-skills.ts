@@ -1,6 +1,7 @@
 /* Standalone Customize -> Skills workspace. Owns no package storage or harness writes:
  * the native skills_* commands share one library with Settings -> Skills & rules. */
 import './customize-skills.css';
+import { webMode } from './bridge';
 import { escape, fileIcon, icon, markdownHtml } from './dom';
 import { switchedOff, type SkillItem, type CatalogSkill, type SkillMatrix } from './skills-library';
 import { SKILLS_CHANGED_EVENT, type SkillInventory } from './skill-manager-model';
@@ -283,7 +284,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   /** Use the inspector Files row grammar: a flat, depth-indented, collapsible tree. */
-  function filesTreeHtml(paths: string[], selected: string): string {
+  function filesTreeHtml(paths: string[], selected: string, previewEnabled = true): string {
     type Node = { name: string; path: string; children: Map<string, Node>; isFile: boolean };
     const root: Node = {name:'',path:'',children:new Map(),isFile:false};
     for (const relative of paths) {
@@ -306,8 +307,10 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
           const label = folder ? ` aria-label="${open?'Collapse':'Expand'} ${esc(node.name)} folder"` : '';
           const expanded = folder ? ` aria-expanded="${open}"` : '';
           const selectedState = folder ? '' : ` aria-selected="${selected===node.path}"`;
+          const previewBlocked = !folder && !previewEnabled;
+          const buttonTitle = previewBlocked ? 'File previews are only available in the desktop app' : esc(node.path);
           const row = `<div class="file-row ${!folder&&selected===node.path?'customize-file-selected':''}" role="treeitem" aria-level="${depth+1}"${expanded}${selectedState} style="--depth:${depth}">
-            <button type="button" data-customize="${action}" data-path="${esc(node.path)}" data-file="${folder?'':esc(node.path)}" title="${esc(node.path)}"${label}${expanded}>
+            <button type="button" data-customize="${action}" data-path="${esc(node.path)}" data-file="${folder?'':esc(node.path)}" title="${buttonTitle}"${label}${expanded}${previewBlocked?' disabled':''}>
               ${folder?icon('chevron','file-twisty'):'<span class="file-twisty"></span>'}
               ${fileIcon(node.name,folder)}<span>${esc(node.name)}</span>
             </button>
@@ -475,7 +478,8 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       const live=statuses.some(status=>status.live) && !off;
       const missingPeers = (item.requiredSkills??[]).filter(id=>!installed.some(entry=>entry.id===id));
       const last = syncReport.events.find(event=>event.id===item.id);
-      const update = !last ? 'Update status not checked'
+      const update = webMode ? 'Sync available in the desktop app'
+        : !last ? 'Update status not checked'
         : last.status==='updated' ? 'Updated on last sync'
         : last.status==='unchanged' ? 'Up to date at last check'
         : last.status==='error' ? 'Update failed' : 'Update skipped';
@@ -491,12 +495,12 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
         </button>
         <span class="customize-skill-trailing">
           <small class="customize-skill-activity ${active && live ? 'customize-active-text' : ''}">${active ? plural(active,'activation') : 'Not enabled'}</small>
-          ${item.source.kind === 'github' ? `<button type="button" class="secondary-button" data-customize="sync-skill" data-id="${esc(item.id)}" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Sync</button>` : ''}
+          ${!webMode && item.source.kind === 'github' ? `<button type="button" class="secondary-button" data-customize="sync-skill" data-id="${esc(item.id)}" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Sync</button>` : ''}
         </span>
       </li>`;
     };
     return `<div class="customize-controls"><label class="customize-search">${icon('search')}<input name="installed-search" aria-label="Search installed skills" placeholder="Search installed skills" type="search" value="${esc(search)}" autocomplete="off"></label><span class="customize-summary">${plural(visible.length,'skill')}</span></div>
-      ${visible.length ? `<ul class="customize-skill-list" aria-label="Installed skills">${visible.map(card).join('')}</ul>` : `<div class="customize-empty"><h3>${installed.length ? 'No matching skills' : 'No skills installed'}</h3><p>${installed.length ? 'Try a different search.' : 'Add a ZIP archive or discover skills from GitHub to get started.'}</p></div>`}`;
+      ${visible.length ? `<ul class="customize-skill-list" aria-label="Installed skills">${visible.map(card).join('')}</ul>` : `<div class="customize-empty"><h3>${installed.length ? 'No matching skills' : 'No skills installed'}</h3><p>${installed.length ? 'Try a different search.' : webMode ? 'No skills are installed in this library. Adding skills is only available in the desktop app.' : 'Add a ZIP archive or discover skills from GitHub to get started.'}</p></div>`}`;
   }
 
   function sourcesHtml(): string {
@@ -679,17 +683,17 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
           ${sourceUrl ? `<a class="customize-source-link" href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">View source</a>` : ''}</div>
         <section class="customize-package-files" aria-label="Package files">
           <div class="file-folder-path"><span>Files</span><small>${plural(files.length,'file')}</small></div>
-          ${filesTreeHtml(files,detail.file)}
+          ${filesTreeHtml(files,detail.file,!webMode)}
         </section>
         <section class="customize-preview-main" aria-label="Selected package file">
           <div class="customize-preview-toolbar"><span title="${esc(detail.file)}">${esc(detail.file)}</span>
-            <div class="customize-mode-switch">
+            ${webMode ? '' : `<div class="customize-mode-switch">
               <button type="button" data-customize="preview-mode" data-mode="rendered" aria-pressed="${detail.mode==='rendered'}">Rendered</button>
               <button type="button" data-customize="preview-mode" data-mode="raw" aria-pressed="${detail.mode==='raw'}">Raw</button>
-            </div>
+            </div>`}
           </div>
           <div id="customize-preview-content" class="customize-preview-body" role="region" aria-label="Skill file content">
-            <span class="customize-spinner" aria-hidden="true"></span>Loading file…
+            ${webMode ? '<p class="customize-help">File previews are only available in the desktop app.</p>' : '<span class="customize-spinner" aria-hidden="true"></span>Loading file…'}
           </div>
         </section>
         ${detail.kind === 'installed' ? lifecycleHtml(item as SkillItem) : ''}
@@ -739,15 +743,16 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
         </nav>
         <section class="customize-page-body">
           <div class="customize-toolbar">
-            <div><h2>Skills</h2><p>Browse, review, import and synchronize your skills. Installed skills remain inactive until you enable them for a harness.</p></div>
+            <div><h2>Skills</h2><p>${webMode ? 'Browse and manage your installed skills. Importing packages, saved GitHub sources, synchronization and file previews are only available in the desktop app.' : 'Browse, review, import and synchronize your skills. Installed skills remain inactive until you enable them for a harness.'}</p></div>
             <div class="customize-toolbar-actions"><button type="button" class="secondary-button" data-customize="refresh" aria-label="Refresh skills">${icon('refresh')}<span>Refresh</span></button>
-              <div class="customize-add-area"><button type="button" class="customize-primary" data-customize="toggle-add" aria-haspopup="menu" aria-expanded="${addOpen}">${icon('plus')}<span>Add</span>${icon('down')}</button>
+              ${webMode ? '' : `<div class="customize-add-area"><button type="button" class="customize-primary" data-customize="toggle-add" aria-haspopup="menu" aria-expanded="${addOpen}">${icon('plus')}<span>Add</span>${icon('down')}</button>
                 ${addOpen ? `<div class="customize-add-menu" role="menu" aria-label="Add a skill"><button type="button" role="menuitem" data-customize="add-zip">${icon('archive')}<span>ZIP archive</span></button><button type="button" role="menuitem" data-customize="add-github">${icon('github')}<span>GitHub link</span></button></div>` : ''}
-              </div>
+              </div>`}
             </div>
           </div>
+          ${webMode ? `<p class="customize-notice customize-native-note" role="note" aria-label="Desktop-only skill features"><strong>Some skill features are only available in the desktop app.</strong> Adding ZIP archives or GitHub links, GitHub sources and synchronization, and package file previews are unavailable in the browser. Installed skills can still be searched, enabled for harnesses, uninstalled and tried in chat.</p>` : ''}
           <nav class="customize-tabs" aria-label="Skills pages"><button type="button" data-customize="tab-installed" aria-current="${tab === 'installed' ? 'page' : 'false'}">Installed <small>${installed.filter(item=>item.kind==='skill').length}</small></button>
-            <button type="button" data-customize="tab-sources" aria-current="${tab === 'sources' ? 'page' : 'false'}">GitHub sources <small>${sources.length}</small></button></nav>
+            ${webMode ? '' : `<button type="button" data-customize="tab-sources" aria-current="${tab === 'sources' ? 'page' : 'false'}">GitHub sources <small>${sources.length}</small></button>`}</nav>
           ${toast ? `<div class="customize-toast" role="status">${icon('check')}<span>${esc(toast)}</span><button type="button" data-customize="dismiss-toast" aria-label="Dismiss notification">${icon('close')}</button></div>` : ''}
           ${error ? `<p class="customize-error" role="alert">${esc(error)}</p>` : ''}
           ${detail ? '' : activityHtml()}
@@ -757,7 +762,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
           <div id="customize-operation-slot">${operationHtml()}</div>
           ${firstLoad || loadFailed ? `<section class="customize-loading" role="status" aria-label="${refreshing ? 'Loading installed skills' : 'Unable to load installed skills'}">
             ${refreshing ? '<span class="customize-spinner" aria-hidden="true"></span><strong>Loading installed skills…</strong><p>Reading your library and harness activations.</p><div class="customize-skeleton"></div><div class="customize-skeleton"></div>' : '<strong>Unable to load the skill library.</strong><p>Use Refresh to retry. Installed skills have not been changed.</p>'}
-          </section>` : (tab === 'installed' ? installedHtml() : sourcesHtml())}
+          </section>` : ((webMode || tab === 'installed') ? installedHtml() : sourcesHtml())}
         </section>
       </div>
     </div>${detailHtml()}`;
@@ -790,7 +795,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     restoreDetailScroll();
     host.scrollTop = hubScrollTop;
     updateResizeHandle();
-    if (detail) void loadPreview();
+    if (detail && !webMode) void loadPreview();
   }
 
   async function refresh(): Promise<void> {
@@ -799,19 +804,36 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     refreshing = true;
     draw();
     try {
-      const [items, saved, current, statuses, recent, icons, managerSwitches] = await Promise.all([
-        options.call<SkillItem[]>('skills_list'), options.call<SavedSource[]>('skills_source_list'),
-        options.call<Policy>('skills_sync_policy'),
-        options.call<SkillMatrix>('skills_matrix').catch(()=>({project:null,harnesses:[]} as SkillMatrix)),
-        options.call<SyncReport>('skills_sync_report').catch(()=>({checkedAt:0,installed:[],updated:[],skipped:[],events:[]} as SyncReport)),
-        options.call<Record<string,string>>('skills_icons').catch(()=>({})),
-        readManager(),
-      ]);
-      if (disposed || serial !== refreshSerial) return;
-      installed=items; installedIcons=icons; sources=saved; policy=current; matrix=statuses; syncReport=recent;
-      if (managerSerial === managerReadSerial && managerSwitches !== null) managerOff=managerSwitches;
-      pruneUninstalledTabs();
-      loadFailed=false;
+      if (webMode) {
+        // Browsers may only call the web-allowed skill commands. Sources, sync
+        // metadata, icons and file previews stay on the desktop host.
+        const [items, statuses, managerSwitches] = await Promise.all([
+          options.call<SkillItem[]>('skills_list'),
+          options.call<SkillMatrix>('skills_matrix').catch(()=>({project:null,harnesses:[]} as SkillMatrix)),
+          readManager(),
+        ]);
+        if (disposed || serial !== refreshSerial) return;
+        installed=items; matrix=statuses;
+        installedIcons={}; sources=[]; policy=initialPolicy;
+        syncReport={checkedAt:0,installed:[],updated:[],skipped:[],events:[]};
+        if (managerSerial === managerReadSerial && managerSwitches !== null) managerOff=managerSwitches;
+        pruneUninstalledTabs();
+        loadFailed=false;
+      } else {
+        const [items, saved, current, statuses, recent, icons, managerSwitches] = await Promise.all([
+          options.call<SkillItem[]>('skills_list'), options.call<SavedSource[]>('skills_source_list'),
+          options.call<Policy>('skills_sync_policy'),
+          options.call<SkillMatrix>('skills_matrix').catch(()=>({project:null,harnesses:[]} as SkillMatrix)),
+          options.call<SyncReport>('skills_sync_report').catch(()=>({checkedAt:0,installed:[],updated:[],skipped:[],events:[]} as SyncReport)),
+          options.call<Record<string,string>>('skills_icons').catch(()=>({})),
+          readManager(),
+        ]);
+        if (disposed || serial !== refreshSerial) return;
+        installed=items; installedIcons=icons; sources=saved; policy=current; matrix=statuses; syncReport=recent;
+        if (managerSerial === managerReadSerial && managerSwitches !== null) managerOff=managerSwitches;
+        pruneUninstalledTabs();
+        loadFailed=false;
+      }
     } catch (cause) {
       if (disposed || serial !== refreshSerial) return;
       error=message(cause);
@@ -824,7 +846,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   async function loadPreview(): Promise<void> {
-    if (!detail) return;
+    if (!detail || webMode) return;
     const current = detail, serial = ++previewSerial;
     const slot = host.querySelector<HTMLElement>('#customize-preview-content');
     if (!slot) return;
@@ -876,7 +898,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   async function importSelected(snapshot: ImportSnapshot): Promise<void> {
-    if (busy || operation?.state === 'running') return;
+    if (webMode || busy || operation?.state === 'running') return;
     const packages = snapshot.paths.map(path => {
       const skill = scan?.skills.find(item => item.path === path);
       return {path,name:skill?.name ?? path};
@@ -928,7 +950,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   async function importZip(selectedPath?: string, confirmed = false): Promise<void> {
-    if (busy || operation?.state === 'running') return;
+    if (webMode || busy || operation?.state === 'running') return;
     addOpen = false; busy=true; busyLabel='Selecting a ZIP archive…'; draw();
     let path: string | null;
     try { path = selectedPath ?? await options.chooseZip(); }
@@ -957,7 +979,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   async function synchronize(kind: 'skill'|'source'|'all'|'ids', id?: string, retryIds: string[] = []): Promise<void> {
-    if (busy || operation?.state === 'running') return;
+    if (webMode || busy || operation?.state === 'running') return;
     let entries: {path:string;name:string}[] = [], label = '';
     if (kind === 'skill') { const item=installed.find(x=>x.id===id); if (!item) return; entries=[{path:item.id,name:item.name}];label='Synchronizing skill'; }
     if (kind === 'source') {
@@ -1005,7 +1027,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   async function scanGithub(): Promise<void> {
-    if (busy || operation?.state==='running') return;
+    if (webMode || busy || operation?.state==='running') return;
     if(!/^https:\/\/github\.com\/[^/?#]+\/[^/?#]+(?:\/.*)?$/i.test(githubUrl.trim())){
       error='Enter an https://github.com/owner/repo URL.';draw();return;
     }
@@ -1021,6 +1043,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   async function editSource(id:string):Promise<void> {
+    if (webMode) return;
     const source=sources.find(s=>s.id===id); if(!source)return;
     changingRefSource=null;
     githubUrl=`https://github.com/${source.repo}${source.path?`/tree/${source.gitRef??'main'}/${source.path}`:''}`;
@@ -1034,6 +1057,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   function changeSourceRef(id:string):void {
+    if (webMode) return;
     const source=sources.find(source=>source.id===id);
     if(!source)return;
     changingRefSource=id;editingSource=null;forgetRemoteDetails();scan=null;chosen.clear();
@@ -1070,15 +1094,15 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     const action=button.dataset.customize, id=button.dataset.id??'', path=button.dataset.path??'';
     switch(action){
       case 'close': options.close();break;
-      case 'toggle-add':addOpen=!addOpen;draw();break;
-      case 'add-zip':void importZip();break;
+      case 'toggle-add':if(!webMode){addOpen=!addOpen;draw();}break;
+      case 'add-zip':if(!webMode)void importZip();break;
       case 'confirm-zip-replace':
         if(pendingZipReplacement) {const selected=pendingZipReplacement;pendingZipReplacement=null;void importZip(selected,true);}
         break;
-      case 'add-github':addOpen=false;githubForm=true;forgetRemoteDetails();scan=null;editingSource=null;changingRefSource=null;replaceConflicts=false;draw();break;
+      case 'add-github':if(!webMode){addOpen=false;githubForm=true;forgetRemoteDetails();scan=null;editingSource=null;changingRefSource=null;replaceConflicts=false;draw();}break;
       case 'close-github-form':githubForm=false;changingRefSource=null;draw();break;
       case 'tab-installed':tab='installed';pendingRemove=null;draw();break;
-      case 'tab-sources':tab='sources';pendingRemove=null;draw();break;
+      case 'tab-sources':if(!webMode){tab='sources';pendingRemove=null;draw();}break;
       case 'refresh':error='';void refresh();break;
       case 'dismiss-toast':toast='';draw();break;
       case 'uninstall-skill':pendingUninstall=id;pendingActivation=null;draw();break;
@@ -1101,21 +1125,21 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       case 'reactivate-skill':void setHarnessEnabled(id,button.dataset.harness??'',true);break;
       case 'try-skill':void tryInstalledSkill(id);break;
       case 'inspect-installed':selectDetail({kind:'installed',id,file:'SKILL.md',mode:'rendered'});break;
-      case 'inspect-remote':selectDetail({kind:'remote',path,file:'SKILL.md',mode:'rendered'});break;
+      case 'inspect-remote':if(!webMode)selectDetail({kind:'remote',path,file:'SKILL.md',mode:'rendered'});break;
       case 'activate-skill-tab':{
         const tabToActivate = openedDetails.find(value => detailKey(value) === button.dataset.key);
         if (tabToActivate) selectDetail(tabToActivate);
         break;
       }
       case 'close-skill-tab':closeSkillDetail(button.dataset.key);break;
-      case 'preview-file':if(detail)replaceActiveDetail({...detail,file:button.dataset.file??'SKILL.md'});break;
-      case 'preview-mode':if(detail)replaceActiveDetail({...detail,mode:button.dataset.mode==='raw'?'raw':'rendered'});break;
+      case 'preview-file':if(!webMode&&detail)replaceActiveDetail({...detail,file:button.dataset.file??'SKILL.md'});break;
+      case 'preview-mode':if(!webMode&&detail)replaceActiveDetail({...detail,mode:button.dataset.mode==='raw'?'raw':'rendered'});break;
       case 'hide-discovery':forgetRemoteDetails();scan=null;chosen.clear();editingSource=null;changingRefSource=null;draw();break;
       case 'select-all':if(scan)for(const entry of scan.skills)if([entry.name,entry.path,entry.description].some(s=>s.toLowerCase().includes(discoverySearch.toLowerCase())))chosen.add(entry.path);draw();break;
       case 'select-none':chosen.clear();draw();break;
       case 'import-selected':if(scan&&chosen.size){const snap={repo:scan.repo,path:scan.path,gitRef:scan.gitRef,commit:scan.commit,paths:[...chosen],allowReplace:replaceConflicts};void importSelected(snap);}break;
       case 'save-source-selection':
-        if(editingSource && !busy && operation?.state!=='running')void (async()=>{
+        if(!webMode && editingSource && !busy && operation?.state!=='running')void (async()=>{
           busy=true;busyLabel='Saving tracked GitHub selection…';draw();
           try{
             const source=await options.call<SavedSource>('skills_source_set_selection',{id:editingSource,selectedPaths:[...chosen]});
@@ -1139,6 +1163,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       case 'edit-source':void editSource(id);break;
       case 'change-source-ref':changeSourceRef(id);break;
       case 'remove-source':
+        if(webMode)break;
         if(pendingRemove!==id){pendingRemove=id;draw();break;}
         pendingRemove=null;void (async()=>{
           const existingBusy=busy; if(!existingBusy){busy=true;busyLabel='Removing GitHub source…';draw();}
@@ -1161,7 +1186,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     if(target.name==='try-harness'){tryHarness=target.value;return;}
     if(target.dataset.selectSkill!==undefined){selectSkillPath(target.dataset.selectSkill,target.checked);return;}
     if(target.name==='replace-conflicts'){replaceConflicts=target.checked;draw();return;}
-    if(target.dataset.customizeToggle==='startup-sync'){
+    if(target.dataset.customizeToggle==='startup-sync' && !webMode){
       const current=target.checked;
       void (async()=>{
         busy=true;busyLabel='Updating startup synchronization…';draw();

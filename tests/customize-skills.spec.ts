@@ -12,12 +12,14 @@ async function openCustomize(page: Page, slow = false): Promise<void> {
         const listeners = new Set();
         window.__skills = skills;
         window.__closeCount = 0;
+        window.__calls = [];
         window.__progressEvents = [];
         window.__trySkillRequests = [];
         window.__holdSkillsList = new URLSearchParams(location.search).has('slow');
         window.__managerOffSkills = new Set();
         mountCustomizeSkills(document.getElementById('host'), {
           call: async (command, args = {}) => {
+            window.__calls.push(command);
             if (command === 'skill_manager_list') {
               return {projectId:null,harnesses:[],skills:skills.call('skills_list').filter(item=>item.kind==='skill')
                 .map(item=>({name:item.name,offInPandaCode:window.__managerOffSkills.has(item.name),offInProject:false}))};
@@ -778,5 +780,180 @@ test('switching skill tabs restores their independent scroll positions after ref
   await detail.getByRole('button',{name:'Close ZIP sample'}).click();
   await page.getByRole('button',{name:'Inspect ZIP sample'}).click();
   await expect(scroll()).resolves.toBe(0);
+});
+
+const WEB_SKILL_ALLOWED = ['skills_list', 'skills_matrix', 'skill_manager_list', 'skills_activate', 'skills_deactivate', 'skills_remove'];
+
+async function openCustomizeWeb(page: Page): Promise<void> {
+  await page.route('**/customize-skills-web-harness.html', route => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><html lang="en"><head><meta name="pandacode-web" content="1"><link rel="stylesheet" href="/src/styles.css"><link rel="stylesheet" href="/src/design-system.css"></head>
+      <body><div id="host"></div><script type="module">
+        import { mountCustomizeSkills } from '/src/customize-skills.ts';
+        import { createPreviewSkills } from '/src/preview-skills.ts';
+        const skills = createPreviewSkills();
+        const blocked = new Set([
+          'skills_catalog_add','skills_catalog_import','skills_catalog_refresh','skills_catalog_state','skills_catalogs',
+          'skills_discover','skills_github_preview_file','skills_icons','skills_import_zip','skills_import_zip_tracked',
+          'skills_preview_file','skills_source_import','skills_source_import_tracked','skills_source_list',
+          'skills_source_preview','skills_source_remove','skills_source_set_selection','skills_sync_all',
+          'skills_sync_item','skills_sync_override','skills_sync_policy','skills_sync_report','skills_sync_saved_source',
+          'skills_sync_set_global','skills_sync_set_ref','skills_sync_source','skills_sync_tracked','skills_sync_trust'
+        ]);
+        window.__skills = skills;
+        window.__calls = [];
+        window.__blockedCalls = [];
+        window.__trySkillRequests = [];
+        window.__managerOffSkills = new Set();
+        mountCustomizeSkills(document.getElementById('host'), {
+          call: async (command, args = {}) => {
+            window.__calls.push(command);
+            if (blocked.has(command)) {
+              window.__blockedCalls.push(command);
+              throw new Error('This command is only available in the desktop app.');
+            }
+            if (command === 'skill_manager_list') {
+              return {projectId:null,harnesses:[],skills:skills.call('skills_list').filter(item=>item.kind==='skill')
+                .map(item=>({name:item.name,offInPandaCode:window.__managerOffSkills.has(item.name),offInProject:false}))};
+            }
+            return skills.call(command, args);
+          },
+          subscribe: async () => () => {},
+          chooseZip: async () => { window.__chooseZipCalled = true; return '/Users/you/Downloads/skill.zip'; },
+          trySkill: async (id, harness) => { window.__trySkillRequests.push({id,harness}); },
+          close: () => { window.__closeCount = (window.__closeCount ?? 0) + 1; },
+        });
+      </script></body></html>`,
+  }));
+  await page.goto('/customize-skills-web-harness.html');
+  await expect(page.getByRole('heading', {name:'Customize'})).toBeVisible();
+  await expect(page.getByRole('heading', {name:'Skills'})).toBeVisible();
+  await expect(page.getByRole('button', {name:'Inspect Release notes'})).toBeVisible();
+}
+
+test('web mode loads installed skills with allowed commands and explains desktop-only features', async ({page}) => {
+  await openCustomizeWeb(page);
+  await expect(page.locator('.customize-loading')).toHaveCount(0);
+  await expect(page.locator('.customize-error')).toHaveCount(0);
+  await expect(page.getByText('Unable to load the skill library.',{exact:true})).toHaveCount(0);
+  await expect(page.getByText('This command is only available in the desktop app.',{exact:true})).toHaveCount(0);
+
+  const notice = page.getByRole('note', {name:'Desktop-only skill features'});
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText('desktop app');
+  await expect(notice).toContainText('ZIP');
+  await expect(notice).toContainText('GitHub');
+  await expect(notice).toContainText('previews');
+
+  await expect(page.locator('.customize-summary')).toHaveText('1 skill');
+  await expect(page.locator('.customize-skill-list')).toContainText('Release notes');
+  await expect(page.getByRole('navigation',{name:'Skills pages'}).getByRole('button',{name:/Installed/})).toContainText('1');
+  await expect(page.getByRole('button',{name:'Add',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:/GitHub sources/})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Sync',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Sync all GitHub skills'})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Refresh skills'})).toBeEnabled();
+
+  const allowed = [...WEB_SKILL_ALLOWED];
+  const initial = await page.evaluate(() => ({calls:(window as any).__calls,blocked:(window as any).__blockedCalls}));
+  expect(initial.blocked).toEqual([]);
+  expect(initial.calls.length).toBeGreaterThan(0);
+  expect(initial.calls.every((command:string)=>allowed.includes(command))).toBe(true);
+  expect(initial.calls).toContain('skills_list');
+
+  const before = initial.calls.length;
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.length)).toBe(before + 3);
+  const refreshed = await page.evaluate(() => ({calls:(window as any).__calls,blocked:(window as any).__blockedCalls}));
+  expect(refreshed.blocked).toEqual([]);
+  expect(refreshed.calls.slice(-3)).toEqual(['skills_list','skills_matrix','skill_manager_list']);
+  expect(refreshed.calls.every((command:string)=>allowed.includes(command))).toBe(true);
+  await expect(page.locator('.customize-error')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
+});
+
+test('web mode keeps installed detail, search and lifecycle management without blocked previews', async ({page}) => {
+  await openCustomizeWeb(page);
+  const allowed = [...WEB_SKILL_ALLOWED];
+  const search = page.getByRole('searchbox',{name:'Search installed skills'});
+  await search.fill('release');
+  await expect(page.locator('.customize-summary')).toHaveText('1 skill');
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
+  await search.fill('missing');
+  await expect(page.getByText('No matching skills')).toBeVisible();
+  await search.fill('');
+
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  await expect(detail).toContainText('INSTALLED PACKAGE');
+  await expect(detail.getByRole('region',{name:'Skill file content'})).toContainText('File previews are only available in the desktop app.');
+  await expect(detail.getByRole('button',{name:'SKILL.md'})).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Rendered'})).toHaveCount(0);
+  await expect(detail.getByRole('button',{name:'Raw'})).toHaveCount(0);
+
+  const toggle = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+  await expect(toggle).not.toBeChecked();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Uninstall',exact:true})).toBeEnabled();
+  let state = await page.evaluate(() => ({calls:(window as any).__calls,blocked:(window as any).__blockedCalls}));
+  expect(state.blocked).toEqual([]);
+  expect(state.calls).not.toContain('skills_preview_file');
+  expect(state.calls).not.toContain('skills_github_preview_file');
+
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await expect(page.locator('.customize-toast')).toContainText('enabled for Codex');
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeEnabled();
+  await detail.getByRole('button',{name:'Try in chat'}).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__trySkillRequests)).toEqual([{id:'release-notes',harness:'codex'}]);
+  await toggle.uncheck();
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('.customize-toast')).toContainText('disabled for Codex');
+
+  await detail.getByRole('button',{name:'Uninstall',exact:true}).click();
+  await expect(detail.getByRole('button',{name:'Confirm uninstall'})).toBeEnabled();
+  await detail.getByRole('button',{name:'Confirm uninstall'}).click();
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).toHaveCount(0);
+  await expect(page.locator('.customize-toast')).toContainText('uninstalled from the PandaCode library');
+
+  state = await page.evaluate(() => ({calls:(window as any).__calls,blocked:(window as any).__blockedCalls}));
+  expect(state.blocked).toEqual([]);
+  expect(state.calls.every((command:string)=>allowed.includes(command))).toBe(true);
+  expect(state.calls).toContain('skills_activate');
+  expect(state.calls).toContain('skills_deactivate');
+  expect(state.calls).toContain('skills_remove');
+});
+
+test('desktop harness keeps Add, sources, sync and file preview capabilities', async ({page}) => {
+  await openCustomize(page);
+  await expect(page.getByRole('note',{name:'Desktop-only skill features'})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Add',exact:true})).toBeEnabled();
+  await expect(page.getByRole('button',{name:/GitHub sources/})).toBeVisible();
+
+  const before = await page.evaluate(() => (window as any).__calls.length);
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.length)).toBeGreaterThan(before);
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((command:string)=>command==='skills_list').length)).toBeGreaterThanOrEqual(2);
+  const calls = await page.evaluate(() => (window as any).__calls);
+  expect(calls).toContain('skills_source_list');
+  expect(calls).toContain('skills_sync_policy');
+  expect(calls).toContain('skills_sync_report');
+  expect(calls).toContain('skills_icons');
+
+  await page.getByRole('button',{name:'Add',exact:true}).click();
+  await page.getByRole('menuitem',{name:'GitHub link'}).click();
+  await page.getByRole('textbox',{name:'GitHub URL'}).fill('https://github.com/you/agent-skills');
+  await page.getByRole('button',{name:'Scan repository'}).click();
+  await expect(page.getByRole('region',{name:'Discovered GitHub skills'})).toContainText('Found 3 skills');
+  await page.getByRole('button',{name:'GitHub sources'}).click();
+  await expect(page.getByRole('button',{name:'Sync all GitHub skills'})).toBeVisible();
+  await page.getByRole('navigation',{name:'Skills pages'}).getByRole('button',{name:/Installed/}).click();
+
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  await expect(detail.getByRole('region',{name:'Skill file content'})).toContainText('Release notes');
+  await expect(detail.getByRole('tree',{name:'Package file tree'}).getByRole('button',{name:'SKILL.md'})).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Raw'})).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Rendered'})).toBeEnabled();
 });
 

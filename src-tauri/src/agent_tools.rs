@@ -561,7 +561,7 @@ pub(crate) fn host_catalog_for(task_specialist: bool) -> (Vec<Value>, HashSet<St
     (tools, approval_tools)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn host_catalog() -> (Vec<Value>, HashSet<String>) {
     host_catalog_for(true)
 }

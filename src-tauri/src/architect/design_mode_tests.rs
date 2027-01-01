@@ -487,6 +487,113 @@ fn dispatch_schema_validation_and_critique_forces_read_only() {
 }
 
 #[test]
+fn non_implement_design_plan_capability_is_content_inspection_only_and_reported_read_only() {
+    let dir = TempCheckout::new();
+    let (state, sid) = setup_team(dir.path(), multi_model_config(Some(DesignModeConfig::default())));
+    let counts = || {
+        let store = state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            (table, count)
+        })
+    };
+    let before = counts();
+    let command = json!({"assignments":[{
+        "key":"phil-command","profileId":"m1","name":"Phil Command",
+        "prompt":"Write DESIGN.md and run sha256sum DESIGN.md.",
+        "files":["DESIGN.md"],"readOnly":false,"designPhase":"philosophy","verification":"command"
+    }]});
+    let error = call_lead(&state, &sid, "pandacode_dispatch_workers", command).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("effective worker mode is read-only Plan"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert!(!error.contains("has no shell"), "{error}");
+    assert!(load_team(&state, &sid).workers.is_empty(), "effective Plan command verification must reject before allocation");
+    assert_eq!(counts(), before);
+
+    let inspect = json!({"assignments":[{
+        "key":"phil-inspect","profileId":"m1","name":"Phil Inspect",
+        "prompt":"Author DESIGN.md and inspect the existing tokens.",
+        "files":["DESIGN.md"],"readOnly":false,"designPhase":"philosophy","verification":"content-inspection"
+    }]});
+    let worker_id = call_lead(&state, &sid, "pandacode_dispatch_workers", inspect).unwrap()["workerIds"][0]
+        .as_str().unwrap().to_string();
+    let team = load_team(&state, &sid);
+    let worker = team.workers.iter().find(|worker| worker.id == worker_id).unwrap().clone();
+    assert_eq!(worker.design.as_ref().map(|seat| seat.phase), Some(DesignPhase::Philosophy));
+    assert!(!worker.read_only, "stored requested access stays false for non-Implement design workers");
+    assert_eq!(state.store.lock().unwrap().session(&worker.session_id).unwrap().mode, "plan");
+
+    let listed = call_lead(&state, &sid, "pandacode_list_workers", json!({})).unwrap();
+    assert_eq!(listed["workers"][0]["readOnly"], true, "list_workers reports effective Plan access");
+    let read = call_lead(&state, &sid, "pandacode_read_worker", json!({"workerId":worker_id})).unwrap();
+    assert_eq!(read["readOnly"], true, "read_worker reports effective Plan access");
+
+    let store = state.store.lock().unwrap();
+    let rules_text = rules(&store, &team, &worker.session_id).unwrap().0;
+    assert!(rules_text.contains("effective Plan capability"), "{rules_text}");
+    assert!(rules_text.contains("content-inspection"), "{rules_text}");
+    assert!(rules_text.contains("pandacode_design_"), "Design Mode tools remain available: {rules_text}");
+    assert!(!rules_text.contains("This is a read-only assignment"), "{rules_text}");
+    assert!(!rules_text.contains("has no shell"), "{rules_text}");
+}
+
+#[test]
+fn design_plan_prompt_distinguishes_mutation_authority_and_critique_read_only() {
+    let dir = TempCheckout::new();
+    let (state, sid) = setup_team(dir.path(), multi_model_config(Some(DesignModeConfig::default())));
+    write_design_doc(dir.path(), VALID_DESIGN_DOC_V1);
+    write_tokens(dir.path());
+    write_sample_board(dir.path(), "var-a.html");
+    let ids = call_lead(
+        &state,
+        &sid,
+        "pandacode_dispatch_workers",
+        json!({"assignments":[
+            {
+                "key":"crit","profileId":"m2","name":"Critic","prompt":"Critique boards",
+                "files":[],"readOnly":false,"designPhase":"critique","designLabel":"Visual Critic",
+                "verification":"content-inspection"
+            },
+            {
+                "key":"unphased","profileId":"m1","name":"Unphased Design Writer",
+                "prompt":"Draft design notes for the current phase.",
+                "files":[".pandacode/design/notes.md"],"readOnly":false,
+                "verification":"content-inspection"
+            }
+        ]}),
+    ).unwrap()["workerIds"].as_array().unwrap().iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let team = load_team(&state, &sid);
+    let critic = team.workers.iter().find(|worker| worker.id == ids[0]).unwrap().clone();
+    let unphased = team.workers.iter().find(|worker| worker.id == ids[1]).unwrap().clone();
+    assert!(critic.read_only, "critique is read-only");
+    assert_eq!(critic.design.as_ref().map(|seat| seat.phase), Some(DesignPhase::Critique));
+    assert!(unphased.design.is_none());
+    assert!(!unphased.read_only, "unphased Design Mode writer keeps stored writable access");
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.session(&critic.session_id).unwrap().mode, "plan");
+        assert_eq!(store.session(&unphased.session_id).unwrap().mode, "plan");
+        let critic_rules = rules(&store, &team, &critic.session_id).unwrap().0;
+        assert!(critic_rules.contains("effective Plan capability"), "{critic_rules}");
+        assert!(critic_rules.contains("content-inspection"), "{critic_rules}");
+        assert!(critic_rules.contains("read-only Design inspection"), "{critic_rules}");
+        assert!(!critic_rules.contains("pandacode_design_* writes"), "{critic_rules}");
+        assert!(!critic_rules.contains("This is a read-only assignment"), "{critic_rules}");
+        assert!(!critic_rules.contains("has no shell"), "{critic_rules}");
+        let unphased_rules = rules(&store, &team, &unphased.session_id).unwrap().0;
+        assert!(unphased_rules.contains("effective Plan capability"), "{unphased_rules}");
+        assert!(unphased_rules.contains("content-inspection"), "{unphased_rules}");
+        assert!(unphased_rules.contains("pandacode_design_* writes within your assigned design scope"), "{unphased_rules}");
+        assert!(!unphased_rules.contains("This is a read-only assignment"), "{unphased_rules}");
+        assert!(!unphased_rules.contains("read-only Design inspection"), "{unphased_rules}");
+        assert!(!unphased_rules.contains("has no shell"), "{unphased_rules}");
+    }
+}
+
+#[test]
 fn phase_gating_refuses_variation_critique_implement_until_valid_doc_and_tokens() {
     let dir = TempCheckout::new();
     let (state, sid) = setup_team(dir.path(), multi_model_config(Some(DesignModeConfig::default())));

@@ -426,17 +426,38 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
   permissions, typically full access as described above.
 - **Verification declarations.** `pandacode_dispatch_workers`, `pandacode_followup_worker` and
   `sub_workers` follow-ups accept an optional structured `verification` field:
-  `content-inspection` for native file read/search inspection, or `command` for shell
-  commands and tests (name the exact command in the prompt). Before any worker or session is
-  allocated (and before follow-up mutation), native validates the declaration against the
-  worker's effective mode: `readOnly`, a Plan-mode lead or a non-implement Design phase runs
-  a read-only Plan worker. Read-only/Plan workers support `content-inspection` only;
-  declaring `command` there is refused with `verification_unsupported`, naming the
+  `content-inspection` for native file read/search inspection (accepted in every mode), or
+  `command` for shell commands and tests (name the exact command in the prompt; effective
+  writable non-Plan workers accept both). Before any worker or session is allocated (and
+  before follow-up mutation), native validates the declaration against the worker's
+  **effective mode**, derived from `readOnly`, the parent task's Plan mode, Design Mode's
+  non-Implement phases (including a Design-only cycle), and inherited sub-worker/design
+  phase. A non-Implement Design worker requested with `readOnly: false` is still effectively
+  Plan for verification and capability reporting: its stored/scheduling access stays
+  unchanged and its Design tools remain available as the Design worker rules say, while
+  `list_workers` and `read_worker` report `readOnly: true` and its rules state effective Plan
+  capability with content-inspection only. Declaring `command` on an effective Plan/read-only
+  worker is refused pre-allocation with `verification_unsupported`, naming the target
   harness/provider and the available `content-inspection` method, and suggesting
-  `content-inspection`, a writable worker for the command, or running the command as the
-  architect. Read-only access is never widened to satisfy verification, and prompts are not
-  parsed for methods. Writable workers accept both methods. Omitting the field leaves legacy
-  assignments and follow-ups unchanged with no declared verification.
+  `content-inspection`, a writable non-Plan worker for the command, or running the command as
+  the architect. Only OpenCode Plan has evidenced shell denial in its native permission
+  policy (`providers/acp.rs` denies bash); that policy is named only for OpenCode, and other
+  harnesses are never described as generally shell-less. Read-only access is never widened to
+  satisfy verification, and prompts are not parsed for methods. Council preflight labels for
+  rejected command verification use frozen seat identity: a replaced seat's stored reviewer
+  binding snapshot, a selected bot's frozen round profile (with a generic "selected Council
+  reviewer" fallback when a legacy rotating target cannot be resolved without writing), and
+  the exact ranked affordable S2 automatic candidate dispatch would choose (resolved
+  read-only, with no persisted estimate/signal/frozen-round write). The exact-byte
+  regression fixture is a deterministic committed Git checkout with identical and
+  one-byte-differing binary files; positive and negative comparisons use the production
+  bounded file-evidence reader (exact bytes plus SHA-256), and assert `git status --porcelain`,
+  `git diff --exit-code`, `git diff --check`, file bytes, and DB row deltas stay checkout-
+  invariant with only the accepted dispatch session/worker/request added. A synthetic
+  baseline/candidate test compares a bounded two-attempt/one-launch failed-dispatch proxy with
+  a zero-launch/zero-allocation preflight rejection; it is a dispatch-count proxy only, not a
+  paid-token, billing, or cost-savings claim. Omitting the field leaves legacy assignments
+  and follow-ups unchanged with no declared verification.
 - Dependencies refer to already-created assignments. The scheduler launches work
   only when its dependencies have completed. Assignment keys prevent a retried
   tool call from creating the same worker twice within one objective; a new

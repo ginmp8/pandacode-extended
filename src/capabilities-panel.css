@@ -28,3 +28,11 @@
 .capabilities-table tbody tr:hover>:is(th,td){background:var(--ds-row-hover);transition-duration:var(--ds-ease-in)}
 .capabilities-table tbody tr>:first-child{border-start-start-radius:var(--ds-control-radius);border-end-start-radius:var(--ds-control-radius)}
 .capabilities-table tbody tr>:last-child{border-start-end-radius:var(--ds-control-radius);border-end-end-radius:var(--ds-control-radius)}
+.capabilities-compare{display:block;margin-top:6px}
+.capabilities-compare-panel{margin:12px var(--ds-row-pad-x) 6px;padding:10px var(--ds-row-pad-x);border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card)}
+.capabilities-compare-panel h4,.capabilities-compare-panel h5{margin:0 0 6px}
+.capabilities-compare-files{display:grid;gap:8px;margin:8px 0}
+.capabilities-compare-file{display:grid;gap:4px}
+.capabilities-compare-selected{margin:0}
+.capabilities-compare-actions{display:flex;gap:8px;margin:8px 0}
+.capabilities-compare-list{margin:4px 0 8px;padding-inline-start:1.2rem;display:grid;gap:4px}

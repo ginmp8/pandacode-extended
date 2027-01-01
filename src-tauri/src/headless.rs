@@ -2081,7 +2081,7 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
             }
             "-p" | "--port" | "--web-port" | "--host" | "--web-host" | "--allowed-host" => {
                 args.get(index + 1)
-                    .ok_or_else(|| format!("{} needs a value.\n\n{}", &args[index], help()))?;
+                    .ok_or_else(|| format!("{} needs a value.\n\n{}", args[index], help()))?;
                 index += 1;
             }
             "--remote" => {}

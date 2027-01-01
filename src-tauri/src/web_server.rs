@@ -688,6 +688,16 @@ struct Configure {
     persist: Option<bool>,
 }
 
+struct StartRequest<'a> {
+    backend: Arc<dyn Backend>,
+    ip: IpAddr,
+    port: u16,
+    persist: bool,
+    allowed_hosts: Option<Vec<String>>,
+    expected: Option<&'a str>,
+    remote: bool,
+}
+
 /// Why a Settings change didn't happen.
 #[derive(Debug, PartialEq, Eq)]
 enum ConfigureRefused {
@@ -888,23 +898,15 @@ impl WebServer {
         remote: bool,
     ) -> Result<WebServerStatus, String> {
         let _op = self.ops.lock().await;
-        self.start_locked(backend, ip, port, persist, allowed, None, remote).await.map_err(|refused| match refused {
+        self.start_locked(StartRequest { backend, ip, port, persist, allowed_hosts: allowed, expected: None, remote }).await.map_err(|refused| match refused {
             ConfigureRefused::Stale => "The access token changed.".to_owned(),
             ConfigureRefused::Failed(error) => error,
         })
     }
 
     /// [`WebServer::start`] with `ops` already held.
-    async fn start_locked(
-        &self,
-        backend: Arc<dyn Backend>,
-        ip: IpAddr,
-        port: u16,
-        persist: bool,
-        allowed_hosts: Option<Vec<String>>,
-        expected: Option<&str>,
-        remote: bool,
-    ) -> Result<WebServerStatus, ConfigureRefused> {
+    async fn start_locked(&self, request: StartRequest<'_>) -> Result<WebServerStatus, ConfigureRefused> {
+        let StartRequest { backend, ip, port, persist, allowed_hosts, expected, remote } = request;
         let (current, previous) = {
             let state = lock(&self.state);
             (state.running.as_ref().map(|running| running.bound_addr), state.config.clone())
@@ -1177,7 +1179,16 @@ impl WebServer {
         if change.enabled {
             let ip = if next_remote || requested_ip.to_canonical().is_loopback() { requested_ip } else { DEFAULT_HOST };
             let port = change.port.unwrap_or_else(|| lock(&self.state).config.port);
-            self.start_locked(backend, ip, port, persist, allowed_arg, expected, next_remote).await
+            self.start_locked(StartRequest {
+                backend,
+                ip,
+                port,
+                persist,
+                allowed_hosts: allowed_arg,
+                expected,
+                remote: next_remote,
+            })
+            .await
         } else {
             let host = if next_remote { host_given.then_some(requested_ip) } else { None };
             self.stop_and_save_locked(change.port, persist, expected, host, allowed_arg, next_remote).await
@@ -1574,6 +1585,7 @@ pub(crate) fn web_server_status(state: tauri::State<'_, WebServer>) -> WebServer
     state.status()
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn web_server_configure(
     app: tauri::AppHandle,
@@ -3133,9 +3145,10 @@ fn ws_config() -> WebSocketConfig {
 /// from the already-parsed request.
 async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, ip: IpAddr, shared: Arc<Shared>) {
     let local_only = !shared.remote_mode();
-    let refusal = if !shared.host_ok(request.header("host")) || !origin_allowed(request.header("origin"), request.header("host")) {
-        Some(Response::error(403, "Forbidden"))
-    } else if local_only && !local_context(&request, ip, shared.bound) {
+    let refusal = if !shared.host_ok(request.header("host"))
+        || !origin_allowed(request.header("origin"), request.header("host"))
+        || (local_only && !local_context(&request, ip, shared.bound))
+    {
         Some(Response::error(403, "Forbidden"))
     } else if request.method != "GET" {
         Some(Response::error(405, "Use GET."))
@@ -4072,7 +4085,7 @@ mod tests {
         // An SSH-tunnel-like Host on another local port passes host_allowed but is not local context.
         let tunnel = ("Host", format!("127.0.0.1:{other_port}"));
         for (method, path, body) in [("GET", "/", ""), ("POST", "/api/auth", ""), ("POST", "/api/invoke", r#"{"command":"echo"}"#)] {
-            assert_eq!(request(h.addr, method, path, &[tunnel.clone()], body).await.status, 403, "{method} {path}");
+            assert_eq!(request(h.addr, method, path, std::slice::from_ref(&tunnel), body).await.status, 403, "{method} {path}");
         }
         assert!(ws_connect_with_headers(h.addr, None, &[("Host", format!("127.0.0.1:{other_port}"))]).await.is_err());
         // Any detectable forwarding header is rejected rather than treated as local identity.

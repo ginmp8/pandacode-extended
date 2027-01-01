@@ -131,6 +131,33 @@ test('the saver stamps when its configuration was sent, and reminders keep the s
   }
 });
 
+test('Gortex guidance verifies graph readiness instead of claiming the repo is indexed', () => {
+  memory.clear();
+  updateThread('gortex', { packs: ['gortex'] });
+  assert.equal(contextFor('gortex', context([])), '', 'without gortex the pack is inert');
+  const installed = context(['gortex']);
+  const block = guidance(['gortex'], installed);
+  assert.ok(block.includes('`gortex status`'), 'checks index status for the current repo');
+  assert.ok(block.includes('`gortex repos --json`'), 'checks tracked repos for freshness');
+  assert.ok(block.includes('`gortex track . --wait`'), 'tracks the current project root when missing or stale');
+  assert.match(block, /only add it from the current project root with `gortex track \. --wait` when the repository already has an approved project- or agent-scoped Gortex configuration/, 'tracking is conditional on an approved project- or agent-scoped config');
+  assert.match(block, /never track broad roots/i, 'refuses to track broad roots');
+  assert.match(block, /do not start or wire a shared daemon or change global Gortex config/i, 'never wires a shared daemon or changes global config');
+  assert.match(block, /Otherwise fall back to rg or ast-grep/i, 'falls back to rg or ast-grep without approval');
+  assert.match(block, /missing or stale/i, 'names missing or stale readiness');
+  assert.doesNotMatch(block, /gortex install/i, 'never suggests installing gortex');
+  assert.doesNotMatch(block, /daemon start/i, 'never suggests starting the daemon');
+  assert.doesNotMatch(block, /--force/i, 'never suggests forcing a track');
+  assert.match(block, /rg or ast-grep/, 'keeps the rg or ast-grep fallback');
+  assert.doesNotMatch(block, /Gortex has indexed/i, 'an installed binary never claims the repo is indexed');
+  assert.match(block, /does not mean this repository is indexed or its graph is fresh/i, 'guidance is truthful about readiness');
+  assert.doesNotMatch(block, /gortex index/i, 'never suggests the unsupported gortex index command');
+  assert.doesNotMatch(block, /\/usr\/local\/bin/, 'the detected path never reaches the agent');
+  assert.doesNotMatch(block, /\/\S*gortex/, 'only the bare gortex command name is mentioned');
+  const sent = contextFor('gortex', installed);
+  assert.ok(sent.includes(block), 'the truthful guidance is sent with the pack');
+});
+
 test('pxpipe guidance needs its tool and names the bare CLI, never its path', () => {
   memory.clear();
   updateThread('px', { packs: ['pxpipe'] });

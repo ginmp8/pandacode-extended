@@ -146,8 +146,7 @@ impl<'a> Meter<'a> {
         self.telemetry.prompt_tokens = self.telemetry.prompt_tokens.max(tokens);
         self.telemetry.context_used_tokens = self.telemetry.context_used_tokens.max(tokens);
         let elapsed = self.prefill_started.elapsed();
-        self.telemetry.prompt_tokens_per_sec =
-            (!elapsed.is_zero()).then(|| tokens as f64 / elapsed.as_secs_f64());
+        self.telemetry.prompt_tokens_per_sec = prompt_tokens_per_sec(tokens, elapsed);
         self.publish_stream_sample(self.round_started + elapsed);
     }
 
@@ -263,7 +262,27 @@ impl<'a> Meter<'a> {
     }
 }
 
+fn prompt_tokens_per_sec(tokens: u64, elapsed: std::time::Duration) -> Option<f64> {
+    if elapsed.is_zero() {
+        None
+    } else {
+        Some(tokens as f64 / elapsed.as_secs_f64())
+    }
+}
+
 pub(in crate::local_models) fn token_rate(tokens: Option<u64>, nanos: Option<u64>) -> Option<f64> {
     let duration = nanos.filter(|&n| n > 0)?;
     Some(tokens? as f64 * 1e9 / duration as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prompt_tokens_per_sec;
+    use std::time::Duration;
+
+    #[test]
+    fn zero_elapsed_prefill_has_no_prompt_rate() {
+        assert_eq!(prompt_tokens_per_sec(128, Duration::ZERO), None);
+        assert_eq!(prompt_tokens_per_sec(100, Duration::from_secs(2)), Some(50.0));
+    }
 }

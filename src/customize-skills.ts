@@ -81,7 +81,9 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   let sources: SavedSource[] = [];
   let policy = initialPolicy;
   let matrix: SkillMatrix = {project:null,harnesses:[]};
+  let matrixReady = false, matrixError = '';
   let managerOff: ReadonlyMap<string,string> = new Map();
+  let managerReady = false, managerError = '';
   let managerReadSerial = 0;
   let syncReport: SyncReport = {checkedAt:0,installed:[],updated:[],skipped:[],events:[]};
   let changingRefSource: string | null = null;
@@ -136,7 +138,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   let previewText: PreviewFile | null = null;
   let previewSerial = 0;
   let pendingRemove: string | null = null;
-  let busy = false, busyLabel = '', error = '', note = '', disposed = false;
+  let busy = false, busyLabel = '', error = '', note = '', disposed = false, listError = '';
   let operation: Operation | null = null;
   let pendingZipReplacement: string | null = null;
   let unsub: (() => void) | undefined;
@@ -147,19 +149,30 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   const collapsedFiles = new Set<string>();
   let pendingUninstall: string|null = null, tryHarness = '';
   const esc = (s: unknown) => escape(s);
-  const offInSkills = (item: SkillItem): boolean => managerOff.has(item.name) || managerOff.has(item.id);
-  async function readManager(): Promise<ReadonlyMap<string,string> | null> {
+  type ReadResult<T> = {ok:true; value:T} | {ok:false; error:string};
+  const offInSkills = (item: SkillItem): boolean => managerReady && (managerOff.has(item.name) || managerOff.has(item.id));
+  async function readResult<T>(command: string, args?: Record<string, unknown>): Promise<ReadResult<T>> {
+    try { return {ok:true, value:await options.call<T>(command, args)}; }
+    catch (cause) { return {ok:false, error:message(cause)}; }
+  }
+  async function readManager(): Promise<ReadResult<ReadonlyMap<string,string>>> {
     try {
-      return switchedOff(await options.call<SkillInventory>('skill_manager_list'), '');
-    } catch {
-      // Preserve last known switches. Native send-time enforcement still applies.
-      return null;
+      return {ok:true, value:switchedOff(await options.call<SkillInventory>('skill_manager_list'), '')};
+    } catch (cause) {
+      // Keep the last validated switches internally, but never present them as current when the read failed.
+      return {ok:false, error:message(cause)};
     }
+  }
+  function applyManager(read: ReadResult<ReadonlyMap<string,string>>): void {
+    if (read.ok) { managerOff = read.value; managerReady = true; managerError = ''; }
+    else { managerReady = false; managerError = read.error; }
   }
   const onManagerChange = () => {
     const serial = ++managerReadSerial;
-    void readManager().then(next => {
-      if (!disposed && serial === managerReadSerial && next !== null) { managerOff = next; draw(); }
+    void readManager().then(read => {
+      if (disposed || serial !== managerReadSerial) return;
+      applyManager(read);
+      draw();
     });
   };
 
@@ -187,7 +200,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   async function setHarnessEnabled(id: string, harness: string, enabled: boolean, acknowledge = false, replaceExisting = false): Promise<void> {
-    if (busy || operation?.state === 'running') return;
+    if (busy || operation?.state === 'running' || !matrixReady) return;
     const item = installed.find(entry => entry.id === id);
     if (!item || !matrix.harnesses.some(row=>row.harness===harness)) return;
     if (enabled && item.findings.length && item.acknowledged !== item.sha256 && !acknowledge) {
@@ -207,6 +220,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       success(`${item.name} ${enabled?'enabled':'disabled'} for ${harnessLabel(harness)}.${kept}${enabled && offInSkills(item) ? ' Still switched off in Settings → Tools → Skills.' : ''}`);
     } catch (cause) {
       const detail=message(cause);
+      toast='';
       if(enabled && !replaceExisting && detail.includes('already exists and PandaCode did not create it.')) {
         pendingReplacement={id,harness,acknowledge};
         error='';
@@ -235,7 +249,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   }
 
   async function tryInstalledSkill(id: string): Promise<void> {
-    if (busy || operation?.state === 'running') return;
+    if (busy || operation?.state === 'running' || !matrixReady || !managerReady) return;
     const item=installed.find(entry=>entry.id===id);
     const available=item && !offInSkills(item) ? matrix.harnesses.filter(row=>row.installed && currentUserActivation(item,row.harness)) : [];
     const harness=available.find(row=>row.harness===tryHarness)?.harness ?? available[0]?.harness;
@@ -475,7 +489,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       const statuses = matrix.harnesses.flatMap(row=>row.cells.filter(cell=>cell.id===item.id && cell.status!=='off')
         .map(cell=>({label:`${harnessLabel(row.harness)}: ${cell.status}`, live:cell.status==='active'||cell.status==='prompt'})));
       const off=offInSkills(item);
-      const live=statuses.some(status=>status.live) && !off;
+      const live=statuses.some(status=>status.live) && !off && managerReady;
       const missingPeers = (item.requiredSkills??[]).filter(id=>!installed.some(entry=>entry.id===id));
       const last = syncReport.events.find(event=>event.id===item.id);
       const update = webMode ? 'Sync available in the desktop app'
@@ -566,35 +580,45 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     const selectable = matrix.harnesses.filter(row => row.installed || item.activations.some(a => a.harness === row.harness));
     const projectCount = item.activations.filter(a=>a.scope==='project').length;
     const switchedOffInSkills = offInSkills(item);
-    const available = selectable.filter(row=>row.installed && !switchedOffInSkills && currentUserActivation(item,row.harness));
+    const tryReady = matrixReady && managerReady;
+    const available = tryReady ? selectable.filter(row=>row.installed && !switchedOffInSkills && currentUserActivation(item,row.harness)) : [];
     const picked = available.find(row=>row.harness===tryHarness)?.harness ?? available[0]?.harness ?? '';
     const harnesses = selectable.map(row => {
       const enabled = item.activations.some(a=>a.harness===row.harness && a.scope==='user');
       const state = row.cells.find(c=>c.id===item.id && c.scope==='user')?.status ?? 'off';
       const status = !row.installed ? 'Harness unavailable' : !enabled ? 'Not enabled' :
-        state === 'active' || state === 'prompt' ? (switchedOffInSkills ? 'Installed; off in Skills' : 'Enabled') :
-        state === 'outdated' ? 'Update requires reactivation' : state === 'drifted' ? 'Edited on disk' : 'Missing harness files';
+        state === 'active' || state === 'prompt'
+          ? (!managerReady ? 'Installed; Skills Manager status unavailable'
+            : switchedOffInSkills ? 'Installed; off in Skills' : 'Enabled')
+          : state === 'outdated' ? 'Update requires reactivation' : state === 'drifted' ? 'Edited on disk' : 'Missing harness files';
+      const locked = busy || operation?.state==='running' || !matrixReady || (!row.installed && !enabled);
       return `<div class="customize-harness-row">
         <label><span><strong>${esc(harnessLabel(row.harness))}</strong><small>${esc(status)}</small></span>
           <input type="checkbox" data-customize-harness="${esc(row.harness)}" data-id="${esc(item.id)}"
           aria-label="Enable ${esc(item.name)} for ${esc(harnessLabel(row.harness))}" ${enabled?'checked':''}
-          ${busy || operation?.state==='running' || (!row.installed && !enabled) ? 'disabled':''}></label>
+          ${locked ? 'disabled':''}></label>
         ${enabled && state !== 'active' && state !== 'prompt' && row.installed ?
-          `<button type="button" class="secondary-button" data-customize="reactivate-skill" data-id="${esc(item.id)}" data-harness="${esc(row.harness)}" ${busy?'disabled':''}>Reactivate</button>` : ''}
+          `<button type="button" class="secondary-button" data-customize="reactivate-skill" data-id="${esc(item.id)}" data-harness="${esc(row.harness)}" ${busy || !matrixReady ? 'disabled':''}>Reactivate</button>` : ''}
       </div>`;
     }).join('');
+    const harnessAvailability = selectable.length
+      ? `<div class="customize-harness-grid">${harnesses}</div>`
+      : matrixReady
+        ? '<p class="customize-help">No supported harness is installed. Install a harness to enable this skill.</p>'
+        : '<p class="customize-help customize-unavailable" role="status">Harness activation status is unavailable. Refresh to retry; PandaCode cannot tell which harnesses are installed.</p>';
+    const readinessNotices = `${!matrixReady ? '<p class="customize-help customize-unavailable" role="status">Harness activation status is unavailable. Refresh to retry before enabling, disabling or trying skills.</p>' : ''}${!managerReady ? '<p class="customize-help customize-unavailable" role="status">Skills Manager switch status is unavailable. Refresh to retry before trying skills in chat.</p>' : ''}`;
     const consent = pendingActivation?.id === item.id ? `<div class="customize-skill-consent" role="alert">
       <p class="customize-warning">Review ${plural(item.findings.length,'safety finding')} before enabling ${esc(item.name)} for ${esc(harnessLabel(pendingActivation.harness))}.</p>
       <ul>${item.findings.map(f=>`<li>${esc(f.rule)} · ${esc(f.file)}:${f.line}</li>`).join('')}</ul>
       <div class="customize-inline-actions"><button type="button" class="secondary-button" data-customize="cancel-activation">Cancel</button>
-        <button type="button" class="customize-primary" data-customize="confirm-activation" data-id="${esc(item.id)}" data-harness="${esc(pendingActivation.harness)}">I reviewed the findings. Enable anyway</button></div>
+        <button type="button" class="customize-primary" data-customize="confirm-activation" data-id="${esc(item.id)}" data-harness="${esc(pendingActivation.harness)}" ${busy || !matrixReady ? 'disabled' : ''}>I reviewed the findings. Enable anyway</button></div>
       </div>` : '';
     const replacement = pendingReplacement?.id === item.id ? `<div class="customize-replace-confirm" role="alert">
       <strong>Replace the existing ${esc(harnessLabel(pendingReplacement.harness))} skill?</strong>
       <p>An unmanaged skill folder already exists at this harness location. PandaCode will move it to a backup outside the harness skill directory before installing ${esc(item.name)}. The original files will not be deleted.</p>
       <div class="customize-inline-actions">
         <button type="button" class="secondary-button" data-customize="cancel-replacement">Cancel</button>
-        <button type="button" class="customize-primary" data-customize="confirm-replacement" data-id="${esc(item.id)}" data-harness="${esc(pendingReplacement.harness)}">Back up and replace</button>
+        <button type="button" class="customize-primary" data-customize="confirm-replacement" data-id="${esc(item.id)}" data-harness="${esc(pendingReplacement.harness)}" ${busy || !matrixReady ? 'disabled' : ''}>Back up and replace</button>
       </div>
     </div>` : '';
     const confirm = pendingUninstall === item.id ? `<div class="customize-uninstall-confirm" role="alert">
@@ -610,7 +634,8 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     return `<div class="customize-lifecycle" aria-label="Manage installed skill">
       <div class="customize-section-head"><div><h3>Activation by harness</h3><p>Manage user-scope library copies here. For project-specific installs and switches, use Settings → Tools → Skills.</p></div></div>
       ${switchedOffInSkills ? '<p class="customize-help" role="status">Switched off in Settings → Tools → Skills for all projects. The harness copy stays installed, but Try in chat is unavailable until you turn the skill back on there.</p>' : ''}
-      ${harnesses ? `<div class="customize-harness-grid">${harnesses}</div>` : '<p class="customize-help">No supported harness is installed. Install a harness to enable this skill.</p>'}
+      ${readinessNotices}
+      ${harnessAvailability}
       ${projectCount ? `<p class="customize-help">${plural(projectCount,'legacy project activation')} recorded. Use Rules & library to turn off legacy activations everywhere.</p>` : ''}
       ${consent}
       ${replacement}
@@ -620,10 +645,10 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
           ${available.length > 1 ? `<label>Test with <select name="try-harness" aria-label="Harness for test chat">
             ${available.map(row=>`<option value="${esc(row.harness)}" ${row.harness===picked?'selected':''}>${esc(harnessLabel(row.harness))}</option>`).join('')}
           </select></label>` : (picked ? `<span>${esc(harnessLabel(picked))}</span>` : '')}
-          <button type="button" class="customize-primary" data-customize="try-skill" data-id="${esc(item.id)}" ${!picked || busy || operation?.state==='running'?'disabled':''}>${icon('chat')}<span>Try in chat</span></button>
+          <button type="button" class="customize-primary" data-customize="try-skill" data-id="${esc(item.id)}" ${!picked || busy || operation?.state==='running' || !matrixReady || !managerReady ? 'disabled':''}>${icon('chat')}<span>Try in chat</span></button>
         </div>
       </div>
-      ${!picked ? '<p class="customize-help">Enable this skill for an installed harness at user scope to test it in a new chat.</p>' : '<p class="customize-help">Creates a new chat with /skillname prefilled. It does not send or run the skill automatically.</p>'}
+      ${picked ? '<p class="customize-help">Creates a new chat with /skillname prefilled. It does not send or run the skill automatically.</p>' : (matrixReady && managerReady ? '<p class="customize-help">Enable this skill for an installed harness at user scope to test it in a new chat.</p>' : '')}
       ${confirm}
     </div>`;
   }
@@ -732,6 +757,15 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     const activeMode = withinHost ? active.dataset.mode : undefined;
     const cursor = activeName && typeof active?.selectionStart === 'number' ? active.selectionStart : -1;
     const previousTabScroll = host.querySelector<HTMLElement>('.customize-skill-tabs')?.scrollLeft ?? 0;
+    const readErrors = [
+      listError ? `Skill library unavailable: ${listError}` : '',
+      matrixError ? `Harness activation status unavailable: ${matrixError}` : '',
+      managerError ? `Skills Manager status unavailable: ${managerError}` : '',
+    ].filter(Boolean);
+    const availabilityNotices = [
+      !matrixReady ? 'Harness activation status is unavailable; activation controls and Try in chat are disabled until a successful Refresh.' : '',
+      !managerReady ? 'Skills Manager switch status is unavailable; Try in chat is disabled until a successful Refresh.' : '',
+    ].filter(Boolean);
     host.innerHTML = `<div class="customize-page">
       <header class="customize-page-header">
         <div><p class="customize-eyebrow">PERSONALIZATION</p><h1>Customize</h1><p>Manage extensions for your workspace.</p></div>
@@ -750,11 +784,13 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
               </div>`}
             </div>
           </div>
-          ${webMode ? `<p class="customize-notice customize-native-note" role="note" aria-label="Desktop-only skill features"><strong>Some skill features are only available in the desktop app.</strong> Adding ZIP archives or GitHub links, GitHub sources and synchronization, and package file previews are unavailable in the browser. Installed skills can still be searched, enabled for harnesses, uninstalled and tried in chat.</p>` : ''}
-          <nav class="customize-tabs" aria-label="Skills pages"><button type="button" data-customize="tab-installed" aria-current="${tab === 'installed' ? 'page' : 'false'}">Installed <small>${installed.filter(item=>item.kind==='skill').length}</small></button>
+          ${webMode ? `<p class="customize-notice customize-native-note" role="note" aria-label="Desktop-only skill features"><strong>Some skill features are only available in the desktop app.</strong> Adding ZIP archives or GitHub links, GitHub sources and synchronization, and package file previews are unavailable in the browser. Installed skills can still be listed, searched and uninstalled here. Enabling or disabling a skill for a harness requires host computer use to be off: while computer use is on, PandaCode refuses activation and deactivation from browser tabs. Use the desktop app or turn computer use off to change activations. Trying a skill in chat depends on an existing user activation, an available installed harness, and available Skills Manager state; computer use does not block Try in chat.</p>` : ''}
+          <nav class="customize-tabs" aria-label="Skills pages"><button type="button" data-customize="tab-installed" aria-current="${tab === 'installed' ? 'page' : 'false'}">Installed ${firstLoad || loadFailed || listError ? '' : `<small>${installed.filter(item=>item.kind==='skill').length}</small>`}</button>
             ${webMode ? '' : `<button type="button" data-customize="tab-sources" aria-current="${tab === 'sources' ? 'page' : 'false'}">GitHub sources <small>${sources.length}</small></button>`}</nav>
           ${toast ? `<div class="customize-toast" role="status">${icon('check')}<span>${esc(toast)}</span><button type="button" data-customize="dismiss-toast" aria-label="Dismiss notification">${icon('close')}</button></div>` : ''}
           ${error ? `<p class="customize-error" role="alert">${esc(error)}</p>` : ''}
+          ${readErrors.length ? `<p class="customize-error customize-read-error" role="alert">${esc(readErrors.join(' '))}</p>` : ''}
+          ${!firstLoad && availabilityNotices.length ? `<p class="customize-notice customize-unavailable" role="status">${esc(availabilityNotices.join(' '))}</p>` : ''}
           ${detail ? '' : activityHtml()}
           ${note ? `<p class="customize-notice" role="status">${esc(note)}</p>` : ''}
           ${githubFormHtml()}
@@ -798,6 +834,19 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     if (detail && !webMode) void loadPreview();
   }
 
+  function applyListResult(read: ReadResult<SkillItem[]>): void {
+    if (read.ok) {
+      installed=read.value; listError=''; loadFailed=false; pruneUninstalledTabs();
+    } else {
+      listError=read.error;
+      if (firstLoad || loadFailed) loadFailed=true;
+    }
+  }
+  function applyMatrixResult(read: ReadResult<SkillMatrix>): void {
+    if (read.ok) { matrix=read.value; matrixReady=true; matrixError=''; }
+    else { matrixReady=false; matrixError=read.error; }
+  }
+
   async function refresh(): Promise<void> {
     const serial = ++refreshSerial;
     const managerSerial = ++managerReadSerial;
@@ -806,33 +855,40 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     try {
       if (webMode) {
         // Browsers may only call the web-allowed skill commands. Sources, sync
-        // metadata, icons and file previews stay on the desktop host.
-        const [items, statuses, managerSwitches] = await Promise.all([
-          options.call<SkillItem[]>('skills_list'),
-          options.call<SkillMatrix>('skills_matrix').catch(()=>({project:null,harnesses:[]} as SkillMatrix)),
+        // metadata, icons and file previews stay on the desktop host. Each read
+        // settles independently so one failure never masks or erases the others.
+        const [itemsResult, matrixResult, managerResult] = await Promise.all([
+          readResult<SkillItem[]>('skills_list'),
+          readResult<SkillMatrix>('skills_matrix'),
           readManager(),
         ]);
         if (disposed || serial !== refreshSerial) return;
-        installed=items; matrix=statuses;
+        applyListResult(itemsResult);
+        applyMatrixResult(matrixResult);
+        if (managerSerial === managerReadSerial) applyManager(managerResult);
         installedIcons={}; sources=[]; policy=initialPolicy;
         syncReport={checkedAt:0,installed:[],updated:[],skipped:[],events:[]};
-        if (managerSerial === managerReadSerial && managerSwitches !== null) managerOff=managerSwitches;
-        pruneUninstalledTabs();
-        loadFailed=false;
       } else {
-        const [items, saved, current, statuses, recent, icons, managerSwitches] = await Promise.all([
-          options.call<SkillItem[]>('skills_list'), options.call<SavedSource[]>('skills_source_list'),
-          options.call<Policy>('skills_sync_policy'),
-          options.call<SkillMatrix>('skills_matrix').catch(()=>({project:null,harnesses:[]} as SkillMatrix)),
-          options.call<SyncReport>('skills_sync_report').catch(()=>({checkedAt:0,installed:[],updated:[],skipped:[],events:[]} as SyncReport)),
-          options.call<Record<string,string>>('skills_icons').catch(()=>({})),
+        const [itemsResult, savedResult, policyResult, matrixResult, recentResult, iconsResult, managerResult] = await Promise.all([
+          readResult<SkillItem[]>('skills_list'), readResult<SavedSource[]>('skills_source_list'),
+          readResult<Policy>('skills_sync_policy'),
+          readResult<SkillMatrix>('skills_matrix'),
+          readResult<SyncReport>('skills_sync_report'),
+          readResult<Record<string,string>>('skills_icons'),
           readManager(),
         ]);
         if (disposed || serial !== refreshSerial) return;
-        installed=items; installedIcons=icons; sources=saved; policy=current; matrix=statuses; syncReport=recent;
-        if (managerSerial === managerReadSerial && managerSwitches !== null) managerOff=managerSwitches;
-        pruneUninstalledTabs();
-        loadFailed=false;
+        // Saved sources and sync policy are required desktop reads: fail the
+        // refresh before committing anything, as the original Promise.all did.
+        if (!savedResult.ok) throw new Error(savedResult.error);
+        if (!policyResult.ok) throw new Error(policyResult.error);
+        applyListResult(itemsResult);
+        applyMatrixResult(matrixResult);
+        if (managerSerial === managerReadSerial) applyManager(managerResult);
+        sources=savedResult.value;
+        policy=policyResult.value;
+        installedIcons=iconsResult.ok ? iconsResult.value : {};
+        syncReport=recentResult.ok ? recentResult.value : {checkedAt:0,installed:[],updated:[],skipped:[],events:[]};
       }
     } catch (cause) {
       if (disposed || serial !== refreshSerial) return;

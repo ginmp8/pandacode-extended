@@ -15,11 +15,13 @@ async function openCustomize(page: Page, slow = false): Promise<void> {
         window.__calls = [];
         window.__progressEvents = [];
         window.__trySkillRequests = [];
+        window.__failCommands = {};
         window.__holdSkillsList = new URLSearchParams(location.search).has('slow');
         window.__managerOffSkills = new Set();
         mountCustomizeSkills(document.getElementById('host'), {
           call: async (command, args = {}) => {
             window.__calls.push(command);
+            if (window.__failCommands[command]) throw new Error(window.__failCommands[command]);
             if (command === 'skill_manager_list') {
               return {projectId:null,harnesses:[],skills:skills.call('skills_list').filter(item=>item.kind==='skill')
                 .map(item=>({name:item.name,offInPandaCode:window.__managerOffSkills.has(item.name),offInProject:false}))};
@@ -784,7 +786,19 @@ test('switching skill tabs restores their independent scroll positions after ref
 
 const WEB_SKILL_ALLOWED = ['skills_list', 'skills_matrix', 'skill_manager_list', 'skills_activate', 'skills_deactivate', 'skills_remove'];
 
-async function openCustomizeWeb(page: Page): Promise<void> {
+async function failCommand(page: Page, command: string, message: string): Promise<void> {
+  await page.evaluate(({command,message}) => {
+    (window as any).__failCommands[command] = message;
+  }, {command,message});
+}
+
+async function clearFailure(page: Page, command: string): Promise<void> {
+  await page.evaluate(command => {
+    delete (window as any).__failCommands[command];
+  }, command);
+}
+
+async function openCustomizeWeb(page: Page, options: {fail?: Record<string,string>; waitForSkill?: boolean} = {}): Promise<void> {
   await page.route('**/customize-skills-web-harness.html', route => route.fulfill({
     contentType: 'text/html',
     body: `<!doctype html><html lang="en"><head><meta name="pandacode-web" content="1"><link rel="stylesheet" href="/src/styles.css"><link rel="stylesheet" href="/src/design-system.css"></head>
@@ -805,9 +819,11 @@ async function openCustomizeWeb(page: Page): Promise<void> {
         window.__blockedCalls = [];
         window.__trySkillRequests = [];
         window.__managerOffSkills = new Set();
+        window.__failCommands = ${JSON.stringify(options.fail ?? {})};
         mountCustomizeSkills(document.getElementById('host'), {
           call: async (command, args = {}) => {
             window.__calls.push(command);
+            if (window.__failCommands[command]) throw new Error(window.__failCommands[command]);
             if (blocked.has(command)) {
               window.__blockedCalls.push(command);
               throw new Error('This command is only available in the desktop app.');
@@ -828,7 +844,7 @@ async function openCustomizeWeb(page: Page): Promise<void> {
   await page.goto('/customize-skills-web-harness.html');
   await expect(page.getByRole('heading', {name:'Customize'})).toBeVisible();
   await expect(page.getByRole('heading', {name:'Skills'})).toBeVisible();
-  await expect(page.getByRole('button', {name:'Inspect Release notes'})).toBeVisible();
+  if (options.waitForSkill !== false) await expect(page.getByRole('button', {name:'Inspect Release notes'})).toBeVisible();
 }
 
 test('web mode loads installed skills with allowed commands and explains desktop-only features', async ({page}) => {
@@ -844,6 +860,13 @@ test('web mode loads installed skills with allowed commands and explains desktop
   await expect(notice).toContainText('ZIP');
   await expect(notice).toContainText('GitHub');
   await expect(notice).toContainText('previews');
+  await expect(notice).toContainText('listed, searched and uninstalled');
+  await expect(notice).toContainText('Enabling or disabling a skill for a harness requires host computer use to be off');
+  await expect(notice).toContainText('refuses activation and deactivation from browser tabs');
+  await expect(notice).toContainText('turn computer use off');
+  await expect(notice).toContainText('Trying a skill in chat depends on an existing user activation, an available installed harness, and available Skills Manager state');
+  await expect(notice).toContainText('computer use does not block Try in chat');
+  await expect(notice).not.toContainText('or trying a skill in chat, requires host computer use to be off');
 
   await expect(page.locator('.customize-summary')).toHaveText('1 skill');
   await expect(page.locator('.customize-skill-list')).toContainText('Release notes');
@@ -955,5 +978,263 @@ test('desktop harness keeps Add, sources, sync and file preview capabilities', a
   await expect(detail.getByRole('tree',{name:'Package file tree'}).getByRole('button',{name:'SKILL.md'})).toBeEnabled();
   await expect(detail.getByRole('button',{name:'Raw'})).toBeEnabled();
   await expect(detail.getByRole('button',{name:'Rendered'})).toBeEnabled();
+});
+
+test('web matrix read failure keeps the installed list truthful and disables Try until Refresh recovers', async ({page}) => {
+  await openCustomizeWeb(page, {fail:{skills_matrix:'Stubbed harness status read failed.'}});
+  await expect(page.locator('.customize-loading')).toHaveCount(0);
+  await expect(page.locator('.customize-summary')).toHaveText('1 skill');
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
+  await expect(page.locator('.customize-read-error')).toContainText('Harness activation status unavailable: Stubbed harness status read failed.');
+  const unavailable = page.locator('.customize-notice.customize-unavailable');
+  await expect(unavailable).toContainText('Harness activation status is unavailable');
+
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  await expect(detail).not.toContainText('No supported harness is installed');
+  await expect(detail).toContainText('PandaCode cannot tell which harnesses are installed');
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+
+  await clearFailure(page,'skills_matrix');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(unavailable).toHaveCount(0);
+  await expect(detail).not.toContainText('PandaCode cannot tell which harnesses are installed');
+  const toggle = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+  await expect(toggle).toBeEnabled();
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeEnabled();
+});
+
+test('web subsequent matrix failure preserves last validated rows with disabled controls until Refresh recovers', async ({page}) => {
+  await openCustomizeWeb(page);
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  const codex = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+  const claude = detail.getByRole('checkbox',{name:'Enable Release notes for Claude Code'});
+  await codex.check();
+  await expect(codex).toBeChecked();
+  await claude.check();
+  await expect(claude).toBeChecked();
+  await expect(page.locator('.customize-dialog-toast')).toContainText('enabled for Claude Code');
+
+  await page.evaluate(() => (window as any).__skills.edit('release-notes','codex','user'));
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(detail.getByRole('button',{name:'Reactivate'})).toBeVisible();
+
+  await failCommand(page,'skills_matrix','Stubbed matrix refresh failed.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toContainText('Harness activation status unavailable: Stubbed matrix refresh failed.');
+  await expect(page.locator('.customize-notice.customize-unavailable')).toContainText('Harness activation status is unavailable');
+  await expect(codex).toBeChecked();
+  await expect(codex).toBeDisabled();
+  await expect(claude).toBeChecked();
+  await expect(claude).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Reactivate'})).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+
+  await clearFailure(page,'skills_matrix');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(page.locator('.customize-notice.customize-unavailable')).toHaveCount(0);
+  await expect(codex).toBeEnabled();
+  await expect(claude).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Reactivate'})).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeEnabled();
+});
+
+test('web manager read failure marks switch state unavailable and disables Try until Refresh recovers', async ({page}) => {
+  await openCustomizeWeb(page, {fail:{skill_manager_list:'Stubbed Skills Manager read failed.'}});
+  await expect(page.locator('.customize-read-error')).toContainText('Skills Manager status unavailable: Stubbed Skills Manager read failed.');
+  await expect(page.locator('.customize-notice.customize-unavailable')).toContainText('Skills Manager switch status is unavailable');
+
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  const toggle = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await expect(detail.getByText('Installed; Skills Manager status unavailable')).toBeVisible();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+  await expect(detail.getByText('Switched off in Settings → Tools → Skills for all projects.',{exact:false})).toHaveCount(0);
+
+  await clearFailure(page,'skill_manager_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(page.locator('.customize-notice.customize-unavailable')).toHaveCount(0);
+  await expect(detail.getByText('Installed; Skills Manager status unavailable')).toHaveCount(0);
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeEnabled();
+});
+
+test('web subsequent manager failure hides a stale off state and restores it after Refresh', async ({page}) => {
+  await openCustomizeWeb(page);
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  await detail.getByRole('checkbox',{name:'Enable Release notes for Codex'}).check();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeEnabled();
+  await page.evaluate(() => {
+    (window as any).__managerOffSkills.add('Release notes');
+    window.dispatchEvent(new CustomEvent('pandacode:skill-manager-changed'));
+  });
+  await expect(detail.getByText('Switched off in Settings → Tools → Skills for all projects.',{exact:false})).toBeVisible();
+  await expect(detail.getByText('Installed; off in Skills')).toBeVisible();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+
+  await failCommand(page,'skill_manager_list','Stubbed manager refresh failed.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toContainText('Skills Manager status unavailable: Stubbed manager refresh failed.');
+  await expect(detail.getByText('Switched off in Settings → Tools → Skills for all projects.',{exact:false})).toHaveCount(0);
+  await expect(detail.getByText('Installed; off in Skills')).toHaveCount(0);
+  await expect(detail.getByText('Installed; Skills Manager status unavailable')).toBeVisible();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).not.toContainText('Off in Settings → Tools → Skills');
+
+  await clearFailure(page,'skill_manager_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(detail.getByText('Switched off in Settings → Tools → Skills for all projects.',{exact:false})).toBeVisible();
+  await expect(detail.getByText('Installed; off in Skills')).toBeVisible();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+});
+
+test('web skill list failures surface truthfully, recover or preserve the list, and clear on Refresh', async ({page}) => {
+  await openCustomizeWeb(page, {fail:{skills_list:'Stubbed list read failed.'}, waitForSkill:false});
+  await expect(page.locator('.customize-loading')).toContainText('Unable to load the skill library.');
+  await expect(page.locator('.customize-read-error')).toContainText('Skill library unavailable: Stubbed list read failed.');
+  await expect(page.getByText('No skills installed')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).toHaveCount(0);
+  const installedTab = page.getByRole('navigation',{name:'Skills pages'}).getByRole('button',{name:/Installed/});
+  await expect(installedTab).toBeVisible();
+  await expect(installedTab.locator('small')).toHaveCount(0);
+  await expect(installedTab).not.toContainText('0');
+
+  await clearFailure(page,'skills_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-loading')).toHaveCount(0);
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
+  await expect(page.locator('.customize-summary')).toHaveText('1 skill');
+  await expect(installedTab.locator('small')).toHaveText('1');
+
+  await failCommand(page,'skills_list','Stubbed list refresh failed.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toContainText('Skill library unavailable: Stubbed list refresh failed.');
+  await expect(page.locator('.customize-loading')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
+  await expect(page.locator('.customize-summary')).toHaveText('1 skill');
+  await expect(installedTab.locator('small')).toHaveCount(0);
+
+  await clearFailure(page,'skills_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
+  await expect(installedTab.locator('small')).toHaveText('1');
+});
+
+test('web denied activation and deactivation keep prior state, show the refusal and never toast success', async ({page}) => {
+  const refusal = "Computer use is on, so a browser tab can't run this: it could start a program with PandaCode's Accessibility and Screen Recording access. Use the desktop app, or turn computer use off.";
+  await openCustomizeWeb(page);
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  const toggle = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+
+  await failCommand(page,'skills_activate',refusal);
+  await toggle.click();
+  await expect(page.locator('.customize-error')).toContainText(refusal);
+  await expect(detail.locator('.customize-dialog-error')).toContainText(refusal);
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('.customize-toast')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-toast')).toHaveCount(0);
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+  expect(await page.evaluate(() => (window as any).__trySkillRequests)).toEqual([]);
+
+  await clearFailure(page,'skills_activate');
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await expect(page.locator('.customize-toast')).toContainText('enabled for Codex');
+
+  await failCommand(page,'skills_deactivate',refusal);
+  await toggle.click();
+  await expect(page.locator('.customize-error')).toContainText(refusal);
+  await expect(detail.locator('.customize-dialog-error')).toContainText(refusal);
+  await expect(toggle).toBeChecked();
+  await expect(page.locator('.customize-toast')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-toast')).toHaveCount(0);
+
+  await clearFailure(page,'skills_deactivate');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-error')).toHaveCount(0);
+  await expect(toggle).toBeChecked();
+  await toggle.uncheck();
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('.customize-toast')).toContainText('disabled for Codex');
+});
+
+test('desktop denied lifecycle changes keep prior state and show the refusal', async ({page}) => {
+  const refusal = "Computer use is on, so a browser tab can't run this: it could start a program with PandaCode's Accessibility and Screen Recording access. Use the desktop app, or turn computer use off.";
+  await openCustomize(page);
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  const toggle = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+
+  await failCommand(page,'skills_activate',refusal);
+  await toggle.click();
+  await expect(page.locator('.customize-error')).toContainText(refusal);
+  await expect(toggle).not.toBeChecked();
+  await expect(page.locator('.customize-toast')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-toast')).toHaveCount(0);
+
+  await clearFailure(page,'skills_activate');
+  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await expect(page.locator('.customize-toast')).toContainText('enabled for Codex');
+
+  await failCommand(page,'skills_deactivate',refusal);
+  await toggle.click();
+  await expect(page.locator('.customize-error')).toContainText(refusal);
+  await expect(toggle).toBeChecked();
+  await expect(page.locator('.customize-toast')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-toast')).toHaveCount(0);
+
+  await clearFailure(page,'skills_deactivate');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-error')).toHaveCount(0);
+  await expect(toggle).toBeChecked();
+});
+
+test('desktop matrix failure preserves last validated harnesses and disables controls until Refresh recovers', async ({page}) => {
+  await openCustomize(page);
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  const toggle = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+  await expect(toggle).toBeEnabled();
+
+  await failCommand(page,'skills_matrix','Stubbed desktop matrix failure.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toContainText('Harness activation status unavailable: Stubbed desktop matrix failure.');
+  await expect(page.locator('.customize-notice.customize-unavailable')).toContainText('Harness activation status is unavailable');
+  await expect(detail).not.toContainText('No supported harness is installed');
+  await expect(toggle).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+
+  await clearFailure(page,'skills_matrix');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(page.locator('.customize-notice.customize-unavailable')).toHaveCount(0);
+  await expect(toggle).toBeEnabled();
+});
+
+test('desktop source and sync policy failures surface errors instead of silently keeping old state', async ({page}) => {
+  await openCustomize(page);
+  for (const command of ['skills_source_list','skills_sync_policy']) {
+    await failCommand(page,command,`Stubbed ${command} failure.`);
+    await page.getByRole('button',{name:'Refresh skills'}).click();
+    await expect(page.locator('.customize-error')).toContainText(`Stubbed ${command} failure.`);
+    await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
+    await clearFailure(page,command);
+    await page.getByRole('button',{name:'Refresh skills'}).click();
+    await expect(page.locator('.customize-error')).toHaveCount(0);
+    await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
+  }
 });
 

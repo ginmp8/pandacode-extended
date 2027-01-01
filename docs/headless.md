@@ -325,6 +325,32 @@ Security:
   device grants, saved Web access auto-start settings, or files and commands run through
   agents or the terminal. Review those if a token leaked.
 
+### Customize → Skills from a browser tab
+
+This summary matches the capability matrix in
+[Customize → Skills](customize-skills.md#capability-matrix-in-bundled-localhost-web-mode),
+which extends the #172 web-mode capability boundary (FR06/AC13). In the bundled
+authenticated localhost web UI:
+
+| Capability | In a browser tab |
+|---|---|
+| Installed list, search and counts | Allowed with `skills_list`, `skills_matrix` and `skill_manager_list`. |
+| Uninstall | Allowed with `skills_remove`. |
+| Enable/disable activation | Allowed only when the host's computer use is off. With computer use on, the existing Rust gate refuses `skills_activate`/`skills_deactivate` from tabs (403) and asks for the desktop app or computer use off; the previous activation state stays intact and the denial is shown. |
+| **Try in chat** | Not gated by host computer use. Available for an already-enabled skill once the harness matrix and Skills Manager state have loaded successfully; the UI has no computer-use condition for **Try in chat**. |
+| ZIP import, GitHub scan/import, GitHub sources and sync | Desktop-only; hidden or disabled in the browser with an explicit desktop-only notice. |
+| Package file previews and icons/thumbnails | Desktop-only; the browser shows the native-only notice instead of blocked preview/icon calls. |
+
+The server web allowlist and blocked commands are not widened. Missing or invalid bearer
+tokens get `401` before dispatch, and authenticated blocked commands get `403` without
+dispatch. If the installed list, matrix or Skills Manager fails, the UI keeps the last
+validated state or marks it unavailable, shows the failure, and disables dependent actions
+— including activation and **Try in chat** — until a successful **Refresh**; a manager
+failure never implies **Try in chat** is available.
+
+Browser-preview Playwright tests stub the bridge and do not run a real **Try in chat**
+conversation end to end; Rust gate tests cover the `401` and `403` refusals.
+
 ## Linux server
 
 1. Install the binary and Tauri's Linux runtime libraries (GTK, webkit2gtk). `serve` uses

@@ -10,6 +10,12 @@ import {
   renderBotMultiSelect, filterBotMultiSelect,
   captureBotMultiSelectState, restoreBotMultiSelectState,
 } from './superagent-multiselect';
+import {
+  REDACTED_TIMELINE_MAX_BYTES,
+  parseTimelineJson, preflightTimelineJson,
+  renderTimelinePanel, renderTimelineViewer,
+  type RedactedTimeline,
+} from './superagent-timeline';
 
 // This interface only invokes native policy/authorization decisions. It cannot
 // grant tools, infer work, start tasks on import or bypass Council review.
@@ -152,6 +158,9 @@ interface DemandQuery {
 }
 interface Preview { wouldCreate: string[]; unchanged: string[]; importedPresetsDisabled: boolean }
 interface ImportResult { created: string[]; unchanged: string[]; backupPath?: string }
+type TimelineView =
+  | { source: 'preview'; scopeKey: string; json: string; timeline: RedactedTimeline }
+  | { source: 'file'; json: string; timeline: RedactedTimeline };
 interface Mandate {
   actor: string; authorizationId: string; policyRevision: number; projectId: string;
   expiresAt: number; revoked: boolean; allowedTools: string[]; allowedSideEffects: boolean;
@@ -361,6 +370,11 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let activityPending = false, activityError = '';
   let activityContext = '', activityContextVersion = 0, activityRequest = 0;
   let ticketDetails: TicketDetails | null = null;
+  // Read-only redacted timeline preview/opened file data stays separate from
+  // live ticketDetails/activity and is cleared when its scope changes.
+  let timelineView: TimelineView | null = null;
+  let timelineError = '';
+  let timelineContext = '';
   // Bounded, opt-in native observations; never a live-presence or completion claim.
   let recentBotActivityTeamId='';
   let recentBotActivityLoaded=false;
@@ -390,6 +404,8 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   let autoStatus: AutoSourceStatus | null = null, autoDailyLimit = 3;
   let linkedDecisions: SourceDecision[] = [], linkedDecisionsLoaded = false;
   const safe = (value: unknown) => escape(String(value ?? ''));
+  const timelineScopeKeyFor = (ticketId = inspectedTicket, assignmentId = inspectedAssignmentId): string =>
+    ticketId + '\0' + assignmentId;
   const setMemberHistoryStatus = (message: string): void => {
     memberHistoryStatus = message;
     const status = host.querySelector<HTMLElement>('[data-sa-member-history-status]');
@@ -595,6 +611,12 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
       issueCommentStatus = null;
       draftPrRepository = ''; draftPrHead = ''; draftPrBase = '';
       draftPrError = ''; draftPrVerifiedSha = ''; draftPrVerifiedRevision = -1;
+    }
+    const timelineKey = timelineScopeKeyFor();
+    if (timelineContext !== timelineKey) {
+      timelineContext = timelineKey;
+      timelineView = null;
+      timelineError = '';
     }
     const roleSummary = (item:Config): string =>
       typeof item.workerCount === 'number' && typeof item.reviewerCount === 'number' &&
@@ -1413,6 +1435,36 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
           '">Inspect native evidence</button>' +
         '</div></section>'
       : '';
+    const currentTimelineScopeKey = timelineScopeKeyFor();
+    const activeTimelineView = timelineView &&
+      (timelineView.source === 'file' || timelineView.scopeKey === currentTimelineScopeKey)
+      ? timelineView : null;
+    const timelineAttempt = ticketDetails?.ticket.id === inspectedTicket
+      ? ticketDetails.assignments.find(item => item.id === inspectedAssignmentId) : undefined;
+    const timelineScopeKind: 'ticket' | 'assignment' | null =
+      inspectedAssignmentId && !timelineAttempt ? null : timelineAttempt ? 'assignment' : 'ticket';
+    const timelineSummary = activeTimelineView?.source === 'preview'
+      ? 'Preview ready · ' + (timelineAttempt
+        ? 'Assignment attempt ' + timelineAttempt.attempt : 'Ticket') +
+        ' · ' + activeTimelineView.timeline.events.length + ' events · ' +
+        new TextEncoder().encode(activeTimelineView.json).length +
+        ' bytes (limit ' + REDACTED_TIMELINE_MAX_BYTES + '). Save writes this exact bounded redacted JSON.'
+      : '';
+    const timelineStatus = activeTimelineView?.source === 'file'
+      ? 'Opened exported file: normalized by native import. Offline and inert; no provider, tool, network or session state was changed.'
+      : '';
+    const timelinePanel = renderTimelinePanel({
+      scopeKind: timelineScopeKind,
+      attempt: timelineAttempt?.attempt ?? null,
+      canPreview: Boolean(inspectedTicket && ticketDetails?.ticket.id === inspectedTicket &&
+        timelineScopeKind !== null && !busy && !loading),
+      previewReady: activeTimelineView?.source === 'preview',
+      busy, loading,
+      error: timelineError,
+      summary: timelineSummary,
+      status: timelineStatus,
+      viewerHtml: activeTimelineView ? renderTimelineViewer(activeTimelineView.timeline) : '',
+    });
     const active = chosen && inspectedTicket ? '<section class="sa-pane sa-run-detail" aria-label="Selected native Demand">' +
       '<div class="sa-run-head"><button type="button" data-sa-back-runs>' +
         (returnToTeamTasks ? 'Back to Team Tasks' : 'All Demands') + '</button>' +
@@ -1500,7 +1552,7 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
         (rejectingTicket ? '<form data-sa-form="reject"><label>Rejection reason<textarea name="reason" maxlength="500" required></textarea></label>' +
           '<div class="sa-actions"><button type="submit" class="primary-button">Submit rejection</button>' +
           '<button type="button" data-sa-reject-cancel>Cancel</button></div></form>' : '') +
-        details + '</section>' : '';
+        details + timelinePanel + '</section>' : '';
     const roleUnavailable = (bot:Bot, kind:'worker'|'reviewer'):string => {
       if (!chosen) return 'No Team selected';
       if (bot.id === chosen.coordinatorBotId) return 'Already assigned';
@@ -2302,6 +2354,46 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
   }
   host.addEventListener('change', event => {
     const target = event.target;
+    if (target instanceof HTMLInputElement && target.hasAttribute('data-sa-timeline-file')) {
+      const file = target.files?.[0];
+      if (!file) return;
+      const ticketId = inspectedTicket;
+      const scopeKey = timelineScopeKeyFor();
+      // A failed or replaced open never leaves a previous partial viewer.
+      timelineView = null; timelineError = '';
+      render();
+      void work(async () => {
+        try {
+          if (file.size > REDACTED_TIMELINE_MAX_BYTES) {
+            throw new Error('Redacted timeline JSON exceeds the size limit.');
+          }
+          let json = '';
+          try {
+            json = await file.text();
+          } catch {
+            throw new Error('Could not read the exported timeline file.');
+          }
+          if (new TextEncoder().encode(json).length > REDACTED_TIMELINE_MAX_BYTES) {
+            throw new Error('Redacted timeline JSON exceeds the size limit.');
+          }
+          const envelope = preflightTimelineJson(json);
+          if (!envelope.ok) throw new Error(envelope.error);
+          const raw = await call<string>('superagent_timeline_import', { json });
+          if (inspectedTicket !== ticketId || timelineScopeKeyFor() !== scopeKey ||
+              workspaceView !== 'run') return;
+          if (typeof raw !== 'string') throw new Error('Invalid redacted timeline JSON.');
+          const parsed = parseTimelineJson(raw);
+          if (!parsed.ok) throw new Error(parsed.error);
+          timelineView = { source: 'file', json: raw, timeline: parsed.timeline };
+        } catch (cause) {
+          timelineView = null;
+          timelineError = cause instanceof Error ? cause.message : 'Invalid redacted timeline JSON.';
+        } finally {
+          target.value = '';
+        }
+      });
+      return;
+    }
     if (target instanceof Element && guidedBuilder.handleChange(target)) {
       render();
       return;
@@ -3448,6 +3540,52 @@ export function mountSuperagent(host: HTMLElement, call: Call): { refresh(): Pro
     }
     if (target.hasAttribute('data-sa-work-write-cancel')) {
       workWriteItemKey = ''; workWritePaths = ''; render();
+      return;
+    }
+    if (target.hasAttribute('data-sa-timeline-preview')) {
+      const ticketId = inspectedTicket;
+      const assignmentId = inspectedAssignmentId || undefined;
+      const scopeKey = timelineScopeKeyFor(ticketId, assignmentId ?? '');
+      if (busy || loading || !ticketId || ticketDetails?.ticket.id !== ticketId ||
+          (assignmentId && !ticketDetails.assignments.some(item => item.id === assignmentId)) ||
+          workspaceView !== 'run') return;
+      timelineView = null; timelineError = '';
+      void work(async () => {
+        try {
+          const raw = await call<string>('superagent_timeline_export',
+            assignmentId ? { ticketId, assignmentId } : { ticketId });
+          if (inspectedTicket !== ticketId || timelineScopeKeyFor() !== scopeKey ||
+              workspaceView !== 'run') return;
+          if (typeof raw !== 'string') throw new Error('Invalid redacted timeline JSON.');
+          const parsed = parseTimelineJson(raw);
+          if (!parsed.ok) throw new Error(parsed.error);
+          timelineView = { source: 'preview', scopeKey, json: raw, timeline: parsed.timeline };
+        } catch (cause) {
+          timelineView = null;
+          timelineError = cause instanceof Error ? cause.message : 'Invalid redacted timeline JSON.';
+        }
+      });
+      return;
+    }
+    if (target.hasAttribute('data-sa-timeline-save')) {
+      const view = timelineView;
+      if (!view || view.source !== 'preview' || view.scopeKey !== timelineScopeKeyFor() ||
+          busy || loading) return;
+      const parsed = parseTimelineJson(view.json);
+      if (!parsed.ok) {
+        timelineView = null; timelineError = parsed.error; render();
+        return;
+      }
+      const blob = new Blob([view.json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'superagent-redacted-timeline.json';
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
       return;
     }
     if (target.hasAttribute('data-sa-refresh')) { void work(reload); return; }

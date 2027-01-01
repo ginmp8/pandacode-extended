@@ -18,6 +18,7 @@ pub(crate) mod strategy;
 pub(crate) mod delivery;
 pub(crate) mod children;
 pub(crate) mod demand_archive;
+pub(crate) mod redacted_timeline;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

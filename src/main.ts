@@ -9242,6 +9242,31 @@ function showChangesView(target: HTMLElement, key: string): void {
         diff: (base, commit, path) => call<string>('git_compare_diff', { ...context, base, commit, path, attended: true }),
       },
       worktree: () => { if (!isPendingDraft(state.sessionId)) worktrees.openDialog(newTaskView() ? 'attach' : 'new'); },
+      impact: async request => {
+        const { collectImpactPaths } = await import('./impact-paths');
+        const context = workspaceContext();
+        const visited = new Set<string>();
+        const relative = (path: string): string => {
+          if (path === '') return '';
+          if (path.startsWith('/') || path.includes('\\') || path.includes('\0') || /^[A-Za-z]:/.test(path) || path.split('/').some(part => part === '..')) {
+            throw new Error('Path is outside the workspace.');
+          }
+          return path;
+        };
+        const reader = {
+          async list(path: string) {
+            const dir = relative(path);
+            if (visited.has(dir) || visited.size >= 4000 || (dir && dir.split('/').length > 32)) return [];
+            visited.add(dir);
+            const entries = await call<FileEntry[]>('list_files', { ...context, path: dir });
+            return entries.map(entry => ({ path: entry.path, isDir: entry.isDir }));
+          },
+          async read(path: string) {
+            return call<string>('read_file', { ...context, path: relative(path) });
+          },
+        };
+        return collectImpactPaths(request.files, reader, { candidate: request.candidate });
+      },
     });
     changesViewKey = key;
   }

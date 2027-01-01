@@ -19,8 +19,9 @@
       branchList: { current: 'feat', defaultBranch: 'main', branches: ['feat', 'main', 'release'] },
       holdBranches: false,
       resolveBranches: null,
+      impactResult: null,
       mount() {
-        harness.view = mountChangesView(document.getElementById('host'), {
+        const deps = {
           loadDiff(path, staged) {
             calls.push(['loadDiff', path, staged]);
             const text = diffs[path];
@@ -51,7 +52,14 @@
             },
             async diff(base, commit, path) { calls.push(['compareDiff', base, commit ?? '', path]); return diffs[path] ?? ''; },
           },
-        });
+        };
+        if (new URLSearchParams(location.search).has('impact')) {
+          deps.impact = async request => {
+            calls.push(['impact', request.candidate]);
+            return harness.impactResult;
+          };
+        }
+        harness.view = mountChangesView(document.getElementById('host'), deps);
       },
     };
     window.harness = harness;

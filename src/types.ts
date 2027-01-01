@@ -45,7 +45,7 @@ export interface ProviderModel {
   localHostBuiltin?: boolean;
 }
 export interface Provider { id: ProviderId; name: string; installed: boolean; path: string | null; version: string; models: ProviderModel[]; }
-export interface GitFile { path: string; index: string; working: string; }
+export interface GitFile { path: string; index: string; working: string; origPath?: string | null; }
 export interface CompareCommit { hash: string; short: string; subject: string; }
 /** The current branch against a base: the commits since the merge base (newest first) and the files they change (`index` holds the status letter). */
 export interface GitCompare { base: string; files: GitFile[]; commits: CompareCommit[]; }

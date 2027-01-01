@@ -1,6 +1,8 @@
 import { copyToClipboard } from './clipboard.ts';
 import type { BranchList, GitCompare, GitFile, GitStatus } from './types';
 import type { DiffViewerController } from './diff-viewer';
+import type { ImpactResult } from './impact-paths';
+import { canAttachImpact } from './impact-paths';
 import { escape, fileIcon, icon, isImeKey } from './dom';
 import './changes-view.css';
 import { errorText } from './error-text';
@@ -23,6 +25,8 @@ export interface ChangesViewDeps {
   };
   /** When given, the … menu offers to move the work into an isolated worktree. */
   worktree?(): void;
+  /** When given, the … menu offers verified local working-tree impact paths. */
+  impact?: (request: { candidate?: string; files: GitFile[] }) => Promise<ImpactResult>;
 }
 /** A menu that stays open for a follow-up choice and takes new items while open. */
 export interface ChooseLive {
@@ -76,6 +80,14 @@ const SHADOW_CSS = `
 const TRUNCATED = /\n*\[Preview truncated at [^\]]*\]\n*$/;
 const SCOPES: Record<Scope, string> = { all: 'All changes', unstaged: 'Unstaged', staged: 'Staged', branch: 'Branch vs base' };
 const STATUS: Record<string, string> = { A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Modified', U: 'Conflict', '?': 'Untracked' };
+const IMPACT_UNRESOLVED: Record<string, string> = {
+  'dynamic-import': 'Dynamic import',
+  'dynamic-expression': 'Dynamic expression',
+  missing: 'Missing import',
+  deleted: 'Deleted file',
+  renamed: 'Renamed origin',
+  'outside-scope': 'Outside scope',
+};
 const FOLD = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 4 5 5 5-5M7 20l5-5 5 5"/></svg>';
 const UNFOLD = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 9 5-5 5 5M7 15l5 5 5-5"/></svg>';
 
@@ -112,6 +124,8 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   let order: string[] = [];
   let viewerModule: Promise<typeof import('./diff-viewer')> | undefined;
   let lastRefetch = 0, refetchTimer = 0, fitFrame = 0, hiddenTimer = 0;
+  let impactResult: ImpactResult | undefined;
+  let impactKey = '', impactStale = false, impactLoading = false, impactToken = 0;
 
   host.classList.add('changes-view');
   host.innerHTML = `
@@ -128,9 +142,11 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       <button type="button" class="cv-icon cv-ai" data-cv-action="ai" title="Write a commit message with AI" aria-label="Write a commit message with AI">${icon('spark')}</button>
       <button type="submit" class="cv-commit-submit">Commit</button>
     </form>
+    <section class="cv-impact" hidden aria-label="Impact paths"></section>
     <div class="cv-body" tabindex="-1"><div class="cv-list"></div></div>`;
   const q = <T extends HTMLElement>(s: string) => host.querySelector<T>(s)!;
   const body = q('.cv-body'), list = q('.cv-list'), scopeLabel = q('.cv-scope-label'), filesLabel = q('.cv-files');
+  const impactPanel = q<HTMLElement>('.cv-impact');
   const addsLabel = q('.cv-adds'), delsLabel = q('.cv-dels'), branchLabel = q('.cv-branch'), foldButton = q<HTMLButtonElement>('[data-cv-action="fold-all"]');
   const commitBar = q<HTMLFormElement>('.cv-commit'), commitInput = q<HTMLTextAreaElement>('.cv-commit-input'), commitSubmit = q<HTMLButtonElement>('.cv-commit-submit'), commitAi = q<HTMLButtonElement>('.cv-ai');
   commitAi.hidden = !deps.generate;
@@ -217,6 +233,88 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       if (scope === 'unstaged') return u ? [{ file, staged: false }] : [];
       return s || u ? [{ file, staged: !u }] : [];
     }).sort((a, b) => a.file.path.localeCompare(b.file.path));
+  }
+
+  const impactCandidate = (): string | undefined => scope === 'branch' && commit ? commit : undefined;
+  const impactStateKey = (): string => JSON.stringify([
+    status?.branch ?? '',
+    status?.isRepo ?? false,
+    files().map(file => [file.path, file.index, file.working, file.origPath ?? null]),
+    visible().map(item => [item.file.path, item.file.index, item.file.working, item.file.origPath ?? null]),
+    impactCandidate() ?? null,
+  ]);
+  const impactStatusLabel = (statusName: string): string => statusName.charAt(0).toUpperCase() + statusName.slice(1);
+
+  function renderImpact(): void {
+    if (!impactResult) return;
+    const result = impactResult;
+    const stale = impactStale || impactKey !== impactStateKey();
+    if (stale) impactStale = true;
+    const attachable = canAttachImpact(result, { candidate: impactCandidate() }, stale);
+    impactPanel.hidden = false;
+    impactPanel.dataset.stale = String(stale);
+    impactPanel.dataset.attachable = String(attachable);
+    const digestShort = result.snapshotDigest.slice(0, 12);
+    const candidateShort = result.candidate ? result.candidate.slice(0, 12) : '';
+    const changedHtml = result.changed.map(change => {
+      const orig = change.origPath
+        ? ` <span class="cv-impact-orig">${change.status === 'copied' ? 'copied from' : 'renamed from'} ${escape(change.origPath)}</span>`
+        : '';
+      return `<div class="cv-impact-change" data-status="${escape(change.status)}"><span class="cv-impact-status">${escape(impactStatusLabel(change.status))}</span><span class="cv-impact-changed-path">${escape(change.path)}</span>${orig}<span class="cv-impact-verified-count">${change.verifiedPaths} verified</span></div>`;
+    }).join('');
+    const anchorButton = (anchor: ImpactResult['paths'][number]['importer']): string => {
+      const attrs = `type="button" class="cv-impact-anchor" data-cv-action="impact-open" data-path="${escape(anchor.path)}" data-line="${anchor.line}" title="Open ${escape(anchor.path)}"`;
+      return `<button ${attrs}><span class="cv-impact-path">${escape(anchor.path)}:${anchor.line}</span></button>`;
+    };
+    const pathsHtml = result.paths.length
+      ? result.paths.map(chain => {
+        const endpoint = chain.endpoint;
+        const endpointHtml = endpoint
+          ? `<span class="cv-impact-arrow" aria-hidden="true">→</span><span class="cv-impact-kind" data-kind="${escape(endpoint.kind)}">${escape(endpoint.kind)}</span>${anchorButton(endpoint)}`
+          : '';
+        return `<div class="cv-impact-row"><div class="cv-impact-flow"><span class="cv-impact-changed-path">${escape(chain.changed)}</span><span class="cv-impact-arrow" aria-hidden="true">→</span>${anchorButton(chain.importer)}${endpointHtml}</div><div class="cv-impact-lines"><code class="cv-impact-line">${escape(chain.importer.text)}</code>${endpoint ? `<code class="cv-impact-line">${escape(endpoint.text)}</code>` : ''}</div></div>`;
+      }).join('')
+      : '<p class="cv-impact-empty">No verified impact paths found. Existing diff and review actions remain available.</p>';
+    const unresolvedHtml = result.unresolved.length
+      ? `<h3 class="cv-impact-heading">Unresolved (not verified)</h3><ul class="cv-impact-unresolved">${result.unresolved.map(item => `<li class="cv-impact-unresolved-item" data-kind="${escape(item.kind)}"><span class="cv-impact-unresolved-kind">${escape(IMPACT_UNRESOLVED[item.kind] ?? item.kind)}</span><span class="cv-impact-from">${escape(item.from)}:${item.line}</span><span class="cv-impact-detail">${escape(item.detail)}</span>${item.text ? `<code class="cv-impact-line">${escape(item.text)}</code>` : ''}</li>`).join('')}</ul>`
+      : '';
+    impactPanel.innerHTML = `<div class="cv-impact-head"><h2 class="cv-impact-title">Impact paths</h2><button type="button" class="cv-icon" data-cv-action="impact-close" title="Close impact paths" aria-label="Close impact paths">${icon('close')}</button></div><div class="cv-impact-provenance"><span class="cv-impact-source">${escape(result.label || 'Local working tree snapshot')}</span><span class="cv-impact-digest" title="${escape(result.snapshotDigest)}">sha256 ${escape(digestShort)}</span>${result.candidate ? `<span class="cv-impact-candidate" title="${escape(result.candidate)}">Candidate ${escape(candidateShort)}</span>` : ''}</div>${stale ? '<p class="cv-impact-stale" role="status">Stale: the candidate or working tree changed. Run Impact paths again.</p>' : ''}${result.truncated ? '<p class="cv-impact-note">Bounded scan: results truncated.</p>' : ''}<div class="cv-impact-changed">${changedHtml}</div><h3 class="cv-impact-heading">Verified paths</h3><div class="cv-impact-paths">${pathsHtml}</div>${unresolvedHtml}`;
+  }
+
+  function syncImpactStale(): void {
+    if (!impactResult || impactLoading) return;
+    const stale = impactStale || impactKey !== impactStateKey();
+    if (stale !== impactStale) {
+      impactStale = stale;
+      if (!impactPanel.hidden) renderImpact();
+    }
+  }
+
+  async function runImpact(): Promise<void> {
+    if (!deps.impact || disposed) return;
+    const token = ++impactToken;
+    const candidate = impactCandidate();
+    const filesForRun = visible().map(item => item.file);
+    const startKey = impactStateKey();
+    impactLoading = true;
+    impactPanel.hidden = false;
+    impactPanel.dataset.stale = 'false';
+    impactPanel.innerHTML = `<div class="cv-impact-loading" role="status">${icon('refresh')}<span>Scanning local working tree…</span></div>`;
+    try {
+      const result = await deps.impact({ candidate, files: filesForRun });
+      if (disposed || token !== impactToken) return;
+      impactResult = result;
+      impactKey = startKey;
+      impactStale = startKey !== impactStateKey();
+      impactLoading = false;
+      renderImpact();
+    } catch (reason) {
+      if (disposed || token !== impactToken) return;
+      impactLoading = false;
+      if (impactResult) renderImpact();
+      else impactPanel.hidden = true;
+      (deps.notifyError ?? deps.notify)(errorText(reason, 'Unable to compute impact paths'));
+    }
   }
 
   function setStat(entry: Entry): void {
@@ -436,6 +534,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       else sync(wanted);
     }
     totals();
+    syncImpactStale();
   }
 
   function sync(wanted: { file: GitFile; staged: boolean }[]): void {
@@ -656,6 +755,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
           { id: 'unstage-all', label: 'Unstage all', icon: 'minimize', disabled: !staged.length },
           { id: 'commit', label: 'Commit…', icon: 'check', disabled: !status?.isRepo },
           ...(deps.generate ? [{ id: 'ai-commit', label: 'Write commit message with AI…', icon: 'spark', disabled: !staged.length }] : []),
+          ...(deps.impact ? [{ id: 'impact', label: 'Impact paths', icon: 'search', disabled: !status?.isRepo || !files().length }] : []),
           { id: 'refresh', label: 'Refresh', icon: 'refresh' },
           ...(deps.worktree ? [{ id: 'worktree', label: 'Create isolated worktree…', icon: 'branch' }] : []),
         ], id => {
@@ -663,6 +763,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
           else if (id === 'unstage-all' && staged.length) void run(deps.stage(staged, false), 'Unable to unstage files');
           else if (id === 'commit') openCommit();
           else if (id === 'ai-commit') openCommit(true);
+          else if (id === 'impact') void runImpact();
           else if (id === 'refresh') { deps.refresh(); if (scope === 'branch') void loadCompare(); }
           else if (id === 'worktree') deps.worktree?.();
         });
@@ -671,6 +772,8 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       case 'toggle': toggle(path); totals(); break;
       case 'copy': copy(path); break;
       case 'file-menu': fileMenu(target, path); break;
+      case 'impact-open': if (target.dataset.path) deps.openFile(target.dataset.path); break;
+      case 'impact-close': impactPanel.hidden = true; break;
       case 'retry': deps.refresh(); break;
       case 'retry-file': { const entry = entries.get(path); if (entry) { reset(entry); void load(entry); } break; }
     }

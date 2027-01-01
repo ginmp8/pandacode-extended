@@ -143,14 +143,58 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   let pendingZipReplacement: string | null = null;
   let unsub: (() => void) | undefined;
   let firstLoad = true, refreshing = false, loadFailed = false, refreshSerial = 0;
+  // listReady means the installed list was validated by the latest skills_list read.
+  // listValidated records whether any list read has ever succeeded, so a later
+  // failure can show the preserved list as stale/read-only instead of as current.
+  let listReady = false, listValidated = false;
   let toast = '', toastTimer: ReturnType<typeof setTimeout> | undefined;
-  let pendingActivation: {id:string;harness:string}|null = null;
-  let pendingReplacement: {id:string;harness:string;acknowledge:boolean}|null = null;
+  type PendingActivation = {id:string;harness:string;sha256:string};
+  type PendingReplacement = {id:string;harness:string;acknowledge:boolean;sha256:string;acknowledged:string|null};
+  type PendingUninstall = {id:string;sha256:string;acknowledged:string|null};
+  let pendingActivation: PendingActivation|null = null;
+  let pendingReplacement: PendingReplacement|null = null;
   const collapsedFiles = new Set<string>();
-  let pendingUninstall: string|null = null, tryHarness = '';
+  let pendingUninstall: PendingUninstall|null = null, tryHarness = '';
   const esc = (s: unknown) => escape(s);
+  const STALE_LIST_ERROR = 'The installed skill list is stale and read-only. Refresh before changing, uninstalling or trying skills.';
+  const STALE_CONFIRMATION_ERROR = 'This confirmation is stale because the skill changed or is no longer in the current list. Refresh and review the skill before continuing.';
+  const CONFIRMATION_CLEARED_ERROR = 'An open skill confirmation was cleared because the skill changed or is no longer in the current list. Review the current skill before continuing.';
   type ReadResult<T> = {ok:true; value:T} | {ok:false; error:string};
   const offInSkills = (item: SkillItem): boolean => managerReady && (managerOff.has(item.name) || managerOff.has(item.id));
+  const currentSkill = (id: string): SkillItem | undefined => installed.find(entry => entry.id === id);
+  const activationConsentApplies = (item: SkillItem): boolean => item.findings.length > 0 && item.acknowledged !== item.sha256;
+  const pendingActivationMatches = (item: SkillItem): boolean =>
+    !!pendingActivation && pendingActivation.id === item.id && pendingActivation.sha256 === item.sha256 && activationConsentApplies(item);
+  const pendingReplacementMatches = (item: SkillItem | undefined): boolean =>
+    !!item && !!pendingReplacement && pendingReplacement.id === item.id
+    && pendingReplacement.sha256 === item.sha256
+    && pendingReplacement.acknowledged === item.acknowledged
+    && pendingReplacement.acknowledge === activationConsentApplies(item)
+    && (!matrixReady || matrix.harnesses.some(row => row.harness === pendingReplacement!.harness));
+  const pendingUninstallMatches = (item: SkillItem | undefined): boolean =>
+    !!item && !!pendingUninstall && pendingUninstall.id === item.id
+    && pendingUninstall.sha256 === item.sha256
+    && pendingUninstall.acknowledged === item.acknowledged;
+  function clearPendingConfirmations(): void {
+    pendingActivation = null; pendingReplacement = null; pendingUninstall = null;
+  }
+  function reconcilePendingConfirmations(): void {
+    let cleared = false;
+    if (pendingActivation) {
+      const item = currentSkill(pendingActivation.id);
+      const harnessAvailable = !matrixReady || matrix.harnesses.some(row => row.harness === pendingActivation!.harness);
+      if (!item || item.sha256 !== pendingActivation.sha256 || !activationConsentApplies(item) || !harnessAvailable) {
+        pendingActivation = null; cleared = true;
+      }
+    }
+    if (pendingReplacement && !pendingReplacementMatches(currentSkill(pendingReplacement.id))) {
+      pendingReplacement = null; cleared = true;
+    }
+    if (pendingUninstall && !pendingUninstallMatches(currentSkill(pendingUninstall.id))) {
+      pendingUninstall = null; cleared = true;
+    }
+    if (cleared) error = CONFIRMATION_CLEARED_ERROR;
+  }
   async function readResult<T>(command: string, args?: Record<string, unknown>): Promise<ReadResult<T>> {
     try { return {ok:true, value:await options.call<T>(command, args)}; }
     catch (cause) { return {ok:false, error:message(cause)}; }
@@ -201,12 +245,36 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
 
   async function setHarnessEnabled(id: string, harness: string, enabled: boolean, acknowledge = false, replaceExisting = false): Promise<void> {
     if (busy || operation?.state === 'running' || !matrixReady) return;
-    const item = installed.find(entry => entry.id === id);
-    if (!item || !matrix.harnesses.some(row=>row.harness===harness)) return;
-    if (enabled && item.findings.length && item.acknowledged !== item.sha256 && !acknowledge) {
-      pendingActivation={id,harness}; draw(); return;
+    if (!listReady) {
+      if (pendingActivation?.id === id) pendingActivation = null;
+      if (pendingReplacement?.id === id) pendingReplacement = null;
+      error = STALE_LIST_ERROR; draw(); return;
     }
-    pendingActivation=null; pendingReplacement=null; busy=true;
+    const item = currentSkill(id);
+    if (!item || !matrix.harnesses.some(row=>row.harness===harness)) {
+      if (!item) {
+        if (pendingActivation?.id === id) pendingActivation = null;
+        if (pendingReplacement?.id === id) pendingReplacement = null;
+        error = 'That skill is no longer in the current list. Refresh and review the list before continuing.'; draw();
+      }
+      return;
+    }
+    if (enabled && replaceExisting) {
+      const pending = pendingReplacement;
+      if (!pending || pending.harness !== harness || !pendingReplacementMatches(item)) {
+        pendingReplacement = null; error = STALE_CONFIRMATION_ERROR; draw(); return;
+      }
+    }
+    if (enabled && acknowledge && !replaceExisting) {
+      const pending = pendingActivation;
+      if (!pending || pending.id !== id || pending.harness !== harness || pending.sha256 !== item.sha256 || !activationConsentApplies(item)) {
+        pendingActivation = null; error = STALE_CONFIRMATION_ERROR; draw(); return;
+      }
+    }
+    if (enabled && item.findings.length && item.acknowledged !== item.sha256 && !acknowledge) {
+      pendingActivation={id,harness,sha256:item.sha256}; pendingReplacement=null; draw(); return;
+    }
+    clearPendingConfirmations(); busy=true;
     busyLabel=`${enabled?'Enabling':'Disabling'} ${item.name} for ${harnessLabel(harness)}…`; error=''; draw();
     try {
       const change = enabled
@@ -222,7 +290,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       const detail=message(cause);
       toast='';
       if(enabled && !replaceExisting && detail.includes('already exists and PandaCode did not create it.')) {
-        pendingReplacement={id,harness,acknowledge};
+        pendingReplacement={id,harness,acknowledge,sha256:item.sha256,acknowledged:item.acknowledged};
         error='';
       } else error=detail;
     }
@@ -234,14 +302,24 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     }
   }
 
-  async function uninstall(id: string): Promise<void> {
+  async function uninstall(id: string, expectedSha?: string): Promise<void> {
     if (busy || operation?.state === 'running') return;
-    const item=installed.find(entry=>entry.id===id);
-    if (!item || item.activations.length || pendingUninstall!==id) return;
+    if (!listReady) {
+      pendingUninstall = null; error = STALE_LIST_ERROR; draw(); return;
+    }
+    const item=currentSkill(id);
+    if (!item) {
+      pendingUninstall=null; error='That skill is no longer in the current list. Refresh and review the list before uninstalling it.'; draw(); return;
+    }
+    if (item.activations.length) return;
+    const pending = pendingUninstall;
+    if (!pending || !pendingUninstallMatches(item) || (expectedSha !== undefined && pending.sha256 !== expectedSha)) {
+      pendingUninstall=null; error=STALE_CONFIRMATION_ERROR; draw(); return;
+    }
     busy=true; busyLabel=`Uninstalling ${item.name}…`; error=''; draw();
     try {
       await options.call<SkillItem[]>('skills_remove',{id});
-      pendingUninstall=null; pendingActivation=null;
+      clearPendingConfirmations();
       await refresh();
       success(`${item.name} uninstalled from the PandaCode library.`);
     } catch (cause) { error=message(cause); }
@@ -250,10 +328,12 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
 
   async function tryInstalledSkill(id: string): Promise<void> {
     if (busy || operation?.state === 'running' || !matrixReady || !managerReady) return;
-    const item=installed.find(entry=>entry.id===id);
-    const available=item && !offInSkills(item) ? matrix.harnesses.filter(row=>row.installed && currentUserActivation(item,row.harness)) : [];
+    if (!listReady) { error = STALE_LIST_ERROR; draw(); return; }
+    const item=currentSkill(id);
+    if (!item) { error='That skill is no longer in the current list. Refresh and review the list before trying it in chat.'; draw(); return; }
+    const available=!offInSkills(item) ? matrix.harnesses.filter(row=>row.installed && currentUserActivation(item,row.harness)) : [];
     const harness=available.find(row=>row.harness===tryHarness)?.harness ?? available[0]?.harness;
-    if (!item || !harness) return;
+    if (!harness) return;
     busy=true; busyLabel=`Opening ${item.name} in chat…`; error=''; draw();
     try { await options.trySkill(id,harness); }
     catch(cause) { error=message(cause); }
@@ -275,6 +355,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     const retryable = values.filter(entry => entry.phase === 'failed');
     const canRetry = op.state !== 'running' && retryable.length > 0
       && (op.kind === 'sync' || (op.kind === 'github' && !!op.snapshot));
+    const syncRetryBlocked = op.kind === 'sync' && !listReady;
     return `<section class="customize-operation ds-card" aria-label="Skill operation status" aria-live="off">
       <div class="customize-operation-title">
         <div><h3>${esc(title)}</h3><p>${esc(op.source)}${op.revision ? ` · <code>${esc(shaShort(op.revision))}</code>` : ''}</p></div>
@@ -287,7 +368,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       <div class="customize-operation-actions">
         <button type="button" class="secondary-button" data-customize="view-installed">View installed skills</button>
         ${canConfirmZip ? '<button type="button" class="customize-primary" data-customize="confirm-zip-replace">Confirm ZIP replacement</button>' : ''}
-        ${canRetry ? `<button type="button" class="secondary-button" data-customize="retry-failed">Retry failed (${retryable.length})</button>` : ''}
+        ${canRetry ? `<button type="button" class="secondary-button" data-customize="retry-failed" ${syncRetryBlocked ? 'disabled title="Refresh the installed skill list before retrying synchronization"' : ''}>Retry failed (${retryable.length})</button>` : ''}
       </div>
     </section>`;
   }
@@ -509,7 +590,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
         </button>
         <span class="customize-skill-trailing">
           <small class="customize-skill-activity ${active && live ? 'customize-active-text' : ''}">${active ? plural(active,'activation') : 'Not enabled'}</small>
-          ${!webMode && item.source.kind === 'github' ? `<button type="button" class="secondary-button" data-customize="sync-skill" data-id="${esc(item.id)}" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Sync</button>` : ''}
+          ${!webMode && item.source.kind === 'github' ? `<button type="button" class="secondary-button" data-customize="sync-skill" data-id="${esc(item.id)}" ${busy || operation?.state === 'running' || !listReady ? 'disabled' : ''}>Sync</button>` : ''}
         </span>
       </li>`;
     };
@@ -529,7 +610,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       <div class="customize-source-actions">
         <button type="button" class="secondary-button" data-customize="edit-source" data-id="${esc(source.id)}" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Edit selection</button>
         <button type="button" class="secondary-button" data-customize="change-source-ref" data-id="${esc(source.id)}" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Change ref</button>
-        <button type="button" class="secondary-button" data-customize="sync-source" data-id="${esc(source.id)}" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Sync source</button>
+        <button type="button" class="secondary-button" data-customize="sync-source" data-id="${esc(source.id)}" ${busy || operation?.state === 'running' || !listReady ? 'disabled' : ''}>Sync source</button>
         <button type="button" class="secondary-button" data-customize="remove-source" data-id="${esc(source.id)}" ${operation?.state === 'running' && operation.kind === 'github' && operation.snapshot?.repo === source.repo && operation.snapshot?.path === source.path && operation.snapshot?.gitRef === source.gitRef ? 'disabled title="Finish importing this source before removing it"' : ''}>${pendingRemove === source.id ? 'Confirm remove' : 'Remove source'}</button>
       </div>
     </li>`).join('');
@@ -538,7 +619,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
         <div><h3>Automatic synchronization</h3><p>Check previously imported GitHub skills once when PandaCode starts. No continuous polling or new-skill installation.</p></div>
         <label class="customize-switch"><input type="checkbox" data-customize-toggle="startup-sync" ${policy.autoOnStart ? 'checked' : ''} ${busy ? 'disabled' : ''}>On startup</label>
       </div>
-      <div class="customize-source-heading"><h3>Saved GitHub sources</h3><button type="button" class="secondary-button" data-customize="sync-all" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Sync all GitHub skills</button></div>
+      <div class="customize-source-heading"><h3>Saved GitHub sources</h3><button type="button" class="secondary-button" data-customize="sync-all" ${busy || operation?.state === 'running' || !listReady ? 'disabled' : ''}>Sync all GitHub skills</button></div>
       ${rows ? `<ul class="customize-source-list">${rows}</ul>` : '<div class="customize-empty">No saved sources. Import selected GitHub skills to save a source.</div>'}
     </section>`;
   }
@@ -580,7 +661,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     const selectable = matrix.harnesses.filter(row => row.installed || item.activations.some(a => a.harness === row.harness));
     const projectCount = item.activations.filter(a=>a.scope==='project').length;
     const switchedOffInSkills = offInSkills(item);
-    const tryReady = matrixReady && managerReady;
+    const tryReady = listReady && matrixReady && managerReady;
     const available = tryReady ? selectable.filter(row=>row.installed && !switchedOffInSkills && currentUserActivation(item,row.harness)) : [];
     const picked = available.find(row=>row.harness===tryHarness)?.harness ?? available[0]?.harness ?? '';
     const harnesses = selectable.map(row => {
@@ -591,14 +672,14 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
           ? (!managerReady ? 'Installed; Skills Manager status unavailable'
             : switchedOffInSkills ? 'Installed; off in Skills' : 'Enabled')
           : state === 'outdated' ? 'Update requires reactivation' : state === 'drifted' ? 'Edited on disk' : 'Missing harness files';
-      const locked = busy || operation?.state==='running' || !matrixReady || (!row.installed && !enabled);
+      const locked = busy || operation?.state==='running' || !listReady || !matrixReady || (!row.installed && !enabled);
       return `<div class="customize-harness-row">
         <label><span><strong>${esc(harnessLabel(row.harness))}</strong><small>${esc(status)}</small></span>
           <input type="checkbox" data-customize-harness="${esc(row.harness)}" data-id="${esc(item.id)}"
           aria-label="Enable ${esc(item.name)} for ${esc(harnessLabel(row.harness))}" ${enabled?'checked':''}
           ${locked ? 'disabled':''}></label>
         ${enabled && state !== 'active' && state !== 'prompt' && row.installed ?
-          `<button type="button" class="secondary-button" data-customize="reactivate-skill" data-id="${esc(item.id)}" data-harness="${esc(row.harness)}" ${busy || !matrixReady ? 'disabled':''}>Reactivate</button>` : ''}
+          `<button type="button" class="secondary-button" data-customize="reactivate-skill" data-id="${esc(item.id)}" data-harness="${esc(row.harness)}" ${busy || !listReady || !matrixReady ? 'disabled':''}>Reactivate</button>` : ''}
       </div>`;
     }).join('');
     const harnessAvailability = selectable.length
@@ -606,29 +687,29 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       : matrixReady
         ? '<p class="customize-help">No supported harness is installed. Install a harness to enable this skill.</p>'
         : '<p class="customize-help customize-unavailable" role="status">Harness activation status is unavailable. Refresh to retry; PandaCode cannot tell which harnesses are installed.</p>';
-    const readinessNotices = `${!matrixReady ? '<p class="customize-help customize-unavailable" role="status">Harness activation status is unavailable. Refresh to retry before enabling, disabling or trying skills.</p>' : ''}${!managerReady ? '<p class="customize-help customize-unavailable" role="status">Skills Manager switch status is unavailable. Refresh to retry before trying skills in chat.</p>' : ''}`;
-    const consent = pendingActivation?.id === item.id ? `<div class="customize-skill-consent" role="alert">
-      <p class="customize-warning">Review ${plural(item.findings.length,'safety finding')} before enabling ${esc(item.name)} for ${esc(harnessLabel(pendingActivation.harness))}.</p>
+    const readinessNotices = `${!listReady && listValidated ? '<p class="customize-help customize-unavailable" role="status">The installed skill list is stale and read-only. Refresh to reload the current skills before enabling, disabling, uninstalling or trying them.</p>' : ''}${!matrixReady ? '<p class="customize-help customize-unavailable" role="status">Harness activation status is unavailable. Refresh to retry before enabling, disabling or trying skills.</p>' : ''}${!managerReady ? '<p class="customize-help customize-unavailable" role="status">Skills Manager switch status is unavailable. Refresh to retry before trying skills in chat.</p>' : ''}`;
+    const consent = listReady && pendingActivationMatches(item) ? `<div class="customize-skill-consent" role="alert" data-sha256="${esc(pendingActivation!.sha256)}">
+      <p class="customize-warning">Review ${plural(item.findings.length,'safety finding')} before enabling ${esc(item.name)} for ${esc(harnessLabel(pendingActivation!.harness))}.</p>
       <ul>${item.findings.map(f=>`<li>${esc(f.rule)} · ${esc(f.file)}:${f.line}</li>`).join('')}</ul>
       <div class="customize-inline-actions"><button type="button" class="secondary-button" data-customize="cancel-activation">Cancel</button>
-        <button type="button" class="customize-primary" data-customize="confirm-activation" data-id="${esc(item.id)}" data-harness="${esc(pendingActivation.harness)}" ${busy || !matrixReady ? 'disabled' : ''}>I reviewed the findings. Enable anyway</button></div>
+        <button type="button" class="customize-primary" data-customize="confirm-activation" data-id="${esc(item.id)}" data-harness="${esc(pendingActivation!.harness)}" data-sha256="${esc(pendingActivation!.sha256)}" ${busy || !listReady || !matrixReady ? 'disabled' : ''}>I reviewed the findings. Enable anyway</button></div>
       </div>` : '';
-    const replacement = pendingReplacement?.id === item.id ? `<div class="customize-replace-confirm" role="alert">
-      <strong>Replace the existing ${esc(harnessLabel(pendingReplacement.harness))} skill?</strong>
+    const replacement = listReady && pendingReplacementMatches(item) ? `<div class="customize-replace-confirm" role="alert" data-sha256="${esc(pendingReplacement!.sha256)}">
+      <strong>Replace the existing ${esc(harnessLabel(pendingReplacement!.harness))} skill?</strong>
       <p>An unmanaged skill folder already exists at this harness location. PandaCode will move it to a backup outside the harness skill directory before installing ${esc(item.name)}. The original files will not be deleted.</p>
       <div class="customize-inline-actions">
         <button type="button" class="secondary-button" data-customize="cancel-replacement">Cancel</button>
-        <button type="button" class="customize-primary" data-customize="confirm-replacement" data-id="${esc(item.id)}" data-harness="${esc(pendingReplacement.harness)}" ${busy || !matrixReady ? 'disabled' : ''}>Back up and replace</button>
+        <button type="button" class="customize-primary" data-customize="confirm-replacement" data-id="${esc(item.id)}" data-harness="${esc(pendingReplacement!.harness)}" data-sha256="${esc(pendingReplacement!.sha256)}" ${busy || !listReady || !matrixReady ? 'disabled' : ''}>Back up and replace</button>
       </div>
     </div>` : '';
-    const confirm = pendingUninstall === item.id ? `<div class="customize-uninstall-confirm" role="alert">
+    const confirm = listReady && pendingUninstallMatches(item) ? `<div class="customize-uninstall-confirm" role="alert" data-sha256="${esc(pendingUninstall!.sha256)}">
       <strong>Uninstall ${esc(item.name)}?</strong>
       <p>${item.activations.length ?
         `Disable all ${plural(item.activations.length,'activation')} before uninstalling. Rules & library can turn off legacy activations everywhere, including project scopes.` :
         'This removes the skill package from the central library. Saved GitHub sources remain configured, but removed skills are not automatically reinstalled.'}</p>
       <div class="customize-inline-actions">
         <button type="button" class="secondary-button" data-customize="cancel-uninstall">Cancel uninstall</button>
-        <button type="button" class="customize-danger" data-customize="confirm-uninstall" data-id="${esc(item.id)}" ${item.activations.length || busy ? 'disabled':''}>Confirm uninstall</button>
+        <button type="button" class="customize-danger" data-customize="confirm-uninstall" data-id="${esc(item.id)}" data-sha256="${esc(pendingUninstall!.sha256)}" ${item.activations.length || busy || !listReady ? 'disabled':''}>Confirm uninstall</button>
       </div>
     </div>` : '';
     return `<div class="customize-lifecycle" aria-label="Manage installed skill">
@@ -640,15 +721,15 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       ${consent}
       ${replacement}
       <div class="customize-skill-footer">
-        <button type="button" class="customize-danger" data-customize="uninstall-skill" data-id="${esc(item.id)}" ${busy || operation?.state==='running'?'disabled':''}>Uninstall</button>
+        <button type="button" class="customize-danger" data-customize="uninstall-skill" data-id="${esc(item.id)}" ${busy || operation?.state==='running' || !listReady ?'disabled':''}>Uninstall</button>
         <div class="customize-try-controls">
           ${available.length > 1 ? `<label>Test with <select name="try-harness" aria-label="Harness for test chat">
             ${available.map(row=>`<option value="${esc(row.harness)}" ${row.harness===picked?'selected':''}>${esc(harnessLabel(row.harness))}</option>`).join('')}
           </select></label>` : (picked ? `<span>${esc(harnessLabel(picked))}</span>` : '')}
-          <button type="button" class="customize-primary" data-customize="try-skill" data-id="${esc(item.id)}" ${!picked || busy || operation?.state==='running' || !matrixReady || !managerReady ? 'disabled':''}>${icon('chat')}<span>Try in chat</span></button>
+          <button type="button" class="customize-primary" data-customize="try-skill" data-id="${esc(item.id)}" ${!picked || busy || operation?.state==='running' || !listReady || !matrixReady || !managerReady ? 'disabled':''}>${icon('chat')}<span>Try in chat</span></button>
         </div>
       </div>
-      ${picked ? '<p class="customize-help">Creates a new chat with /skillname prefilled. It does not send or run the skill automatically.</p>' : (matrixReady && managerReady ? '<p class="customize-help">Enable this skill for an installed harness at user scope to test it in a new chat.</p>' : '')}
+      ${picked ? '<p class="customize-help">Creates a new chat with /skillname prefilled. It does not send or run the skill automatically.</p>' : (listReady && matrixReady && managerReady ? '<p class="customize-help">Enable this skill for an installed harness at user scope to test it in a new chat.</p>' : '')}
       ${confirm}
     </div>`;
   }
@@ -763,6 +844,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       managerError ? `Skills Manager status unavailable: ${managerError}` : '',
     ].filter(Boolean);
     const availabilityNotices = [
+      !listReady && listValidated ? 'The installed skill list is stale and read-only because the latest refresh failed. Activation, uninstall, Try in chat and other list actions are disabled until a successful Refresh.' : '',
       !matrixReady ? 'Harness activation status is unavailable; activation controls and Try in chat are disabled until a successful Refresh.' : '',
       !managerReady ? 'Skills Manager switch status is unavailable; Try in chat is disabled until a successful Refresh.' : '',
     ].filter(Boolean);
@@ -836,15 +918,23 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
 
   function applyListResult(read: ReadResult<SkillItem[]>): void {
     if (read.ok) {
-      installed=read.value; listError=''; loadFailed=false; pruneUninstalledTabs();
+      installed=read.value; listError=''; loadFailed=false;
+      listReady=true; listValidated=true;
+      reconcilePendingConfirmations();
+      pruneUninstalledTabs();
     } else {
       listError=read.error;
+      listReady=false;
+      clearPendingConfirmations();
+      pendingZipReplacement=null;
       if (firstLoad || loadFailed) loadFailed=true;
     }
   }
   function applyMatrixResult(read: ReadResult<SkillMatrix>): void {
-    if (read.ok) { matrix=read.value; matrixReady=true; matrixError=''; }
-    else { matrixReady=false; matrixError=read.error; }
+    if (read.ok) {
+      matrix=read.value; matrixReady=true; matrixError='';
+      reconcilePendingConfirmations();
+    } else { matrixReady=false; matrixError=read.error; }
   }
 
   async function refresh(): Promise<void> {
@@ -880,6 +970,15 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
         if (disposed || serial !== refreshSerial) return;
         // Saved sources and sync policy are required desktop reads: fail the
         // refresh before committing anything, as the original Promise.all did.
+        // A failed skills_list read still marks the preserved list stale so it
+        // cannot masquerade as fresh after the required-read error surfaces.
+        if (!savedResult.ok || !policyResult.ok) {
+          if (!itemsResult.ok) {
+            listError=itemsResult.error; listReady=false;
+            clearPendingConfirmations(); pendingZipReplacement=null;
+            if (firstLoad || loadFailed) loadFailed=true;
+          }
+        }
         if (!savedResult.ok) throw new Error(savedResult.error);
         if (!policyResult.ok) throw new Error(policyResult.error);
         applyListResult(itemsResult);
@@ -1036,6 +1135,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
 
   async function synchronize(kind: 'skill'|'source'|'all'|'ids', id?: string, retryIds: string[] = []): Promise<void> {
     if (webMode || busy || operation?.state === 'running') return;
+    if (!listReady) { error=STALE_LIST_ERROR; draw(); return; }
     let entries: {path:string;name:string}[] = [], label = '';
     if (kind === 'skill') { const item=installed.find(x=>x.id===id); if (!item) return; entries=[{path:item.id,name:item.name}];label='Synchronizing skill'; }
     if (kind === 'source') {
@@ -1161,18 +1261,39 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       case 'tab-sources':if(!webMode){tab='sources';pendingRemove=null;draw();}break;
       case 'refresh':error='';void refresh();break;
       case 'dismiss-toast':toast='';draw();break;
-      case 'uninstall-skill':pendingUninstall=id;pendingActivation=null;draw();break;
+      case 'uninstall-skill':{
+        if(!listReady){pendingUninstall=null;error=STALE_LIST_ERROR;draw();break;}
+        const item=currentSkill(id);
+        if(!item){pendingUninstall=null;error='That skill is no longer in the current list. Refresh and review the list before uninstalling it.';draw();break;}
+        pendingUninstall={id,sha256:item.sha256,acknowledged:item.acknowledged};pendingActivation=null;pendingReplacement=null;draw();break;
+      }
       case 'cancel-uninstall':pendingUninstall=null;draw();break;
-      case 'confirm-uninstall':void uninstall(id);break;
+      case 'confirm-uninstall':void uninstall(id,button.dataset.sha256);break;
       case 'cancel-activation':pendingActivation=null;draw();break;
-      case 'confirm-activation':if(pendingActivation?.id===id && pendingActivation.harness===button.dataset.harness) void setHarnessEnabled(id,pendingActivation.harness,true,true);break;
-      case 'cancel-replacement':pendingReplacement=null;draw();break;
-      case 'confirm-replacement':
-        if(pendingReplacement?.id===id && pendingReplacement.harness===button.dataset.harness) {
-          const decision=pendingReplacement;
-          void setHarnessEnabled(id,decision.harness,true,decision.acknowledge,true);
+      case 'confirm-activation':{
+        const pending=pendingActivation, item=currentSkill(id);
+        if(!listReady || !pending || pending.id!==id || pending.harness!==button.dataset.harness || pending.sha256!==button.dataset.sha256
+          || !item || item.sha256!==pending.sha256 || !activationConsentApplies(item)) {
+          pendingActivation=null;
+          error=!listReady ? STALE_LIST_ERROR : STALE_CONFIRMATION_ERROR;
+          draw(); break;
         }
+        void setHarnessEnabled(id,pending.harness,true,true);
         break;
+      }
+      case 'cancel-replacement':pendingReplacement=null;draw();break;
+      case 'confirm-replacement':{
+        const pending=pendingReplacement, item=currentSkill(id);
+        if(!listReady || !pending || pending.id!==id || pending.harness!==button.dataset.harness || pending.sha256!==button.dataset.sha256
+          || !item || !pendingReplacementMatches(item)) {
+          pendingReplacement=null;
+          error=!listReady ? STALE_LIST_ERROR : STALE_CONFIRMATION_ERROR;
+          draw(); break;
+        }
+        const decision=pending;
+        void setHarnessEnabled(id,decision.harness,true,decision.acknowledge,true);
+        break;
+      }
       case 'toggle-file-folder':{
         if(!path)break;
         if(collapsedFiles.has(path))collapsedFiles.delete(path);else collapsedFiles.add(path);
@@ -1208,6 +1329,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
           const snap={...operation.snapshot,paths:[...operation.packages.values()].filter(entry=>entry.phase==='failed').map(entry=>entry.path)};
           if(snap.paths.length)void importSelected(snap);
         }else if(operation?.kind==='sync'){
+          if(!listReady){error=STALE_LIST_ERROR;draw();break;}
           const ids=[...operation.packages.values()].filter(entry=>entry.phase==='failed').map(entry=>entry.path);
           if(ids.length)void synchronize('ids',undefined,ids);
         }

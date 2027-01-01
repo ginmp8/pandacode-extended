@@ -798,6 +798,31 @@ async function clearFailure(page: Page, command: string): Promise<void> {
   }, command);
 }
 
+/** Deterministically change fields on listed library items without mutating the native fixture. */
+async function patchListedSkill(page: Page, id: string, patch: Record<string, unknown>): Promise<void> {
+  await page.evaluate(({id,patch}) => {
+    const skills=(window as any).__skills;
+    if(!skills.__baseCall) skills.__baseCall=skills.call.bind(skills);
+    const base=skills.__baseCall;
+    const patches={...(skills.__listPatches??{}),[id]:{...(skills.__listPatches?.[id]??{}),...patch}};
+    skills.__listPatches=patches;
+    skills.call=(command:string,args:Record<string,unknown> = {}) => {
+      const result=base(command,args);
+      if(command!=='skills_list') return result;
+      return result.map((item:any)=>patches[item.id] ? {...item,...patches[item.id]} : item);
+    };
+  }, {id,patch});
+}
+
+async function resetListedSkillPatches(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const skills=(window as any).__skills;
+    if(skills.__baseCall) skills.call=skills.__baseCall;
+    delete skills.__baseCall;
+    delete skills.__listPatches;
+  });
+}
+
 async function openCustomizeWeb(page: Page, options: {fail?: Record<string,string>; waitForSkill?: boolean} = {}): Promise<void> {
   await page.route('**/customize-skills-web-harness.html', route => route.fulfill({
     contentType: 'text/html',
@@ -1236,5 +1261,320 @@ test('desktop source and sync policy failures surface errors instead of silently
     await expect(page.locator('.customize-error')).toHaveCount(0);
     await expect(page.getByRole('button',{name:'Inspect Release notes'})).toBeVisible();
   }
+});
+
+test('web subsequent list failure keeps a stale read-only list and blocks list actions until Refresh recovers', async ({page}) => {
+  await openCustomizeWeb(page);
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  const claude = detail.getByRole('checkbox',{name:'Enable Release notes for Claude Code'});
+  const codex = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+  await claude.check();
+  await expect(claude).toBeChecked();
+  await codex.check();
+  await expect(codex).toBeChecked();
+  await page.evaluate(() => (window as any).__skills.edit('release-notes','codex','user'));
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(detail.getByRole('button',{name:'Reactivate'})).toBeVisible();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeEnabled();
+
+  await failCommand(page,'skills_list','Stubbed list refresh failed.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toContainText('Skill library unavailable: Stubbed list refresh failed.');
+  const stale = page.locator('.customize-notice.customize-unavailable');
+  await expect(stale).toContainText('The installed skill list is stale and read-only');
+  await expect(stale).toContainText('disabled until a successful Refresh');
+  await expect(page.locator('.customize-skill-list')).toContainText('Release notes');
+  await expect(page.locator('.customize-summary')).toHaveText('1 skill');
+  await expect(detail).toContainText('The installed skill list is stale and read-only');
+  await expect(claude).toBeChecked();
+  await expect(claude).toBeDisabled();
+  await expect(codex).toBeChecked();
+  await expect(codex).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Reactivate'})).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Uninstall',exact:true})).toBeDisabled();
+
+  const mutations = (calls: string[]) => calls.filter(command => ['skills_activate','skills_deactivate','skills_remove'].includes(command));
+  const before = await page.evaluate(() => ({calls:(window as any).__calls,tries:(window as any).__trySkillRequests}));
+  await page.evaluate(() => {
+    const input=document.querySelector<HTMLInputElement>('input[data-customize-harness="codex"][data-id="release-notes"]')!;
+    input.checked=false;
+    input.dispatchEvent(new Event('change',{bubbles:true}));
+  });
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>('[data-customize="reactivate-skill"]')!.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>('[data-customize="try-skill"]')!.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>('[data-customize="uninstall-skill"]')!.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await expect(page.locator('.customize-dialog-error')).toContainText('stale and read-only');
+  const after = await page.evaluate(() => ({calls:(window as any).__calls,tries:(window as any).__trySkillRequests}));
+  expect(mutations(after.calls)).toEqual(mutations(before.calls));
+  expect(after.tries).toEqual(before.tries);
+
+  await clearFailure(page,'skills_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(stale).toHaveCount(0);
+  await expect(detail).not.toContainText('The installed skill list is stale and read-only');
+  await expect(page.locator('.customize-summary')).toHaveText('1 skill');
+  await expect(claude).toBeEnabled();
+  await expect(codex).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Reactivate'})).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Uninstall',exact:true})).toBeEnabled();
+  await detail.getByRole('button',{name:'Try in chat'}).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__trySkillRequests))
+    .toEqual([{id:'release-notes',harness:'claude'}]);
+});
+
+test('web failed list refresh clears pending activation consent and a stale hash invalidates confirmation without host calls', async ({page}) => {
+  await openCustomizeWeb(page);
+  await page.evaluate(() => (window as any).__skills.importFolder('/tmp/setup','skill'));
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await page.getByRole('button',{name:'Inspect setup'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  const toggle = detail.getByRole('checkbox',{name:'Enable setup for Codex'});
+  await toggle.click();
+  await expect(detail.locator('.customize-skill-consent')).toBeVisible();
+
+  await failCommand(page,'skills_list','Stubbed setup list refresh failed.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-notice.customize-unavailable')).toContainText('The installed skill list is stale and read-only');
+  await expect(detail.locator('.customize-skill-consent')).toHaveCount(0);
+  await expect(detail.getByRole('button',{name:'I reviewed the findings. Enable anyway'})).toHaveCount(0);
+  await expect(toggle).toBeDisabled();
+  await clearFailure(page,'skills_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(toggle).toBeEnabled();
+  await expect(detail.locator('.customize-skill-consent')).toHaveCount(0);
+
+  await toggle.click();
+  await expect(detail.locator('.customize-skill-consent')).toBeVisible();
+  const oldSha = await detail.locator('.customize-skill-consent').getAttribute('data-sha256');
+  expect(oldSha).toMatch(/^[0-9a-f]{64}$/);
+  await expect(detail.getByRole('button',{name:'I reviewed the findings. Enable anyway'})).toHaveAttribute('data-sha256',oldSha!);
+  await page.evaluate(() => {
+    const button=document.querySelector<HTMLElement>('[data-customize="confirm-activation"]')!;
+    (window as any).__staleConfirm=button.cloneNode(true);
+  });
+  await patchListedSkill(page,'setup',{sha256:'f'.repeat(64)});
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(detail.locator('.customize-skill-consent')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-error')).toContainText('confirmation was cleared');
+  const beforeClick = await page.evaluate(() => (window as any).__calls.length);
+  await page.evaluate(() => {
+    const host=document.getElementById('host')!;
+    host.appendChild((window as any).__staleConfirm);
+    (window as any).__staleConfirm.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await expect(page.locator('.customize-dialog-error')).toContainText('stale');
+  expect((await page.evaluate(() => (window as any).__calls)).slice(beforeClick)).toEqual([]);
+  await expect(detail.locator('.customize-skill-consent')).toHaveCount(0);
+
+  await resetListedSkillPatches(page);
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(detail.locator('.customize-skill-consent')).toHaveCount(0);
+  await toggle.click();
+  await expect(detail.locator('.customize-skill-consent')).toBeVisible();
+  await patchListedSkill(page,'setup',{acknowledged:oldSha!});
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(detail.locator('.customize-skill-consent')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-error')).toContainText('confirmation was cleared');
+  expect(await page.evaluate(() => (window as any).__calls.filter((command:string)=>command==='skills_activate'))).toEqual([]);
+});
+
+test('desktop failed list refresh clears pending replacement and uninstall warnings and blocks actions until Refresh recovers', async ({page}) => {
+  await openCustomize(page);
+  await page.evaluate(() => (window as any).__skills.plantUnmanaged('release-notes','codex','user'));
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  const toggle = detail.getByRole('checkbox',{name:'Enable Release notes for Codex'});
+  await toggle.click();
+  await expect(detail.locator('.customize-replace-confirm')).toBeVisible();
+  await expect(detail.getByRole('button',{name:'Back up and replace'})).toBeEnabled();
+
+  await failCommand(page,'skills_list','Stubbed desktop list refresh failed.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toContainText('Skill library unavailable: Stubbed desktop list refresh failed.');
+  await expect(page.locator('.customize-notice.customize-unavailable')).toContainText('The installed skill list is stale and read-only');
+  await expect(page.locator('.customize-skill-list')).toContainText('Release notes');
+  await expect(detail.locator('.customize-replace-confirm')).toHaveCount(0);
+  await expect(toggle).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Try in chat'})).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Uninstall',exact:true})).toBeDisabled();
+
+  const mutations = (calls: string[]) => calls.filter(command => ['skills_activate','skills_deactivate','skills_remove'].includes(command));
+  const before = await page.evaluate(() => ({calls:(window as any).__calls,tries:(window as any).__trySkillRequests}));
+  await page.evaluate(() => {
+    const input=document.querySelector<HTMLInputElement>('input[data-customize-harness="codex"][data-id="release-notes"]')!;
+    input.checked=true;
+    input.dispatchEvent(new Event('change',{bubbles:true}));
+  });
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>('[data-customize="try-skill"]')!.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>('[data-customize="uninstall-skill"]')!.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  const after = await page.evaluate(() => ({calls:(window as any).__calls,tries:(window as any).__trySkillRequests}));
+  expect(mutations(after.calls)).toEqual(mutations(before.calls));
+  expect(after.tries).toEqual([]);
+  await expect(page.locator('.customize-dialog-error')).toContainText('stale and read-only');
+
+  await clearFailure(page,'skills_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(page.locator('.customize-notice.customize-unavailable')).toHaveCount(0);
+  await expect(detail.locator('.customize-replace-confirm')).toHaveCount(0);
+  await expect(toggle).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Uninstall',exact:true})).toBeEnabled();
+
+  await detail.getByRole('button',{name:'Uninstall',exact:true}).click();
+  await expect(detail.locator('.customize-uninstall-confirm')).toBeVisible();
+  await expect(detail.getByRole('button',{name:'Confirm uninstall'})).toBeEnabled();
+  await failCommand(page,'skills_list','Stubbed second desktop list refresh failed.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toContainText('Skill library unavailable: Stubbed second desktop list refresh failed.');
+  await expect(detail.locator('.customize-uninstall-confirm')).toHaveCount(0);
+  await expect(detail.getByRole('button',{name:'Uninstall',exact:true})).toBeDisabled();
+  await expect(detail.getByRole('button',{name:'Confirm uninstall'})).toHaveCount(0);
+  await clearFailure(page,'skills_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(detail.locator('.customize-uninstall-confirm')).toHaveCount(0);
+  await expect(toggle).toBeEnabled();
+  await expect(detail.getByRole('button',{name:'Uninstall',exact:true})).toBeEnabled();
+});
+
+test('desktop stale skill hash invalidates pending replacement and uninstall confirmations without host calls', async ({page}) => {
+  await openCustomize(page);
+  await page.evaluate(() => (window as any).__skills.plantUnmanaged('release-notes','codex','user'));
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  await detail.getByRole('checkbox',{name:'Enable Release notes for Codex'}).click();
+  await expect(detail.locator('.customize-replace-confirm')).toBeVisible();
+  const oldSha = await detail.locator('.customize-replace-confirm').getAttribute('data-sha256');
+  expect(oldSha).toMatch(/^[0-9a-f]{64}$/);
+  await page.evaluate(() => {
+    const button=document.querySelector<HTMLElement>('[data-customize="confirm-replacement"]')!;
+    (window as any).__staleReplacement=button.cloneNode(true);
+  });
+  await patchListedSkill(page,'release-notes',{sha256:'e'.repeat(64)});
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(detail.locator('.customize-replace-confirm')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-error')).toContainText('confirmation was cleared');
+  const beforeReplacementClick = await page.evaluate(() => (window as any).__calls.length);
+  await page.evaluate(() => {
+    const host=document.getElementById('host')!;
+    host.appendChild((window as any).__staleReplacement);
+    (window as any).__staleReplacement.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await expect(page.locator('.customize-dialog-error')).toContainText('stale');
+  expect((await page.evaluate(() => (window as any).__calls)).slice(beforeReplacementClick)
+    .filter((command:string)=>['skills_activate','skills_deactivate','skills_remove'].includes(command))).toEqual([]);
+  await expect(detail.locator('.customize-replace-confirm')).toHaveCount(0);
+
+  await resetListedSkillPatches(page);
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await detail.getByRole('button',{name:'Uninstall',exact:true}).click();
+  await expect(detail.locator('.customize-uninstall-confirm')).toBeVisible();
+  await expect(detail.locator('.customize-uninstall-confirm')).toHaveAttribute('data-sha256',oldSha!);
+  await page.evaluate(() => {
+    const button=document.querySelector<HTMLElement>('[data-customize="confirm-uninstall"]')!;
+    (window as any).__staleUninstall=button.cloneNode(true);
+  });
+  await patchListedSkill(page,'release-notes',{sha256:'d'.repeat(64)});
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(detail.locator('.customize-uninstall-confirm')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-error')).toContainText('confirmation was cleared');
+  const beforeUninstallClick = await page.evaluate(() => (window as any).__calls.length);
+  await page.evaluate(() => {
+    const host=document.getElementById('host')!;
+    host.appendChild((window as any).__staleUninstall);
+    (window as any).__staleUninstall.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await expect(page.locator('.customize-dialog-error')).toContainText('stale');
+  expect((await page.evaluate(() => (window as any).__calls)).slice(beforeUninstallClick)
+    .filter((command:string)=>['skills_activate','skills_deactivate','skills_remove'].includes(command))).toEqual([]);
+  await expect(detail.locator('.customize-uninstall-confirm')).toHaveCount(0);
+});
+
+test('desktop replacement confirmation is invalidated when acknowledgement state changes for the same hash', async ({page}) => {
+  await openCustomize(page);
+  await page.evaluate(() => {
+    const skills=(window as any).__skills;
+    skills.importFolder('/tmp/setup','skill');
+    skills.plantUnmanaged('setup','codex','user');
+  });
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await page.getByRole('button',{name:'Inspect setup'}).click();
+  const detail = page.getByRole('region',{name:'Read-only skill preview'});
+  await detail.getByRole('checkbox',{name:'Enable setup for Codex'}).click();
+  await expect(detail.locator('.customize-skill-consent')).toBeVisible();
+  await detail.getByRole('button',{name:'I reviewed the findings. Enable anyway'}).click();
+  await expect(detail.locator('.customize-replace-confirm')).toBeVisible();
+  const oldSha = await detail.locator('.customize-replace-confirm').getAttribute('data-sha256');
+  expect(oldSha).toMatch(/^[0-9a-f]{64}$/);
+  await page.evaluate(() => {
+    const button=document.querySelector<HTMLElement>('[data-customize="confirm-replacement"]')!;
+    (window as any).__staleAckReplacement=button.cloneNode(true);
+  });
+
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(detail.locator('.customize-replace-confirm')).toHaveCount(0);
+  await expect(page.locator('.customize-dialog-error')).toContainText('confirmation was cleared');
+  const before = await page.evaluate(() => (window as any).__calls.length);
+  await page.evaluate(() => {
+    const host=document.getElementById('host')!;
+    host.appendChild((window as any).__staleAckReplacement);
+    (window as any).__staleAckReplacement.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await expect(page.locator('.customize-dialog-error')).toContainText('stale');
+  expect((await page.evaluate(() => (window as any).__calls)).slice(before)
+    .filter((command:string)=>['skills_activate','skills_deactivate','skills_remove'].includes(command))).toEqual([]);
+  await expect(detail.locator('.customize-replace-confirm')).toHaveCount(0);
+});
+
+test('desktop stale list disables failed sync Retry and blocks the handler until Refresh recovers', async ({page}) => {
+  await openCustomize(page);
+  await page.getByRole('button',{name:'Add',exact:true}).click();
+  await page.getByRole('menuitem',{name:'GitHub link'}).click();
+  await page.getByRole('textbox',{name:'GitHub URL'}).fill('https://github.com/you/agent-skills');
+  await page.getByRole('button',{name:'Scan repository'}).click();
+  await page.getByRole('region',{name:'Discovered GitHub skills'}).getByRole('checkbox').nth(1).check();
+  await page.getByRole('button',{name:'Import selected (1)'}).click();
+  await expect(page.getByRole('region',{name:'Skill operation status'})).toContainText('Completed successfully');
+  await page.evaluate(() => { (window as any).__scenario='sync-busy'; });
+  await page.getByRole('button',{name:'GitHub sources'}).click();
+  await page.getByRole('button',{name:'Sync all GitHub skills'}).click();
+  const status = page.getByRole('region',{name:'Skill operation status'});
+  await expect(status).toContainText('Operation failed');
+  const retry = status.getByRole('button',{name:/Retry failed/});
+  await expect(retry).toBeEnabled();
+
+  await failCommand(page,'skills_list','Stubbed list refresh failed.');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-notice.customize-unavailable')).toContainText('The installed skill list is stale and read-only');
+  await expect(retry).toBeDisabled();
+  const before = await page.evaluate(() => (window as any).__calls.length);
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>('[data-customize="retry-failed"]')!.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  });
+  await expect(page.locator('.customize-error:not(.customize-read-error)')).toContainText('stale and read-only');
+  const staleCalls = await page.evaluate(() => (window as any).__calls);
+  expect(staleCalls.slice(before)).not.toContain('skills_sync_tracked');
+  expect(staleCalls.slice(before)).toEqual([]);
+
+  await clearFailure(page,'skills_list');
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await expect(page.locator('.customize-read-error')).toHaveCount(0);
+  await expect(page.locator('.customize-notice.customize-unavailable')).toHaveCount(0);
+  await expect(retry).toBeEnabled();
 });
 

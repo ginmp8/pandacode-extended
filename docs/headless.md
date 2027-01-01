@@ -345,8 +345,14 @@ The server web allowlist and blocked commands are not widened. Missing or invali
 tokens get `401` before dispatch, and authenticated blocked commands get `403` without
 dispatch. If the installed list, matrix or Skills Manager fails, the UI keeps the last
 validated state or marks it unavailable, shows the failure, and disables dependent actions
-— including activation and **Try in chat** — until a successful **Refresh**; a manager
-failure never implies **Try in chat** is available.
+— including activation and **Try in chat** — until a successful **Refresh**. A failed
+`skills_list` refresh marks the existing installed list stale/read-only with an explicit
+notice, disables all list-backed controls and handlers (activation toggle and reactivation,
+replacement, uninstall, synchronization and source-sync, failed-sync **Retry failed**, and
+**Try in chat**), clears pending activation, replacement and uninstall confirmations/previews,
+and invalidates those confirmations whose current skill ID, SHA-256 or acknowledgement state
+changed. A successful **Refresh** restores fresh list-ready
+controls and actions; a manager failure never implies **Try in chat** is available.
 
 Browser-preview Playwright tests stub the bridge and do not run a real **Try in chat**
 conversation end to end; Rust gate tests cover the `401` and `403` refusals.

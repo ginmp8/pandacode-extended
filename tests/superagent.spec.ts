@@ -1,5 +1,5 @@
 import { test, expect, chromium, type Page, type Locator, type BrowserContext } from '@playwright/test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -141,6 +141,8 @@ async function mountNativeFixture(page: Page, options: {
       .saFixtureCouncilObservation=value=>{councilObservation=value as typeof councilObservation;};
     const mutations:Array<{command:string;args:Record<string,unknown>}>=[];
     const reads:Array<{command:string;args:Record<string,unknown>}>=[];
+    const timelineCalls:Array<{command:string;args:Record<string,unknown>}>=[];
+    (window as unknown as {saFixtureTimelineCalls:typeof timelineCalls}).saFixtureTimelineCalls=timelineCalls;
     let omitRunAssignmentOnRefresh=false;
     (window as unknown as {saFixtureOmitRunAssignment:()=>void})
       .saFixtureOmitRunAssignment=()=>{omitRunAssignmentOnRefresh=true;};
@@ -432,6 +434,58 @@ async function mountNativeFixture(page: Page, options: {
           throw Error('Stale archived Demand');
         mutations.push({command,args});archivedTicket=false;
         return undefined as never;
+      }
+      if(command==='superagent_timeline_export'){
+        timelineCalls.push({command,args});
+        if(args.ticketId!=='demand-1')throw Error('Ticket not found.');
+        const assignmentId=args.assignmentId;
+        if(assignmentId!==undefined && assignmentId!=='attempt-1')
+          throw Error('Assignment not found for Ticket.');
+        const assignmentScope=assignmentId==='attempt-1';
+        const events=assignmentScope
+          ? [
+              {relativeMs:0,kind:'assignment_created',attempt:1,localCorrelation:'attempt:1'},
+              {relativeMs:110,kind:'audit_native_dispatch_claimed',attempt:1,localCorrelation:'attempt:1'},
+              {relativeMs:250,kind:'assignment_terminal',attempt:1,localCorrelation:'attempt:1',state:'failed'},
+            ]
+          : [
+              {relativeMs:0,kind:'ticket_created'},
+              {relativeMs:120,kind:'audit_admitted'},
+              {relativeMs:150,kind:'assignment_created',attempt:1,localCorrelation:'attempt:1'},
+              {relativeMs:260,kind:'audit_native_dispatch_claimed',attempt:1,localCorrelation:'attempt:1'},
+              {relativeMs:420,kind:'assignment_terminal',attempt:1,localCorrelation:'attempt:1',state:'finished'},
+              {relativeMs:520,kind:'assignment_created',attempt:2,localCorrelation:'attempt:2'},
+              {relativeMs:640,kind:'audit_manual_retry'},
+              {relativeMs:780,kind:'assignment_terminal',attempt:2,localCorrelation:'attempt:2',state:'failed'},
+              {relativeMs:900,kind:'ticket_terminal',state:'failed'},
+            ];
+        const json=JSON.stringify({
+          root:'pandacode.superagent.redacted-timeline',version:1,
+          scope:assignmentScope?{kind:'assignment',attempt:1}:{kind:'ticket'},
+          captureCoverage:'unknown',
+          omissions:assignmentScope?{kind:'unknown'}:{kind:'known',count:4},
+          unknownAuditEventCount:assignmentScope?0:2,
+          events,
+        });
+        (window as unknown as {saFixtureTimelineExportJson:string}).saFixtureTimelineExportJson=json;
+        return json as never;
+      }
+      if(command==='superagent_timeline_import'){
+        timelineCalls.push({command,args});
+        const json=String(args.json??'');
+        if(new TextEncoder().encode(json).length>65536)
+          throw Error('Redacted timeline JSON exceeds the size limit.');
+        let document:Record<string,unknown>;
+        try{
+          const parsed:unknown=JSON.parse(json);
+          if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))
+            throw Error('Invalid');
+          document=parsed as Record<string,unknown>;
+        }catch{throw Error('Invalid redacted timeline JSON.');}
+        if(document.root!=='pandacode.superagent.redacted-timeline')
+          throw Error('Unsupported redacted timeline root.');
+        if(document.version!==1)throw Error('Unsupported redacted timeline version.');
+        return JSON.stringify(document) as never;
       }
       throw Error('Unexpected native command: '+command);
     });
@@ -2865,4 +2919,135 @@ test('Team Demand Board and List stay usable at real 200% desktop tab zoom',asyn
     try{await context?.close();}
     finally{await rm(extensionDir,{recursive:true,force:true});}
   }
+});
+
+test('redacted timeline preview, bounded save and inert local file open stay isolated', async ({page}) => {
+  await page.goto('/?bots=sample');
+  const host=await mountNativeFixture(page,{withTicket:true,enabled:true});
+  await host.locator('[data-sa-team-tasks="team-1"]').click();
+  const board=host.getByRole('region',{name:'Team Demands and Tasks'});
+  await board.locator('[data-sa-team-demand-tasks="demand-1"]').click();
+  await board.getByRole('button',{name:'Open full Demand timeline'}).click();
+  const run=host.getByRole('region',{name:'Selected native Demand'});
+  const panel=run.getByRole('region',{name:'Redacted timeline export and viewer'});
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('[data-timeline-included]')).toContainText('Relative millisecond event times');
+  await expect(panel.locator('[data-timeline-excluded]')).toContainText('Objectives, prompts');
+  const save=panel.getByRole('button',{name:'Save redacted JSON'});
+  const previewButton=panel.getByRole('button',{name:'Preview redacted timeline'});
+  await expect(save).toBeDisabled();
+  const panelOrder=await panel.evaluate(element=>{
+    const included=element.querySelector('[data-timeline-included]');
+    const excluded=element.querySelector('[data-timeline-excluded]');
+    const preview=element.querySelector('[data-sa-timeline-preview]');
+    return Boolean(included&&excluded&&preview&&
+      (included.compareDocumentPosition(preview)&Node.DOCUMENT_POSITION_FOLLOWING)&&
+      (excluded.compareDocumentPosition(preview)&Node.DOCUMENT_POSITION_FOLLOWING));
+  });
+  expect(panelOrder).toBe(true);
+
+  await previewButton.click();
+  await expect(panel.locator('[data-sa-timeline-summary]')).toContainText('Preview ready · Ticket');
+  const viewer=panel.getByRole('region',{name:'Redacted timeline viewer'});
+  await expect(viewer).toContainText('Local desktop native snapshot');
+  await expect(viewer).toContainText('pandacode.superagent.redacted-timeline');
+  await expect(viewer).toContainText('Capture coverage unknown');
+  await expect(viewer).toContainText('Omissions: 4 omitted events (known)');
+  await expect(viewer).toContainText('Unknown audit event kinds counted: 2');
+  await expect(viewer.locator('[data-timeline-gap="4"]')).toBeVisible();
+  await expect(viewer.locator('.tool-trace-verb').first()).toBeVisible();
+  await expect(viewer.locator('.tool-trace-object').first()).toBeVisible();
+  await expect(viewer).toContainText('Attempt 1 · local correlation attempt:1');
+  await expect(viewer).toContainText('Attempt 2 · local correlation attempt:2');
+  const terminal=viewer.locator('[data-timeline-event-kind="ticket_terminal"]');
+  await expect(terminal).toContainText('Ticket state · failed');
+  const gapBeforeTerminal=await viewer.evaluate(element=>{
+    const gap=element.querySelector('[data-timeline-gap]');
+    const terminalRow=element.querySelector('[data-timeline-event-kind="ticket_terminal"]');
+    return Boolean(gap&&terminalRow&&
+      (gap.compareDocumentPosition(terminalRow)&Node.DOCUMENT_POSITION_FOLLOWING));
+  });
+  expect(gapBeforeTerminal).toBe(true);
+  await expect(save).toBeEnabled();
+
+  const exportJson=await page.evaluate(()=>
+    (window as unknown as {saFixtureTimelineExportJson:string}).saFixtureTimelineExportJson);
+  const [download]=await Promise.all([page.waitForEvent('download'),save.click()]);
+  expect(download.suggestedFilename()).toBe('superagent-redacted-timeline.json');
+  const downloadPath=await download.path();
+  expect(downloadPath).toBeTruthy();
+  const savedContent=await readFile(downloadPath!,'utf8');
+  expect(savedContent).toBe(exportJson);
+  expect(new TextEncoder().encode(savedContent).length).toBeLessThanOrEqual(65_536);
+  expect(JSON.parse(savedContent)).toMatchObject({
+    root:'pandacode.superagent.redacted-timeline',version:1,captureCoverage:'unknown',
+    omissions:{kind:'known',count:4},
+  });
+
+  // Choosing an Assignment attempt changes the scope and clears the old preview.
+  await run.getByRole('button',{name:'Inspect attempt 1'}).click();
+  await expect(viewer).toHaveCount(0);
+  await expect(save).toBeDisabled();
+  await expect(panel).toContainText('Assignment attempt 1');
+  await previewButton.click();
+  await expect(panel.locator('[data-sa-timeline-summary]')).toContainText('Preview ready · Assignment attempt 1');
+  const assignmentViewer=panel.getByRole('region',{name:'Redacted timeline viewer'});
+  await expect(assignmentViewer).toContainText('Assignment attempt 1 · local correlation attempt:1');
+  await expect(assignmentViewer).toContainText('Capture coverage unknown');
+  await expect(assignmentViewer).toContainText('Omissions: unknown (count not recorded)');
+  await expect(assignmentViewer).not.toContainText('attempt:2');
+  await expect(save).toBeEnabled();
+
+  // Open the previously saved file locally: view-only, not saveable again.
+  const fileInput=panel.locator('input[data-sa-timeline-file]');
+  await fileInput.setInputFiles({name:'saved-timeline.json',mimeType:'application/json',
+    buffer:Buffer.from(savedContent,'utf8')});
+  await expect(panel.locator('[data-sa-timeline-status]')).toContainText('Opened exported file');
+  const openedViewer=panel.getByRole('region',{name:'Redacted timeline viewer'});
+  await expect(openedViewer).toContainText('Ticket scope');
+  await expect(openedViewer).toContainText('Capture coverage unknown');
+  await expect(openedViewer.locator('[data-timeline-gap="4"]')).toBeVisible();
+  await expect(save).toBeDisabled();
+
+  // Wrong root/version and oversized files fail clearly and clear any partial viewer.
+  const savedDocument=JSON.parse(savedContent) as Record<string,unknown>;
+  await panel.locator('input[data-sa-timeline-file]').setInputFiles({
+    name:'wrong-root.json',mimeType:'application/json',
+    buffer:Buffer.from(JSON.stringify({...savedDocument,root:'wrong.root'}),'utf8'),
+  });
+  await expect(panel.locator('[data-sa-timeline-error]')).toHaveText('Unsupported redacted timeline root.');
+  await expect(panel.getByRole('region',{name:'Redacted timeline viewer'})).toHaveCount(0);
+  await expect(panel.locator('[data-sa-timeline-status]')).toHaveCount(0);
+
+  await panel.locator('input[data-sa-timeline-file]').setInputFiles({
+    name:'wrong-version.json',mimeType:'application/json',
+    buffer:Buffer.from(JSON.stringify({...savedDocument,version:2}),'utf8'),
+  });
+  await expect(panel.locator('[data-sa-timeline-error]')).toHaveText('Unsupported redacted timeline version.');
+  await expect(panel.getByRole('region',{name:'Redacted timeline viewer'})).toHaveCount(0);
+
+  const importsBefore=await page.evaluate(()=>
+    (window as unknown as {saFixtureTimelineCalls:Array<{command:string}>}).saFixtureTimelineCalls
+      .filter(call=>call.command==='superagent_timeline_import').length);
+  await panel.locator('input[data-sa-timeline-file]').setInputFiles({
+    name:'oversized.json',mimeType:'application/json',
+    buffer:Buffer.alloc(65_537,0x20),
+  });
+  await expect(panel.locator('[data-sa-timeline-error]')).toHaveText('Redacted timeline JSON exceeds the size limit.');
+  await expect(panel.getByRole('region',{name:'Redacted timeline viewer'})).toHaveCount(0);
+  const finalState=await page.evaluate(()=>({
+    timelineCalls:(window as unknown as {saFixtureTimelineCalls:Array<{command:string;args:Record<string,unknown>}>}).saFixtureTimelineCalls,
+    mutations:(window as unknown as {saFixtureMutations:unknown[]}).saFixtureMutations,
+    events:(window as unknown as {saFixtureEvents:unknown[]}).saFixtureEvents,
+  }));
+  expect(finalState.mutations).toEqual([]);
+  expect(finalState.events).toEqual([]);
+  expect(finalState.timelineCalls.map(call=>call.command)).toEqual([
+    'superagent_timeline_export','superagent_timeline_export','superagent_timeline_import',
+  ]);
+  expect(finalState.timelineCalls[0].args).toEqual({ticketId:'demand-1'});
+  expect(finalState.timelineCalls[1].args).toEqual({ticketId:'demand-1',assignmentId:'attempt-1'});
+  expect(finalState.timelineCalls[2].args).toEqual({json:savedContent});
+  expect(finalState.timelineCalls.filter(call=>call.command==='superagent_timeline_import').length)
+    .toBe(importsBefore);
 });

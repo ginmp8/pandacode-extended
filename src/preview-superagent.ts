@@ -1,5 +1,10 @@
 /** Deterministic preview-only SuperAgent adapter. No real harness or external writes. */
 import { previewCapabilityVisibility } from './preview-bots';
+import {
+  REDACTED_TIMELINE_ROOT, REDACTED_TIMELINE_VERSION,
+  normalizeRawTimelineJson, validateRedactedTimeline,
+  type RedactedTimeline, type TimelineEvent,
+} from './superagent-timeline';
 type Bot = { id:string; name:string; paused:boolean; projectId:string;
   provider?:string; model?:string; mode?:string; skills?:string[]; reasoningEffort?:string };
 type Config = { id:string; name:string; coordinatorBotId:string; workerBotId:string;
@@ -524,6 +529,66 @@ export async function invokeSuperagent<T>(
         }
         value={created:pending,unchanged};
       }else value={wouldCreate:pending,unchanged,importedPresetsDisabled:true};
+      break;
+    }
+    case 'superagent_timeline_export': {
+      const ticketId = typeof args.ticketId === 'string' ? args.ticketId : '';
+      if (!ticketId) throw Error('Ticket not found.');
+      const ticket = [...tickets.values()].flat().find(item => item.id === ticketId);
+      if (!ticket) throw Error('Ticket not found.');
+      const assignmentArg = args.assignmentId;
+      if (assignmentArg !== undefined && typeof assignmentArg !== 'string') {
+        throw Error('Assignment not found for Ticket.');
+      }
+      let assignmentAttempt: number | null = null;
+      if (typeof assignmentArg === 'string') {
+        if (!assignmentArg) throw Error('Assignment not found for Ticket.');
+        const selected = (assignments.get(ticketId) || []).find(item => item.id === assignmentArg);
+        if (!selected) throw Error('Assignment not found for Ticket.');
+        assignmentAttempt = selected.attempt;
+      }
+      if (assignmentAttempt !== null && (!Number.isSafeInteger(assignmentAttempt) || assignmentAttempt <= 0)) {
+        throw Error('Assignment not found for Ticket.');
+      }
+      const ticketEvents: TimelineEvent[] = [
+        { relativeMs: 0, kind: 'ticket_created' },
+        { relativeMs: 120, kind: 'audit_admitted' },
+        { relativeMs: 150, kind: 'assignment_created', attempt: 1, localCorrelation: 'attempt:1' },
+        { relativeMs: 260, kind: 'audit_native_dispatch_claimed', attempt: 1, localCorrelation: 'attempt:1' },
+        { relativeMs: 420, kind: 'assignment_terminal', attempt: 1, localCorrelation: 'attempt:1', state: 'finished' },
+        { relativeMs: 520, kind: 'assignment_created', attempt: 2, localCorrelation: 'attempt:2' },
+        { relativeMs: 640, kind: 'audit_manual_retry' },
+        { relativeMs: 780, kind: 'assignment_terminal', attempt: 2, localCorrelation: 'attempt:2', state: 'failed' },
+        { relativeMs: 900, kind: 'ticket_terminal', state: 'failed' },
+      ];
+      const assignmentEvents: TimelineEvent[] = assignmentAttempt === null ? [] : [
+        { relativeMs: 0, kind: 'assignment_created', attempt: assignmentAttempt, localCorrelation: `attempt:${assignmentAttempt}` },
+        { relativeMs: 110, kind: 'audit_native_dispatch_claimed', attempt: assignmentAttempt, localCorrelation: `attempt:${assignmentAttempt}` },
+        { relativeMs: 250, kind: 'assignment_terminal', attempt: assignmentAttempt, localCorrelation: `attempt:${assignmentAttempt}`, state: 'failed' },
+      ];
+      const timeline: RedactedTimeline = {
+        root: REDACTED_TIMELINE_ROOT,
+        version: REDACTED_TIMELINE_VERSION,
+        scope: assignmentAttempt === null
+          ? { kind: 'ticket' }
+          : { kind: 'assignment', attempt: assignmentAttempt },
+        captureCoverage: 'unknown',
+        omissions: assignmentAttempt === null
+          ? { kind: 'known', count: 4 }
+          : { kind: 'unknown' },
+        unknownAuditEventCount: assignmentAttempt === null ? 2 : 0,
+        events: assignmentAttempt === null ? ticketEvents : assignmentEvents,
+      };
+      const validated = validateRedactedTimeline(timeline);
+      if (!validated.ok) throw Error(validated.error);
+      value = JSON.stringify(validated.timeline);
+      break;
+    }
+    case 'superagent_timeline_import': {
+      if (typeof args.json !== 'string') throw Error('Invalid redacted timeline JSON.');
+      const normalized = normalizeRawTimelineJson(args.json);
+      if (!normalized.ok) throw Error(normalized.error);
+      value = JSON.stringify(normalized.timeline);
       break;
     }
     default: throw Error('Unknown preview SuperAgent command: '+command);

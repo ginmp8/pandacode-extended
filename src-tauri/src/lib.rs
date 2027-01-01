@@ -15202,6 +15202,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         superagent::manifest::superagent_manifest_export,
         superagent::manifest::superagent_manifest_preview,
         superagent::manifest::superagent_manifest_import,
+        superagent::redacted_timeline::superagent_timeline_export,
+        superagent::redacted_timeline::superagent_timeline_import,
         superagent::superagent_stop,
         superagent::superagent_archive_demand,
         superagent::superagent_restore_demand,

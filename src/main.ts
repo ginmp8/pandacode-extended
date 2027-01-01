@@ -175,7 +175,7 @@ import type { SlashCommand } from './slash-commands';
 /** Matches skill-manager-model.ts `SKILLS_CHANGED_EVENT` without pulling that module into startup. */
 const SKILLS_CHANGED_EVENT = 'pandacode:skill-manager-changed';
 import type { MentionEntry } from './file-mentions';
-import { discoverMagicPrompts, mountMagicPrompts } from './magic-prompts';
+import type { MagicPromptCatalog, MagicPromptsHandle } from './magic-prompts';
 import { useComputerTrace } from './tool-trace-summary';
 import { computerTraceReady } from './tool-trace-pandacode-catalog';
 import { holdsComputerCall } from './computer-calls';
@@ -229,7 +229,7 @@ import { applyRestoredDraft } from './composer-restore';
 import { errorText } from './error-text';
 import { escapeClosesToast, globalErrorText, isBenignGlobalError, nextToastCount, queueToast, shouldShowGlobalError, shouldToastLiveError, toastTitle, type ToastTone } from './toast-model';
 import { DISMISS_BATCH, dismissJournal, errorKey, errorText as errorRowText, foldErrorTurns, retryErrorId, hiddenRunErrors, parseDismissJournal, errorSummary, groupErrors, parseTurnFailure, savedErrorId, shouldAnnounce, stripErrorPrefix, turnFailureOfData, type ErrorGroup, type RunHide, type ShownTurn, type TurnFailure } from './thread-errors';
-import { createLazyAgentInput, createLazyBotThread, createLazyBtwPanel, createLazyCommandCenter, createLazyCouncil, createLazyCrashRecovery, createLazyDesignHost, createLazyDesignMode, createLazyFileMentions, createLazyFileTabs, createLazyGithub, createLazyOrchestration, createLazyPullView, createLazySearchPanel, createLazySlashCommands, createLazySubagents, createLazyTerminalPanel, createLazyTokenSaver, createLazyVoiceDictation, createLazyWakeups, createLazyWorktrees, featureUnavailable, lazyModule, lazySky, skyFailed } from './lazy-features';
+import { createLazyAgentInput, createLazyBotThread, createLazyBtwPanel, createLazyCommandCenter, createLazyCouncil, createLazyCrashRecovery, createLazyDesignHost, createLazyDesignMode, createLazyFileMentions, createLazyFileTabs, createLazyGithub, createLazyMagicPrompts, createLazyOrchestration, createLazyPullView, createLazySearchPanel, createLazySlashCommands, createLazySubagents, createLazyTerminalPanel, createLazyTokenSaver, createLazyVoiceDictation, createLazyWakeups, createLazyWorktrees, featureUnavailable, lazyModule, lazySky, skyFailed } from './lazy-features';
 
 bootMark('main-eval');
 const { loadOrchestration, decorateTranscript, syncOrchestration, lineageSource } = createLazyOrchestration();
@@ -333,7 +333,7 @@ const configuringSession = (id: string): boolean => taskBusyConfiguring(id) || p
 const modelCatalogs = new Map<ProviderId, { expires: number; pending: Promise<ProviderModel[]> }>();
 let slashPicker: ReturnType<typeof mountSlashCommands> | undefined;
 let fileMentionPicker: ReturnType<typeof mountFileMentions> | undefined;
-let magicPromptPicker: ReturnType<typeof mountMagicPrompts> | undefined;
+let magicPromptPicker: MagicPromptsHandle | undefined;
 let boardMentionPicker: ReturnType<typeof mountFileMentions> | undefined;
 let modelPickerCleanup: (ReturnType<typeof import('./model-picker').openModelPicker> & { taskId?: string }) | undefined;
 let projectPickerCleanup: (() => void) | undefined;
@@ -1122,6 +1122,7 @@ function parseDesignDocTabStamp(raw: unknown): { checkoutId: string; modified: n
 }
 const { loadSlashCommands, mountSlashCommands } = createLazySlashCommands(report);
 const { loadFileMentions, mountFileMentions } = createLazyFileMentions(report);
+const { mountMagicPrompts, discoverMagicPrompts } = createLazyMagicPrompts(report);
 const { createAgentInput, readAgentImageCheckout } = createLazyAgentInput(report);
 const fileTabs = createLazyFileTabs({
   call: async <T>(command: string, args?: Record<string, unknown>) => {
@@ -5820,7 +5821,7 @@ function renderComposer(): void {
     });
     magicPromptPicker = mountMagicPrompts(prompt, {
       contextKey: () => `${s.projectId}:${s.id}:${workspacePath()}:${s.remoteDevice?.id ?? ''}`,
-      discover: () => {
+      discover: (): Promise<MagicPromptCatalog> => {
         if (isPendingDraft(s.id)) return Promise.resolve({ prompts: [], warnings: [] });
         const mentionSessionId = s.remoteDevice || isPendingDraft(s.id) ? undefined : s.id;
         const route = { projectId: s.projectId, ...(mentionSessionId ? { sessionId: mentionSessionId } : {}) };

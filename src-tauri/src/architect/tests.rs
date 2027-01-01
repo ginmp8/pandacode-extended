@@ -4566,7 +4566,11 @@ fn selected_bot_verification_error_uses_frozen_binding_after_live_profile_change
     let (state, sid) = state_fixture();
     install_two_phase_team(&state, &sid, 0, &[("frozen-a", Mode::Direct), ("frozen-b", Mode::Direct)]);
     let initial = council_review_assignment("frozen-initial", None, Some("frozen-a"), "security");
-    let worker_id = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[initial]})).unwrap()["workerIds"][0]
+    let generation = team_of(&state, &sid).generation;
+    let worker_id = dispatch_state_runtime_test(
+        &state, &sid, generation, "pandacode_dispatch_workers",
+        json!({"assignments":[initial]}),
+    ).unwrap().0["workerIds"][0]
         .as_str().unwrap().to_string();
     let counts = |state: &AppState| {
         let store = state.store.lock().unwrap();
@@ -4587,7 +4591,10 @@ fn selected_bot_verification_error_uses_frozen_binding_after_live_profile_change
     replacement["replaces"] = json!(worker_id);
     replacement["replaceReason"] = json!("NOT RUN: command verification unavailable.");
     replacement["verification"] = json!("command");
-    let error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[replacement]})).unwrap_err();
+    let error = dispatch_state_runtime_test(
+        &state, &sid, generation, "pandacode_dispatch_workers",
+        json!({"assignments":[replacement]}),
+    ).unwrap_err();
     assert!(error.contains("verification_unsupported"), "{error}");
     assert!(error.contains("codex/gpt-5-nano"), "frozen binding label expected: {error}");
     assert!(!error.contains("gpt-5-mini"), "{error}");
@@ -4596,12 +4603,16 @@ fn selected_bot_verification_error_uses_frozen_binding_after_live_profile_change
     // A fresh explicit selected_bot seat resolves the frozen round profile, not the live bot edit.
     let mut fresh = council_review_assignment("frozen-fresh-command", None, Some("frozen-b"), "security");
     fresh["verification"] = json!("command");
-    let error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[fresh]})).unwrap_err();
+    let error = dispatch_state_runtime_test(
+        &state, &sid, generation, "pandacode_dispatch_workers",
+        json!({"assignments":[fresh]}),
+    ).unwrap_err();
     assert!(error.contains("verification_unsupported"), "{error}");
     assert!(error.contains("codex/gpt-5-nano"), "frozen round profile expected: {error}");
     assert!(!error.contains("gpt-5-mini"), "{error}");
     assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team);
     assert_eq!(counts(&state), before_counts);
+    assert!(state.agents.lock().unwrap().is_empty(), "rejected dispatches must not launch a worker");
 }
 
 #[test]

@@ -19,7 +19,7 @@ test('control opens the specialist dialog and shows the completed sample result'
   await expect(strip(page)).toContainText('completed');
   await expect(strip(page)).toContainText('Code Reviewer');
   await expect(strip(page)).toContainText('claude/sonnet');
-  await expect(strip(page)).toContainText('Skills: code-review');
+  await expect(strip(page)).toContainText('Configured skills (not invoked in this slice): code-review');
   await expect(strip(page)).toContainText('Commit 4f3c2a1b9e8d');
   await expect(strip(page)).toContainText('7c1e5a20-3b4d-4f6a-8c9d-0e1f2a3b4c5d');
   await expect(strip(page)).toContainText('Read-only review completed');
@@ -57,7 +57,7 @@ test('invokes one specialist with a bounded assignment and cancels the active in
   await expect(running).toHaveCount(1);
   await expect(running).toContainText('Code Reviewer');
   await expect(running).toContainText('claude/sonnet');
-  await expect(running).toContainText('Skills: code-review');
+  await expect(running).toContainText('Configured skills (not invoked in this slice): code-review');
   await expect(running).not.toContainText('Review the saved search snapshot for correctness and missing tests.');
   await expect(running).toHaveAttribute('data-session-id', openKey!);
   const cancel = running.getByRole('button', { name: 'Cancel', exact: true });
@@ -152,6 +152,8 @@ test('dialog marks best-effort screening and omits recipient saved memories', as
   await choice.getByRole('menuitemradio', { name: 'Code Reviewer', exact: true }).click();
   const form = dialog(page, 'Invoke Code Reviewer');
   await expect(form).toContainText('saved memories and this task\'s transcript are not included');
+  await expect(form.locator('.task-specialist-target')).toContainText('Configured skills (not invoked in this slice): code-review');
+  await expect(form).not.toContainText(/Skills loaded|Skills executed|Invoked skills/);
   await expect(form).toContainText('screened best-effort');
   await expect(form).toContainText('not a guarantee that no secret remains');
 });

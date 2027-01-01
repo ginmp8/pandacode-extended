@@ -520,6 +520,7 @@ pub fn catalog() -> Vec<Value> {
         spec("browser_click", "Click an element in the visible browser using a CSS selector from read_browser. May submit a form or perform an external action; obtain user authorization first.", json!({"selector":text}), &["selector"]),
         spec("browser_type", "Set a text input in the visible browser using its CSS selector. Does not press Enter or submit. Never fill credentials without user authorization.", json!({"selector":text,"text":text}), &["selector","text"]),
         spec("capture_browser", "Capture the visible browser as a PNG. Returns a local image path for the harness's image inspection tool. Requires this task to be visible.", json!({}), &[]),
+        spec("invoke_task_specialist", "Invoke one existing persistent specialist bot from this ordinary local desktop task with a frozen minimal handoff: source task, project, worktree, exact commit, one saved change summary/patches, assignment and acceptance criteria. The specialist runs in a dedicated fresh conversation under native read-only policy; prompt text grants no tools or permissions. Requires the taskSpecialists feature control. Use only for an ordinary local desktop task, never for bot-owned, Team, Council, SuperAgent, plan, archived, draft, remote, cloud or chat tasks. Any image, attachment, mode, model, skill, permission, transcript or extra field is rejected.", json!({"botId":{"type":"string","minLength":1,"maxLength":200},"assignment":{"type":"string","minLength":1,"maxLength":8000},"changeId":{"type":"string","minLength":1,"maxLength":64},"acceptanceCriteria":{"type":"string","maxLength":4000},"idempotencyKey":{"type":"string","maxLength":128}}), &["botId","assignment","changeId"]),
     ]
 }
 
@@ -1110,6 +1111,10 @@ async fn dispatch(
             }
         }
         "pandacode_pin_task" => value(state.store.lock().map_err(|e| e.to_string())?.pin_session(&target.id, args["pinned"].as_bool().unwrap_or(false))?)?,
+        "pandacode_invoke_task_specialist" => {
+            let input = crate::bots::specialist::InvokeInput::from_tool_args(&args)?;
+            value(crate::bots::specialist::invoke(&app, sid, input).await?)?
+        }
         _ => {
             // File validation remains native before asking the trusted UI to show it.
             if name == "pandacode_open_file" {
@@ -1472,6 +1477,7 @@ for await (const line of createInterface({input: process.stdin})) {
                 assert!(host.approval_tools.contains("pandacode_create_task"));
                 assert!(host.approval_tools.contains("pandacode_set_task_stage"));
                 assert!(host.approval_tools.contains("pandacode_open_browser"));
+                assert!(host.approval_tools.contains("pandacode_invoke_task_specialist"));
                 assert!(!host.approval_tools.contains("pandacode_list_tasks"));
                 assert_eq!((host.handler)("pandacode_list_workers".into(), json!({})).await.unwrap(), json!({"workers": []}));
                 let (send, receive) = tokio::sync::mpsc::unbounded_channel();

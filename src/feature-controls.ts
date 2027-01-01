@@ -1,6 +1,6 @@
 import { call } from './bridge';
 
-type Flag = 'agentUpdateChecks' | 'cloudCredentialTransfer' | 'agentCloudManagement' | 'externalMcpServers' | 'botsPaused';
+type Flag = 'agentUpdateChecks' | 'cloudCredentialTransfer' | 'agentCloudManagement' | 'externalMcpServers' | 'botsPaused' | 'taskSpecialists';
 type Flags = Record<Flag, boolean>;
 type DirectRoutes = { directRoutes: boolean };
 
@@ -10,6 +10,7 @@ const CONTROLS: { id: Flag; title: string; detail: string }[] = [
   { id: 'agentCloudManagement', title: 'Allow agent VM and cloud management', detail: 'Off: agents may inspect existing machines but cannot control VMs or use deployment tools.' },
   { id: 'externalMcpServers', title: 'Allow external MCP servers in Claude and Codex', detail: 'Off: isolate MCP configuration in PandaCode-launched Claude and Codex runs. Other harnesses keep native settings.' },
   { id: 'botsPaused', title: 'Pause all bots and external channels', detail: 'Stop bot tasks and hold check-ins, schedules and external messaging without changing individual bot settings.' },
+  { id: 'taskSpecialists', title: 'Invoke persistent bots from ordinary tasks', detail: 'Off by default: ordinary tasks cannot invoke specialist bots. When on, desktop tasks can request a bounded read-only review from an existing bot; browser tabs cannot invoke.' },
 ];
 
 export function mountFeatureControls(host: HTMLElement): () => void {

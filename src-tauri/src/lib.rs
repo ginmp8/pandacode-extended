@@ -7878,7 +7878,10 @@ fn prepare_task_run_locked(
                 return Err(restore("SuperAgent is desktop-only. Open PandaCode to run Demands.".into()));
             }
             Some(policy) => Some(policy),
-            None => architect::reviewer_policy(store, &session_id, admission.team.as_ref()).map_err(restore)?,
+            None => match bots::specialist::read_only_policy(store, &session_id).map_err(restore)? {
+                Some(policy) => Some(policy),
+                None => architect::reviewer_policy(store, &session_id, admission.team.as_ref()).map_err(restore)?,
+            },
         }
     };
     let reviewer_boundary = reviewer_policy.is_some();
@@ -15220,6 +15223,9 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bots::failover::bot_failover_pending,
         bots::failover::bot_model_switches,
         bots::bot_set_capabilities, bots::bot_assign_task, bots::bot_task_links, bots::bot_task_brief,
+        bots::specialist::task_specialist_options,
+        bots::specialist::task_specialist_invoke,
+        bots::specialist::task_specialist_cancel,
         bots::schedule::bot_schedule_create,
         bots::schedule::bot_schedule_set_enabled,
         bots::schedule::bot_schedule_delete,

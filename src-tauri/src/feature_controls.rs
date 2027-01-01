@@ -13,6 +13,8 @@ pub struct Settings {
     pub cloud_credential_transfer: bool,
     pub agent_cloud_management: bool,
     pub external_mcp_servers: bool,
+    /// Ordinary tasks may invoke one persistent bot as a read-only task specialist.
+    pub task_specialists: bool,
     /// Global pause. Per-bot and per-channel preferences are preserved.
     pub bots_paused: bool,
 }
@@ -43,6 +45,7 @@ fn update(key: &str, enabled: bool) -> crate::Result<(Settings, bool)> {
         "cloudCredentialTransfer" => next.cloud_credential_transfer = enabled,
         "agentCloudManagement" => next.agent_cloud_management = enabled,
         "externalMcpServers" => next.external_mcp_servers = enabled,
+        "taskSpecialists" => next.task_specialists = enabled,
         "botsPaused" => next.bots_paused = enabled,
         _ => return Err("Unknown feature control.".into()),
     }
@@ -98,6 +101,7 @@ mod tests {
         assert!(!settings.cloud_credential_transfer);
         assert!(!settings.agent_cloud_management);
         assert!(!settings.external_mcp_servers);
+        assert!(!settings.task_specialists);
         assert!(!settings.bots_paused);
     }
 
@@ -108,6 +112,7 @@ mod tests {
         assert!(!settings.cloud_credential_transfer);
         assert!(!settings.agent_cloud_management);
         assert!(!settings.external_mcp_servers);
+        assert!(!settings.task_specialists);
         assert!(!settings.bots_paused);
     }
 }

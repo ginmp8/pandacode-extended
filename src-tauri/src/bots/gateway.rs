@@ -914,6 +914,45 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         }
     };
     let Some((bot, thread, text)) = found else { return true };
+    if super::specialist::is_specialist_thread(&thread.external_id) {
+        // A task-specialist recipient settles only here, by its exact target session ID.
+        // No backup-model failover, queue drain or channel reply belongs to this internal run.
+        let settled = {
+            let Ok(store) = state.store.lock() else { return false };
+            match super::specialist::settle(&store, session_id, successful, &text) {
+                Ok(Some(invocation)) => {
+                    let _ = super::log(
+                        &store,
+                        &bot.id,
+                        if successful { "reply" } else { "error" },
+                        if successful { "Specialist run completed" } else { "Specialist run failed" },
+                        json!({
+                            "sessionId": session_id,
+                            "invocationId": invocation.id,
+                            "sourceSessionId": invocation.source_session_id,
+                        }),
+                    );
+                    Some(invocation)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("Specialist settlement failed: {error}");
+                    None
+                }
+            }
+        };
+        if let Some(invocation) = settled {
+            let _ = app.emit(
+                super::specialist::EVENT,
+                json!({
+                    "sessionId": invocation.source_session_id,
+                    "invocationId": invocation.id,
+                }),
+            );
+        }
+        let _ = app.emit("bots-changed", ());
+        return true;
+    }
     if desktop_epoch.is_some() || !bot_model_failover_allowed(&thread.channel_id) { return true; }
     // A turn that did nothing before a usage limit or provider error moves to a backup model.
     let held = if successful {
@@ -1094,6 +1133,9 @@ pub(crate) fn native_approval_gate(store: &Store, session_id: &str) -> Result<Na
         } else {
             NativeApprovalGate::Pending
         });
+    }
+    if super::specialist::is_specialist_session(store, session_id)? {
+        return Ok(NativeApprovalGate::Deny);
     }
     let internal: bool = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND channel_id=?2)",

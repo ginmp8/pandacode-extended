@@ -41,6 +41,7 @@ import './redesign/inspector.css';
 import './redesign/settings.css';
 import './redesign/board.css';
 import './redesign/bots.css';
+import './task-specialists.css';
 import './voice-dictation.css';
 import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { watchErrorDockOverlap } from './error-dock-overlap';
@@ -1090,6 +1091,34 @@ const { loadDesignMode, designMode } = createLazyDesignMode({
   openDesignDoc: () => run(openFile('DESIGN.md', 'file')),
   announce: text => announce(text),
 }, escape, report);
+/* Task specialists: one named persistent bot invoked from an ordinary local task. Small and loaded after first paint
+ * like the other optional composer controls; task-specialists.css stays in the shell for the tray and strip. */
+let taskSpecialistsFeature: import('./task-specialists').TaskSpecialistsFeature | undefined;
+const loadTaskSpecialists = lazyModule(() => import('./task-specialists').then(({ createTaskSpecialists }) => {
+  taskSpecialistsFeature ??= createTaskSpecialists({
+    call, webMode,
+    currentSession: () => isPendingDraft(state.sessionId) ? '' : state.sessionId,
+    task: id => taskOf(id),
+    eligible: task => taskSpecialistsAvailable(task),
+    choose: (anchor, options) => showChoices(anchor, options),
+    modal, closeModal,
+    refreshComposer: () => renderComposer(),
+    report,
+  });
+  if (state.sessionId) taskSpecialistsFeature.sync(state.sessionId);
+  return taskSpecialistsFeature;
+}));
+const taskSpecialists = {
+  button: (task: Session): string => taskSpecialistsFeature?.button(task) ?? '',
+  strip: (sessionId: string): string => taskSpecialistsFeature?.strip(sessionId) ?? taskSpecialistsSlot(sessionId),
+  sync: (sessionId: string): void => taskSpecialistsFeature?.sync(sessionId),
+  openMenu: (anchor: HTMLElement): Promise<void> => loadTaskSpecialists().then(feature => feature.openMenu(anchor)),
+  cancel: (element: HTMLElement): Promise<void> => loadTaskSpecialists().then(feature => feature.cancel(element)),
+  changed: async (sessionId: string): Promise<void> => {
+    const feature = await loadTaskSpecialists();
+    await feature.changed(sessionId);
+  },
+};
 const searchPanel = createLazySearchPanel({
   call,
   context: () => project() ? workspaceContext() : null,
@@ -5550,7 +5579,7 @@ function composerToolbarHtml({ tools, context }: ComposerToolbar): string {
 }
 function composerToolbarContents(s: Session, modelLocked: boolean, modeLocked: boolean): ComposerToolbar {
   return {
-    tools: `<div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, modeLocked, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}${designModeAvailable(s) ? designMode.button(s.id) : ''}</div>`,
+    tools: `<div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, modeLocked, true)}${teamButton(s)}${taskSpecialists.button(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}${designModeAvailable(s) ? designMode.button(s.id) : ''}</div>`,
     context: `${contextReadoutHtml(s)}${contextBarHtml(s, newTaskView())}`,
   };
 }
@@ -5701,7 +5730,7 @@ function renderComposer(): void {
   // The approval panel's node outlives the redraw too, so its focus and open rows stay put.
   const approvalSlot = document.querySelector('#approval-bar'), approvalFocus = focusIn(approvalSlot);
   const questionFocus = focusIn(document.querySelector('#composer .composer-questions'));
-  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, resumable: !botProjects.has(s.projectId), editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
+  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, resumable: !botProjects.has(s.projectId), editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}${taskSpecialists.strip(s.id)}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
   markLayoutClamp();
   const form = oldPrompt?.form;
   if (form && oldPrompt?.dataset.sessionId === s.id) {
@@ -11272,6 +11301,16 @@ const userProjects = (): Project[] => state.projects.filter(project => !botProje
 /** Whether a task runs as a projectless chat. */
 const chatTask = (task: Session | undefined): boolean => Boolean(task && isChatProject(projectOf(task.projectId)));
 const designModeAvailable = (task: Session): boolean => !task.remoteDevice && !task.cloud && !chatTask(task);
+/** Ordinary local desktop tasks only: not bot-owned threads, chats, remote or cloud tasks. */
+function taskSpecialistsAvailable(task: Session): boolean {
+  return !task.remoteDevice && !task.cloud && !chatTask(task) && !botProjects.has(task.projectId) && !isPendingDraft(task.id);
+}
+function taskSpecialistsSlot(sessionId: string): string {
+  const task = taskOf(sessionId);
+  return task && taskSpecialistsAvailable(task)
+    ? `<div class="task-specialists-slot" data-task-specialists-slot data-session-id="${escape(sessionId)}"></div>`
+    : '';
+}
 /* PandaCode Connect. A new task can start on another computer: the context bar offers the
  * signed-in account's targets; the started task is an ordinary session with `remoteDevice`. */
 const remoteHost: RemoteHost = { call, listen: (name, callback) => subscribe(name as 'remote://status', callback), notify, openUrl: url => call('open_external_url', { url }) };
@@ -12317,6 +12356,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     }
     case 'architect-setup': await showArchitectSetup(element); break;
     case 'team-menu': await showTeamMenu(element); break;
+    case 'task-specialist-menu': if (!isPendingDraft(state.sessionId)) await taskSpecialists.openMenu(element); break;
+    case 'task-specialist-cancel': await taskSpecialists.cancel(element); break;
     case 'retry-task-load': if (state.sessionId) await selectSession(state.sessionId, true); break;
     case 'steer': await steerFromComposer(); promptField()?.focus({ preventScroll: true }); break;
     case 'steer-edit': promptField()?.focus(); break;
@@ -12697,7 +12738,7 @@ const windowDied = windowContentDied(localStorage);
 // Startup work the first painted thread does not need waits until it has painted (src/boot-replay.ts).
 const { afterBootPaint, flushBootWorkAfterPaint } = createBootWork(report);
 afterBootPaint(() => {
-  run(Promise.allSettled([loadCouncil(), loadDesignMode(), loadTokenSaver(), loadWorktrees()]).then(() => {
+  run(Promise.allSettled([loadCouncil(), loadDesignMode(), loadTokenSaver(), loadWorktrees(), loadTaskSpecialists()]).then(() => {
     afterTypingQuiet(refreshStartupComposerControls, typingSessionWait());
   }));
 });
@@ -12736,6 +12777,10 @@ function refreshStartupComposerControls(): void {
   if (!task || !tools || !transcriptVisible()) return;
   const councilButton = tools.querySelector('.composer-council-button');
   const designModeButton = tools.querySelector('.composer-design-mode-button');
+  if (!tools.querySelector('#composer-specialist') && taskSpecialistsAvailable(task)) {
+    const team = tools.querySelector('.composer-team-button');
+    (team ?? tools).insertAdjacentHTML(team ? 'afterend' : 'beforeend', taskSpecialists.button(task));
+  }
   if (!tools.querySelector('.composer-saver-button')) {
     const before = councilButton ?? designModeButton;
     (before ?? tools).insertAdjacentHTML(before ? 'beforebegin' : 'beforeend', tokenSaver.button(task.id));
@@ -12748,6 +12793,7 @@ function refreshStartupComposerControls(): void {
   }
   council.sync(task.id);
   designMode.sync(task.id);
+  taskSpecialists.sync(task.id);
   const bar = document.querySelector('#composer-context:empty');
   if (bar) bar.outerHTML = contextBarHtml(task, newTaskView());
   trayStateChanged();
@@ -12906,6 +12952,10 @@ async function openOverlayTask(event: OverlayTask, request = beginOpen()): Promi
 /** Feature wiring for the startup window and the jobs deferred until the first paint. */
 function wireStartupFeatures(listening: Promise<unknown>[]): void {
   listening.push(subscribe('open-task', event => { if (event?.sessionId) run(openThread(event.sessionId, true)); }));
+  listening.push(subscribe('task-specialists-changed', event => {
+    if (!event?.sessionId) return;
+    run(taskSpecialists.changed(event.sessionId));
+  }));
   // Follow-up changes are shared across clients. On the host, an idle, unheld task sends right away.
   listening.push(subscribe('queue-changed', payload => run((async () => {
     const id = payload?.sessionId; if (!id || deletedSessions.has(id)) return;

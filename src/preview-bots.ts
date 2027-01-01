@@ -2,11 +2,17 @@
 import type { Activity, Bot, BotDetail, BotInput, Channel, FailoverAsk, Memory, Pairing, Rule, Schedule, SharedChannelHistoryMode, SharedChannelHistoryPreference, Thread } from './bots';
 import type { Project, Session } from './types';
 import type { SharedChannelDetail, SharedChannelMessage, SharedChannelSummary } from './bot-shared-channels';
+import type { TaskSpecialistInvocation, TaskSpecialistOptions, TaskSpecialistSpecialist, TaskSpecialistSource } from './task-specialists';
 
 export interface PreviewBotsHost {
   invoke<T>(command: string, args: Record<string, any>): Promise<T>;
   emit(name: string, event: unknown): void;
   addProject(name: string): Project;
+}
+export interface PreviewTaskSpecialistsHost extends PreviewBotsHost {
+  featureEnabled(): boolean;
+  session(id: string): Session | undefined;
+  project(id: string): Project | undefined;
 }
 interface Store { bot: Bot; memories: Memory[]; schedules: Schedule[]; channels: Channel[]; pairings: Pairing[]; threads: Thread[]; rules: Rule[]; activity: Activity[]; freshContextEachMessage: boolean; includeSharedChannelHistory: boolean }
 const bots = new Map<string, Store>();
@@ -187,6 +193,205 @@ type SharedChannelPreviewOperation = 'detail' | 'post';
 function waitForSharedChannelPreviewOperation(operation: SharedChannelPreviewOperation, channelId: string): Promise<void> | undefined {
   const w = window as Window & { __previewSharedChannelGate?: (operation: SharedChannelPreviewOperation, channelId: string) => Promise<void> | undefined };
   return w.__previewSharedChannelGate?.(operation, channelId);
+}
+
+/* Task specialists in the preview: deterministic in-memory rows. `?taskSpecialists=sample` adds one virtual
+ * specialist and one completed sample invocation; `?bots=sample` exposes the sample bots as specialists. */
+const SAMPLE_TASK_SPECIALIST: TaskSpecialistSpecialist = {
+  id: 'sample-code-reviewer',
+  name: 'Code Reviewer',
+  role: 'Reviews changes before they ship',
+  provider: 'claude',
+  model: 'sonnet',
+  mode: 'ask',
+  skills: ['code-review'],
+  available: true,
+  reason: null,
+};
+const TASK_SPECIALIST_COMMIT = '4f3c2a1b9e8d7c6b5a4938271605f4e3d2c1b0a9';
+const TASK_SPECIALIST_CHANGE_ID = '7c1e5a20-3b4d-4f6a-8c9d-0e1f2a3b4c5d';
+const TASK_SPECIALIST_SAMPLE_AT = 1_767_225_600_000;
+const taskSpecialistInvocations: TaskSpecialistInvocation[] = [];
+const seededSampleInvocations = new Set<string>();
+const sampleTaskSpecialists = params.get('taskSpecialists') === 'sample';
+
+function taskSpecialistSource(host: PreviewTaskSpecialistsHost, sessionId: string): TaskSpecialistSource {
+  const task = host.session(sessionId);
+  if (!task) throw new Error('Task not found.');
+  const project = host.project(task.projectId);
+  return {
+    sessionId: task.id,
+    projectId: task.projectId,
+    worktreePath: task.worktreePath ?? project?.path ?? '',
+    commit: TASK_SPECIALIST_COMMIT,
+    latestChangeId: TASK_SPECIALIST_CHANGE_ID,
+  };
+}
+
+function includeSampleSpecialist(host: PreviewTaskSpecialistsHost): boolean {
+  return sampleTaskSpecialists || (params.get('bots') === 'sample' && host.featureEnabled());
+}
+
+function taskSpecialistList(host: PreviewTaskSpecialistsHost): TaskSpecialistSpecialist[] {
+  const specialists = new Map<string, TaskSpecialistSpecialist>();
+  for (const entry of bots.values()) {
+    const bot = entry.bot;
+    specialists.set(bot.id, {
+      id: bot.id,
+      name: bot.name,
+      role: bot.role,
+      provider: bot.provider,
+      model: bot.model,
+      mode: bot.mode,
+      skills: [...bot.skills],
+      available: !bot.paused,
+      reason: bot.paused ? 'This specialist bot is paused.' : null,
+    });
+  }
+  if (includeSampleSpecialist(host) && !specialists.has(SAMPLE_TASK_SPECIALIST.id)) {
+    specialists.set(SAMPLE_TASK_SPECIALIST.id, structuredClone(SAMPLE_TASK_SPECIALIST));
+  }
+  return [...specialists.values()];
+}
+
+function seedSampleTaskInvocation(host: PreviewTaskSpecialistsHost, source: TaskSpecialistSource): void {
+  if (!includeSampleSpecialist(host) || seededSampleInvocations.has(source.sessionId)) return;
+  seededSampleInvocations.add(source.sessionId);
+  const id = `sample-invocation-${source.sessionId}`;
+  if (taskSpecialistInvocations.some(item => item.id === id)) return;
+  taskSpecialistInvocations.push({
+    id,
+    sourceSessionId: source.sessionId,
+    sourceProjectId: source.projectId,
+    sourceWorktreePath: source.worktreePath,
+    sourceCommit: source.commit,
+    sourceChangeId: source.latestChangeId,
+    assignment: 'Review the saved sample change snapshot for correctness and missing tests.',
+    acceptanceCriteria: 'Report concrete findings with file paths and severity.',
+    targetBotId: SAMPLE_TASK_SPECIALIST.id,
+    targetSessionId: `specialist:${id}`,
+    idempotencyKey: 'sample-task-specialist-key',
+    status: 'completed',
+    contextJson: null,
+    artifactSha256: null,
+    botSnapshotJson: JSON.stringify(SAMPLE_TASK_SPECIALIST),
+    permissionPolicy: 'native_read_only',
+    correlationId: `correlation:${id}`,
+    result: 'Read-only review completed for the saved sample snapshot: no blocking issues found. 1 suggestion in src/components/search.ts.',
+    resultSha256: null,
+    resultTruncated: false,
+    error: null,
+    createdAt: TASK_SPECIALIST_SAMPLE_AT,
+    startedAt: TASK_SPECIALIST_SAMPLE_AT + 1000,
+    finishedAt: TASK_SPECIALIST_SAMPLE_AT + 45_000,
+    updatedAt: TASK_SPECIALIST_SAMPLE_AT + 45_000,
+  });
+}
+
+export async function invokeTaskSpecialists<T>(command: string, args: Record<string, any>, host: PreviewTaskSpecialistsHost): Promise<T> {
+  const changed = (sessionId: string, invocationId: string) => host.emit('task-specialists-changed', { sessionId, invocationId });
+  let result: unknown = null;
+  switch (command) {
+    case 'task_specialist_options': {
+      await seedSamples(host);
+      const sessionId = String(args.sessionId ?? '');
+      const task = host.session(sessionId);
+      if (!task) throw new Error('Task not found.');
+      const source = taskSpecialistSource(host, sessionId);
+      seedSampleTaskInvocation(host, source);
+      const available = !task.remoteDevice && !task.cloud;
+      result = {
+        enabled: host.featureEnabled(),
+        available,
+        reason: available ? null : 'Specialist invocation is only available in local desktop tasks.',
+        source,
+        specialists: taskSpecialistList(host),
+        invocations: taskSpecialistInvocations.filter(item => item.sourceSessionId === sessionId).map(item => structuredClone(item)),
+      } satisfies TaskSpecialistOptions;
+      break;
+    }
+    case 'task_specialist_invoke': {
+      if (!host.featureEnabled()) throw new Error('task_specialists_disabled: Enable task specialists in Settings > Feature controls.');
+      await seedSamples(host);
+      const sessionId = String(args.sessionId ?? '');
+      const task = host.session(sessionId);
+      if (!task) throw new Error('Task not found.');
+      const source = taskSpecialistSource(host, sessionId);
+      const botId = String(args.botId ?? '').trim();
+      const assignment = String(args.assignment ?? '').trim();
+      const acceptanceCriteria = String(args.acceptanceCriteria ?? '').trim();
+      const changeId = String(args.changeId ?? '').trim();
+      const idempotencyKey = String(args.idempotencyKey ?? '').trim() || crypto.randomUUID();
+      if (!assignment) throw new Error('Enter an assignment for the specialist.');
+      if (assignment.length > 8000) throw new Error('Assignment is too long (maximum 8000 characters).');
+      if (acceptanceCriteria.length > 4000) throw new Error('Acceptance criteria are too long (maximum 4000 characters).');
+      if (!changeId) throw new Error('Choose a saved change snapshot for this task.');
+      if (idempotencyKey.length > 128 || /[^\x20-\x7e]/.test(idempotencyKey)) throw new Error('The idempotency key is invalid.');
+      const specialist = taskSpecialistList(host).find(item => item.id === botId);
+      if (!specialist) throw new Error('This specialist is unavailable.');
+      if (!specialist.available) throw new Error(specialist.reason || 'This specialist is unavailable.');
+      const existing = taskSpecialistInvocations.find(item => item.sourceSessionId === sessionId && item.idempotencyKey === idempotencyKey);
+      if (existing) {
+        if (existing.targetBotId !== botId || existing.assignment !== assignment
+          || (existing.acceptanceCriteria ?? '') !== acceptanceCriteria || existing.sourceChangeId !== changeId) {
+          throw new Error('This idempotency key was already used with a different request.');
+        }
+        result = { ...structuredClone(existing), replayed: true };
+        break;
+      }
+      const id = crypto.randomUUID();
+      const at = Date.now();
+      const invocation: TaskSpecialistInvocation = {
+        id,
+        sourceSessionId: sessionId,
+        sourceProjectId: source.projectId,
+        sourceWorktreePath: source.worktreePath,
+        sourceCommit: source.commit,
+        sourceChangeId: changeId,
+        assignment,
+        acceptanceCriteria,
+        targetBotId: specialist.id,
+        targetSessionId: `specialist:${id}`,
+        idempotencyKey,
+        status: 'running',
+        contextJson: null,
+        artifactSha256: null,
+        botSnapshotJson: JSON.stringify(specialist),
+        permissionPolicy: 'native_read_only',
+        correlationId: crypto.randomUUID(),
+        result: null,
+        resultSha256: null,
+        resultTruncated: false,
+        error: null,
+        createdAt: at,
+        startedAt: at,
+        finishedAt: null,
+        updatedAt: at,
+      };
+      taskSpecialistInvocations.push(invocation);
+      changed(sessionId, id);
+      result = structuredClone(invocation);
+      break;
+    }
+    case 'task_specialist_cancel': {
+      const sessionId = String(args.sessionId ?? '');
+      const invocationId = String(args.invocationId ?? '');
+      const invocation = taskSpecialistInvocations.find(item => item.id === invocationId && item.sourceSessionId === sessionId);
+      if (!invocation) throw new Error('This specialist invocation no longer exists.');
+      if (invocation.status === 'completed' || invocation.status === 'failed') throw new Error('This specialist invocation has already finished.');
+      if (invocation.status !== 'cancelled') {
+        invocation.status = 'cancelled';
+        invocation.error = null;
+        invocation.finishedAt = Date.now();
+        invocation.updatedAt = invocation.finishedAt;
+        changed(sessionId, invocationId);
+      }
+      result = structuredClone(invocation);
+      break;
+    }
+    default: throw new Error(`Unknown task specialist command: ${command}`);
+  }
+  return structuredClone(result) as T;
 }
 
 export async function invokeBots<T>(command: string, args: Record<string, any>, host: PreviewBotsHost): Promise<T> {

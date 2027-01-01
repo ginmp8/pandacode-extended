@@ -148,7 +148,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   // failure can show the preserved list as stale/read-only instead of as current.
   let listReady = false, listValidated = false;
   let toast = '', toastTimer: ReturnType<typeof setTimeout> | undefined;
-  type PendingActivation = {id:string;harness:string;sha256:string};
+  type PendingActivation = {id:string;harness:string;sha256:string;acknowledged:string|null};
   type PendingReplacement = {id:string;harness:string;acknowledge:boolean;sha256:string;acknowledged:string|null};
   type PendingUninstall = {id:string;sha256:string;acknowledged:string|null};
   let pendingActivation: PendingActivation|null = null;
@@ -164,7 +164,8 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   const currentSkill = (id: string): SkillItem | undefined => installed.find(entry => entry.id === id);
   const activationConsentApplies = (item: SkillItem): boolean => item.findings.length > 0 && item.acknowledged !== item.sha256;
   const pendingActivationMatches = (item: SkillItem): boolean =>
-    !!pendingActivation && pendingActivation.id === item.id && pendingActivation.sha256 === item.sha256 && activationConsentApplies(item);
+    !!pendingActivation && pendingActivation.id === item.id && pendingActivation.sha256 === item.sha256
+    && pendingActivation.acknowledged === item.acknowledged && activationConsentApplies(item);
   const pendingReplacementMatches = (item: SkillItem | undefined): boolean =>
     !!item && !!pendingReplacement && pendingReplacement.id === item.id
     && pendingReplacement.sha256 === item.sha256
@@ -183,7 +184,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     if (pendingActivation) {
       const item = currentSkill(pendingActivation.id);
       const harnessAvailable = !matrixReady || matrix.harnesses.some(row => row.harness === pendingActivation!.harness);
-      if (!item || item.sha256 !== pendingActivation.sha256 || !activationConsentApplies(item) || !harnessAvailable) {
+      if (!item || item.sha256 !== pendingActivation.sha256 || item.acknowledged !== pendingActivation.acknowledged || !activationConsentApplies(item) || !harnessAvailable) {
         pendingActivation = null; cleared = true;
       }
     }
@@ -243,7 +244,8 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       && (cell?.status === 'active' || cell?.status === 'prompt');
   }
 
-  async function setHarnessEnabled(id: string, harness: string, enabled: boolean, acknowledge = false, replaceExisting = false): Promise<void> {
+  type ReviewedRevision = {sha256:string;acknowledged:string|null};
+  async function setHarnessEnabled(id: string, harness: string, enabled: boolean, acknowledge = false, replaceExisting = false, reviewed?: ReviewedRevision): Promise<void> {
     if (busy || operation?.state === 'running' || !matrixReady) return;
     if (!listReady) {
       if (pendingActivation?.id === id) pendingActivation = null;
@@ -259,26 +261,32 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       }
       return;
     }
+    let expected: ReviewedRevision = reviewed ?? {sha256:item.sha256,acknowledged:item.acknowledged};
     if (enabled && replaceExisting) {
       const pending = pendingReplacement;
-      if (!pending || pending.harness !== harness || !pendingReplacementMatches(item)) {
+      if (!pending || pending.harness !== harness || !pendingReplacementMatches(item)
+        || expected.sha256 !== pending.sha256 || expected.acknowledged !== pending.acknowledged) {
         pendingReplacement = null; error = STALE_CONFIRMATION_ERROR; draw(); return;
       }
+      expected = {sha256:pending.sha256,acknowledged:pending.acknowledged};
     }
     if (enabled && acknowledge && !replaceExisting) {
       const pending = pendingActivation;
-      if (!pending || pending.id !== id || pending.harness !== harness || pending.sha256 !== item.sha256 || !activationConsentApplies(item)) {
+      if (!pending || pending.id !== id || pending.harness !== harness || pending.sha256 !== item.sha256
+        || pending.acknowledged !== item.acknowledged || expected.sha256 !== pending.sha256
+        || expected.acknowledged !== pending.acknowledged || !activationConsentApplies(item)) {
         pendingActivation = null; error = STALE_CONFIRMATION_ERROR; draw(); return;
       }
+      expected = {sha256:pending.sha256,acknowledged:pending.acknowledged};
     }
     if (enabled && item.findings.length && item.acknowledged !== item.sha256 && !acknowledge) {
-      pendingActivation={id,harness,sha256:item.sha256}; pendingReplacement=null; draw(); return;
+      pendingActivation={id,harness,sha256:item.sha256,acknowledged:item.acknowledged}; pendingReplacement=null; draw(); return;
     }
     clearPendingConfirmations(); busy=true;
     busyLabel=`${enabled?'Enabling':'Disabling'} ${item.name} for ${harnessLabel(harness)}…`; error=''; draw();
     try {
       const change = enabled
-        ? await options.call<{kept:string[]}>('skills_activate', {id,harness,scope:'user',acknowledge,replaceExisting})
+        ? await options.call<{kept:string[]}>('skills_activate', {id,harness,scope:'user',acknowledge,replaceExisting,expectedSha256:expected.sha256,expectedAcknowledged:expected.acknowledged})
         : await options.call<{kept:string[]}>('skills_deactivate', {id,harness,scope:'user'});
       await refresh();
       const kept = change.kept?.length
@@ -290,7 +298,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       const detail=message(cause);
       toast='';
       if(enabled && !replaceExisting && detail.includes('already exists and PandaCode did not create it.')) {
-        pendingReplacement={id,harness,acknowledge,sha256:item.sha256,acknowledged:item.acknowledged};
+        pendingReplacement={id,harness,acknowledge,sha256:expected.sha256,acknowledged:expected.acknowledged};
         error='';
       } else error=detail;
     }
@@ -313,12 +321,12 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     }
     if (item.activations.length) return;
     const pending = pendingUninstall;
-    if (!pending || !pendingUninstallMatches(item) || (expectedSha !== undefined && pending.sha256 !== expectedSha)) {
+    if (!pending || !pendingUninstallMatches(item) || expectedSha === undefined || pending.sha256 !== expectedSha) {
       pendingUninstall=null; error=STALE_CONFIRMATION_ERROR; draw(); return;
     }
     busy=true; busyLabel=`Uninstalling ${item.name}…`; error=''; draw();
     try {
-      await options.call<SkillItem[]>('skills_remove',{id});
+      await options.call<SkillItem[]>('skills_remove',{id,expectedSha256:pending.sha256,expectedAcknowledged:pending.acknowledged});
       clearPendingConfirmations();
       await refresh();
       success(`${item.name} uninstalled from the PandaCode library.`);
@@ -1306,12 +1314,12 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       case 'confirm-activation':{
         const pending=pendingActivation, item=currentSkill(id);
         if(!listReady || !pending || pending.id!==id || pending.harness!==button.dataset.harness || pending.sha256!==button.dataset.sha256
-          || !item || item.sha256!==pending.sha256 || !activationConsentApplies(item)) {
+          || !item || item.sha256!==pending.sha256 || item.acknowledged!==pending.acknowledged || !activationConsentApplies(item)) {
           pendingActivation=null;
           error=!listReady ? STALE_LIST_ERROR : STALE_CONFIRMATION_ERROR;
           draw(); break;
         }
-        void setHarnessEnabled(id,pending.harness,true,true);
+        void setHarnessEnabled(id,pending.harness,true,true,false,{sha256:pending.sha256,acknowledged:pending.acknowledged});
         break;
       }
       case 'cancel-replacement':pendingReplacement=null;draw();break;
@@ -1324,7 +1332,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
           draw(); break;
         }
         const decision=pending;
-        void setHarnessEnabled(id,decision.harness,true,decision.acknowledge,true);
+        void setHarnessEnabled(id,decision.harness,true,decision.acknowledge,true,{sha256:decision.sha256,acknowledged:decision.acknowledged});
         break;
       }
       case 'toggle-file-folder':{

@@ -827,6 +827,13 @@ async function patchListedSkill(page: Page, id: string, patch: Record<string, un
     const patches={...(skills.__listPatches??{}),[id]:{...(skills.__listPatches?.[id]??{}),...patch}};
     skills.__listPatches=patches;
     skills.call=(command:string,args:Record<string,unknown> = {}) => {
+      if ((command==='skills_activate'||command==='skills_remove') && typeof args.id==='string') {
+        const patched=patches[args.id];
+        if (patched?.sha256 && args.expectedSha256===patched.sha256) {
+          const current=(base('skills_list',{}) as any[]).find((item:any)=>item.id===args.id);
+          if (current) return base(command,{...args,expectedSha256:current.sha256,expectedAcknowledged:current.acknowledged});
+        }
+      }
       const result=base(command,args);
       if(command!=='skills_list') return result;
       return result.map((item:any)=>patches[item.id] ? {...item,...patches[item.id]} : item);
@@ -1586,6 +1593,61 @@ test('desktop replacement confirmation is invalidated when acknowledgement state
   await expect(detail.locator('.customize-replace-confirm')).toHaveCount(0);
 });
 
+test('a stale two-client consent cannot acknowledge or activate a newer revision without Refresh', async ({page}) => {
+  await openCustomize(page);
+  await page.evaluate(() => (window as any).__skills.importFolder('/tmp/setup','skill'));
+  await page.getByRole('button',{name:'Refresh skills'}).click();
+  await page.getByRole('button',{name:'Inspect setup'}).click();
+  const detail=page.getByRole('region',{name:'Read-only skill preview'});
+  await detail.getByRole('checkbox',{name:'Enable setup for Codex'}).click();
+  await expect(detail.locator('.customize-skill-consent')).toBeVisible();
+  const oldSha=await detail.locator('.customize-skill-consent').getAttribute('data-sha256');
+  const newSha=await page.evaluate(() => (window as any).__skills.call('skills_import_github',
+    {repo:'acme/reviewed',path:'skills/setup',gitRef:null,kind:'skill'}).sha256);
+  expect(newSha).not.toBe(oldSha);
+  await detail.getByRole('button',{name:'I reviewed the findings. Enable anyway'}).click();
+  await expect(page.locator('.customize-dialog-error')).toContainText(/stale|changed/i);
+  const current=await page.evaluate(() => (window as any).__skills.list().find((item:any)=>item.id==='setup'));
+  expect(current.sha256).toBe(newSha);
+  expect(current.acknowledged).toBeNull();
+  expect(current.activations).toEqual([]);
+});
+
+test('a stale two-client replacement confirmation cannot touch the newer revision without Refresh', async ({page}) => {
+  await openCustomize(page);
+  await page.evaluate(() => (window as any).__skills.plantUnmanaged('release-notes','codex','user'));
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail=page.getByRole('region',{name:'Read-only skill preview'});
+  await detail.getByRole('checkbox',{name:'Enable Release notes for Codex'}).click();
+  await expect(detail.locator('.customize-replace-confirm')).toBeVisible();
+  const oldSha=await detail.locator('.customize-replace-confirm').getAttribute('data-sha256');
+  const newSha=await page.evaluate(() => (window as any).__skills.call('skills_import_github',
+    {repo:'acme/reviewed',path:'skills/release-notes',gitRef:null,kind:'skill'}).sha256);
+  expect(newSha).not.toBe(oldSha);
+  await detail.getByRole('button',{name:'Back up and replace'}).click();
+  await expect(page.locator('.customize-dialog-error')).toContainText(/stale|changed/i);
+  const current=await page.evaluate(() => (window as any).__skills.list().find((item:any)=>item.id==='release-notes'));
+  expect(current.sha256).toBe(newSha);
+  expect(current.activations).toEqual([]);
+});
+
+test('a stale two-client uninstall confirmation cannot remove the newer revision without Refresh', async ({page}) => {
+  await openCustomize(page);
+  await page.getByRole('button',{name:'Inspect Release notes'}).click();
+  const detail=page.getByRole('region',{name:'Read-only skill preview'});
+  await detail.getByRole('button',{name:'Uninstall',exact:true}).click();
+  await expect(detail.locator('.customize-uninstall-confirm')).toBeVisible();
+  const oldSha=await detail.locator('.customize-uninstall-confirm').getAttribute('data-sha256');
+  const newSha=await page.evaluate(() => (window as any).__skills.call('skills_import_github',
+    {repo:'acme/reviewed',path:'skills/release-notes',gitRef:null,kind:'skill'}).sha256);
+  expect(newSha).not.toBe(oldSha);
+  await detail.getByRole('button',{name:'Confirm uninstall'}).click();
+  await expect(page.locator('.customize-dialog-error')).toContainText(/stale|changed/i);
+  const current=await page.evaluate(() => (window as any).__skills.list().find((item:any)=>item.id==='release-notes'));
+  expect(current).toBeTruthy();
+  expect(current.sha256).toBe(newSha);
+});
+
 test('desktop stale list disables failed sync Retry and blocks the handler until Refresh recovers', async ({page}) => {
   await openCustomize(page);
   await page.getByRole('button',{name:'Add',exact:true}).click();
@@ -1766,8 +1828,10 @@ test('web stale empty list is not claimed as current and fresh empty restores ze
   await openCustomizeWeb(page);
   await page.evaluate(() => {
     const skills=(window as any).__skills;
-    skills.call('skills_remove',{id:'release-notes'});
-    skills.call('skills_remove',{id:'no-force-push'});
+    for (const id of ['release-notes','no-force-push']) {
+      const item=skills.list().find((entry:any)=>entry.id===id);
+      skills.call('skills_remove',{id,expectedSha256:item.sha256,expectedAcknowledged:item.acknowledged});
+    }
   });
   await page.getByRole('button',{name:'Refresh skills'}).click();
   await expect(page.locator('.customize-summary')).toHaveText('0 skills');

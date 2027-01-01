@@ -18,6 +18,18 @@ function scan(file: string, text: string): SkillFinding[] {
 }
 const slug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 64);
 const hash = (text: string) => [...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16).padStart(8, '0').repeat(8);
+const STALE_REVISION_ERROR = 'This skill changed since it was reviewed; the expected revision is stale. Refresh and review the current version before continuing.';
+const INVALID_REVISION_ERROR = 'The expected skill revision is missing or invalid; the confirmation is stale. Refresh and review the current version before continuing.';
+const isHash = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+function reviewedRevision(sha256: unknown, acknowledged: unknown): { sha256: string; acknowledged: string | null } {
+  if (!isHash(sha256)) throw new Error(INVALID_REVISION_ERROR);
+  let ack: string | null = null;
+  if (acknowledged !== null) {
+    if (!isHash(acknowledged)) throw new Error(INVALID_REVISION_ERROR);
+    ack = acknowledged;
+  }
+  return { sha256, acknowledged: ack };
+}
 
 type Entry = { item: SkillItem; text: string };
 type FixtureRepo = { commit: string; private?: boolean; skills: Omit<CatalogSkill, 'imported' | 'conflicts' | 'id' | 'bytes'>[] };
@@ -243,15 +255,16 @@ ${skill.description}`,{kind:'github',location,gitRef:source.gitRef,commit:source
       const inner = String(path ?? '').replace(/^\/|\/$/g, '');
       return add(kind === 'rule' ? 'rule' : 'skill', inner.split('/').pop() || name.split('/')[1], `# ${inner || name}\nFrom GitHub.`, { kind: 'github', location: inner ? `${name}/${inner}` : name, gitRef: (gitRef as string) || null, commit: 'a1b2c3d4e5f6' });
     },
-    activate(id: unknown, harness: unknown, scope: unknown, projectId: unknown, acknowledge: unknown, replaceExisting: unknown = false) {
+    activate(id: unknown, harness: unknown, scope: unknown, projectId: unknown, acknowledge: unknown, replaceExisting: unknown = false, expectedSha256?: unknown, expectedAcknowledged?: unknown) {
+      const expected = reviewedRevision(expectedSha256, expectedAcknowledged);
       const entry = find(id);
+      if (entry.item.sha256 !== expected.sha256 || entry.item.acknowledged !== expected.acknowledged) throw new Error(STALE_REVISION_ERROR);
       const h = String(harness), s = scope as SkillScope;
       if (!FILES.includes(h) && !PROMPT.has(h)) throw new Error('Unknown harness.');
       if (s === 'project' && !projectId) throw new Error('Choose a project for project scope.');
-      if (entry.item.findings.length && entry.item.acknowledged !== entry.item.sha256) {
-        if (!acknowledge) throw new Error(`Review the ${entry.item.findings.length} safety finding(s) before activating ${entry.item.name}.`);
-        entry.item = { ...entry.item, acknowledged: entry.item.sha256 };
-      }
+      const needsAck = entry.item.findings.length > 0 && entry.item.acknowledged !== entry.item.sha256;
+      if (needsAck && !acknowledge) throw new Error(`Review the ${entry.item.findings.length} safety finding(s) before activating ${entry.item.name}.`);
+      const acknowledged = needsAck && acknowledge ? entry.item.sha256 : entry.item.acknowledged;
       const k = key(entry.item.id, h, s);
       const previous = entry.item.activations.find(a => a.harness === h && a.scope === s);
       if (entry.item.source.kind === 'link' && disk.get(k) === 'edited') throw new Error('The linked folder changed since it was imported; re-import it to review the new content.');
@@ -262,7 +275,7 @@ ${skill.description}`,{kind:'github',location,gitRef:source.gitRef,commit:source
       const surface: SkillActivation['surface'] = PROMPT.has(h) ? 'prompt' : entry.item.kind === 'skill' ? entry.item.source.kind === 'link' ? 'link' : 'folder' : 'block';
       const activation: SkillActivation = { harness: h, scope: s, project: s === 'project' ? PROJECT_ROOT : null, surface, sha256: entry.item.sha256, files: [] };
       if (!PROMPT.has(h)) disk.set(k, entry.item.sha256);
-      entry.item = { ...entry.item, activations: [...entry.item.activations.filter(a => a !== previous), activation] };
+      entry.item = { ...entry.item, acknowledged, activations: [...entry.item.activations.filter(a => a !== previous), activation] };
       return { items: list(), kept: backup ? [backup] : [] };
     },
     deactivate(id: unknown, harness: unknown, scope: unknown) {
@@ -288,8 +301,10 @@ ${skill.description}`,{kind:'github',location,gitRef:source.gitRef,commit:source
       return { items: list(), kept };
     },
     scan(id: unknown) { return find(id).item.findings; },
-    remove(id: unknown) {
+    remove(id: unknown, expectedSha256?: unknown, expectedAcknowledged?: unknown) {
+      const expected = reviewedRevision(expectedSha256, expectedAcknowledged);
       const entry = find(id);
+      if (entry.item.sha256 !== expected.sha256 || entry.item.acknowledged !== expected.acknowledged) throw new Error(STALE_REVISION_ERROR);
       if (entry.item.activations.length) throw new Error(`Turn ${entry.item.name} off everywhere before removing it.`);
       entries.delete(entry.item.id);
       return list();
@@ -326,12 +341,12 @@ ${skill.description}`,{kind:'github',location,gitRef:source.gitRef,commit:source
         case 'skills_list': return list();
         case 'skills_import_folder': return this.importFolder(args.path, args.kind, args.link);
         case 'skills_import_github': return this.importGithub(args.repo, args.path, args.gitRef, args.kind);
-        case 'skills_activate': return this.activate(args.id, args.harness, args.scope, args.projectId, args.acknowledge, args.replaceExisting);
+        case 'skills_activate': return this.activate(args.id, args.harness, args.scope, args.projectId, args.acknowledge, args.replaceExisting, args.expectedSha256, args.expectedAcknowledged);
         case 'skills_deactivate': return this.deactivate(args.id, args.harness, args.scope);
         case 'skills_matrix': return this.matrix(args.projectId);
         case 'skills_deactivate_all': return this.deactivateAll(args.id);
         case 'skills_scan': return this.scan(args.id);
-        case 'skills_remove': return this.remove(args.id);
+        case 'skills_remove': return this.remove(args.id, args.expectedSha256, args.expectedAcknowledged);
         case 'skills_catalogs': return catalogs();
         case 'skills_catalog_add': return addCatalog(args.repo, args.gitRef);
         case 'skills_catalog_refresh': { failIfAsked(); const source = findSource(args.repo); if (source.state === 'ignored') throw new Error(`${source.repo} is ignored. Stop ignoring it to refresh.`); upsert({ ...scanned(source.repo, source.origin, source.gitRef), state: source.state }); return catalogs(); }

@@ -79,7 +79,7 @@ export function mountSkillsLibrary(host: HTMLElement, options: SkillsLibraryHost
   let found: SkillFound[] = [];
   let projectId = '';
   let source: 'folder' | 'github' = 'folder';
-  let pending: { id: string; harness: string; scope: SkillScope } | null = null;
+  let pending: { id: string; harness: string; scope: SkillScope; sha256: string; acknowledged: string | null } | null = null;
   /** A legacy library skill whose 'Turn off everywhere' is asking for confirmation. */
   let turningOff: string | null = null;
   let note = '', error = '', busy = false, disposed = false, clearFields = false;
@@ -170,7 +170,7 @@ export function mountSkillsLibrary(host: HTMLElement, options: SkillsLibraryHost
       ${findings}${item.kind === 'rule' ? ruleControls(item) : skillNote(item)}</li>`;
   }
   const removeButton = (item: SkillItem) =>
-    `<button type="button" class="secondary-button" data-action="remove" aria-label="${escape(`Remove ${item.name}`)}" ${busy ? 'disabled' : ''}>Remove</button>`;
+    `<button type="button" class="secondary-button" data-action="remove" data-sha256="${escape(item.sha256)}" data-acknowledged="${escape(item.acknowledged ?? '')}" aria-label="${escape(`Remove ${item.name}`)}" ${busy ? 'disabled' : ''}>Remove</button>`;
   /** A library skill: 'Install for agents…' opens Add skill on the library's copy. One still active from an older build can't be
    * removed until it is turned off everywhere (native undoes every activation it recorded), then Remove appears. */
   function skillActions(item: SkillItem): string {
@@ -290,15 +290,16 @@ export function mountSkillsLibrary(host: HTMLElement, options: SkillsLibraryHost
       });
       return;
     }
+    const revision = { sha256: item.sha256, acknowledged: item.acknowledged };
     if (item.findings.length && item.acknowledged !== item.sha256) {
-      input.checked = false; pending = { id, harness, scope }; draw(); return;
+      input.checked = false; pending = { id, harness, scope, ...revision }; draw(); return;
     }
-    void activate(id, harness, scope, false);
+    void activate(id, harness, scope, false, revision);
   }
-  function activate(id: string, harness: string, scope: SkillScope, acknowledge: boolean): Promise<void> {
+  function activate(id: string, harness: string, scope: SkillScope, acknowledge: boolean, revision: { sha256: string; acknowledged: string | null }): Promise<void> {
     pending = null;
     return run(async () => {
-      await options.call('skills_activate', { id, harness, scope, ...scopeArgs(scope), acknowledge });
+      await options.call('skills_activate', { id, harness, scope, ...scopeArgs(scope), acknowledge, expectedSha256: revision.sha256, expectedAcknowledged: revision.acknowledged });
       const row = matrix.harnesses.find(r => r.harness === harness);
       return row?.prompt ? `${harnessName(harness)} has no skill files; PandaCode adds this to its messages.` : `Active for ${harnessName(harness)}.`;
     });
@@ -386,8 +387,12 @@ export function mountSkillsLibrary(host: HTMLElement, options: SkillsLibraryHost
     }
     if (button.dataset.repo) { catalogAction(button.dataset.action!, button.dataset.repo, button.dataset.state); return; }
     const id = button.closest<HTMLElement>('.skills-item')?.dataset.id;
-    if (button.dataset.action === 'remove' && id) void run(async () => { await options.call('skills_remove', { id }); return 'Removed.'; });
-    if (button.dataset.action === 'acknowledge' && pending) void activate(pending.id, pending.harness, pending.scope, true);
+    if (button.dataset.action === 'remove' && id) {
+      const expectedSha256 = button.dataset.sha256 ?? '';
+      const expectedAcknowledged = button.dataset.acknowledged || null;
+      void run(async () => { await options.call('skills_remove', { id, expectedSha256, expectedAcknowledged }); return 'Removed.'; });
+    }
+    if (button.dataset.action === 'acknowledge' && pending) void activate(pending.id, pending.harness, pending.scope, true, { sha256: pending.sha256, acknowledged: pending.acknowledged });
     if (button.dataset.action === 'cancel') { pending = null; draw(); }
     if (button.dataset.action === 'turn-off' && id) { turningOff = id; draw(); host.querySelector<HTMLButtonElement>('[data-action="turn-off-confirm"]')?.focus(); }
     if (button.dataset.action === 'turn-off-cancel') { turningOff = null; draw(); }

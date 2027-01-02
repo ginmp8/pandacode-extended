@@ -399,7 +399,7 @@ export function createQueueOps(d: QueueDeps) {
       sent = d.sentPrompt(task, content, sentAt);
       if (task.id === state.sessionId) { state.messages = [...state.messages, sent]; d.render(); } else d.renderNavigation();
       d.btw().sent(task.id, sent);
-      await call(teams.get(task.id) && !task.remoteDevice ? 'architect_start' : 'send_message', { sessionId: task.id, text: content, imageIds: d.attachments.imageIds(promptItems), moodboardIds: [], ...(entry.id ? { queueEntryId: entry.id } : {}), ...origin });
+      await call(teams.get(task.id) && !task.remoteDevice ? 'architect_start' : 'send_message', { sessionId: task.id, text: content, imageIds: d.attachments.imageIds(promptItems), moodboardIds: [], ...(entry.id ? { queueEntryId: entry.id } : {}), ...(entry.takeDigest ? { queueEntryDigest: entry.takeDigest } : {}), ...origin });
       // Recorded once sent, unless a New side thread replaced the link meanwhile.
       if (btw && context && readLinks(localStorage)[btw.main.id]?.sideId === task.id) writeLink(localStorage, btw.main.id, { ...readLinks(localStorage)[btw.main.id], seenId: context.link.seenId });
     } catch (error) {

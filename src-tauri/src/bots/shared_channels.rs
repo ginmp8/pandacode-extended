@@ -283,6 +283,10 @@ impl Running {
 
 const AMBIGUOUS_QUEUE_OWNERSHIP: &str =
     "Queued bot work has ambiguous ownership and cannot be changed safely.";
+const STILL_QUEUED_ENTRY: &str =
+    "This queued message is still in the queue and cannot be promoted.";
+const MISSING_TAKEN_RECEIPT: &str =
+    "This queued message has no matching native take receipt.";
 
 fn running_from_owner_columns(kind: &str, request_id: &str) -> Result<Running> {
     match kind {
@@ -398,6 +402,25 @@ pub(crate) fn queue_entry_owner(
         return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into());
     }
     Ok(None)
+}
+
+/// Whether generic folded wakes must leave this queue row alone because it belongs to bot work
+/// (exact sidecar binding) or has legacy ambiguous bot content. Ordinary queue rows return false.
+pub(crate) fn queue_entry_is_bot_owned_or_ambiguous(
+    store: &Store, session_id: &str, queue_message_id: &str, text: &str,
+) -> Result<bool> {
+    // Generic queue-only databases may not have the bot ownership schema yet.
+    let present: bool = store.db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='extended_bot_queue_owners')")
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+        .map_err(|e| e.to_string())?;
+    if !present { return Ok(false); }
+    match queue_entry_owner(store, session_id, queue_message_id, text) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(error) if error == AMBIGUOUS_QUEUE_OWNERSHIP => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 const AMBIGUOUS_COUNCIL_SESSION: &str =
@@ -2403,39 +2426,66 @@ fn promote_request_in_tx(store: &Store, session_id: &str, request: &Running) -> 
 /// Exact request ownership supplied by an immediate bot launch (no queue row exists).
 pub(crate) fn promote_owned(store: &Store, session_id: &str, request: &Running) -> Result<Running> {
     store.in_transaction_immediate(|| promote_request_in_tx(store, session_id, request))?;
-    remember_running(session_id, request);
+    let session = session_id.to_owned();
+    let running = request.clone();
+    store.after_commit(move || remember_running(&session, &running));
     Ok(request.clone())
 }
 
-fn queue_owner_row(store: &Store, queue_message_id: &str) -> Result<Option<(String, String, String)>> {
-    store.db
-        .prepare_cached(
-            "SELECT request_kind,request_id,session_id FROM extended_bot_queue_owners
-             WHERE queue_message_id=?1",
-        )
-        .and_then(|mut statement| statement.query_row([queue_message_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        }).optional())
-        .map_err(|e| e.to_string())
+fn promote_queued_entry_in_tx(
+    store: &Store,
+    session_id: &str,
+    queue_message_id: &str,
+    text: &str,
+    digest: crate::turn_origin::Digest,
+) -> Result<Option<Running>> {
+    // Validate the exact owner binding, absence from the live queue and native take receipt
+    // before changing either the request row or its consumed sidecar.
+    let owner = queue_entry_owner(store, session_id, queue_message_id, text)?;
+    let still_queued: bool = store.db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM queued_messages WHERE id=?1)")
+        .and_then(|mut statement| statement.query_row([queue_message_id], |row| row.get(0)))
+        .map_err(|e| e.to_string())?;
+    if still_queued { return Err(STILL_QUEUED_ENTRY.into()); }
+    if !crate::turn_origin::taken_receipt_matches(session_id, queue_message_id, digest) {
+        return Err(MISSING_TAKEN_RECEIPT.into());
+    }
+    let Some(request) = owner else { return Ok(None); };
+    promote_request_in_tx(store, session_id, &request)?;
+    forget_queue_owner(store, queue_message_id)?;
+    Ok(Some(request))
 }
 
-/// Promote the exact request bound to a taken queue entry and prune its consumed sidecar row.
-/// Missing binding is not inferred from text: it is ordinary queue work and promotes nothing.
+/// Promote the exact request bound to a webview-delivered taken queue entry. The caller's
+/// payload digest must match the native `queue_take` receipt; still-queued, replayed,
+/// substituted and ambiguous entries fail without mutating the request or sidecar.
+/// Missing binding is not inferred from text: ordinary queue work validates its receipt and
+/// promotes nothing.
 pub(crate) fn promote_queued_entry(
-    store: &Store, session_id: &str, queue_message_id: &str,
+    store: &Store,
+    session_id: &str,
+    queue_message_id: &str,
+    text: &str,
+    digest: crate::turn_origin::Digest,
 ) -> Result<Option<Running>> {
     let promoted = store.in_transaction_immediate(|| {
-        let Some((kind, request_id, owner_session)) = queue_owner_row(store, queue_message_id)? else {
-            return Ok(None);
-        };
-        if owner_session != session_id { return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()); }
-        let request = running_from_owner_columns(&kind, &request_id)?;
-        promote_request_in_tx(store, session_id, &request)?;
-        forget_queue_owner(store, queue_message_id)?;
-        Ok(Some(request))
+        promote_queued_entry_in_tx(store, session_id, queue_message_id, text, digest)
     })?;
-    if let Some(request) = &promoted { remember_running(session_id, request); }
+    let id = queue_message_id.to_owned();
+    store.after_commit(move || crate::turn_origin::mark_promoted(&id));
     Ok(promoted)
+}
+
+/// Native gateway internal take: the caller owns the exact `QueuedMessage` returned by
+/// `message_queue::take`, so its payload digest is derived natively rather than supplied by
+/// the webview. It still requires the matching take receipt recorded by that take.
+pub(crate) fn promote_native_taken_entry(
+    store: &Store,
+    session_id: &str,
+    entry: &message_queue::QueuedMessage,
+) -> Result<Option<Running>> {
+    let digest = crate::turn_origin::entry_digest(&entry.text, &entry.attachments);
+    promote_queued_entry(store, session_id, &entry.id, &entry.text, digest)
 }
 
 /// Undo a promoted request that did not launch, restoring its queue owner row when the queue
@@ -2476,7 +2526,15 @@ pub(crate) fn rollback_promotion(
         }
         Ok(())
     })?;
-    forget(session_id, request);
+    let session = session_id.to_owned();
+    let request = request.clone();
+    let queue_owned = queue_message_id.map(str::to_owned);
+    store.after_commit(move || {
+        forget(&session, &request);
+        if let Some(queue_message_id) = queue_owned {
+            crate::turn_origin::release_promoted(&queue_message_id);
+        }
+    });
     Ok(())
 }
 

@@ -315,7 +315,7 @@ fn steer_while_busy(bot: &Bot, image_ids: &[String], sender_id: &str, fresh: boo
         && !sender_id.starts_with("bot:") && !sender_id.starts_with("channel:")
 }
 
-fn image_attachments(image_ids: &[String]) -> Value {
+pub(crate) fn image_attachments(image_ids: &[String]) -> Value {
     json!(image_ids.iter().map(|id| json!({"kind": "image", "id": id, "name": "Attached image"})).collect::<Vec<_>>())
 }
 
@@ -1025,28 +1025,38 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
             }
         };
         let entry = message_queue::take(&store, &entry.id).ok()?;
-        // Launched here, never by the webview: no origin record to keep.
-        crate::turn_origin::delivered(Some(&entry.id));
-        // This launch is unattended whatever the entry says: a bot's thread never gets
-        // computer tools (`computer::tools`).
-        let delivery = if owner.is_some() {
-            match super::shared_channels::promote_queued_entry(&store, session_id, &entry.id) {
-                Ok(Some(request)) => Some(request),
+        // Native gateway internal take: derive the receipt digest from the exact entry this
+        // take returned, not from webview-supplied fields. The router receipt stays until
+        // promotion validates it, then the record is dropped because launch is native.
+        let delivery = match owner {
+            Some(_) => match super::shared_channels::promote_native_taken_entry(&store, session_id, &entry) {
+                Ok(Some(request)) => {
+                    crate::turn_origin::delivered(Some(&entry.id));
+                    // This launch is unattended whatever the entry says: a bot's thread never
+                    // gets computer tools (`computer::tools`).
+                    Some(request)
+                }
                 Ok(None) => {
+                    crate::turn_origin::delivered(Some(&entry.id));
                     if let Err(lost) = message_queue::restore(&store, &entry) {
-                        eprintln!("bot {}: queued message lost after failed promotion: {lost}", bot.id);
+                        eprintln!("bot {}: queued message lost after missing promotion: {lost}", bot.id);
                     }
                     return None;
                 }
                 Err(error) => {
+                    crate::turn_origin::delivered(Some(&entry.id));
                     eprintln!("bot {}: queued request promotion failed: {error}", bot.id);
                     if let Err(lost) = message_queue::restore(&store, &entry) {
                         eprintln!("bot {}: queued message lost after failed promotion: {lost}", bot.id);
                     }
                     return None;
                 }
+            },
+            None => {
+                crate::turn_origin::delivered(Some(&entry.id));
+                None
             }
-        } else { None };
+        };
         Some((entry, delivery))
     }));
     if let Some((entry, delivery)) = taken {

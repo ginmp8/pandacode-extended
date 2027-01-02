@@ -45,11 +45,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Queue entries `message_queue::take` handed out, entry id → (task, [`entry_digest`], origin),
-/// until their delivery succeeds ([`delivered`]) or the entry goes back to its queue ([`take_back`]).
-static TAKEN: LazyLock<Mutex<HashMap<String, Taken>>> = LazyLock::new(Default::default);
-/// A taken entry's task, content digest and origin.
-type Taken = (String, Digest, Origin);
+/// Queue entries `message_queue::take` handed out, entry id → native receipt, until their
+/// delivery succeeds ([`delivered`]) or the entry goes back to its queue ([`take_back`]).
+static TAKEN: LazyLock<Mutex<HashMap<String, Taken>>> = LazyLock::new(Default::default());
+/// A taken entry's task, content digest, origin and whether one delivery already promoted it.
+#[derive(Debug, Clone)]
+struct Taken {
+    task: String,
+    digest: Digest,
+    origin: Origin,
+    promoted: bool,
+}
 
 /// A queue entry's content as taken: a restore with other text or attachments is a new entry.
 pub(crate) type Digest = [u8; 32];
@@ -61,6 +67,43 @@ pub(crate) fn entry_digest(text: &str, attachments: &serde_json::Value) -> Diges
     hasher.update(text.as_bytes());
     hasher.update(attachments.to_string().as_bytes());
     hasher.finalize().into()
+}
+
+pub(crate) fn digest_hex(digest: Digest) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn parse_digest_hex(value: &str) -> Option<Digest> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0_u8; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
+/// Whether `entry_id` has an exact native take receipt for this task and payload that has not
+/// already been promoted/delivered. Missing, replayed, restored or substituted receipts fail.
+pub(crate) fn taken_receipt_matches(session_id: &str, entry_id: &str, digest: Digest) -> bool {
+    lock(&TAKEN)
+        .get(entry_id)
+        .is_some_and(|receipt| !receipt.promoted && receipt.task == session_id && receipt.digest == digest)
+}
+
+/// Marks a validated delivery as promoted, so replaying the same entry id cannot launch again.
+pub(crate) fn mark_promoted(entry_id: &str) {
+    if let Some(receipt) = lock(&TAKEN).get_mut(entry_id) {
+        receipt.promoted = true;
+    }
+}
+
+/// A failed launch released its promotion; a later restore may put the same id back.
+pub(crate) fn release_promoted(entry_id: &str) {
+    if let Some(receipt) = lock(&TAKEN).get_mut(entry_id) {
+        receipt.promoted = false;
+    }
 }
 /// Each task's last launched run's origin, recorded at launch. A follow-up after a restart
 /// finds none and is unattended.
@@ -85,7 +128,12 @@ static UNATTENDED_STEERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::n
 
 /// Records an entry `message_queue::take` handed out, so its delivery keeps its origin.
 pub(crate) fn mark_taken(entry_id: &str, session_id: &str, digest: Digest, origin: Origin) {
-    lock(&TAKEN).insert(entry_id.to_owned(), (session_id.to_owned(), digest, origin));
+    lock(&TAKEN).insert(entry_id.to_owned(), Taken {
+        task: session_id.to_owned(),
+        digest,
+        origin,
+        promoted: false,
+    });
 }
 
 /// The delivery of `queue_entry_id` launched: nothing will restore it, so its record goes.
@@ -99,7 +147,9 @@ pub(crate) fn delivered(queue_entry_id: Option<&str>) {
 /// handed out is, and so is one restored to another task or with other content than it was
 /// taken with (the webview names the id, but never lifts other text onto it).
 pub(crate) fn take_back(entry_id: &str, session_id: &str, digest: Digest) -> bool {
-    lock(&TAKEN).remove(entry_id).is_none_or(|(task, taken, origin)| task != session_id || taken != digest || origin.is_unattended())
+    lock(&TAKEN).remove(entry_id).is_none_or(|receipt| {
+        receipt.task != session_id || receipt.digest != digest || receipt.origin.is_unattended()
+    })
 }
 
 /// The origin of a webview send (`send_message`, `architect_start`, `queue_add`). Unattended
@@ -122,7 +172,7 @@ pub(crate) fn send_origin(session_id: &str, queue_entry_id: Option<&str>, follow
     let follow_up = follow_up == Some(true);
     let unattended = match queue_entry_id {
         // An entry delivered to another task than it was taken for is unattended.
-        Some(id) => lock(&TAKEN).get(id).is_none_or(|(task, _, origin)| task != session_id || origin.is_unattended()),
+        Some(id) => lock(&TAKEN).get(id).is_none_or(|receipt| receipt.task != session_id || receipt.origin.is_unattended()),
         None => !follow_up && attended != Some(true),
     };
     Origin::from_unattended(unattended || (follow_up && follow_up_unattended(session_id)))
@@ -303,7 +353,7 @@ pub(crate) fn steer_settled(steer_id: &str) -> bool {
 
 /// Drops every record of a deleted task.
 pub(crate) fn forget_session(session_id: &str) {
-    lock(&TAKEN).retain(|_, (session, _, _)| session != session_id);
+    lock(&TAKEN).retain(|_, receipt| receipt.task != session_id);
     lock(&UNATTENDED_STEERS).retain(|_, session| session != session_id);
     lock(&RUN_ORIGINS).remove(session_id);
     lock(&ATTENDED_TEAMS).remove(session_id);

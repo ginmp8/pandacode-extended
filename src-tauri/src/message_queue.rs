@@ -257,7 +257,8 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
 /// `turn_origin::delivered` straight after, so no record outlives it.
 pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
     let entry = withdraw(store, id)?;
-    record_deliveries(&entry.session_id, 1);
+    let session = entry.session_id.clone();
+    store.after_commit(move || record_deliveries(&session, 1));
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
     turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
     Ok(entry)
@@ -339,7 +340,7 @@ pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
             .map_err(|e| e.to_string())
     })?;
     if let Some(session) = session {
-        record_deliveries(&session, 1);
+        store.after_commit(move || record_deliveries(&session, 1));
     }
     Ok(())
 }
@@ -379,7 +380,8 @@ pub(crate) fn deliveries(session_id: &str) -> u64 {
 /// entry already held its place. The [`take`] it undoes no longer counts as a delivery.
 pub(crate) fn restore(store: &Store, entry: &QueuedMessage) -> Result<QueuedMessage> {
     let restored = reinsert(store, entry)?;
-    record_deliveries(&entry.session_id, -1);
+    let session = entry.session_id.clone();
+    store.after_commit(move || record_deliveries(&session, -1));
     Ok(restored)
 }
 
@@ -539,14 +541,26 @@ pub async fn queue_reorder(app: tauri::AppHandle, state: State<'_, AppState>, se
     Ok(entries)
 }
 
+/// `queue_take`'s response: the entry plus an opaque digest of its exact taken payload. The
+/// webview must return the digest with `queueEntryId`; promotion requires it to match the
+/// native receipt, while `queue_list` never exposes a receipt token.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakenQueuedMessage {
+    #[serde(flatten)]
+    pub entry: QueuedMessage,
+    pub take_digest: String,
+}
+
 #[tauri::command]
-pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<QueuedMessage> {
+pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<TakenQueuedMessage> {
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         take(&store, &id)?
     };
     let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
-    Ok(entry)
+    let take_digest = turn_origin::digest_hex(turn_origin::entry_digest(&entry.text, &entry.attachments));
+    Ok(TakenQueuedMessage { entry, take_digest })
 }
 
 #[tauri::command]

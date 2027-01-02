@@ -6600,16 +6600,20 @@ pub async fn architect_start(
     follow_up: Option<bool>,
     from_task: Option<bool>,
     attended: Option<bool>,
+    queue_entry_digest: Option<String>,
 ) -> Result<()> {
+    let delivery_digest = if queue_entry_id.is_some() {
+        Some(crate::turn_launch::taken_delivery_digest(&text, image_ids.as_deref(), queue_entry_digest.as_deref())?)
+    } else { None };
     // A queued entry nobody at this Mac wrote stays unattended when the webview delivers it,
     // an automatic follow-up takes its run's origin, and a board Start (`from_task`: a task's
     // title or description, which an agent or a paired device may have written) is
     // unattended. `from_task` can only make the origin stricter.
     let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
     let origin = if from_task == Some(true) { Origin::Unattended } else { origin };
-    let promoted = if let Some(entry_id) = queue_entry_id.as_deref() {
+    let promoted = if let (Some(entry_id), Some(digest)) = (queue_entry_id.as_deref(), delivery_digest) {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        crate::bots::shared_channels::promote_queued_entry(&store, &session_id, entry_id)?
+        crate::bots::shared_channels::promote_queued_entry(&store, &session_id, entry_id, &text, digest)?
     } else { None };
     let rollback_store = state.store.clone();
     if let Err(error) = architect_start_from(
@@ -6623,6 +6627,9 @@ pub async fn architect_start(
                     eprintln!("Could not restore bot request after failed team send: {rollback}");
                 }
             }
+        }
+        if let Some(entry_id) = queue_entry_id.as_deref() {
+            crate::turn_origin::release_promoted(entry_id);
         }
         return Err(error);
     }
@@ -10759,7 +10766,8 @@ fn wake_lead(
         // An attended wake has computer tools: unattended text (Connect, an agent tool, a
         // schedule) never folds into it, and normal queue delivery runs it as its own turn.
         let attended = lead_gets_computer_tools(store, &team.session_id);
-        message_queue::take_all_ready(&transaction, &team.session_id, |entry| {
+        let fold_error = std::cell::RefCell::new(None::<String>);
+        let entries = message_queue::take_all_ready(&transaction, &team.session_id, |entry| {
             // Normal queue delivery resolves attachments and slash commands. Keep these entries
             // and everything after them in place, including text that cannot fit this wake.
             let bytes = QUEUED_USER_LABEL.len() + entry.text.len() + 2;
@@ -10770,11 +10778,28 @@ fn wake_lead(
             {
                 return false;
             }
+            // Bot-owned queue work needs its owner-aware drain (promotion/settlement); legacy
+            // content without a sidecar is ambiguous. Leave either and everything after it in
+            // place so FIFO and the sidecar/request binding survive this generic wake.
+            match crate::bots::shared_channels::queue_entry_is_bot_owned_or_ambiguous(
+                store, &team.session_id, &entry.id, &entry.text,
+            ) {
+                Ok(true) => return false,
+                Ok(false) => {}
+                Err(error) => {
+                    *fold_error.borrow_mut() = Some(error);
+                    return false;
+                }
+            }
             steering.push_str(QUEUED_USER_LABEL);
             steering.push_str(&entry.text);
             steering.push_str("\n\n");
             true
-        })?
+        })?;
+        if let Some(error) = fold_error.into_inner() {
+            return Err(error);
+        }
+        entries
     } else {
         Vec::new()
     };

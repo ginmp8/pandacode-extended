@@ -157,7 +157,7 @@ fn the_webviews_automatic_follow_ups_say_so_and_its_own_failed_steer_does_not() 
     assert!(limit[..limit.find("\n}\n").unwrap()].contains("createdAt: at, updatedAt: at }, origin);"));
     // Only the timer's resume is automatic; a click on the banner is attended.
     assert!(main.contains("run(continueAfterLimit(task, undefined, { followUp: true }));") && main.contains("if (action === 'limit-continue') return continueAfterLimit(s, undefined, { attended: true });"));
-    assert!(ops.contains("...(entry.id ? { queueEntryId: entry.id } : {}), ...origin });"));
+    assert!(ops.contains("...(entry.id ? { queueEntryId: entry.id } : {}), ...(entry.takeDigest ? { queueEntryDigest: entry.takeDigest } : {}), ...origin });"));
     assert!(include_str!("../../../src/turn-checks.ts").contains("'queue_add', { sessionId, text: repairPrompt(report), attachments: [], followUp: true }"));
     // A queued entry's steer names it, so native code knows its origin.
     let steer = &ops[ops.find("async function steerQueued(").unwrap()..];

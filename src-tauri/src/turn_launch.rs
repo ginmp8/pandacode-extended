@@ -5,6 +5,24 @@ use crate::turn_origin::Origin;
 use crate::{AppState, Result};
 use tauri::State;
 
+/// Digest for a webview-delivered queue entry: the opaque token from `queue_take` when the
+/// webview returns it, otherwise the digest of the payload the caller supplied. Promotion
+/// requires this to match the native take receipt exactly.
+pub(crate) fn taken_delivery_digest(
+    text: &str,
+    image_ids: Option<&[String]>,
+    supplied: Option<&str>,
+) -> Result<crate::turn_origin::Digest> {
+    match supplied {
+        Some(value) => crate::turn_origin::parse_digest_hex(value)
+            .ok_or_else(|| "This queued message has an invalid native take receipt.".into()),
+        None => Ok(crate::turn_origin::entry_digest(
+            text,
+            &crate::bots::gateway::image_attachments(image_ids.unwrap_or(&[])),
+        )),
+    }
+}
+
 /// The webview's send: unattended unless `attended: true`, a queued entry's recorded origin or
 /// a `follow_up`'s run origin says otherwise (`turn_origin::send_origin`). In a module so the
 /// crate's own callers (headless, overlay) keep `crate::send_message`.
@@ -24,11 +42,15 @@ pub(crate) mod send_command {
         queue_entry_id: Option<String>,
         follow_up: Option<bool>,
         attended: Option<bool>,
+        queue_entry_digest: Option<String>,
     ) -> Result<()> {
+        let delivery_digest = if queue_entry_id.is_some() {
+            Some(super::taken_delivery_digest(&text, image_ids.as_deref(), queue_entry_digest.as_deref())?)
+        } else { None };
         let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
-        let promoted = if let Some(entry_id) = queue_entry_id.as_deref() {
+        let promoted = if let (Some(entry_id), Some(digest)) = (queue_entry_id.as_deref(), delivery_digest) {
             let store = state.store.lock().map_err(|e| e.to_string())?;
-            crate::bots::shared_channels::promote_queued_entry(&store, &session_id, entry_id)?
+            crate::bots::shared_channels::promote_queued_entry(&store, &session_id, entry_id, &text, digest)?
         } else { None };
         let rollback_store = state.store.clone();
         if let Err(error) = crate::send_message_from(
@@ -42,6 +64,9 @@ pub(crate) mod send_command {
                         eprintln!("Could not restore bot request after failed send: {rollback}");
                     }
                 }
+            }
+            if let Some(entry_id) = queue_entry_id.as_deref() {
+                crate::turn_origin::release_promoted(entry_id);
             }
             return Err(error);
         }

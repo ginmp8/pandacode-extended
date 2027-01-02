@@ -15,6 +15,14 @@ Project/global activation is not required for those bot assignments. Council
 without selected bots, or a selected bot with no assigned skills, retains the
 existing native review behavior.
 
+## Ordinary bot native skill delivery gate
+
+This correction covers native OpenCode skill delivery for the Council reviewer
+path only. Ordinary bot/chat native skill loading is not established by this
+correction and remains an explicit remaining acceptance gate unless separately
+qualified with independent native evidence. Council remains off until the
+native reviewer correction is qualified and compatible with that gate.
+
 ## Frozen input and provenance
 
 At the first selected-bot dispatch for a Council round, the native adapter
@@ -45,24 +53,59 @@ safety findings, secret-shaped content, missing required dependency, dependency
 cycle, mutable GitHub source with no 40-character resolved commit, unsafe
 supporting-file path, or incomplete/non-UTF-8 mandatory prompt material.
 
-Skill text is bounded to **16,384 characters per skill** and the combined
+For legacy `bounded_prompt` delivery and the other bounded text-prompt paths,
+skill text is bounded to **16,384 characters per skill** and the combined
 reviewer skill prompt to **65,536 characters**. Oversized inputs fail visibly
-with `reviewer_skill_truncated`; content is not silently truncated.
+with `reviewer_skill_truncated`; content is not silently truncated. Native
+OpenCode delivery does not inline the primary `SKILL.md` body, so a valid
+primary file may exceed 16 KiB while staying within the package `MAX_BYTES` and
+`MAX_FILES` bounds; package integrity, hash, dependency, cycle, source and
+revocation checks still apply.
 
 For Claude and Codex, package files are copied to content-addressed, read-only
 directories under the app-managed central Skills Library, outside the assessed
 checkout. The exact staged path and the complete bounded `SKILL.md` text are
-included in the reviewer briefing. Other recognized harnesses receive a
-bounded lower-trust prompt including UTF-8 supporting-file content. Binary
-supporting files that cannot be safely represented by these harnesses fail
-closed. Skill scripts are never executed as part of provisioning.
+included in the reviewer briefing. OpenCode uses native on-demand skill
+discovery: the staged snapshot root is supplied through inline config. Under
+the corrected S3 contract, the OpenCode reviewer briefing carries only a
+bounded vetted skill reference (central library ID, minimal intent, package
+digest/receipt and exact read-only staged package path); the primary `SKILL.md`
+body and supporting files are not copied into the prompt, and the harness loads
+the staged package natively. Supporting files stay in the read-only package and
+are not inlined. Exact assigned skill IDs and package paths receive scoped
+`skill` and `external_directory` permissions. Binary support files are allowed
+for this native path. Unsupported harnesses keep the bounded
+`bounded_prompt` fallback with UTF-8 supporting-file content; binary supporting
+files fail closed there, and frozen legacy OpenCode pins recorded as
+`bounded_prompt` keep their bounded text. Skill scripts are never executed as
+part of provisioning.
+
+OpenCode native reviewer launches disable project config and Claude-compatible
+project discovery, replace inherited skill roots, and replace inherited V2
+permission rows with the task-scoped reviewer rules. Trusted global config
+remains available. Native reviewer agent discovery and launch use one frozen
+final child environment after provider/connection overlays, including the host
+and saved `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `OPENCODE_CONFIG_DIR`,
+`OPENCODE_CONFIG` and `OPENCODE_CONFIG_CONTENT` values; the host environment is
+not re-read and the scan and launch cannot disagree. Relative, empty or
+unavailable effective paths fail closed. The agent scan covers enabled global
+config sources and fails closed when a present source cannot be fully
+inspected. Preflight fails closed when the Skills Library cannot be opened and
+for both legacy and composed selected rosters with exact optional skill IDs;
+there is no silent fallback to an unchecked skill or inline prompt. Child
+reviewer validation mirrors leaf reviewer validation, including executable and
+model availability. Native staged snapshot access is confined to the trusted
+library staging root. Native staged snapshots are verified recursively and
+retained only while an incomplete round references them; recognized stale
+pending directories are removed on retry.
 
 Provisioning errors use `reviewer_skill_unavailable`,
 `reviewer_skill_untrusted`, `reviewer_skill_drift`,
 `reviewer_skill_cycle`, `reviewer_skill_source_unpinned` and
-`reviewer_skill_truncated`. Native tool permissions remain governed
-independently by the task-scoped reviewer policy, regardless of what a skill
-claims or requests.
+`reviewer_skill_truncated`; native compatibility and guarded cleanup use
+`reviewer_skill_incompatible` and `reviewer_skill_cleanup_blocked`. Native tool
+permissions remain governed independently by the task-scoped reviewer policy,
+regardless of what a skill claims or requests.
 
 ## Automated validation
 
@@ -103,8 +146,11 @@ package-integrity check does NOT demonstrate that arbitrary skill scripts,
 project tests, or methodology-dependent behavior actually executed. Such
 additional checks require their own independent evidence.
 
-The current implementation has not yet demonstrated live harness discovery of
-staged paths or a complete lifecycle cleanup of old staged packages. These
-are code/runtime follow-up items, not grounds to claim a passed AC-11,
-AC-15, AC-16, AC-17 or AC-22. Live authenticated Desktop validation is
-`not_run — user-deferred` under issue #126's owner-approved stage gate.
+Automated test cases in the candidate cover native OpenCode staging,
+permissions, config isolation, agent-scan completeness and stale pending
+cleanup; this document-only correction did not execute those suites. Live
+authenticated Desktop validation of staged skill discovery and provider
+behavior remains `not_run — user-deferred` under issue #126's owner-approved
+stage gate; it is not evidence for AC-11, AC-15, AC-16, AC-17 or AC-22. No
+arbitrary skill scripts are executed, and the automated cases do not prove
+methodology-dependent behavior.

@@ -123,7 +123,7 @@ fn skill_manager_switchable_and_off_explicit_invocation() {
         mode: "ask".into(),
         reviewer_boundary: false,
         reviewer_policy: None,
-        native_reviewer_host: None,
+        native_reviewer_host: None, native_reviewer_skills: None,
         cwd: f.0.clone(),
         resume_id: None,
         prompt: "hello".into(),

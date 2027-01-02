@@ -92,7 +92,7 @@ async fn unknown_ollama_tools_retry_once_without_tools_and_report_length_limit()
         move |event| events.lock().unwrap().push(event)
     });
     let run = crate::local_models::runner::run(
-        RunConfig { reviewer_boundary: false, reviewer_policy: None, native_reviewer_host: None, 
+        RunConfig { reviewer_boundary: false, reviewer_policy: None, native_reviewer_host: None, native_reviewer_skills: None,
             session_id: "ollama-tool-fallback".into(),
             provider: "local".into(),
             model: key,

@@ -100,9 +100,9 @@ fn inline_toml(value: &toml::Value) -> String {
 
 // serde_json::Map sorts keys in this app. OpenCode evaluates the last matching rule,
 // so retain object order locally instead of changing serde_json features for every IPC.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Object(Vec<(String, Json)>);
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 enum Json {
     Object(Object),
@@ -193,7 +193,7 @@ pub(crate) fn opencode_configuration_at(
 /// passed to every configuration that launch writes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OpenCodeAgents {
-    names: BTreeSet<String>,
+    pub(crate) names: BTreeSet<String>,
     pub(crate) complete: bool,
 }
 
@@ -205,7 +205,37 @@ fn deniable(disabled: &BTreeSet<String>) -> bool {
 
 /// Lists the agents for `cwd`, only when some switched-off name can be denied.
 pub(crate) fn opencode_agents_at(disabled: &BTreeSet<String>, cwd: &Path) -> OpenCodeAgents {
-    if !deniable(disabled) {
+    opencode_agents_scan(disabled, cwd, false)
+}
+
+/// Scans a reviewer's agents from the one frozen final OpenCode child environment.
+/// It never rereads the host or provider settings, so HOME/XDG/OPENCODE config sources and
+/// the launched child's policy are derived from the same values.
+pub(crate) fn opencode_agents_for_reviewer(
+    frozen_env: &[(String, String)],
+    cwd: &Path,
+    include_project: bool,
+) -> OpenCodeAgents {
+    let agents = super::opencode_agents::reviewer_agents_from_frozen(cwd, frozen_env, include_project);
+    OpenCodeAgents {
+        names: agents.names,
+        complete: agents.complete,
+    }
+}
+
+/// Scans the native reviewer's global agents from its frozen child environment; project
+/// config is disabled for native skill delivery, so project-local agents are not scanned.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn opencode_agents_for_native_reviewer(frozen_env: &[(String, String)]) -> OpenCodeAgents {
+    let agents = super::opencode_agents::native_agents_from_frozen(frozen_env);
+    OpenCodeAgents {
+        names: agents.names,
+        complete: agents.complete,
+    }
+}
+
+fn opencode_agents_scan(disabled: &BTreeSet<String>, cwd: &Path, force: bool) -> OpenCodeAgents {
+    if !force && !deniable(disabled) {
         return OpenCodeAgents {
             names: BTreeSet::new(),
             complete: true,
@@ -228,6 +258,121 @@ pub(crate) fn opencode_agents_at(disabled: &BTreeSet<String>, cwd: &Path) -> Ope
 
 /// The configuration for agents already listed: no folder is read. When `agents.complete` is
 /// false some agent may run without the denies, and the launch asks instead (`asked`).
+#[derive(Debug)]
+pub(crate) struct NativeOpenCodeLaunch {
+    pub(crate) content: String,
+    pub(crate) permission: String,
+}
+
+fn action(value: &str) -> Json { Json::Other(serde_json::json!(value)) }
+fn native_skill_rules(access: &crate::skills::reviewer::NativeSkillAccess, disabled: &BTreeSet<String>) -> Object {
+    let mut rules = Object::default();
+    rules.put("*".into(), action("deny"));
+    for id in &access.ids { rules.put(id.clone(), action("allow")); }
+    let names = deny_names(disabled);
+    for name in &names { rules.put((**name).clone(), action("deny")); }
+    for name in &names { rules.put(trailing_key(name), action("deny")); }
+    rules
+}
+fn native_external_rules(access: &crate::skills::reviewer::NativeSkillAccess, base: &str) -> Object {
+    let mut rules = Object::default(); rules.put("*".into(), action(base));
+    for package in &access.packages {
+        rules.put(format!("{}/*", package.to_string_lossy().replace('\\', "/")), action("allow"));
+    }
+    rules
+}
+fn native_permission(access: &crate::skills::reviewer::NativeSkillAccess, disabled: &BTreeSet<String>, base: &str) -> Object {
+    let mut permission = Object::default();
+    permission.put("skill".into(), Json::Object(native_skill_rules(access, disabled)));
+    permission.put("skill *".into(), Json::Object(native_skill_rules(access, disabled)));
+    permission.put("external_directory".into(), Json::Object(native_external_rules(access, base)));
+    permission.put("external_directory *".into(), Json::Object(native_external_rules(access, base)));
+    // These trailing action rules must outlive global per-agent `edit`/`bash`/`task` allows
+    // under OpenCode's legacy deep merge. Native reviewer policy is read-only in every mode.
+    for action_name in ["edit *", "bash *", "task *"] { permission.put(action_name.into(), action("deny")); }
+    permission
+}
+fn apply_native_permission(node: &mut Object, access: &crate::skills::reviewer::NativeSkillAccess, disabled: &BTreeSet<String>, base: &str) {
+    node.child("permission").object(false).put("skill".into(), Json::Object(native_skill_rules(access, disabled)));
+    let permission = node.child("permission").object(false);
+    permission.put("external_directory".into(), Json::Object(native_external_rules(access, base)));
+    permission.put("skill *".into(), Json::Object(native_skill_rules(access, disabled)));
+    permission.put("external_directory *".into(), Json::Object(native_external_rules(access, base)));
+    for action_name in ["edit *", "bash *", "task *"] { permission.put(action_name.into(), action("deny")); }
+}
+fn v2_rules(permission: &Object) -> Vec<serde_json::Value> {
+    let mut rules = Vec::new();
+    for (action, value) in &permission.0 {
+        if action.ends_with(" *") {
+            if ["edit *", "bash *", "task *"].contains(&action.as_str()) {
+                rules.push(serde_json::json!({"action":action.trim_end_matches(" *"),"resource":"*","effect":"deny"}));
+            }
+            continue;
+        }
+        match value {
+            Json::Other(effect) if effect.as_str().is_some() => {
+                rules.push(serde_json::json!({"action":action,"resource":"*","effect":effect}));
+            }
+            Json::Object(patterns) => for (resource, effect) in &patterns.0 {
+                if let Json::Other(effect) = effect {
+                    if effect.as_str().is_some() {
+                        rules.push(serde_json::json!({"action":action,"resource":resource,"effect":effect}));
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    rules
+}
+
+/// OpenCode's ordered config merge keeps earlier key positions, so exact native rules get both
+/// trailing action keys and the v2 flat permissions array after every inherited entry.
+pub(crate) fn opencode_native_reviewer_launch(
+    text: &str,
+    access: &crate::skills::reviewer::NativeSkillAccess,
+    disabled: &BTreeSet<String>,
+    agents: &OpenCodeAgents,
+    base_external: &str,
+) -> Result<NativeOpenCodeLaunch, String> {
+    if !agents.complete { return Err("reviewer_skill_incompatible: OpenCode agent scan was incomplete; repair agent files and retry.".into()); }
+    if access.ids.is_empty() || access.ids.len() != access.roots.len() || access.ids.len() != access.packages.len()
+        || !matches!(base_external, "allow" | "ask" | "deny") {
+        return Err("reviewer_skill_incompatible: native OpenCode skill access is invalid.".into());
+    }
+    let mut config = parse_inline(text).ok_or("reviewer_skill_incompatible: OpenCode reviewer config could not be safely parsed.")?;
+    config.put("skills".into(), Json::Other(serde_json::json!(access.roots.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect::<Vec<_>>())));
+    apply_native_permission(&mut config, access, disabled, base_external);
+    let top_permission = match config.0.iter().find(|(key, _)| key == "permission").map(|(_, value)| value) {
+        Some(Json::Object(permission)) => permission.clone(),
+        _ => return Err("reviewer_skill_incompatible: OpenCode reviewer base permission could not be normalized.".into()),
+    };
+    let all_v2_rules = v2_rules(&top_permission);
+    for section in ["agent", "mode", "agents"] {
+        let entries = config.child(section).object(false);
+        for name in &agents.names { entries.child(name).object(false); }
+        for (_, value) in &mut entries.0 {
+            if let Json::Object(entry) = value {
+                if section == "agents" {
+                    entry.take("permission");
+                    entry.put("permissions".into(), Json::Other(serde_json::Value::Array(all_v2_rules.clone())));
+                } else {
+                    entry.take("permissions");
+                    entry.put("permission".into(), Json::Object(top_permission.clone()));
+                }
+            }
+        }
+    }
+    // V2 permissions are flatMap ordered across config sources. Do not carry any inherited
+    // allow rows into the reviewer config: project config is disabled at runtime and only these
+    // task-scoped rules remain in the inline layer.
+    config.take("permissions");
+    let permissions = all_v2_rules;
+    config.put("permissions".into(), Json::Other(serde_json::Value::Array(permissions)));
+    let permission = serde_json::to_string(&native_permission(access, disabled, base_external)).expect("native OpenCode permission");
+    Ok(NativeOpenCodeLaunch { content: serde_json::to_string(&config).expect("native OpenCode config"), permission })
+}
+
 pub(crate) fn opencode_enforcement_with(
     text: &str,
     disabled: &BTreeSet<String>,
@@ -735,7 +880,7 @@ mod behavior_tests {
                 mode: "ask".into(),
                 reviewer_boundary: false,
                 reviewer_policy: None,
-                native_reviewer_host: None,
+                native_reviewer_host: None, native_reviewer_skills: None,
                 cwd: f.0.clone(),
                 resume_id: Some("resume".into()),
                 prompt: "User text".into(),

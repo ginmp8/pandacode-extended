@@ -18,8 +18,9 @@ use prefs::{
 };
 mod enforcement;
 pub(crate) use enforcement::{
-    codex_arguments, codex_connection_arguments, opencode_agents_at, opencode_configuration_at,
-    opencode_enforcement_with, opencode_launch_with, opencode_permission, OpenCodeAgents,
+    codex_arguments, codex_connection_arguments, opencode_agents_at, opencode_agents_for_native_reviewer, opencode_agents_for_reviewer,
+    opencode_configuration_at, opencode_enforcement_with, opencode_launch_with, opencode_native_reviewer_launch, opencode_permission,
+    OpenCodeAgents,
 };
 mod matrix;
 #[cfg(test)]

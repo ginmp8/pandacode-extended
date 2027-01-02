@@ -158,7 +158,7 @@ fn skill_manager_ask_only_reminder_skips_slash_command_turns() {
         mode: "ask".into(),
         reviewer_boundary: false,
         reviewer_policy: None,
-        native_reviewer_host: None,
+        native_reviewer_host: None, native_reviewer_skills: None,
         cwd: PathBuf::from("/tmp"),
         resume_id: None,
         prompt: prompt.into(),

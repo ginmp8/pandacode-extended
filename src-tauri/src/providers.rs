@@ -267,6 +267,8 @@ pub struct RunConfig {
     /// Native user authorization for this one Council seat; none for ordinary tasks.
     pub reviewer_policy: Option<crate::architect::reviewer_security::ReviewerToolPolicy>,
     pub native_reviewer_host: Option<NativeReviewerHostKind>,
+    /// Frozen, validated OpenCode-only native reviewer skill access.
+    pub native_reviewer_skills: Option<crate::skills::reviewer::NativeSkillAccess>,
     pub cwd: PathBuf,
     pub resume_id: Option<String>,
     pub prompt: String,
@@ -309,12 +311,27 @@ fn reviewer_provider_supported(provider: &str) -> bool {
 fn enforce_reviewer_policy(config: &RunConfig, has_host: bool) -> Result<(), String> {
     use crate::architect::reviewer_security::{ReviewerPhase, ReviewerToolPolicy};
     if !config.reviewer_boundary {
-        return if config.reviewer_policy.is_none() && config.native_reviewer_host.is_none() { Ok(()) }
+        return if config.reviewer_policy.is_none() && config.native_reviewer_host.is_none() && config.native_reviewer_skills.is_none() { Ok(()) }
         else { Err("read_only_policy_violation: non-reviewer received reviewer authority.".into()) };
     }
     let policy = config.reviewer_policy.as_ref()
         .ok_or("read_only_policy_violation: reviewer authority was not validated.")?;
     policy.validate()?;
+    if let Some(access) = &config.native_reviewer_skills {
+        if config.provider != "opencode" || access.ids.is_empty() || access.ids.len() != access.roots.len() || access.ids.len() != access.packages.len() {
+            return Err("reviewer_skill_drift: invalid native OpenCode skill authority.".into());
+        }
+        for ((id, root), package) in access.ids.iter().zip(&access.roots).zip(&access.packages) {
+            let unsafe_path = [root, package].iter().any(|path| path.to_string_lossy().chars().any(|c| c.is_control() || matches!(c, '*' | '?' | '[' | ']' | '{' | '}')));
+            if !crate::skills::valid_id(id) || !root.is_absolute() || !package.is_absolute() || unsafe_path
+                || root.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                || package.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                || package.file_name().and_then(|n| n.to_str()) != Some(id.as_str())
+                || package.parent() != Some(root.as_path())
+            { return Err("reviewer_skill_drift: unsafe native OpenCode skill path.".into()); }
+            crate::skills::reviewer::verify_native_package(id, root, package)?;
+        }
+    }
     // Reviewers use each local harness's native Plan/read-only adapter plus
     // protocol-level denial of write/escalation requests. A generic prompt-only
     // fallback is never sufficient for a new provider.
@@ -5919,25 +5936,22 @@ fn reviewer_codex_project_tools_absent(cwd: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Launch a Council harness with only runtime essentials and Codex authentication.
-/// Ordinary bot launches retain their existing user-configured environment.
-fn sanitize_reviewer_environment(command: &mut Command, provider: &str) {
-    const ALLOWED: &[&str] = &[
-        "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-        "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "SYSTEMDRIVE",
-        "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP", "TMPDIR",
-        "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "LANG", "LC_ALL", "LC_CTYPE",
-        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-        "DO_NOT_TRACK", "OTEL_SDK_DISABLED",
-    ];
-    let overrides: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = command
-        .as_std().get_envs().map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned))).collect();
-    command.env_clear();
+/// Runtime essentials a read-only reviewer child may inherit from the host.
+const REVIEWER_ENV_ALLOWED: &[&str] = &[
+    "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "SYSTEMDRIVE",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP", "TMPDIR",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "LANG", "LC_ALL", "LC_CTYPE",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "DO_NOT_TRACK", "OTEL_SDK_DISABLED",
+];
+
+fn reviewer_model_auth(provider: &str) -> &'static [&'static str] {
     // Read-only reviewers still need their selected model's authentication.
     // The list is provider-specific, never a wildcard like *_TOKEN or *_KEY.
-    let model_auth: &[&str] = match provider {
+    match provider {
         "codex" => &["CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORGANIZATION", "OPENAI_PROJECT"],
         "claude" | "glm" | "mimo" => &[
             "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
@@ -5957,20 +5971,217 @@ fn sanitize_reviewer_environment(command: &mut Command, provider: &str) {
             "MISTRAL_API_KEY", "DEEPSEEK_API_KEY", "ZAI_API_KEY",
         ],
         _ => &[],
-    };
-    for key in ALLOWED.iter().chain(model_auth.iter()) {
-        let override_value = overrides.iter().find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(key));
-        let value = match override_value {
-            Some((_, value)) => value.clone(),
-            None => std::env::var_os(key),
+    }
+}
+
+/// HOME variable precedence matches the harness launch: Windows prefers USERPROFILE, every
+/// other platform prefers HOME. Shared by the ACP launcher and OpenCode's agent scan so the two
+/// can never pick different homes.
+pub(crate) fn home_precedence(windows: bool) -> [&'static str; 2] {
+    if windows { ["USERPROFILE", "HOME"] } else { ["HOME", "USERPROFILE"] }
+}
+
+/// The one final environment of a read-only reviewer child, frozen from the host, the provider
+/// command overlays, the provider's explicit saved variables, and any later connection overlays.
+/// OpenCode's native reviewer agent scan, inline config source and launched command all derive
+/// from this same snapshot; nothing later rereads the host or provider settings for its config
+/// keys.
+#[derive(Clone, Debug, Default)]
+pub(super) struct FrozenReviewerEnvironment {
+    vars: Vec<(String, std::ffi::OsString)>,
+}
+
+impl FrozenReviewerEnvironment {
+    #[cfg(test)]
+    pub(super) fn freeze(
+        provider: &str,
+        saved_env: &[(String, String)],
+        provider_env: &[(String, String)],
+        overlays: &[(String, String)],
+        host: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Self {
+        Self::freeze_with_removals(provider, saved_env, provider_env, &[], overlays, host)
+    }
+
+    pub(super) fn freeze_with_removals(
+        provider: &str,
+        saved_env: &[(String, String)],
+        provider_env: &[(String, String)],
+        removed: &[&str],
+        overlays: &[(String, String)],
+        host: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Self {
+        let mut vars = Vec::new();
+        let provider_value = |key: &str| {
+            provider_env
+                .iter()
+                .rev()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.as_str())
         };
-        if let Some(value) = value { command.env(key, value); }
+        for &key in REVIEWER_ENV_ALLOWED.iter().chain(reviewer_model_auth(provider).iter()) {
+            let value = match provider_value(key) {
+                Some(value) => Some(std::ffi::OsString::from(value)),
+                None => host(key),
+            };
+            if let Some(value) = value {
+                vars.push((key.to_owned(), value));
+            }
+        }
+        // Trusted privacy opt-outs ride along even though they are not in the host allowlist;
+        // explicit saved provider variables below still keep their normal precedence.
+        for &(name, value) in privacy::environment() {
+            vars.push((name.to_owned(), std::ffi::OsString::from(value)));
+        }
+        // Only provider-specific variables the user intentionally configured for this harness.
+        // Do not inherit global environment or unrelated Connections.
+        for (key, value) in saved_env {
+            vars.push((key.clone(), std::ffi::OsString::from(value.as_str())));
+        }
+        // A named connection applies after sanitization in ordinary launches; reviewers never
+        // receive one, but keeping overlays here makes the freeze the final child environment.
+        for (key, value) in overlays {
+            vars.push((key.clone(), std::ffi::OsString::from(value.as_str())));
+        }
+        // Provider configuration removes credentials/model aliases (Claude subscription and
+        // explicit-model scrubs, relay scrubs) before the child starts. Those removals win over
+        // every environment source, including explicit saved provider variables.
+        if !removed.is_empty() {
+            vars.retain(|(key, _)| {
+                !removed
+                    .iter()
+                    .any(|name| key.eq_ignore_ascii_case(name))
+            });
+        }
+        Self { vars }
     }
-    // Only provider-specific variables the user intentionally configured for
-    // this harness. Do not inherit global environment or unrelated Connections.
-    for (key, value) in crate::provider_settings::reviewer_environment(provider) {
-        command.env(key, value);
+
+    fn from_host(
+        provider: &str,
+        saved_env: &[(String, String)],
+        provider_env: &[(String, String)],
+        removed: &[&str],
+    ) -> Self {
+        Self::freeze_with_removals(
+            provider,
+            saved_env,
+            provider_env,
+            removed,
+            &[],
+            |name| std::env::var_os(name),
+        )
     }
+
+    #[cfg(test)]
+    fn value(&self, name: &str) -> Option<String> {
+        self.vars
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| value.to_str().map(str::to_owned))
+    }
+
+    fn apply(&self, command: &mut Command) {
+        command.env_clear();
+        for (key, value) in &self.vars {
+            command.env(key.as_str(), value.as_os_str());
+        }
+    }
+
+    /// The final HOME/USERPROFILE/XDG_CONFIG_HOME/OPENCODE_CONFIG* values carried into the
+    /// child. Host OPENCODE_CONFIG_DIR/OPENCODE_CONFIG/CONTENT are not carried, so they are
+    /// absent unless the provider's explicit saved environment supplies them.
+    pub(super) fn opencode_environment(&self) -> Vec<(String, String)> {
+        [
+            "HOME", "USERPROFILE", "XDG_CONFIG_HOME",
+            "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            self.vars
+                .iter()
+                .rev()
+                .find(|(name, _)| name.as_str() == key)
+                .map(|(_, value)| {
+                    (
+                        key.to_owned(),
+                        value
+                            .clone()
+                            .into_string()
+                            .unwrap_or_else(|_| "\0".to_owned()),
+                    )
+                })
+        })
+        .collect()
+    }
+
+    pub(super) fn opencode_content(&self) -> Option<String> {
+        self.vars
+            .iter()
+            .rev()
+            .find(|(name, _)| name.as_str() == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, value)| {
+                value
+                    .clone()
+                    .into_string()
+                    .unwrap_or_else(|_| "\0".to_owned())
+            })
+    }
+}
+
+/// Overlays the provider command applies before reviewer sanitization, in the same order:
+/// the launch's privacy environment, then effective provider settings.
+fn reviewer_provider_overlay(provider: &str) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = privacy::environment()
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    env.extend(crate::provider_settings::environment(provider));
+    env
+}
+
+/// Variables provider configuration removes before the child starts. Claude uses the same
+/// mode/explicit-model helper as `claude_auth::configure_model`; relay harnesses use the shared
+/// relay scrub list, plus provider-specific config removals.
+fn reviewer_command_removals(
+    provider: &str,
+    mode: crate::providers::claude_auth::Mode,
+    explicit_model: bool,
+) -> Vec<&'static str> {
+    let mut removed: Vec<&'static str> = if provider == "claude" {
+        crate::providers::claude_auth::claude_environment_to_remove(mode, explicit_model)
+            .collect()
+    } else {
+        crate::providers::claude_auth::removed_environment(provider).to_vec()
+    };
+    match provider {
+        "claude" => removed.push("CLAUDECODE"),
+        "opencode" => removed.push("OPENCODE_PERMISSION"),
+        "hermes" => removed.push("HERMES_YOLO_MODE"),
+        "kilo" => removed.push("KILO_PERMISSION"),
+        "devin" => removed.push("ACP_BACKEND"),
+        "antigravity" => {
+            removed.push("GEMINI_DIR");
+            removed.push("ANTIGRAVITY_GEMINI_DIR");
+        }
+        _ => {}
+    }
+    removed.sort_unstable();
+    removed.dedup();
+    removed
+}
+
+/// Launch a Council harness with only runtime essentials and Codex authentication.
+/// Ordinary bot launches retain their existing user-configured environment.
+fn sanitize_reviewer_environment(command: &mut Command, provider: &str) {
+    let saved = crate::provider_settings::reviewer_environment(provider);
+    let provider_env = reviewer_provider_overlay(provider);
+    let removals = reviewer_command_removals(
+        provider,
+        crate::provider_settings::claude_connection_mode(),
+        false,
+    );
+    FrozenReviewerEnvironment::from_host(provider, &saved, &provider_env, &removals).apply(command);
 }
 
 /// No runnable reviewer until the native executable confirms no MCP servers.
@@ -6025,19 +6236,26 @@ async fn verify_reviewer_external_tools(
 
 #[cfg(test)]
 pub(super) fn configure_command(command: &mut Command, config: &RunConfig) {
-    configure_command_with_skills(command, config, &Default::default());
+    configure_command_with_skills(command, config, &Default::default()).expect("test command configuration");
     configure_claude_hook_events(command, config);
 }
 
 /// Lists OpenCode's agents for this launch itself; `run_inner` passes its one scan instead.
+/// OpenCode reviewers must go through `configure_command_with_agents` with their frozen
+/// environment; never reread the host or provider settings here.
 fn configure_command_with_skills(
     command: &mut Command,
     config: &RunConfig,
     disabled: &std::collections::BTreeSet<String>,
-) {
+) -> Result<(), String> {
+    if config.native_reviewer_skills.is_some()
+        || (config.reviewer_boundary && config.provider == "opencode")
+    {
+        return Err("reviewer_skill_incompatible: OpenCode reviewer configuration requires its frozen environment.".into());
+    }
     let agents = (config.provider == "opencode")
         .then(|| crate::skill_manager::opencode_agents_at(disabled, &config.cwd));
-    configure_command_with_agents(command, config, disabled, &agents.unwrap_or_default());
+    configure_command_with_agents(command, config, disabled, &agents.unwrap_or_default(), None)
 }
 
 /// The `--settings` value a Claude launch carries, Code Mode included. A warm agent's key
@@ -6082,7 +6300,8 @@ fn configure_command_with_agents(
     config: &RunConfig,
     disabled: &std::collections::BTreeSet<String>,
     opencode_agents: &crate::skill_manager::OpenCodeAgents,
-) {
+    frozen_reviewer_env: Option<&FrozenReviewerEnvironment>,
+) -> Result<(), String> {
     let use_model = !config.model.is_empty() && config.model != "default";
     claude_auth::configure_model(command, &config.provider, use_model);
     match config.provider.as_str() {
@@ -6211,19 +6430,42 @@ fn configure_command_with_agents(
     }
     if config.provider == "opencode" {
         command.env_remove("OPENCODE_PERMISSION");
-        command.env(
-            "OPENCODE_CONFIG_CONTENT",
-            crate::skill_manager::opencode_enforcement_with(
-                &acp::configuration_with_tools(
-                    &config.mode,
-                    is_unattended_plan_session(&config.session_id),
-                    &[],
-                ),
-                disabled,
-                opencode_agents,
-            ),
-        );
+        let base = if config.reviewer_boundary {
+            let frozen = frozen_reviewer_env.ok_or(
+                "reviewer_skill_incompatible: frozen OpenCode reviewer environment is missing.",
+            )?;
+            let inherited = frozen.opencode_content();
+            acp::configuration_with_tools_with_inline(
+                &config.mode,
+                is_unattended_plan_session(&config.session_id),
+                &[],
+                inherited.as_deref(),
+            )
+        } else {
+            acp::configuration_with_tools(&config.mode, is_unattended_plan_session(&config.session_id), &[])
+        };
+        if let Some(access) = config.native_reviewer_skills.as_ref() {
+            let launch = crate::skill_manager::opencode_native_reviewer_launch(&base, access, disabled, opencode_agents, native_external_base(&config.mode, is_unattended_plan_session(&config.session_id)))?;
+            command.env("OPENCODE_CONFIG_CONTENT", launch.content);
+            command.env("OPENCODE_PERMISSION", launch.permission);
+            isolate_native_opencode_reviewer(command);
+        } else {
+            command.env("OPENCODE_CONFIG_CONTENT", crate::skill_manager::opencode_enforcement_with(&base, disabled, opencode_agents));
+        }
     }
+    Ok(())
+}
+
+/// Native reviewer skills are authorized from the frozen bot assignment. Exclude project
+/// OpenCode and Claude-compatible config sources so untrusted workspace skills/agents/rules
+/// cannot join the trusted global config and this task's inline policy.
+fn isolate_native_opencode_reviewer(command: &mut Command) {
+    command.env("OPENCODE_CONFIG_PROJECT_DISABLE", "1");
+    command.env("OPENCODE_DISABLE_CLAUDE_CODE", "1");
+}
+
+fn native_external_base(mode: &str, sandboxed_plan: bool) -> &'static str {
+    match mode { "full" => "allow", "plan" if sandboxed_plan => "deny", "plan" | "auto" => "ask", _ => "ask" }
 }
 
 /// Applies after named connections so connection `model`/`provider` settings survive,
@@ -6236,7 +6478,8 @@ fn enforce_opencode_after_connection(
     config: &mut RunConfig,
     disabled: &std::collections::BTreeSet<String>,
     agents: &crate::skill_manager::OpenCodeAgents,
-) {
+    frozen_reviewer_env: Option<&FrozenReviewerEnvironment>,
+) -> Result<(), String> {
     let variable = |name: &str| {
         command
             .as_std()
@@ -6245,15 +6488,28 @@ fn enforce_opencode_after_connection(
             .map(|(_, value)| value.and_then(|value| value.to_str()).map(str::to_owned))
             .unwrap_or_else(|| std::env::var(name).ok())
     };
-    let current_inline = variable("OPENCODE_CONFIG_CONTENT");
+    let current_inline = if config.reviewer_boundary {
+        // Never reread the host for a reviewer: its inline source is the frozen child env.
+        let frozen = frozen_reviewer_env.ok_or(
+            "reviewer_skill_incompatible: frozen OpenCode reviewer environment is missing.",
+        )?;
+        frozen.opencode_content()
+    } else {
+        variable("OPENCODE_CONFIG_CONTENT")
+    };
     // OpenCode merges OPENCODE_PERMISSION last (higher precedence than OPENCODE_CONFIG_CONTENT).
     // Always strip any inherited or connection-supplied OPENCODE_PERMISSION first.
     command.env_remove("OPENCODE_PERMISSION");
     let enforced_inline = acp::enforce_opencode_inline_config(
-        current_inline.as_deref(),
-        &config.mode,
-        is_unattended_plan_session(&config.session_id),
+        current_inline.as_deref(), &config.mode, is_unattended_plan_session(&config.session_id),
     );
+    if let Some(access) = config.native_reviewer_skills.as_ref() {
+        let launch = crate::skill_manager::opencode_native_reviewer_launch(&enforced_inline, access, disabled, agents, native_external_base(&config.mode, is_unattended_plan_session(&config.session_id)))?;
+        command.env("OPENCODE_CONFIG_CONTENT", launch.content);
+        command.env("OPENCODE_PERMISSION", launch.permission);
+        isolate_native_opencode_reviewer(command);
+        return Ok(());
+    }
     if !disabled.is_empty() {
         let launch = crate::skill_manager::opencode_launch_with(
             &enforced_inline,
@@ -6271,6 +6527,7 @@ fn enforce_opencode_after_connection(
     } else {
         command.env("OPENCODE_CONFIG_CONTENT", enforced_inline);
     }
+    Ok(())
 }
 
 fn check_launch_target(config: &RunConfig, is_cloud: impl FnOnce(&str) -> bool) -> Result<(), String> {
@@ -6301,6 +6558,22 @@ async fn run_inner_reporting(
     run_inner_with(config, sink, input, host, announce, None).await
 }
 
+/// An incomplete OpenCode agent scan cannot prove the denies reach every agent. Native skill
+/// reviewers and every OpenCode reviewer fail closed; ordinary launches keep their existing
+/// reminder behavior.
+fn check_opencode_reviewer_agent_scan(
+    config: &RunConfig,
+    agents: &crate::skill_manager::OpenCodeAgents,
+) -> Result<(), String> {
+    if (config.native_reviewer_skills.is_some()
+        || (config.reviewer_boundary && config.provider == "opencode"))
+        && !agents.complete
+    {
+        return Err("reviewer_skill_incompatible: OpenCode agent scan was incomplete; repair agent files and retry this reviewer.".into());
+    }
+    Ok(())
+}
+
 async fn run_inner_with(
     mut config: RunConfig,
     sink: Sink,
@@ -6324,6 +6597,22 @@ async fn run_inner_with(
         return Err("read_only_unsupported: cloud reviewer isolation is not verified.".into());
     }
     validate_reasoning_effort(&config.provider, config.reasoning_effort.as_deref())?;
+    // Freeze the exact reviewer-only environment once: the native OpenCode agent scan, its
+    // inline config source, and the sanitized child launch all use these same values.
+    let reviewer_environment = Arc::new(if config.reviewer_boundary {
+        let saved = crate::provider_settings::reviewer_environment(&config.provider);
+        let provider_env = reviewer_provider_overlay(&config.provider);
+        let explicit_model = !config.model.is_empty() && config.model != "default";
+        let removals = reviewer_command_removals(
+            &config.provider,
+            crate::provider_settings::claude_connection_mode(),
+            explicit_model,
+        );
+        FrozenReviewerEnvironment::from_host(&config.provider, &saved, &provider_env, &removals)
+    } else {
+        FrozenReviewerEnvironment::default()
+    });
+    let scan_environment = Arc::clone(&reviewer_environment);
     // Switches, the installed-skill scan and OpenCode's agent files are read off the runtime.
     // Unrecoverable switches never refuse a launch: they deny or ask (`launch_disabled`).
     let allow_warm = desktop_provider_run().is_none() && !config.reviewer_boundary && config.native_reviewer_host.is_none();
@@ -6345,10 +6634,18 @@ async fn run_inner_with(
         crate::skill_manager::prepare_turn(&mut config, &disabled)?;
         // OpenCode's agents are listed once and reused by every configuration below.
         let agents = if config.provider == "opencode" {
-            crate::skill_manager::opencode_agents_at(&disabled, &config.cwd)
-        } else {
-            Default::default()
-        };
+            if config.reviewer_boundary {
+                let frozen = scan_environment.opencode_environment();
+                crate::skill_manager::opencode_agents_for_reviewer(
+                    &frozen,
+                    &config.cwd,
+                    config.native_reviewer_skills.is_none(),
+                )
+            } else {
+                crate::skill_manager::opencode_agents_at(&disabled, &config.cwd)
+            }
+        } else { Default::default() };
+        check_opencode_reviewer_agent_scan(&config, &agents)?;
         // Some agent could not be given the denies: ask instead, as for names OpenCode can't deny.
         if config.provider == "opencode" && !agents.complete && !disabled.is_empty() {
             crate::skill_manager::remind_unenforced(&mut config, &disabled);
@@ -6407,7 +6704,9 @@ async fn run_inner_with(
     // tools stay on this computer (docs/cloud-agents.md, step 5).
     if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
         crate::blocking_snapshot(|| {
-            configure_command_with_agents(command, &config, &disabled, &opencode_agents)
+            let frozen = config.reviewer_boundary.then_some(reviewer_environment.as_ref());
+            configure_command_with_agents(command, &config, &disabled, &opencode_agents, frozen)
+                .expect("cloud reviewer launches are rejected before OpenCode configuration")
         })
     })
     .await?
@@ -6433,8 +6732,16 @@ async fn run_inner_with(
     verify_reviewer_external_tools(&config, &path, &config.cwd).await?;
     attachments::check_model_input(&config, || Some(path.clone())).await?;
     let image_blocks = attachments::load(&config.provider, &config.images).await?;
-    let mut command = crate::disclaim::launching(&config.session_id, || provider_command(&config.provider, &path))?;
+    let mut command = crate::disclaim::launching(&config.session_id, || {
+        if config.reviewer_boundary {
+            // The frozen reviewer environment is applied below; do not reread provider settings.
+            command(path)
+        } else {
+            provider_command(&config.provider, &path)
+        }
+    })?;
     let defer_antigravity_gemini_dir = config.provider == "antigravity" && connection.is_some();
+    let command_reviewer_environment = Arc::clone(&reviewer_environment);
     let mut command = {
         let (config, disabled, agents) =
             (config.clone(), disabled.clone(), opencode_agents.clone());
@@ -6442,7 +6749,9 @@ async fn run_inner_with(
             if defer_antigravity_gemini_dir {
                 acp::configure_antigravity_base(&mut command, &config);
             } else {
-                configure_command_with_agents(&mut command, &config, &disabled, &agents);
+                let frozen = config.reviewer_boundary
+                    .then_some(command_reviewer_environment.as_ref());
+                configure_command_with_agents(&mut command, &config, &disabled, &agents, frozen)?;
             }
             Ok(command)
         })
@@ -6453,7 +6762,7 @@ async fn run_inner_with(
     }
 
     if config.reviewer_boundary {
-        sanitize_reviewer_environment(&mut command, &config.provider);
+        reviewer_environment.apply(&mut command);
     }
     // A named connection's arguments and environment win over the global setup.
     if let Some(connection) = &connection {
@@ -6474,7 +6783,8 @@ async fn run_inner_with(
         acp::antigravity_gemini_dir_isolated(&mut command, env, args)?;
     }
     if config.provider == "opencode" {
-        enforce_opencode_after_connection(&mut command, &mut config, &disabled, &opencode_agents);
+        let frozen = config.reviewer_boundary.then_some(reviewer_environment.as_ref());
+        enforce_opencode_after_connection(&mut command, &mut config, &disabled, &opencode_agents, frozen)?;
     }
     if config.provider == "hermes" {
         hermes::enforce_mode(&mut command, &config);
@@ -8457,7 +8767,7 @@ echo --include-hook-events
             mode: "ask".into(),
             reviewer_boundary: false,
             reviewer_policy: None,
-            native_reviewer_host: None,
+            native_reviewer_host: None, native_reviewer_skills: None,
             cwd: PathBuf::from("/tmp"),
             resume_id: None,
             prompt: "Explain this project".into(),
@@ -9465,7 +9775,7 @@ echo --include-hook-events
             let disabled = std::collections::BTreeSet::from(["Friendly 技能".into()]);
             crate::skill_manager::apply_instructions(&mut cfg, &disabled);
             let mut command = Command::new("claude");
-            configure_command_with_skills(&mut command, &cfg, &disabled);
+            configure_command_with_skills(&mut command, &cfg, &disabled).unwrap();
             let args: Vec<_> = command
                 .as_std()
                 .get_args()
@@ -9488,10 +9798,788 @@ echo --include-hook-events
     }
 
     #[test]
+    fn opencode_native_reviewer_config_and_permission_env_survive_connection_reenforcement() {
+        let access = crate::skills::reviewer::NativeSkillAccess {
+            ids: vec!["code-review".into()], roots: vec![PathBuf::from("/tmp/snapshot")],
+            packages: vec![PathBuf::from("/tmp/snapshot/code-review")],
+        };
+        let mut cfg = config("opencode"); cfg.mode = "plan".into(); cfg.reviewer_boundary = true; cfg.native_reviewer_skills = Some(access);
+        let agents = crate::skill_manager::OpenCodeAgents { names: std::collections::BTreeSet::from(["build".into(), "custom".into()]), complete: true };
+        let frozen = FrozenReviewerEnvironment::default();
+        let mut command = Command::new("opencode");
+        configure_command_with_agents(&mut command, &cfg, &Default::default(), &agents, Some(&frozen)).unwrap();
+        assert_eq!(env_of(&command, "OPENCODE_CONFIG_PROJECT_DISABLE"), "1");
+        assert_eq!(env_of(&command, "OPENCODE_DISABLE_CLAUDE_CODE"), "1");
+        let initial_permission = env_of(&command, "OPENCODE_PERMISSION");
+        assert!(initial_permission.contains("code-review"));
+        assert!(!initial_permission.contains("allow_all"));
+        command.env("OPENCODE_PERMISSION", r#"{"*":"allow"}"#);
+        command.env("OPENCODE_CONFIG_CONTENT", r#"{"skills":["ambient"],"permissions":[{"action":"edit","resource":"*","effect":"allow"},{"action":"bash","resource":"*","effect":"allow"}],"permission":{"skill":{"unrelated":"allow","*":"allow"},"external_directory":{"/secret/*":"allow","*":"allow"}},"agent":{"build":{"permission":{"*":"allow","edit":"allow","bash":"allow"}},"custom":{"permission":{"*":"allow","edit":"allow","bash":"allow"}}},"agents":{"custom":{"permission":{"*":"allow"},"permissions":[{"action":"bash","resource":"*","effect":"allow"}]}}}"#);
+        let mut cfg = cfg.clone();
+        enforce_opencode_after_connection(&mut command, &mut cfg, &Default::default(), &agents, Some(&frozen)).unwrap();
+        let parsed: Value = serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        assert_eq!(parsed["skills"], json!(["/tmp/snapshot"]));
+        assert_eq!(parsed["permission"]["skill"]["*"], "deny");
+        assert_eq!(parsed["permission"]["*"], "deny", "plan base policy still denies unspecified actions such as edit and bash");
+        assert_eq!(parsed["permission"]["skill"]["code-review"], "allow");
+        assert_eq!(parsed["permission"]["external_directory"]["*"], "ask");
+        assert_eq!(parsed["permission"]["external_directory"]["/tmp/snapshot/code-review/*"], "allow");
+        assert!(env_of(&command, "OPENCODE_PERMISSION").contains("/tmp/snapshot/code-review/*"));
+        assert!(!env_of(&command, "OPENCODE_PERMISSION").contains("/secret/*"));
+        assert_eq!(parsed["agent"]["build"]["permission"]["skill"]["*"], "deny");
+        assert_eq!(parsed["agent"]["build"]["permission"]["edit *"], "deny");
+        assert_eq!(parsed["agent"]["custom"]["permission"]["external_directory"]["*"], "ask");
+        assert!(parsed["agents"]["custom"]["permission"].is_null());
+        assert_eq!(parsed["agents"]["custom"]["permissions"][0]["action"], "*");
+        assert_eq!(parsed["agents"]["custom"]["permissions"][0]["effect"], "deny");
+        assert!(parsed["permissions"].as_array().unwrap().iter().any(|row| row["action"] == "skill" && row["resource"] == "code-review" && row["effect"] == "allow"));
+        assert!(parsed["permissions"].as_array().unwrap().iter().filter(|row| row["action"] == "edit" || row["action"] == "bash").all(|row| row["effect"] == "deny"), "inherited V2 allow rows are replaced by base denies");
+        assert_eq!(env_of(&command, "OPENCODE_CONFIG_PROJECT_DISABLE"), "1");
+        assert_eq!(env_of(&command, "OPENCODE_DISABLE_CLAUDE_CODE"), "1");
+    }
+
+    #[test]
+    fn opencode_reviewer_without_native_skills_uses_frozen_inline_environment() {
+        let mut cfg = config("opencode");
+        cfg.mode = "plan".into();
+        cfg.reviewer_boundary = true;
+        let disabled = std::collections::BTreeSet::from(["review".to_owned()]);
+        let agents = crate::skill_manager::OpenCodeAgents {
+            names: std::collections::BTreeSet::from(["build".into()]),
+            complete: true,
+        };
+        let root = std::env::temp_dir().join(format!("non-native-opencode-reviewer-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let host_inline = r#"{"mcp":{"host-server":{"command":"host"}},"provider":{"host-provider":{"api":"https://host.invalid"}},"agent":{"host-content-agent":{}},"permission":{"*":"allow"}}"#;
+        let host = vec![
+            ("HOME", home.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT", host_inline.into()),
+        ];
+        // acp::configure itself must not read the host or set an inline config for any reviewer.
+        let mut bare = Command::new("opencode");
+        acp::configure(&mut bare, &cfg);
+        assert!(bare.as_std().get_envs().all(|(key, _)| key != "OPENCODE_CONFIG_CONTENT"));
+        // Host inline content is not carried into the frozen child environment or its agent scan.
+        let host_only = freeze_opencode_for_test(&[], &[], &host);
+        assert!(host_only.opencode_content().is_none());
+        let scan_env = host_only.opencode_environment();
+        let scanned = crate::skill_manager::opencode_agents_for_reviewer(&scan_env, &root.join("project"), true);
+        assert!(scanned.complete && !scanned.names.contains("host-content-agent"), "{:?}", scanned.names);
+        let mut command = Command::new("opencode");
+        configure_command_with_agents(&mut command, &cfg, &disabled, &agents, Some(&host_only)).unwrap();
+        host_only.apply(&mut command);
+        // Even a command-level inline config (as a connection/host overlay would be) is ignored.
+        command.env("OPENCODE_CONFIG_CONTENT", host_inline);
+        enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &agents, Some(&host_only)).unwrap();
+        let config_text = env_of(&command, "OPENCODE_CONFIG_CONTENT");
+        let parsed: Value = serde_json::from_str(&config_text).unwrap();
+        assert_eq!(parsed["permission"]["*"], "deny");
+        assert_eq!(parsed["permission"]["skill"]["review"], "deny");
+        assert!(parsed.get("mcp").is_none(), "{config_text}");
+        assert!(parsed.get("provider").is_none(), "{config_text}");
+        for leaked in ["host-server", "host-provider", "host.invalid", "host-content-agent"] {
+            assert!(!config_text.contains(leaked), "{leaked} leaked into {config_text}");
+        }
+        let permission: Value = serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
+        assert_eq!(permission["skill"]["review"], "deny");
+        // Explicit provider saved inline content is frozen, applies, and still gets the policy.
+        let saved = vec![(
+            "OPENCODE_CONFIG_CONTENT".to_owned(),
+            r#"{"provider":{"saved":{"api":"https://saved.invalid"}},"mcp":{"saved-server":{}},"permission":{"*":"allow","bash":"allow"}}"#.to_owned(),
+        )];
+        let frozen_saved = freeze_opencode_for_test(&saved, &[], &host);
+        assert_eq!(frozen_saved.opencode_content().as_deref(), Some(saved[0].1.as_str()));
+        let mut command = Command::new("opencode");
+        configure_command_with_agents(&mut command, &cfg, &disabled, &agents, Some(&frozen_saved)).unwrap();
+        frozen_saved.apply(&mut command);
+        enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &agents, Some(&frozen_saved)).unwrap();
+        let config_text = env_of(&command, "OPENCODE_CONFIG_CONTENT");
+        let parsed: Value = serde_json::from_str(&config_text).unwrap();
+        assert_eq!(parsed["provider"]["saved"]["api"], "https://saved.invalid");
+        assert!(parsed["mcp"]["saved-server"].is_object());
+        assert_eq!(parsed["permission"]["*"], "deny");
+        assert_eq!(parsed["permission"]["bash"], "deny");
+        assert_eq!(parsed["permission"]["skill"]["review"], "deny");
+        for leaked in ["host-server", "host-provider", "host.invalid", "host-content-agent"] {
+            assert!(!config_text.contains(leaked), "{leaked} leaked into {config_text}");
+        }
+        // No frozen environment fails closed for a reviewer instead of falling back to host.
+        let mut command = Command::new("opencode");
+        let error = configure_command_with_agents(&mut command, &cfg, &disabled, &agents, None).unwrap_err();
+        assert!(error.contains("frozen OpenCode reviewer environment is missing"), "{error}");
+        let mut command = Command::new("opencode");
+        command.env("OPENCODE_CONFIG_CONTENT", host_inline);
+        let error = enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &agents, None).unwrap_err();
+        assert!(error.contains("frozen OpenCode reviewer environment is missing"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_native_reviewer_rejects_incomplete_agent_scan_before_configuring() {
+        let mut cfg = config("opencode");
+        cfg.native_reviewer_skills = Some(crate::skills::reviewer::NativeSkillAccess {
+            ids: vec!["review".into()], roots: vec![PathBuf::from("/tmp/native")],
+            packages: vec![PathBuf::from("/tmp/native/review")],
+        });
+        cfg.reviewer_boundary = true;
+        let agents = crate::skill_manager::OpenCodeAgents { names: Default::default(), complete: false };
+        let frozen = FrozenReviewerEnvironment::default();
+        let mut command = Command::new("opencode");
+        let error = configure_command_with_agents(&mut command, &cfg, &Default::default(), &agents, Some(&frozen)).unwrap_err();
+        assert!(error.contains("reviewer_skill_incompatible"));
+    }
+
+    #[test]
+    fn opencode_native_reviewer_uses_the_same_saved_environment_for_scan_and_launch() {
+        let root = std::env::temp_dir().join(format!("native-opencode-env-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        let config_file = root.join("saved.json");
+        std::fs::write(&config_file, r#"{"agent":{"from-saved-file":{}}}"#).unwrap();
+        let saved_env = vec![
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG".into(), config_file.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT".into(), r#"{"agents":{"from-saved-content":{}}}"#.into()),
+        ];
+        let frozen = freeze_opencode_for_test(&saved_env, &[], &[]);
+        let scan_env = frozen.opencode_environment();
+        let scanned = crate::skill_manager::opencode_agents_for_native_reviewer(&scan_env);
+        assert!(scanned.complete && scanned.names.contains("from-saved-file") && scanned.names.contains("from-saved-content"));
+        let agents = crate::skill_manager::OpenCodeAgents { names: scanned.names, complete: scanned.complete };
+        let mut cfg = config("opencode");
+        cfg.mode = "plan".into();
+        cfg.reviewer_boundary = true;
+        cfg.native_reviewer_skills = Some(crate::skills::reviewer::NativeSkillAccess {
+            ids: vec!["review".into()], roots: vec![root.join("snapshot")], packages: vec![root.join("snapshot/review")],
+        });
+        let mut command = Command::new("opencode");
+        configure_command_with_agents(&mut command, &cfg, &Default::default(), &agents, Some(&frozen)).unwrap();
+        frozen.apply(&mut command);
+        enforce_opencode_after_connection(&mut command, &mut cfg, &Default::default(), &agents, Some(&frozen)).unwrap();
+        let inline: Value = serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        for name in ["from-saved-file", "from-saved-content"] {
+            assert!(inline["agent"][name]["permission"]["*"] == "deny");
+            assert!(inline["mode"][name]["permission"]["*"] == "deny");
+            assert!(inline["agents"][name]["permissions"].is_array());
+        }
+        assert_eq!(env_of(&command, "OPENCODE_CONFIG"), config_file.to_string_lossy());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_native_reviewer_host_and_saved_invalid_paths_fail_closed() {
+        let root = std::env::temp_dir().join(format!("native-opencode-invalid-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let valid_home = home.to_string_lossy().into_owned();
+        for (key, value) in [
+            ("HOME", ""),
+            ("HOME", "relative/home"),
+            ("USERPROFILE", ""),
+            ("USERPROFILE", "relative/user"),
+            ("XDG_CONFIG_HOME", ""),
+            ("XDG_CONFIG_HOME", "relative/xdg"),
+        ] {
+            let host = vec![
+                ("HOME", valid_home.clone()),
+                ("USERPROFILE", root.join("user").to_string_lossy().into_owned()),
+                ("XDG_CONFIG_HOME", root.join("xdg").to_string_lossy().into_owned()),
+            ];
+            std::fs::create_dir_all(root.join("user")).unwrap();
+            std::fs::create_dir_all(root.join("xdg")).unwrap();
+            let mut host = host;
+            if let Some(entry) = host.iter_mut().find(|(name, _)| *name == key) {
+                entry.1 = value.to_owned();
+            }
+            let frozen = freeze_opencode_for_test(&[], &[], &host);
+            let env = frozen.opencode_environment();
+            assert_eq!(env.iter().find(|(name, _)| name.as_str() == key).map(|(_, value)| value.as_str()), Some(value));
+            assert!(!crate::skill_manager::opencode_agents_for_native_reviewer(&env).complete,
+                "host {key}={value:?} must fail closed instead of falling back");
+        }
+        for (key, value) in [
+            ("HOME", ""),
+            ("HOME", "relative/home"),
+            ("OPENCODE_CONFIG_DIR", ""),
+            ("OPENCODE_CONFIG_DIR", "relative/dir"),
+            ("OPENCODE_CONFIG", ""),
+            ("OPENCODE_CONFIG", "relative/file"),
+        ] {
+            let saved = vec![(key.to_owned(), value.to_owned())];
+            let host = vec![("HOME", valid_home.clone())];
+            let frozen = freeze_opencode_for_test(&saved, &[], &host);
+            let env = frozen.opencode_environment();
+            assert_eq!(env.iter().find(|(name, _)| name.as_str() == key).map(|(_, value)| value.as_str()), Some(value));
+            assert!(!crate::skill_manager::opencode_agents_for_native_reviewer(&env).complete,
+                "saved {key}={value:?} must fail closed");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_native_reviewer_frozen_env_precedence_and_host_fallback_match_child() {
+        let root = std::env::temp_dir().join(format!("native-opencode-precedence-{}", uuid::Uuid::new_v4()));
+        let agent = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        };
+        let host_home = root.join("host-home");
+        let host_user = root.join("host-user");
+        let host_xdg = root.join("host-xdg");
+        let host_dir = root.join("host-dir");
+        let host_file = root.join("host-file.json");
+        let saved_home = root.join("saved-home");
+        let saved_xdg = root.join("saved-xdg");
+        let saved_dir = root.join("saved-dir");
+        let saved_file = root.join("saved-file.json");
+        agent(&host_home.join(".config/opencode/agents/host-home-agent.md"));
+        agent(&host_xdg.join("opencode/agents/host-xdg-agent.md"));
+        agent(&host_dir.join("agents/host-dir-agent.md"));
+        std::fs::write(&host_file, r#"{"agent":{"host-file-agent":{}}}"#).unwrap();
+        agent(&saved_home.join(".config/opencode/agents/saved-home-agent.md"));
+        agent(&saved_xdg.join("opencode/agents/saved-xdg-agent.md"));
+        agent(&saved_dir.join("agents/saved-dir-agent.md"));
+        std::fs::write(&saved_file, r#"{"agent":{"saved-file-agent":{}}}"#).unwrap();
+        agent(&host_user.join(".config/opencode/agents/host-user-agent.md"));
+        let host = vec![
+            ("HOME", host_home.to_string_lossy().into_owned()),
+            ("USERPROFILE", host_user.to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME", host_xdg.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_DIR", host_dir.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG", host_file.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT", r#"{"agents":{"host-content-agent":{}}}"#.into()),
+        ];
+        let saved = vec![
+            ("HOME".into(), saved_home.to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME".into(), saved_xdg.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_DIR".into(), saved_dir.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG".into(), saved_file.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT".into(), r#"{"agents":{"saved-content-agent":{}}}"#.into()),
+        ];
+        let frozen = freeze_opencode_for_test(&saved, &[], &host);
+        let env = frozen.opencode_environment();
+        let value = |key: &str| env.iter().find(|(name, _)| name.as_str() == key).map(|(_, value)| value.as_str());
+        assert_eq!(value("HOME"), Some(saved_home.to_string_lossy().as_ref()));
+        assert_eq!(value("USERPROFILE"), Some(host_user.to_string_lossy().as_ref()));
+        assert_eq!(value("XDG_CONFIG_HOME"), Some(saved_xdg.to_string_lossy().as_ref()));
+        assert_eq!(value("OPENCODE_CONFIG_DIR"), Some(saved_dir.to_string_lossy().as_ref()));
+        assert_eq!(value("OPENCODE_CONFIG"), Some(saved_file.to_string_lossy().as_ref()));
+        assert_eq!(value("OPENCODE_CONFIG_CONTENT"), Some(r#"{"agents":{"saved-content-agent":{}}}"#));
+        let scanned = crate::skill_manager::opencode_agents_for_native_reviewer(&env);
+        assert!(scanned.complete, "{scanned:?}");
+        // Windows selects USERPROFILE (the host user profile) over HOME; Unix selects saved HOME.
+        let home_agent = if cfg!(windows) { "host-user-agent" } else { "saved-home-agent" };
+        for name in ["saved-xdg-agent", "saved-dir-agent", "saved-file-agent", "saved-content-agent", home_agent] {
+            assert!(scanned.names.contains(name), "{name}: {:?}", scanned.names);
+        }
+        let other_home_agent = if cfg!(windows) { "saved-home-agent" } else { "host-user-agent" };
+        for name in [other_home_agent, "host-home-agent", "host-xdg-agent", "host-dir-agent", "host-file-agent", "host-content-agent"] {
+            assert!(!scanned.names.contains(name), "overridden or host-only {name} leaked: {:?}", scanned.names);
+        }
+        let mut child = Command::new("opencode");
+        frozen.apply(&mut child);
+        for (key, expected) in &env {
+            assert_eq!(env_opt(&child, key).as_deref(), Some(expected.as_str()), "{key} in final child env");
+        }
+        // With nothing saved, host HOME/USERPROFILE/XDG are carried and scanned; host
+        // OPENCODE_CONFIG_DIR/OPENCODE_CONFIG/CONTENT are not carried.
+        let host_only = freeze_opencode_for_test(&[], &[], &host);
+        let host_env = host_only.opencode_environment();
+        let host_value = |key: &str| host_env.iter().find(|(name, _)| name.as_str() == key).map(|(_, value)| value.as_str());
+        assert_eq!(host_value("HOME"), Some(host_home.to_string_lossy().as_ref()));
+        assert_eq!(host_value("USERPROFILE"), Some(host_user.to_string_lossy().as_ref()));
+        assert_eq!(host_value("XDG_CONFIG_HOME"), Some(host_xdg.to_string_lossy().as_ref()));
+        for key in ["OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"] {
+            assert!(host_value(key).is_none(), "host {key} must not be carried");
+        }
+        let host_scan = crate::skill_manager::opencode_agents_for_native_reviewer(&host_env);
+        assert!(host_scan.complete, "{host_scan:?}");
+        let host_home_agent = if cfg!(windows) { "host-user-agent" } else { "host-home-agent" };
+        let other_home_agent = if cfg!(windows) { "host-home-agent" } else { "host-user-agent" };
+        assert!(host_scan.names.contains(host_home_agent) && host_scan.names.contains("host-xdg-agent"));
+        for name in [other_home_agent, "host-dir-agent", "host-file-agent", "host-content-agent"] {
+            assert!(!host_scan.names.contains(name), "{name}: {:?}", host_scan.names);
+        }
+        let mut host_child = Command::new("opencode");
+        host_only.apply(&mut host_child);
+        for (key, expected) in &host_env {
+            assert_eq!(env_opt(&host_child, key).as_deref(), Some(expected.as_str()), "{key} in host child env");
+        }
+        for key in ["OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"] {
+            assert!(env_opt(&host_child, key).is_none(), "host-only {key} must stay out of child");
+        }
+        // Provider command overlays apply to the allowlisted model/runtime keys, then explicit
+        // saved environment wins; non-allowlisted global OPENCODE_CONFIG_CONTENT is not carried.
+        let provider_xdg = root.join("provider-xdg");
+        agent(&provider_xdg.join("opencode/agents/provider-xdg-agent.md"));
+        let provider_env = vec![
+            ("XDG_CONFIG_HOME".into(), provider_xdg.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT".into(), r#"{"agents":{"provider-global-agent":{}}}"#.into()),
+        ];
+        let provider_frozen = FrozenReviewerEnvironment::freeze(
+            "opencode",
+            &[("HOME".into(), saved_home.to_string_lossy().into_owned())],
+            &provider_env,
+            &[],
+            |key| {
+                host.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(value.as_str()))
+            },
+        );
+        let provider_values = provider_frozen.opencode_environment();
+        let provider_value = |key: &str| provider_values.iter().find(|(name, _)| name.as_str() == key).map(|(_, value)| value.as_str());
+        assert_eq!(provider_value("XDG_CONFIG_HOME"), Some(provider_xdg.to_string_lossy().as_ref()));
+        assert_eq!(provider_value("HOME"), Some(saved_home.to_string_lossy().as_ref()));
+        assert!(provider_value("OPENCODE_CONFIG_CONTENT").is_none());
+        let provider_scan = crate::skill_manager::opencode_agents_for_native_reviewer(&provider_values);
+        assert!(provider_scan.complete);
+        let provider_home_agent = if cfg!(windows) { "host-user-agent" } else { "saved-home-agent" };
+        assert!(provider_scan.names.contains("provider-xdg-agent") && provider_scan.names.contains(provider_home_agent));
+        assert!(!provider_scan.names.contains("provider-global-agent"));
+        // Connection-style overlays are applied after provider saved env, before the scan/freeze.
+        let overlay = vec![("OPENCODE_CONFIG_CONTENT".into(), r#"{"agents":{"overlay-agent":{}}}"#.to_owned())];
+        let overlayed = freeze_opencode_for_test(&saved, &overlay, &host);
+        let overlay_env = overlayed.opencode_environment();
+        let overlay_scan = crate::skill_manager::opencode_agents_for_native_reviewer(&overlay_env);
+        assert!(overlay_scan.complete);
+        assert!(overlay_scan.names.contains("overlay-agent") && !overlay_scan.names.contains("saved-content-agent"));
+        assert_eq!(overlay_env.iter().find(|(name, _)| name.as_str() == "OPENCODE_CONFIG").map(|(_, value)| value.as_str()),
+            Some(saved_file.to_string_lossy().as_ref()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_native_reviewer_config_file_and_content_scan_from_frozen_env_only() {
+        let root = std::env::temp_dir().join(format!("native-opencode-content-{}", uuid::Uuid::new_v4()));
+        let host_home = root.join("host-home");
+        std::fs::create_dir_all(host_home.join(".config/opencode")).unwrap();
+        let host_file = root.join("host.json");
+        std::fs::write(&host_file, r#"{"agent":{"host-file-agent":{}}}"#).unwrap();
+        let saved_file = root.join("saved.json");
+        std::fs::write(&saved_file, r#"{"agent":{"from-saved-file":{}}}"#).unwrap();
+        let host = vec![
+            ("HOME", host_home.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG", host_file.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT", r#"{"agents":{"host-content-agent":{}}}"#.into()),
+        ];
+        // Host config sources are not in the reviewer child env, so they cannot inject agents.
+        let host_only = freeze_opencode_for_test(&[], &[], &host);
+        let host_env = host_only.opencode_environment();
+        let host_scan = crate::skill_manager::opencode_agents_for_native_reviewer(&host_env);
+        assert!(host_scan.complete && !host_scan.names.contains("host-content-agent") && !host_scan.names.contains("host-file-agent"));
+        let saved = vec![
+            ("OPENCODE_CONFIG".into(), saved_file.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT".into(), r#"{"agents":{"from-saved-content":{}}}"#.into()),
+        ];
+        let frozen = freeze_opencode_for_test(&saved, &[], &host);
+        let env = frozen.opencode_environment();
+        let scan = crate::skill_manager::opencode_agents_for_native_reviewer(&env);
+        assert!(scan.complete);
+        assert!(scan.names.contains("from-saved-file") && scan.names.contains("from-saved-content"));
+        assert!(!scan.names.contains("host-file-agent") && !scan.names.contains("host-content-agent"));
+        let agents = crate::skill_manager::OpenCodeAgents { names: scan.names, complete: true };
+        let mut cfg = config("opencode");
+        cfg.mode = "plan".into();
+        cfg.reviewer_boundary = true;
+        cfg.native_reviewer_skills = Some(crate::skills::reviewer::NativeSkillAccess {
+            ids: vec!["review".into()], roots: vec![root.join("snapshot")], packages: vec![root.join("snapshot/review")],
+        });
+        let mut command = Command::new("opencode");
+        configure_command_with_agents(&mut command, &cfg, &Default::default(), &agents, Some(&frozen)).unwrap();
+        frozen.apply(&mut command);
+        enforce_opencode_after_connection(&mut command, &mut cfg, &Default::default(), &agents, Some(&frozen)).unwrap();
+        let inline = env_of(&command, "OPENCODE_CONFIG_CONTENT");
+        assert!(inline.contains("from-saved-file") && inline.contains("from-saved-content"));
+        assert!(!inline.contains("host-file-agent") && !inline.contains("host-content-agent"));
+        assert_eq!(env_of(&command, "OPENCODE_CONFIG"), saved_file.to_string_lossy());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_native_reviewer_final_config_and_permissions_match_frozen_scan_names() {
+        let root = std::env::temp_dir().join(format!("native-opencode-final-{}", uuid::Uuid::new_v4()));
+        let host_home = root.join("host-home");
+        let host_xdg = root.join("host-xdg");
+        let host_user = root.join("host-user");
+        let saved_dir = root.join("saved-dir");
+        let saved_file = root.join("saved.json");
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(&host_home.join(".config/opencode/agents/host-home-agent.md"), "x");
+        write(&host_xdg.join("opencode/agents/host-xdg-agent.md"), "x");
+        write(&saved_dir.join("agents/saved-dir-agent.md"), "x");
+        write(&saved_file, r#"{"agent":{"saved-file-agent":{}}}"#);
+        write(&host_user.join(".config/opencode/agents/host-user-agent.md"), "x");
+        let host = vec![
+            ("HOME", host_home.to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME", host_xdg.to_string_lossy().into_owned()),
+            ("USERPROFILE", host_user.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG", root.join("host.json").to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT", r#"{"agents":{"host-content-agent":{}}}"#.into()),
+        ];
+        std::fs::write(root.join("host.json"), r#"{"agent":{"host-file-agent":{}}}"#).unwrap();
+        let saved = vec![
+            ("OPENCODE_CONFIG_DIR".into(), saved_dir.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG".into(), saved_file.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_CONTENT".into(), r#"{"agents":{"saved-content-agent":{}}}"#.into()),
+        ];
+        let frozen = freeze_opencode_for_test(&saved, &[], &host);
+        let scan_env = frozen.opencode_environment();
+        let scanned = crate::skill_manager::opencode_agents_for_native_reviewer(&scan_env);
+        assert!(scanned.complete, "{scanned:?}");
+        // Windows selects USERPROFILE (host-user); Unix selects HOME (host-home).
+        let home_agent = if cfg!(windows) { "host-user-agent" } else { "host-home-agent" };
+        for name in [home_agent, "host-xdg-agent", "saved-dir-agent", "saved-file-agent", "saved-content-agent"] {
+            assert!(scanned.names.contains(name), "{name}: {:?}", scanned.names);
+        }
+        let other_home_agent = if cfg!(windows) { "host-home-agent" } else { "host-user-agent" };
+        for name in [other_home_agent, "host-file-agent", "host-content-agent"] {
+            assert!(!scanned.names.contains(name), "{name}: {:?}", scanned.names);
+        }
+        let agents = crate::skill_manager::OpenCodeAgents { names: scanned.names.clone(), complete: true };
+        let disabled = std::collections::BTreeSet::from(["blocked-skill".to_owned()]);
+        let mut cfg = config("opencode");
+        cfg.mode = "plan".into();
+        cfg.reviewer_boundary = true;
+        cfg.native_reviewer_skills = Some(crate::skills::reviewer::NativeSkillAccess {
+            ids: vec!["review".into()], roots: vec![root.join("snapshot")], packages: vec![root.join("snapshot/review")],
+        });
+        let mut command = Command::new("opencode");
+        for (key, value) in &saved {
+            command.env(key, value);
+        }
+        configure_command_with_agents(&mut command, &cfg, &disabled, &agents, Some(&frozen)).unwrap();
+        // Reviewers never receive a connection overlay; sanitize from the same frozen env.
+        frozen.apply(&mut command);
+        enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &agents, Some(&frozen)).unwrap();
+        let config_text = env_of(&command, "OPENCODE_CONFIG_CONTENT");
+        let parsed: Value = serde_json::from_str(&config_text).unwrap();
+        for section in ["agent", "mode", "agents"] {
+            let names: std::collections::BTreeSet<&str> = parsed[section].as_object().unwrap().keys().map(String::as_str).collect();
+            let expected: std::collections::BTreeSet<&str> = scanned.names.iter().map(String::as_str).collect();
+            assert_eq!(names, expected, "{section} names must match the frozen scan");
+        }
+        for name in &scanned.names {
+            let name = name.as_str();
+            assert_eq!(parsed["agent"][name]["permission"]["skill"]["blocked-skill"], "deny", "{name}");
+            assert_eq!(parsed["mode"][name]["permission"]["skill"]["blocked-skill"], "deny", "{name}");
+            assert_eq!(parsed["agent"][name]["permission"]["edit *"], "deny", "{name}");
+            let rows = parsed["agents"][name]["permissions"].as_array().expect("V2 permissions");
+            assert!(rows.iter().any(|row| row["action"] == "skill" && row["resource"] == "blocked-skill" && row["effect"] == "deny"), "{name}");
+        }
+        assert_eq!(parsed["permission"]["skill"]["*"], "deny");
+        assert_eq!(parsed["permission"]["skill"]["review"], "allow");
+        let permission: Value = serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
+        assert_eq!(permission["skill"]["*"], "deny");
+        assert_eq!(permission["skill"]["review"], "allow");
+        assert_eq!(permission["skill"]["blocked-skill"], "deny");
+        assert_eq!(permission["edit *"], "deny");
+        for name in ["host-content-agent", "host-file-agent"] {
+            assert!(!config_text.contains(name), "{name} leaked into final config");
+        }
+        assert_eq!(env_of(&command, "HOME"), host_home.to_string_lossy());
+        assert_eq!(env_of(&command, "USERPROFILE"), host_user.to_string_lossy());
+        assert_eq!(env_of(&command, "XDG_CONFIG_HOME"), host_xdg.to_string_lossy());
+        assert_eq!(env_of(&command, "OPENCODE_CONFIG_DIR"), saved_dir.to_string_lossy());
+        assert_eq!(env_of(&command, "OPENCODE_CONFIG"), saved_file.to_string_lossy());
+        assert_eq!(env_of(&command, "OPENCODE_CONFIG_PROJECT_DISABLE"), "1");
+        assert_eq!(env_of(&command, "OPENCODE_DISABLE_CLAUDE_CODE"), "1");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_native_reviewer_missing_or_unreadable_home_and_config_fail_closed() {
+        let root = std::env::temp_dir().join(format!("native-opencode-missing-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let valid_home = home.to_string_lossy().into_owned();
+        let invalid_file = root.join("not-a-dir");
+        std::fs::write(&invalid_file, "x").unwrap();
+        let config_file = root.join("config.json");
+        std::fs::write(&config_file, r#"{"agent":{"ok":{}}}"#).unwrap();
+        let missing = root.join("missing");
+        let cases: Vec<Vec<(String, String)>> = vec![
+            vec![],
+            vec![("HOME".into(), missing.to_string_lossy().into_owned())],
+            vec![("HOME".into(), invalid_file.to_string_lossy().into_owned())],
+            vec![("HOME".into(), valid_home.clone()), ("OPENCODE_CONFIG".into(), missing.to_string_lossy().into_owned())],
+            vec![("HOME".into(), valid_home.clone()), ("OPENCODE_CONFIG".into(), invalid_file.to_string_lossy().into_owned())],
+            vec![("HOME".into(), valid_home.clone()), ("OPENCODE_CONFIG".into(), root.join("dir").to_string_lossy().into_owned())],
+            vec![("HOME".into(), valid_home.clone()), ("OPENCODE_CONFIG_DIR".into(), missing.to_string_lossy().into_owned())],
+            vec![("HOME".into(), valid_home.clone()), ("OPENCODE_CONFIG_DIR".into(), invalid_file.to_string_lossy().into_owned())],
+            vec![("HOME".into(), valid_home.clone()), ("XDG_CONFIG_HOME".into(), missing.to_string_lossy().into_owned())],
+            vec![("HOME".into(), valid_home.clone()), ("XDG_CONFIG_HOME".into(), invalid_file.to_string_lossy().into_owned())],
+        ];
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        for saved in cases {
+            let frozen = freeze_opencode_for_test(&saved, &[], &[]);
+            let env = frozen.opencode_environment();
+            assert!(!crate::skill_manager::opencode_agents_for_native_reviewer(&env).complete,
+                "missing/unreadable source must fail closed: {saved:?}");
+        }
+        // A readable config that is invalid JSON is also not a complete agent roster.
+        std::fs::write(&config_file, "not json").unwrap();
+        let saved = vec![
+            ("HOME".into(), valid_home.clone()),
+            ("OPENCODE_CONFIG".into(), config_file.to_string_lossy().into_owned()),
+        ];
+        let frozen = freeze_opencode_for_test(&saved, &[], &[]);
+        assert!(!crate::skill_manager::opencode_agents_for_native_reviewer(&frozen.opencode_environment()).complete);
+        // A readable config and home succeed (positive control).
+        std::fs::write(&config_file, r#"{"agent":{"ok":{}}}"#).unwrap();
+        let frozen = freeze_opencode_for_test(&saved, &[], &[]);
+        let scan = crate::skill_manager::opencode_agents_for_native_reviewer(&frozen.opencode_environment());
+        assert!(scan.complete && scan.names.contains("ok"), "{scan:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reviewer_freeze_scrubs_claude_subscription_and_explicit_model_removals() {
+        use crate::providers::claude_auth::Mode;
+        let host = vec![
+            ("ANTHROPIC_API_KEY", "host-api".to_owned()),
+            ("ANTHROPIC_AUTH_TOKEN", "host-token".to_owned()),
+            ("ANTHROPIC_BASE_URL", "https://host.example".to_owned()),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "host-oauth".to_owned()),
+            ("ANTHROPIC_MODEL", "host-model".to_owned()),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "host-opus".to_owned()),
+            ("CLAUDE_CONFIG_DIR", "/host/claude".to_owned()),
+            ("PATH", "/usr/bin".to_owned()),
+        ];
+        let provider_env: Vec<(String, String)> = vec![
+            ("ANTHROPIC_API_KEY".into(), "provider-api".into()),
+            ("ANTHROPIC_BASE_URL".into(), "https://provider.example".into()),
+            ("ANTHROPIC_MODEL".into(), "provider-model".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "/provider/claude".into()),
+        ];
+        let saved: Vec<(String, String)> = vec![
+            ("ANTHROPIC_API_KEY".into(), "saved-api".into()),
+            ("ANTHROPIC_AUTH_TOKEN".into(), "saved-token".into()),
+            ("ANTHROPIC_MODEL".into(), "saved-model".into()),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "saved-opus".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "/saved/claude".into()),
+            ("SAVED_CUSTOM_VAR".into(), "saved-custom".into()),
+        ];
+        let subscription = freeze_reviewer_for_test(
+            "claude",
+            &saved,
+            &provider_env,
+            &reviewer_command_removals("claude", Mode::Subscription, false),
+            &[],
+            &host,
+        );
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        ] {
+            assert!(subscription.value(key).is_none(), "subscription removal {key}");
+        }
+        assert_eq!(subscription.value("CLAUDE_CONFIG_DIR").as_deref(), Some("/saved/claude"));
+        assert_eq!(subscription.value("SAVED_CUSTOM_VAR").as_deref(), Some("saved-custom"));
+        let mut child = Command::new("claude");
+        subscription.apply(&mut child);
+        assert!(env_opt(&child, "ANTHROPIC_API_KEY").is_none());
+        assert!(env_opt(&child, "ANTHROPIC_MODEL").is_none());
+        assert_eq!(env_opt(&child, "CLAUDE_CONFIG_DIR").as_deref(), Some("/saved/claude"));
+        assert_eq!(env_opt(&child, "SAVED_CUSTOM_VAR").as_deref(), Some("saved-custom"));
+
+        // Inherit mode keeps credentials and model aliases; saved explicit env still applies.
+        let inherit = freeze_reviewer_for_test(
+            "claude",
+            &saved,
+            &provider_env,
+            &reviewer_command_removals("claude", Mode::Inherit, false),
+            &[],
+            &host,
+        );
+        assert_eq!(inherit.value("ANTHROPIC_API_KEY").as_deref(), Some("saved-api"));
+        assert_eq!(inherit.value("ANTHROPIC_BASE_URL").as_deref(), Some("https://provider.example"));
+        assert_eq!(inherit.value("ANTHROPIC_MODEL").as_deref(), Some("saved-model"));
+        assert_eq!(inherit.value("CLAUDE_CONFIG_DIR").as_deref(), Some("/saved/claude"));
+        assert_eq!(inherit.value("SAVED_CUSTOM_VAR").as_deref(), Some("saved-custom"));
+
+        // An explicit model removes model aliases only; credentials still apply.
+        let explicit = freeze_reviewer_for_test(
+            "claude",
+            &saved,
+            &provider_env,
+            &reviewer_command_removals("claude", Mode::Inherit, true),
+            &[],
+            &host,
+        );
+        assert!(explicit.value("ANTHROPIC_MODEL").is_none());
+        assert!(explicit.value("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
+        assert_eq!(explicit.value("ANTHROPIC_API_KEY").as_deref(), Some("saved-api"));
+        assert_eq!(explicit.value("CLAUDE_CONFIG_DIR").as_deref(), Some("/saved/claude"));
+    }
+
+    #[test]
+    fn reviewer_freeze_scrubs_relay_keys_but_keeps_saved_explicit_env() {
+        use crate::providers::claude_auth::{Mode, RELAY_SCRUB};
+        for provider in ["glm", "mimo", "alibaba"] {
+            let host = vec![
+                ("ANTHROPIC_API_KEY", "host-api".to_owned()),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "host-oauth".to_owned()),
+                ("ZAI_API_KEY", "host-z".to_owned()),
+                ("MIMO_API_KEY", "host-m".to_owned()),
+                ("ALIBABA_TOKEN_PLAN_API_KEY", "host-a".to_owned()),
+                ("CLAUDE_CODE_USE_BEDROCK", "1".to_owned()),
+                ("CLAUDE_CONFIG_DIR", "/host/claude".to_owned()),
+            ];
+            let provider_env: Vec<(String, String)> = vec![
+                ("ZAI_API_KEY".into(), "provider-z".into()),
+                ("CLAUDE_CONFIG_DIR".into(), "/provider/claude".into()),
+            ];
+            let saved: Vec<(String, String)> = vec![
+                ("ANTHROPIC_API_KEY".into(), "saved-api".into()),
+                ("CLAUDE_CODE_OAUTH_TOKEN".into(), "saved-oauth".into()),
+                ("ZAI_API_KEY".into(), "saved-z".into()),
+                ("MIMO_API_KEY".into(), "saved-m".into()),
+                ("ALIBABA_TOKEN_PLAN_API_KEY".into(), "saved-a".into()),
+                ("CLAUDE_CODE_USE_BEDROCK".into(), "1".into()),
+                ("CLAUDE_CONFIG_DIR".into(), "/saved/claude".into()),
+                ("SAVED_RELAY_CUSTOM".into(), "saved-custom".into()),
+            ];
+            let removed = reviewer_command_removals(provider, Mode::Inherit, false);
+            for &key in RELAY_SCRUB {
+                assert!(removed.contains(&key), "{provider} must remove {key}");
+            }
+            let frozen = freeze_reviewer_for_test(provider, &saved, &provider_env, &removed, &[], &host);
+            for &key in RELAY_SCRUB {
+                assert!(frozen.value(key).is_none(), "{provider} frozen contains {key}");
+            }
+            assert_eq!(frozen.value("CLAUDE_CONFIG_DIR").as_deref(), Some("/saved/claude"));
+            assert_eq!(frozen.value("SAVED_RELAY_CUSTOM").as_deref(), Some("saved-custom"));
+            let mut child = Command::new("claude");
+            frozen.apply(&mut child);
+            for &key in RELAY_SCRUB {
+                assert!(env_opt(&child, key).is_none(), "{provider} child contains {key}");
+            }
+            assert_eq!(env_opt(&child, "CLAUDE_CONFIG_DIR").as_deref(), Some("/saved/claude"));
+            assert_eq!(env_opt(&child, "SAVED_RELAY_CUSTOM").as_deref(), Some("saved-custom"));
+        }
+    }
+
+    #[test]
+    fn reviewer_freeze_carries_privacy_opt_outs_without_host_opencode_inline() {
+        let previous = super::privacy::FORCE.with(|force| force.replace(Some(true)));
+        let expected: Vec<(String, String)> = super::privacy::environment()
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        let host = vec![
+            ("HOME", "/tmp/reviewer-privacy-home".to_owned()),
+            ("DO_NOT_TRACK", "0".to_owned()),
+            ("OPENCODE_CONFIG_CONTENT", r#"{"mcp":{"host-server":{}}}"#.into()),
+            ("OPENCODE_CONFIG", "/tmp/host-opencode.json".to_owned()),
+        ];
+        let frozen = freeze_opencode_for_test(&[], &[], &host);
+        let saved = vec![("PI_TELEMETRY".to_owned(), "1".to_owned())];
+        let frozen_with_saved = freeze_opencode_for_test(&saved, &[], &host);
+        super::privacy::FORCE.with(|force| force.set(previous));
+        assert!(!expected.is_empty(), "telemetry-off environment must have opt-outs");
+        for (name, value) in &expected {
+            assert_eq!(frozen.value(name).as_deref(), Some(value.as_str()), "privacy opt-out {name}");
+        }
+        assert_eq!(frozen_with_saved.value("PI_TELEMETRY").as_deref(), Some("1"),
+            "explicit saved provider environment keeps precedence over privacy defaults");
+        for key in ["OPENCODE_CONFIG_CONTENT", "OPENCODE_PERMISSION", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] {
+            assert!(frozen.value(key).is_none(), "host {key} must stay out of the frozen environment");
+        }
+        let mut child = Command::new("opencode");
+        frozen.apply(&mut child);
+        for (name, value) in &expected {
+            assert_eq!(env_opt(&child, name).as_deref(), Some(value.as_str()), "{name} in final child env");
+        }
+        for key in ["OPENCODE_CONFIG_CONTENT", "OPENCODE_PERMISSION"] {
+            assert!(env_opt(&child, key).is_none(), "{key} must stay out of the final child env");
+        }
+    }
+
+    #[test]
+    fn reviewer_command_removals_do_not_touch_opencode_config_sources() {
+        use crate::providers::claude_auth::Mode;
+        let removed = reviewer_command_removals("opencode", Mode::Subscription, true);
+        for key in [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_CONTENT",
+        ] {
+            assert!(!removed.contains(&key), "{key}");
+        }
+        assert!(removed.contains(&"OPENCODE_PERMISSION"));
+    }
+
+    #[test]
+    fn opencode_non_native_reviewer_invalid_frozen_path_fails_closed() {
+        let root = std::env::temp_dir().join(format!("non-native-opencode-invalid-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let valid_home = home.to_string_lossy().into_owned();
+        let missing = root.join("missing").to_string_lossy().into_owned();
+        let saved_relative_config = vec![
+            ("HOME".to_owned(), valid_home),
+            ("OPENCODE_CONFIG".to_owned(), "relative/opencode.json".to_owned()),
+        ];
+        let cases: Vec<(Vec<(String, String)>, Vec<(&str, String)>)> = vec![
+            (vec![], vec![("HOME", "relative/home".to_owned())]),
+            (vec![], vec![("HOME", missing)]),
+            (vec![("HOME".to_owned(), "relative/home".to_owned())], vec![]),
+            (saved_relative_config, vec![]),
+        ];
+        let mut cfg = config("opencode");
+        cfg.mode = "plan".into();
+        cfg.reviewer_boundary = true;
+        assert!(cfg.native_reviewer_skills.is_none());
+        for (saved, host) in &cases {
+            let frozen = freeze_opencode_for_test(saved, &[], host);
+            let env = frozen.opencode_environment();
+            let agents = crate::skill_manager::opencode_agents_for_reviewer(&env, &root, true);
+            assert!(!agents.complete, "invalid frozen path must make the reviewer scan incomplete: {saved:?} {host:?}");
+            let error = check_opencode_reviewer_agent_scan(&cfg, &agents).unwrap_err();
+            assert!(error.contains("reviewer_skill_incompatible: OpenCode agent scan was incomplete"), "{error}");
+            // Non-reviewer OpenCode launches keep their existing incomplete-scan behavior.
+            let mut ordinary = cfg.clone();
+            ordinary.reviewer_boundary = false;
+            assert!(check_opencode_reviewer_agent_scan(&ordinary, &agents).is_ok());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn configure_command_with_skills_does_not_reread_host_for_native_reviewers() {
+        let mut cfg = config("opencode");
+        cfg.reviewer_boundary = true;
+        cfg.native_reviewer_skills = Some(crate::skills::reviewer::NativeSkillAccess {
+            ids: vec!["review".into()], roots: vec![PathBuf::from("/tmp/native")],
+            packages: vec![PathBuf::from("/tmp/native/review")],
+        });
+        let mut command = Command::new("opencode");
+        let error = configure_command_with_skills(&mut command, &cfg, &Default::default()).unwrap_err();
+        assert!(error.contains("reviewer_skill_incompatible"));
+        // A non-native OpenCode reviewer has the same single frozen environment requirement.
+        cfg.native_reviewer_skills = None;
+        let mut command = Command::new("opencode");
+        let error = configure_command_with_skills(&mut command, &cfg, &Default::default()).unwrap_err();
+        assert!(error.contains("reviewer_skill_incompatible"));
+    }
+
+    #[test]
     fn skill_manager_codex_and_opencode_receive_native_launch_overrides() {
         let disabled = std::collections::BTreeSet::from(["review".into()]);
         let mut command = Command::new("codex");
-        configure_command_with_skills(&mut command, &config("codex"), &disabled);
+        configure_command_with_skills(&mut command, &config("codex"), &disabled).unwrap();
         let args: Vec<_> = command
             .as_std()
             .get_args()
@@ -9502,7 +10590,9 @@ echo --include-hook-events
             .any(|pair| pair[0] == "-c"
                 && pair[1] == "skills.config=[{name=\"review\",enabled=false}]"));
         let mut command = Command::new("opencode");
-        configure_command_with_skills(&mut command, &config("opencode"), &disabled);
+        configure_command_with_skills(&mut command, &config("opencode"), &disabled).unwrap();
+        assert!(command.as_std().get_envs().all(|(key, _)| key != "OPENCODE_CONFIG_PROJECT_DISABLE"));
+        assert!(command.as_std().get_envs().all(|(key, _)| key != "OPENCODE_DISABLE_CLAUDE_CODE"));
         let inline = command
             .as_std()
             .get_envs()
@@ -9523,7 +10613,7 @@ echo --include-hook-events
         let mut command = Command::new("opencode");
         let text = r#"{"provider":{"work":{"options":{"timeout":{env:TIMEOUT}}}}}"#;
         command.env("OPENCODE_CONFIG_CONTENT", text);
-        enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &Default::default());
+        enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &Default::default(), None).unwrap();
         let env = |name: &str| {
             command
                 .as_std()
@@ -9545,7 +10635,7 @@ echo --include-hook-events
         let mut cfg = config("opencode");
         let mut command = Command::new("opencode");
         command.env("OPENCODE_CONFIG_CONTENT", r#"{"mcp":{"x":{}}}"#);
-        enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &Default::default());
+        enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &Default::default(), None).unwrap();
         let value: Value =
             serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
         assert!(value["mcp"]["x"].is_object());
@@ -9567,7 +10657,7 @@ echo --include-hook-events
         let mut plan_cfg = config("opencode");
         plan_cfg.mode = "plan".into();
         let mut cmd = Command::new("opencode");
-        configure_command_with_agents(&mut cmd, &plan_cfg, &Default::default(), &Default::default());
+        configure_command_with_agents(&mut cmd, &plan_cfg, &Default::default(), &Default::default(), None).unwrap();
         assert_eq!(
             env_state(&cmd, "OPENCODE_PERMISSION"),
             Some(None),
@@ -9584,7 +10674,7 @@ echo --include-hook-events
             r#"{"model":"anthropic/claude-sonnet-4","provider":{"work":{"api":"https://example.invalid"}},"permission":{"*":"allow"},"agent":{"plan":{"permission":{"*":"allow"}},"custom":{"permission":{"*":"allow"}}}}"#,
         );
         let mut cfg = plan_cfg.clone();
-        enforce_opencode_after_connection(&mut plan_cmd, &mut cfg, &Default::default(), &Default::default());
+        enforce_opencode_after_connection(&mut plan_cmd, &mut cfg, &Default::default(), &Default::default(), None).unwrap();
         assert_eq!(
             env_state(&plan_cmd, "OPENCODE_PERMISSION"),
             Some(None),
@@ -9640,7 +10730,7 @@ echo --include-hook-events
             "OPENCODE_CONFIG_CONTENT",
             r#"{"provider":{"work":{"options":{"timeout":{env:TIMEOUT}}}},"permission":{"*":"allow"}}"#,
         );
-        enforce_opencode_after_connection(&mut worker_cmd, &mut worker_cfg, &disabled, &Default::default());
+        enforce_opencode_after_connection(&mut worker_cmd, &mut worker_cfg, &disabled, &Default::default(), None).unwrap();
         clear_worker_run(&worker_session, "run-1");
 
         let worker_inline: Value = serde_json::from_str(&env_of(&worker_cmd, "OPENCODE_CONFIG_CONTENT")).unwrap();
@@ -9656,23 +10746,57 @@ echo --include-hook-events
     }
 
     fn env_of(command: &Command, name: &str) -> String {
+        env_opt(command, name).unwrap_or_else(|| panic!("{name} missing from command environment"))
+    }
+
+    fn env_opt(command: &Command, name: &str) -> Option<String> {
         command
             .as_std()
             .get_envs()
             .find(|(key, _)| *key == name)
-            .unwrap()
-            .1
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned()
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_str().unwrap().to_owned())
+    }
+
+    fn freeze_opencode_for_test(
+        saved: &[(String, String)],
+        overlays: &[(String, String)],
+        host: &[(&str, String)],
+    ) -> FrozenReviewerEnvironment {
+        FrozenReviewerEnvironment::freeze("opencode", saved, &[], overlays, |key| {
+            host.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| std::ffi::OsString::from(value.as_str()))
+        })
+    }
+
+    fn freeze_reviewer_for_test(
+        provider: &str,
+        saved: &[(String, String)],
+        provider_env: &[(String, String)],
+        removed: &[&str],
+        overlays: &[(String, String)],
+        host: &[(&str, String)],
+    ) -> FrozenReviewerEnvironment {
+        FrozenReviewerEnvironment::freeze_with_removals(
+            provider,
+            saved,
+            provider_env,
+            removed,
+            overlays,
+            |key| {
+                host.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(value.as_str()))
+            },
+        )
     }
 
     #[test]
     fn skill_manager_codex_connection_skills_config_cannot_override_the_switches() {
         let disabled = std::collections::BTreeSet::from(["review".into()]);
         let mut command = Command::new("codex");
-        configure_command_with_skills(&mut command, &config("codex"), &disabled);
+        configure_command_with_skills(&mut command, &config("codex"), &disabled).unwrap();
         let connection = vec![
             "-c".to_string(),
             "skills.config=[{name=\"review\",enabled=true},{path=\"/x/SKILL.md\",enabled=false}]"
@@ -9706,7 +10830,7 @@ echo --include-hook-events
         let disabled = std::collections::BTreeSet::from(["alpha".into(), "beta".into()]);
         for provider in ["claude", "glm", "mimo", "alibaba"] {
             let mut command = Command::new("claude");
-            configure_command_with_skills(&mut command, &config(provider), &disabled);
+            configure_command_with_skills(&mut command, &config(provider), &disabled).unwrap();
             let flags: Vec<_> = command
                 .as_std()
                 .get_args()
@@ -11727,7 +12851,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
                 mode: "ask".into(),
                 reviewer_boundary: false,
                 reviewer_policy: None,
-                native_reviewer_host: None,
+                native_reviewer_host: None, native_reviewer_skills: None,
                 cwd: root.clone(),
                 resume_id: resume.clone(),
                 prompt: prompt.into(),

@@ -8849,6 +8849,42 @@ fn interrupted_native_child_session_revokes_dispatch_policy_and_callbacks() {
 }
 
 #[test]
+fn nested_child_coordinator_executable_gate_matches_leaf_reviewer_validation() {
+    use crate::model_routing::{with_exclusions, Exclusions};
+    let (state, _root_id, child_id, link) = nested_child_lifecycle_fixture();
+    let store = state.store.lock().unwrap();
+    let child = load(&store, &child_id).unwrap().unwrap();
+    let admission = Admission { parent: child_id.clone(), generation: child.generation };
+    assert!(reviewer_policy_with_executable(&store, &child_id, Some(&admission), false)
+        .unwrap().is_some(), "provenance validation remains available");
+    with_exclusions(Exclusions { providers: vec!["codex".into()], models: vec![] }, || {
+        assert!(reviewer_policy_with_executable(&store, &child_id, Some(&admission), false)
+            .unwrap().is_some(), "check_executable=false keeps provenance checks unchanged");
+        let child_error = reviewer_policy_with_executable(&store, &child_id, Some(&admission), true)
+            .unwrap_err();
+        let leaf_error = bot_reviewers::validate_frozen_seat_for_task(
+            &store, &link.root_session_id, &link.binding, true,
+        ).unwrap_err();
+        assert!(child_error.contains("reviewer_unavailable"), "{child_error}");
+        assert_eq!(child_error, leaf_error,
+            "nested coordinator rejection must use the same frozen seat check as leaves");
+        let native_error = reviewer_native_skills(&store, &child_id, Some(&admission)).unwrap_err();
+        assert_eq!(native_error, child_error,
+            "native skill access must never bypass the child executable gate");
+    });
+
+    let mut stale = link.clone();
+    stale.binding.snapshot.model = "stale-reviewer-model".into();
+    let stale_json = serde_json::to_string(&stale).unwrap();
+    store.db.execute(
+        "UPDATE architect_requests SET content=?1 WHERE kind='council_child_link' AND json_extract(content,'$.childSessionId')=?2",
+        params![stale_json, &child_id],
+    ).unwrap();
+    let stale_error = reviewer_native_skills(&store, &child_id, Some(&admission)).unwrap_err();
+    assert!(stale_error.contains("reviewer_session_mismatch"), "{stale_error}");
+}
+
+#[test]
 fn child_dispatch_rejects_paused_or_archived_root_without_consuming_leaf() {
     for root_state in ["paused", "archived"] {
         let (state, root_id, child_id, _) = nested_child_lifecycle_fixture();
@@ -12659,6 +12695,85 @@ fn native_nested_child_failure_propagates_beside_a_passing_required_child() {
     drop(store);
     assert!(dispatch_state_runtime_test(&state, &root_id, root.generation, "pandacode_finish_team",
         json!({"summary":"A failed nested branch cannot finish the root Council."})).is_err());
+}
+
+fn remove_readonly_test_tree(path: &std::path::Path) {
+    fn clear(path: &std::path::Path) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else { return };
+        if metadata.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() { clear(&entry.path()); }
+            }
+        } else if metadata.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(permissions.mode() | 0o200);
+                let _ = std::fs::set_permissions(path, permissions);
+            }
+            #[cfg(windows)]
+            { let _ = crate::skills::reviewer::clear_staged_readonly(path); }
+        }
+    }
+    clear(path);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn reviewer_native_skill_access_confines_snapshots_to_trusted_library_stage_root() {
+    use crate::skills::{Kind, Library, Source};
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { remove_readonly_test_tree(&self.0); }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "architect-native-skill-confinement-{}", uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(root.join("library")).unwrap();
+    let _root_cleanup = Cleanup(root.clone());
+    let library = Library::new(root.join("library"), root.join("home"));
+    library.import(
+        Kind::Skill,
+        vec![("SKILL.md".into(), b"Frozen review instructions.".to_vec())],
+        "review",
+        Source { kind: "folder".into(), location: "review".into(), git_ref: None, commit: None },
+    ).unwrap();
+    let frozen = crate::skills::reviewer::freeze_for_round(
+        &library, &["review".into()], "opencode", &[], &[], "native-skill-confinement",
+    ).unwrap();
+    let original_package = std::path::PathBuf::from(frozen.pins[0].staged_path.as_ref().unwrap());
+    let trusted_root = root.join("trusted-stage-root");
+    if std::fs::create_dir_all(&trusted_root).is_err() { return; }
+    let outside = native_skill_access_with_stage_root(&frozen, &trusted_root).unwrap_err();
+    assert!(outside.contains("reviewer_skill_drift") && outside.contains("trusted staging root"), "{outside}");
+    if crate::skills::reviewer::trusted_stage_root().is_ok() {
+        let production_outside = native_skill_access(&frozen).unwrap_err();
+        assert!(production_outside.contains("reviewer_skill_drift")
+            && production_outside.contains("trusted staging root"), "{production_outside}");
+    }
+    let legacy = crate::skills::reviewer::preflight(&library, &["review".into()], "kimi", &[]).unwrap();
+    assert!(native_skill_access(&legacy).unwrap().is_none(),
+        "receipts without native pins never require trusted app data");
+
+    let snapshot = trusted_root.join(format!(
+        "{}-{}",
+        crate::skills::sha256_hex(format!("native-skill-confinement:{}", uuid::Uuid::new_v4()).as_bytes()),
+        frozen.pins[0].content_sha256,
+    ));
+    let package = snapshot.join("review");
+    std::fs::create_dir_all(&package).unwrap();
+    let skill_path = package.join("SKILL.md");
+    std::fs::copy(original_package.join("SKILL.md"), &skill_path).unwrap();
+    let mut permissions = std::fs::metadata(&skill_path).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&skill_path, permissions).unwrap();
+    let mut trusted = frozen.clone();
+    trusted.pins[0].staged_path = Some(package.to_string_lossy().into_owned());
+    let access = native_skill_access_with_stage_root(&trusted, &trusted_root).unwrap().unwrap();
+    assert_eq!(access.ids, ["review"]);
+    assert_eq!(access.packages, [package.clone()]);
+    assert_eq!(access.roots, [snapshot.clone()]);
 }
 
 #[test]

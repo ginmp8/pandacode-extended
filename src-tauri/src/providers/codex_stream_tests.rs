@@ -9,7 +9,7 @@ fn protocol() -> Protocol {
         mode: "ask".into(),
         reviewer_boundary: false,
         reviewer_policy: None,
-        native_reviewer_host: None,
+        native_reviewer_host: None, native_reviewer_skills: None,
         cwd: PathBuf::from("/tmp"),
         resume_id: None,
         prompt: "Explain this project".into(),

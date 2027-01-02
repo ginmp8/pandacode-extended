@@ -52,14 +52,18 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
         "opencode" => {
             command.arg("acp");
             command.env_remove("OPENCODE_PERMISSION");
-            command.env(
-                "OPENCODE_CONFIG_CONTENT",
-                configuration_with_tools(
-                    &config.mode,
-                    super::is_unattended_plan_session(&config.session_id),
-                    &[],
-                ),
-            );
+            // Reviewers build their inline config only from the frozen reviewer environment
+            // in configure_command_with_agents; never read the host here.
+            if !config.reviewer_boundary {
+                command.env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    configuration_with_tools(
+                        &config.mode,
+                        super::is_unattended_plan_session(&config.session_id),
+                        &[],
+                    ),
+                );
+            }
         }
         "grok" => {
             // Global flags precede `agent`; agent flags precede the `stdio` transport.
@@ -120,15 +124,9 @@ fn command_env(command: &Command, name: &str) -> Option<PathBuf> {
 }
 
 fn command_home(command: &Command) -> Option<PathBuf> {
-    if cfg!(windows) {
-        command_env(command, "USERPROFILE")
-            .filter(|path| path.is_absolute())
-            .or_else(|| command_env(command, "HOME").filter(|path| path.is_absolute()))
-    } else {
-        command_env(command, "HOME")
-            .filter(|path| path.is_absolute())
-            .or_else(|| command_env(command, "USERPROFILE").filter(|path| path.is_absolute()))
-    }
+    home_precedence(cfg!(windows))
+        .into_iter()
+        .find_map(|name| command_env(command, name).filter(|path| path.is_absolute()))
 }
 
 /// Drops every `GEMINI_DIR` and `ANTIGRAVITY_GEMINI_DIR` spelling already on the command,
@@ -607,9 +605,37 @@ fn apply_opencode_permission_policy(inline: &mut Value, permission: &Value) {
         for (_, entry) in modes.iter_mut() {
             if entry.is_object() {
                 entry["permission"] = permission.clone();
+                entry.as_object_mut().unwrap().remove("permissions");
             }
         }
     }
+    let v2_permissions = opencode_v2_permission_rules(permission);
+    if let Some(agents) = inline.get_mut("agents").and_then(Value::as_object_mut) {
+        for (_, entry) in agents.iter_mut() {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("permission");
+                entry.insert("permissions".into(), Value::Array(v2_permissions.clone()));
+            }
+        }
+    }
+}
+
+fn opencode_v2_permission_rules(permission: &Value) -> Vec<Value> {
+    let mut rules = Vec::new();
+    let Some(permission) = permission.as_object() else { return rules; };
+    for (action, value) in permission {
+        if action.ends_with(" *") { continue; }
+        if let Some(effect) = value.as_str() {
+            rules.push(json!({"action":action,"resource":"*","effect":effect}));
+        } else if let Some(patterns) = value.as_object() {
+            for (resource, effect) in patterns {
+                if let Some(effect) = effect.as_str() {
+                    rules.push(json!({"action":action,"resource":resource,"effect":effect}));
+                }
+            }
+        }
+    }
+    rules
 }
 
 fn parse_opencode_json_object(text: &str) -> Option<Value> {
@@ -660,19 +686,52 @@ pub(super) fn configuration_with_tools(
     )
 }
 
+/// Reviewer configuration inherits only the inline content already frozen in its child
+/// environment, never the process `OPENCODE_CONFIG_CONTENT`.
+pub(super) fn configuration_with_tools_with_inline(
+    mode: &str,
+    sandboxed_plan: bool,
+    registered_host_tools: &[&str],
+    inherited: Option<&str>,
+) -> String {
+    configuration_with_tools_for_inline(
+        mode,
+        sandboxed_plan,
+        super::mcp_host::SERVER_NAME,
+        registered_host_tools,
+        inherited,
+    )
+}
+
 pub(super) fn configuration_with_tools_for(
     mode: &str,
     sandboxed_plan: bool,
     server_name: &str,
     registered_host_tools: &[&str],
 ) -> String {
+    let inherited = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
+    configuration_with_tools_for_inline(
+        mode,
+        sandboxed_plan,
+        server_name,
+        registered_host_tools,
+        inherited.as_deref(),
+    )
+}
+
+pub(super) fn configuration_with_tools_for_inline(
+    mode: &str,
+    sandboxed_plan: bool,
+    server_name: &str,
+    registered_host_tools: &[&str],
+    inherited: Option<&str>,
+) -> String {
     let permission = opencode_permission_policy(mode, sandboxed_plan, server_name, registered_host_tools);
     // Inline settings have the highest documented precedence and are private
     // to this process. Preserve existing inline settings, except permissions
     // which must follow the explicitly selected PandaCode policy.
-    let mut inline = std::env::var("OPENCODE_CONFIG_CONTENT")
-        .ok()
-        .and_then(|text| parse_opencode_json_object(&text))
+    let mut inline = inherited
+        .and_then(parse_opencode_json_object)
         .unwrap_or_else(|| json!({}));
     apply_opencode_permission_policy(&mut inline, &permission);
     inline.to_string()
@@ -693,8 +752,7 @@ pub(super) fn allow_opencode_plan_host_tools(
         .as_std()
         .get_envs()
         .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
-        .map(|(_, value)| value.and_then(|value| value.to_str()).map(str::to_owned))
-        .unwrap_or_else(|| std::env::var("OPENCODE_CONFIG_CONTENT").ok());
+        .and_then(|(_, value)| value.and_then(|value| value.to_str()).map(str::to_owned));
     let Some(mut inline) = current
         .as_deref()
         .and_then(parse_opencode_json_object)

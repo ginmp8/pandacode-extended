@@ -244,8 +244,9 @@ pub struct Store {
     model_audit_usable: bool,
     strata_cursor: Arc<AtomicUsize>,
     /// In-memory effects queued until the outermost `Store` transaction commits.
-    after_commit: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+    after_commit: std::sync::Mutex<Vec<AfterCommitEffect>>,
 }
+type AfterCommitEffect = Box<dyn FnOnce() + Send + 'static>;
 type Result<T> = std::result::Result<T, String>;
 /// The WAL size limit (64 MiB) after a reset, set by `Store::open`.
 macro_rules! journal_size_limit_pragma {

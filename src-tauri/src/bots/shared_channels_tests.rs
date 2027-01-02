@@ -1297,8 +1297,8 @@ fn promotion_requires_exact_taken_receipt_and_preserves_old_new_request_bindings
     let error = promote_queued_entry(&store, "p158q-target", &old_taken.id, &old_taken.text, wrong_digest).unwrap_err();
     assert!(error.contains("take receipt"), "{error}");
     assert_eq!(
-        promote_queued_entry(&store, "p158q-source", &old_taken.id, &old_taken.text, old_digest).unwrap_err(),
-        AMBIGUOUS_QUEUE_OWNERSHIP.to_owned(),
+        promote_queued_entry(&store, "p158q-source", &old_taken.id, &old_taken.text, old_digest).unwrap_err().as_str(),
+        AMBIGUOUS_QUEUE_OWNERSHIP,
     );
     assert_eq!((status("p158q-old"), status("p158q-new")), ("queued".into(), "queued".into()));
     assert_eq!((owners(&old_taken.id), owners(&new_entry.id)), (1, 1));

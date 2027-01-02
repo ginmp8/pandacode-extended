@@ -3,7 +3,7 @@
 //! unattended. Only native code decides, it always fails closed (an unknown origin is
 //! unattended), and this module holds every record it decides from:
 //!
-//! - queue entries handed out to the webview and their origin ([`mark_taken`], [`send_origin`]),
+//! - queue entries handed out to the webview and their origin ([`mark_taken_payload`], [`send_origin`]),
 //! - each task's last run origin, for automatic follow-ups ([`record_run`], [`send_origin`]),
 //! - team runs someone here started ([`set_team`], [`team_unattended`]), and workers an
 //!   unattended run left behind ([`keep_workers_unattended`], [`team_launch_origin`]),
@@ -95,7 +95,7 @@ pub(crate) fn taken_receipt_matches(session_id: &str, entry_id: &str, digest: Di
         !receipt.promoted
             && receipt.task == session_id
             && receipt.digest == digest
-            && receipt.text.as_deref().is_none_or(|original| text == original || text.starts_with(original))
+            && receipt.text.as_deref().is_none_or(|original| text.starts_with(original))
     })
 }
 
@@ -134,6 +134,7 @@ static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 static UNATTENDED_STEERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
 /// Records an entry `message_queue::take` handed out, so its delivery keeps its origin.
+#[cfg(test)]
 pub(crate) fn mark_taken(entry_id: &str, session_id: &str, digest: Digest, origin: Origin) {
     lock(&TAKEN).insert(entry_id.to_owned(), Taken {
         task: session_id.to_owned(),

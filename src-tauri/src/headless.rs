@@ -124,12 +124,21 @@ fn validate_host_command(command: &Command) -> Result<(), String> {
     }
 }
 
+/// True only when `serve`'s remaining arguments are exactly the standalone version flag.
+fn serve_version_requested(args: &[String]) -> bool {
+    args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V")
+}
+
 /// `pandacode serve …`: true when the argument was handled; the process then serves until
 /// it is stopped (or exits after a settings command). Everything else is the desktop app.
 pub fn handle() -> bool {
     let args: Vec<String> = std::env::args().skip(1).filter(|arg| !crate::crash_guard::is_restart_flag(arg)).collect();
     if args.first().map(String::as_str) != Some("serve") {
         return false;
+    }
+    if serve_version_requested(&args[1..]) {
+        print_version();
+        return true;
     }
     let admitted = parse(&args[1..]).and_then(|parsed| {
         validate_host_command(&parsed.0)?;
@@ -2193,12 +2202,16 @@ fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
 Usage: pandacode serve [--help | -h] [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--inspect-bot-capabilities <bot-id> | --ask-bot-capability <bot-id> <question>] [--import-bots <file>] [--sync-bots <sources.json>]
+       pandacode serve --version | -V
 
 Runs this computer as an always-on PandaCode Connect host: your devices see it as a
 computer and can start, watch, steer and approve tasks on it. Linux servers run it
 under `xvfb-run -a pandacode serve …` (a display is required to start, none is used).
+`pandacode serve --version` or `-V` alone prints `pandacode <version>` and exits 0
+without starting the host or needing a display; it cannot be combined with other flags.
 
   --help, -h             Show this help and exit.
+  --version, -V          Print the version and exit 0 (standalone form only; cannot be combined with other flags).
   --sign-in              First run: sign in with the GitHub device flow, enable hosting, then serve.
   --sign-out             Forget the Connect sign-in on this server and exit.
   --full-access          Let remote devices pick Full access (no approvals); exits after saving.
@@ -2255,6 +2268,24 @@ mod tests {
     /// The command half of a parse, for tests that don't care about the import path.
     fn parsed(flags: &str) -> Result<Command, String> {
         parse(&argv(flags)).map(|(command, _)| command)
+    }
+
+    #[test]
+    fn serve_version_requires_the_sole_exact_flag() {
+        assert!(serve_version_requested(&argv("--version")));
+        assert!(serve_version_requested(&argv("-V")));
+        for flags in [
+            "",
+            "--version --port 1234",
+            "--sign-in --version",
+            "--version --version",
+            "-V --version",
+            "--version=1",
+            "--bogus",
+            "-V -h",
+        ] {
+            assert!(!serve_version_requested(&argv(flags)), "{flags}");
+        }
     }
 
     #[test]
@@ -2961,6 +2992,8 @@ mod tests {
         assert!(!usage.contains("--preview-orchestrations <file>"));
         assert!(text.contains("SuperAgent is desktop-only."));
         for flag in [
+            "--version",
+            "-V",
             "--sign-in",
             "--sign-out",
             "--full-access",

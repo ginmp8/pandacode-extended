@@ -11218,16 +11218,16 @@ function ensureBotProjects(): Promise<void> { return botProjectsLoad ??= reloadB
 let channelDraftsChecked = false;
 const liveSidebarChannels = (channels: SharedChannelSummary[]): SharedChannelSummary[] =>
   channels.filter(channel => !deletedChannelIds.has(channel.id));
-/** One channel-list read. Only the newest request may replace the list, failed or stale responses
- * keep the current list, and a permanently deleted channel is filtered out of every snapshot. */
-async function loadSidebarChannels(): Promise<SharedChannelSummary[] | undefined> {
+/** One channel-list read. Only the newest request may replace the list, both when the call
+ * answers and when reloadBotProjects applies it after its sibling reads settle; failed or
+ * stale responses keep the current list, and a permanently deleted channel is filtered out
+ * of every snapshot. */
+async function loadSidebarChannels(): Promise<{ request: number; channels: SharedChannelSummary[] } | undefined> {
   const request = ++sharedChannelsListRequest;
   try {
     const channels = await call<SharedChannelSummary[]>('bot_shared_channels');
     if (request !== sharedChannelsListRequest || !Array.isArray(channels)) return undefined;
-    const live = liveSidebarChannels(channels);
-    if (!channelDraftsChecked) { dropRemovedChannelDrafts(state.drafts, live.map(channel => channel.id)); channelDraftsChecked = true; }
-    return live;
+    return { request, channels };
   } catch { return undefined; }
 }
 async function reloadBotProjects(withProjects = true): Promise<void> {
@@ -11237,7 +11237,12 @@ async function reloadBotProjects(withProjects = true): Promise<void> {
     loadBotThread().catch(() => undefined),
   ]);
   sidebarBots = nextBots;
-  sidebarChannels = liveSidebarChannels(loadedChannels ?? sidebarChannels);
+  // A sibling read may hold this reload while a newer one has already applied its channel list.
+  if (loadedChannels && loadedChannels.request === sharedChannelsListRequest) {
+    const live = liveSidebarChannels(loadedChannels.channels);
+    if (!channelDraftsChecked) { dropRemovedChannelDrafts(state.drafts, live.map(channel => channel.id)); channelDraftsChecked = true; }
+    sidebarChannels = live;
+  }
   botsLoaded = true;
   botProjects = new Set(sidebarBots.map(bot => bot.projectId));
   taskBots = new Map(Object.entries(await call<Record<string, string>>('bot_task_links').catch(() => Object.fromEntries(taskBots))));

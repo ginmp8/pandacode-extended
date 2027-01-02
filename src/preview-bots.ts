@@ -188,15 +188,26 @@ function waitForSharedChannelPreviewOperation(operation: SharedChannelPreviewOpe
   const w = window as Window & { __previewSharedChannelGate?: (operation: SharedChannelPreviewOperation, channelId: string) => Promise<void> | undefined };
   return w.__previewSharedChannelGate?.(operation, channelId);
 }
+function waitForBotsListPreviewGate(): Promise<void> | undefined {
+  const w = window as Window & { __previewBotsListGate?: () => Promise<void> | undefined };
+  return w.__previewBotsListGate?.();
+}
 
 export async function invokeBots<T>(command: string, args: Record<string, any>, host: PreviewBotsHost): Promise<T> {
   const changed = () => host.emit('bots-changed', null);
   let result: unknown = null;
   switch (command) {
-    case 'bots_list': await seedSamples(host); if (params.has('botsDelay')) await new Promise(done => window.setTimeout(done, Number(params.get('botsDelay')) || 0)); result = await Promise.all([...bots.values()].map(async entry => {
-      const desktopSession = entry.threads.find(thread => thread.channelId === 'desktop')?.sessionId ?? null;
-      return { ...structuredClone(entry.bot), desktopSession, lastMessage: desktopSession ? await lastMessage(host, desktopSession) : null };
-    })); break;
+    case 'bots_list': {
+      await seedSamples(host);
+      if (params.has('botsDelay')) await new Promise(done => window.setTimeout(done, Number(params.get('botsDelay')) || 0));
+      const pending = waitForBotsListPreviewGate();
+      if (pending) await pending;
+      result = await Promise.all([...bots.values()].map(async entry => {
+        const desktopSession = entry.threads.find(thread => thread.channelId === 'desktop')?.sessionId ?? null;
+        return { ...structuredClone(entry.bot), desktopSession, lastMessage: desktopSession ? await lastMessage(host, desktopSession) : null };
+      }));
+      break;
+    }
     case 'bot_desktop_thread': { const entry = store(args.botId); const known = entry.threads.length; result = (await desktopThread(host, entry)).sessionId; if (entry.threads.length !== known) { host.emit('sessions-changed', null); changed(); } break; }
     case 'bot_project_ids': result = [...bots.values()].map(entry => entry.bot.projectId); break;
     case 'bot_shared_channels': {

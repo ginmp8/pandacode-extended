@@ -1515,6 +1515,71 @@ test.describe('shared bot channels', () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test('an older channel list resolved behind a delayed sibling read cannot overwrite newer channels or restore a deleted channel', async ({ page }) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await showBots(page);
+    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
+    const ids = await page.evaluate(async () => {
+      const { invoke } = await import('/src/preview.ts');
+      const launch = await invoke<any>('bot_shared_channel_detail', { channelId: 'sample-launch' });
+      const keep = await invoke<any>('bot_shared_channel_create', { name: 'keep-158-delayed', memberIds: launch.memberIds.slice(0, 1) });
+      const doomed = await invoke<any>('bot_shared_channel_create', { name: 'doomed-158-delayed', memberIds: launch.memberIds.slice(0, 1) });
+      await invoke('bot_shared_channel_archive', { channelId: doomed.id, archived: true });
+      return { keepId: keep.id as string, doomedId: doomed.id as string, memberId: launch.memberIds[0] as string };
+    });
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-delayed' })).toBeVisible();
+    await expect(sidebar(page).getByRole('group', { name: 'Deleted channels' })).toContainText('#doomed-158-delayed');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__previewSharedChannelGate = (operation: string) => {
+        if (operation === 'list' && !w.__firstChannelListHeld) {
+          w.__firstChannelListHeld = true;
+          return new Promise<void>(resolve => { w.__releaseFirstChannelList = resolve; });
+        }
+      };
+      w.__previewBotsListGate = () => {
+        if (!w.__heldBotsList) {
+          w.__heldBotsList = true;
+          return new Promise<void>(resolve => { w.__releaseHeldBotsList = resolve; });
+        }
+      };
+    });
+    await page.evaluate(id => (window as any).__previewEmit('bot-shared-channel-changed', { channelId: id }), ids.keepId);
+    await expect.poll(() => page.evaluate(() => Boolean((window as any).__firstChannelListHeld && (window as any).__heldBotsList))).toBe(true);
+    // The older channel list resolves now, while its reload is still held on bots_list.
+    await page.evaluate(() => (window as any).__releaseFirstChannelList());
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
+
+    await page.evaluate(async ([keepId, memberId]) => {
+      const { invoke } = await import('/src/preview.ts');
+      const keep = await invoke<any>('bot_shared_channel_detail', { channelId: keepId });
+      await invoke('bot_shared_channel_update', { channelId: keepId, name: 'keep-158-newer', memberIds: keep.memberIds, leadBotId: keep.leadBotId });
+      await invoke('bot_shared_channel_create', { name: 'fresh-158-newer', memberIds: [memberId] });
+    }, [ids.keepId, ids.memberId]);
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-newer' })).toBeVisible();
+    await expect(sidebar(page).getByRole('button', { name: '#fresh-158-newer' })).toBeVisible();
+
+    const doomedRow = sidebar(page).getByRole('button', { name: '#doomed-158-delayed' });
+    await doomedRow.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete permanently', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delete #doomed-158-delayed permanently?' });
+    await dialog.getByRole('button', { name: 'Delete permanently' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('#toast')).toContainText('Channel deleted permanently');
+    await expect(sidebar(page).getByRole('button', { name: '#doomed-158-delayed' })).toHaveCount(0);
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-newer' })).toBeVisible();
+
+    await page.evaluate(() => (window as any).__releaseHeldBotsList());
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-newer' })).toBeVisible();
+    await expect(sidebar(page).getByRole('button', { name: '#fresh-158-newer' })).toBeVisible();
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-delayed' })).toHaveCount(0);
+    await expect(sidebar(page).getByRole('button', { name: '#doomed-158-delayed' })).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
+
   test('keyboard permanent delete lands focus on a mounted control and a stale list cannot reclaim the channel', async ({ page }) => {
     test.setTimeout(60_000);
     const pageErrors: string[] = [];

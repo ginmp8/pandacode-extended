@@ -914,6 +914,22 @@ fn mark_uncertain_visible(store: &Store, receipt_id: &str, error: &str) -> Resul
     Ok(())
 }
 
+fn mark_retry_pending(store: &Store, id: &str, error: &str) -> Result<bool> {
+    let changed = store
+        .db
+        .execute(
+            "UPDATE extended_task_completion_receipts
+             SET state='pending', last_error=?2, updated_at=?3
+             WHERE id=?1 AND state='sending'",
+            params![id, error, crate::storage::now()],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed > 0 {
+        crate::schedules::notify_changed();
+    }
+    Ok(changed > 0)
+}
+
 pub(crate) trait Transport: Send + Sync {
     fn send<'a>(
         &'a self,
@@ -1144,15 +1160,7 @@ async fn deliver_receipt_inner<T: Transport, B: Backoff, S: Fn() -> bool + Sync>
                             mark_failed_visible(&store, &id, &error)?;
                             After::Done(read_receipt(&store, &id)?.map(Box::new))
                         } else {
-                            store
-                                .db
-                                .execute(
-                                    "UPDATE extended_task_completion_receipts
-                                     SET state='pending', last_error=?2, updated_at=?3
-                                     WHERE id=?1 AND state='sending'",
-                                    params![id, error, crate::storage::now()],
-                                )
-                                .map_err(|e| e.to_string())?;
+                            mark_retry_pending(&store, &id, &error)?;
                             After::Retry
                         }
                     }
@@ -3834,6 +3842,200 @@ mod tests {
         assert!(reconciled.is_empty());
         assert!(probe_sent.lock().unwrap().is_empty());
         assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn durable_retry_pending_update_wakes_idle_schedule_loop() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let _notify_guard = crate::schedules::override_notify_for_test(changed.clone());
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-causal-pending-wake", true, false, false)
+                .unwrap()
+                .unwrap()
+        };
+        // Clear the insert notification so only the later sending -> pending update can wake the loop.
+        let mut initial_wake = Box::pin(changed.notified());
+        assert!(matches!(
+            futures_util::poll!(initial_wake.as_mut()),
+            std::task::Poll::Ready(_)
+        ));
+        drop(initial_wake);
+
+        let (transport, sent, _entered, release) =
+            GatedTransport::new(vec![PostResult::Rejected("temporary Slack rejection".into())]);
+        let (backoff, _backoff_entered, _backoff_release, waits) = GatedBackoff::new();
+        let delivery_shutdown = || false;
+        let mut delivery = Box::pin(deliver_receipt_inner(
+            &fixture.store,
+            &receipt.id,
+            &transport,
+            &backoff,
+            &delivery_shutdown,
+        ));
+        assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+        assert_eq!(sent.lock().unwrap().len(), 1, "first attempt reached the gated transport");
+        let live = fixture.receipt(&receipt.id);
+        assert_eq!((live.state.as_str(), live.attempts), ("sending", 1));
+
+        let (tick_transport, tick_sent) =
+            scripted_transport(vec![PostResult::Accepted("1700.61".into())]);
+        let tick_transport = Arc::new(tick_transport);
+        let loop_state = Arc::new(app_state(&fixture));
+        let loop_store = fixture.store.clone();
+        let tick_count = Arc::new(AtomicU64::new(0));
+        let tick = {
+            let state = loop_state.clone();
+            let store = loop_store.clone();
+            let transport = tick_transport.clone();
+            let ticks = tick_count.clone();
+            move || {
+                let state = state.clone();
+                let store = store.clone();
+                let transport = transport.clone();
+                let ticks = ticks.clone();
+                async move {
+                    let backoff = NoopBackoff::new().0;
+                    let shutdown = || false;
+                    let reconcile =
+                        reconcile_pending_with(&store, transport.as_ref(), &backoff, &shutdown);
+                    let _ = tick_core_with_reconcile(
+                        state.as_ref(),
+                        crate::storage::now(),
+                        reconcile,
+                    )
+                    .await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        };
+        let loop_shutdown = std::sync::atomic::AtomicU8::new(0);
+        let scheduler = crate::schedules::run_loop_for_test(
+            fixture.store.as_ref(),
+            &loop_shutdown,
+            changed.as_ref(),
+            tick,
+        );
+        tokio::pin!(scheduler);
+        assert!(futures_util::poll!(scheduler.as_mut()).is_pending());
+        assert_eq!(
+            tick_count.load(Ordering::SeqCst),
+            1,
+            "first loop tick saw no pending rows while the receipt was sending"
+        );
+        assert_eq!(fixture.receipt(&receipt.id).state, "sending");
+        assert!(tick_sent.lock().unwrap().is_empty());
+
+        release.notify_one();
+        assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+        let pending = fixture.receipt(&receipt.id);
+        assert_eq!((pending.state.as_str(), pending.attempts), ("pending", 1));
+        assert_eq!(
+            *waits.lock().unwrap(),
+            vec![1],
+            "delivery entered the gated backoff while still owning the lease"
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(tick_count.load(Ordering::SeqCst), 1);
+
+        // Interrupt the backoff/retry future while it owns the lease, leaving durable unowned pending.
+        drop(delivery);
+        let interrupted = fixture.receipt(&receipt.id);
+        assert_eq!((interrupted.state.as_str(), interrupted.attempts), ("pending", 1));
+
+        // The loop observes the retry UPDATE wake without any manual notify, runs one more tick,
+        // reconciles the now-unowned pending receipt through the accepted tick transport, and idles.
+        assert!(futures_util::poll!(scheduler.as_mut()).is_pending());
+        assert_eq!(tick_count.load(Ordering::SeqCst), 2, "wake ran exactly one second tick");
+        let done = fixture.receipt(&receipt.id);
+        assert_eq!((done.state.as_str(), done.attempts), ("sent", 2));
+        assert_eq!(done.slack_ts, "1700.61");
+        {
+            let tick_sent = tick_sent.lock().unwrap();
+            assert_eq!(tick_sent.len(), 1);
+            assert_eq!(tick_sent[0].client_msg_id, receipt.id);
+        }
+        assert_eq!(sent.lock().unwrap().len(), 1, "the prior gated transport was not reused");
+        assert_eq!(*waits.lock().unwrap(), vec![1]);
+
+        loop_shutdown.store(1, Ordering::SeqCst);
+        changed.notify_one();
+        assert!(futures_util::poll!(scheduler.as_mut()).is_ready());
+        assert_eq!(tick_count.load(Ordering::SeqCst), 2, "shutdown exits without another tick");
+    }
+
+    #[tokio::test]
+    async fn retry_pending_update_notifies_only_when_row_changes() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let _notify_guard = crate::schedules::override_notify_for_test(changed.clone());
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-retry-notify-noop", true, false, false)
+                .unwrap()
+                .unwrap()
+        };
+        let mut initial_wake = Box::pin(changed.notified());
+        assert!(matches!(
+            futures_util::poll!(initial_wake.as_mut()),
+            std::task::Poll::Ready(_)
+        ));
+        drop(initial_wake);
+
+        {
+            let store = fixture.lock();
+            assert!(
+                !mark_retry_pending(&store, &receipt.id, "no-op").unwrap(),
+                "a pending row cannot take the sending -> pending transition"
+            );
+        }
+        let mut probe = Box::pin(changed.notified());
+        assert!(matches!(
+            futures_util::poll!(probe.as_mut()),
+            std::task::Poll::Pending
+        ));
+        drop(probe);
+
+        {
+            let store = fixture.lock();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET state='sending',attempts=1 WHERE id=?1",
+                    [&receipt.id],
+                )
+                .unwrap();
+        }
+        {
+            let store = fixture.lock();
+            assert!(mark_retry_pending(&store, &receipt.id, "retry").unwrap());
+        }
+        let mut probe = Box::pin(changed.notified());
+        assert!(matches!(
+            futures_util::poll!(probe.as_mut()),
+            std::task::Poll::Ready(_)
+        ));
+        drop(probe);
+        let after = fixture.receipt(&receipt.id);
+        assert_eq!((after.state.as_str(), after.attempts), ("pending", 1));
+
+        {
+            let store = fixture.lock();
+            store
+                .db
+                .execute_batch("DROP TABLE extended_task_completion_receipts")
+                .unwrap();
+            assert!(mark_retry_pending(&store, &receipt.id, "failed").is_err());
+        }
+        let mut probe = Box::pin(changed.notified());
+        assert!(matches!(
+            futures_util::poll!(probe.as_mut()),
+            std::task::Poll::Pending
+        ));
+        drop(probe);
     }
 
     #[tokio::test]

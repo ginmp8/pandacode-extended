@@ -691,7 +691,43 @@ fn note_outcome(store: &Store, schedule: &TaskSchedule, error: Option<&str>) -> 
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_NOTIFY_OVERRIDE: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Notify>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) struct TestNotifyGuard {
+    previous: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+
+#[cfg(test)]
+pub(crate) fn override_notify_for_test(
+    changed: std::sync::Arc<tokio::sync::Notify>,
+) -> TestNotifyGuard {
+    let previous = TEST_NOTIFY_OVERRIDE.with(|slot| slot.replace(Some(changed)));
+    TestNotifyGuard { previous }
+}
+
+#[cfg(test)]
+impl Drop for TestNotifyGuard {
+    fn drop(&mut self) {
+        TEST_NOTIFY_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
 pub(crate) fn notify_changed() {
+    #[cfg(test)]
+    {
+        let override_notify = TEST_NOTIFY_OVERRIDE.with(|slot| slot.borrow().clone());
+        if let Some(changed) = override_notify {
+            changed.notify_one();
+            return;
+        }
+    }
     // A stored permit: a loop between its query and its wait still sees the change.
     SCHEDULES_CHANGED.notify_one();
 }
@@ -750,6 +786,16 @@ async fn run_loop<F: Future<Output = ()>>(
             break;
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn run_loop_for_test<F: Future<Output = ()>>(
+    store: &Mutex<Store>,
+    shutdown: &AtomicU8,
+    changed: &tokio::sync::Notify,
+    tick: impl FnMut() -> F,
+) {
+    run_loop(store, shutdown, changed, tick).await;
 }
 
 /// When the earliest armed schedule is due; None with none armed or the scheduler paused. Pending

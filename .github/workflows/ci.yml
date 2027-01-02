@@ -634,8 +634,10 @@ jobs:
   router:
     # The arm64 profiler links ONNX Runtime. Exercise it through the same sibling
     # executable the desktop app launches, with the pinned assets below.
-    # macOS runners are opt-in so routine PR/push runs keep the Linux and Windows matrix.
-    if: github.event_name == 'workflow_dispatch' && inputs.macos == true
+    # macOS runners run on pushes to main (release qualification) and on manual
+    # workflow_dispatch with macos=true (any branch); PR and base/development
+    # pushes skip them.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.macos == true)
     name: Panda Router ONNX parity (macOS)
     runs-on: macos-latest
     # A cold Rust test build can exceed 45 minutes before running any tests.
@@ -677,9 +679,10 @@ jobs:
   computer:
     # Host computer use is macOS-only (its native module is not built elsewhere), so its tests and the
     # turn-origin guards (which attended turns may hold computer tools) run here. Every test with a
-    # `cfg!(target_os = "macos")` isolation assertion must match a filter below. macOS runners are
-    # opt-in for manual dispatches so routine PR/push runs do not allocate them.
-    if: github.event_name == 'workflow_dispatch' && inputs.macos == true
+    # `cfg!(target_os = "macos")` isolation assertion must match a filter below. macOS runners run
+    # on pushes to main (release qualification) and on manual workflow_dispatch with macos=true
+    # (any branch); PR and base/development pushes skip them.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.macos == true)
     name: Computer use tests (macOS)
     runs-on: macos-latest
     timeout-minutes: 90
@@ -700,9 +703,9 @@ jobs:
       - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian:: app_menu::tests::keep_editing_leaves_a_native_only_main_eligible_for_close tray::tests::deep_links_reopen_the_hidden_kept_editor_and_retry_only_once tray::tests::closing_before_first_frame_preserves_pending_native_draft deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload'
 
   rust-platforms-matrix:
-    # Routine PR/push CI keeps the Windows and Linux arm64 release rows. The two Darwin rows
-    # are included only for an explicit manual dispatch with macos=true so those runs do not
-    # allocate macOS runners; a skipped Darwin row is not macOS validation.
+    # PR and base/development push CI keeps the Windows and Linux arm64 release rows. The two
+    # Darwin rows are included for pushes to main (release qualification) and for a manual
+    # dispatch with macos=true on any branch; a skipped Darwin row is not macOS validation.
     name: Rust platform matrix
     runs-on: ubuntu-latest
     outputs:
@@ -711,7 +714,7 @@ jobs:
       - id: matrix
         shell: bash
         env:
-          MACOS_OPT_IN: ${{ github.event_name == 'workflow_dispatch' && inputs.macos == true }}
+          MACOS_OPT_IN: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.macos == true) }}
         run: |
           # Each row copies its release.yml build row: same runner and TRANSCRIBE_CMAKE_ARGS
           # (an empty value adds no CMake arguments).
@@ -744,7 +747,7 @@ jobs:
     # crates, including the x86_64 profiler stub. App tests stay on Linux, except a platform-specific
     # unit subset and the release-profile real-audio smoke (as in the Linux job) on macOS,
     # Windows x64 and Linux arm64. The Linux arm64 row installs the same native packages as the Linux job.
-    # The Darwin rows arrive only when rust-platforms-matrix selects the manual macOS opt-in.
+    # The Darwin rows arrive only when rust-platforms-matrix selects macOS (main push or manual opt-in).
     name: Rust clippy (${{ matrix.target }})
     needs: rust-platforms-matrix
     strategy:

@@ -192,10 +192,12 @@ step limit is 300. Each smoke builds the native helpers in release mode first.
 `release-smoke.yml` runs the same smoke on the unmodified
 release profile on macOS arm64 every week, with dependencies restored from the
 darwin-aarch64 row's cache. The hosted run can take over three hours and has a
-350-minute job limit. Routine `ci.yml` runs skip all macOS jobs and Darwin rows
-unless dispatched manually with `macos=true`; a skipped macOS job is not macOS
-validation. If `ci.yml` is the only Apple silicon smoke evidence for the
-release commit, run it on that exact commit with `macos=true` before tagging.
+350-minute job limit. `ci.yml` runs the macOS jobs and Darwin rows on pushes to
+`main` for release qualification and on a manual dispatch with `macos=true` on
+any branch; pull request runs and pushes to `base/development` skip them, and a
+skipped macOS job is not macOS validation. If `ci.yml` is the only Apple silicon
+smoke evidence for the release commit, run it on that exact commit with
+`macos=true` before tagging.
 `main` can move while you wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
 
 ```sh

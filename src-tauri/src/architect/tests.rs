@@ -4234,7 +4234,627 @@ fn legacy_worker_snapshots_and_writer_request_keys_keep_their_original_meaning()
     let parsed: Assignment = serde_json::from_value(assignment("writer", "fast", "src")).unwrap();
     let normalized = serde_json::to_value(parsed).unwrap();
     assert!(normalized.get("readOnly").is_none(), "default access must not change persisted idempotency request content");
+    assert!(normalized.get("verification").is_none(), "omitted verification must not change persisted idempotency request content");
+    let verified: Assignment = serde_json::from_value(json!({
+        "key":"writer","profileId":"fast","name":"writer","prompt":"Check it","files":["src"],"verification":"command"
+    })).unwrap();
+    assert_eq!(serde_json::to_value(verified).unwrap()["verification"], json!("command"));
 }
+#[test]
+fn team_tools_expose_verification_methods_and_optional_field() {
+    let expected = json!(["content-inspection", "command"]);
+    let dispatch = dispatch_tool(false);
+    let props = &dispatch["inputSchema"]["properties"]["assignments"]["items"]["properties"];
+    assert_eq!(props["verification"]["enum"], expected);
+    assert!(!dispatch["inputSchema"]["properties"]["assignments"]["items"]["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("verification")), "verification must stay optional");
+    let child_dispatch = dispatch_tool(true);
+    let child_props = &child_dispatch["inputSchema"]["properties"]["assignments"]["items"]["properties"];
+    assert_eq!(child_props["verification"]["enum"], expected);
+    let followup = catalog().into_iter().find(|tool| tool["name"] == "pandacode_followup_worker").unwrap();
+    assert_eq!(followup["inputSchema"]["properties"]["verification"]["enum"], expected);
+    let sub_workers = sub_worker_catalog().into_iter().find(|tool| tool["name"] == "pandacode_sub_workers").unwrap();
+    assert_eq!(sub_workers["inputSchema"]["properties"]["verification"]["enum"], expected);
+    for schema in [
+        &props["verification"],
+        &child_props["verification"],
+        &followup["inputSchema"]["properties"]["verification"],
+    ] {
+        let description = schema["description"].as_str().unwrap();
+        assert!(description.contains("content-inspection") && description.contains("command"), "{description}");
+        assert!(description.contains("writable non-Plan") && !description.contains("writable: command"), "{description}");
+    }
+    assert_eq!(props["files"]["description"], "Repo-relative; no abs/../globs; [] reserves checkout.");
+    assert!(sub_workers["inputSchema"]["properties"]["files"]["description"].as_str().unwrap().contains("Repo-relative"));
+    assert!(child_dispatch["description"].as_str().unwrap().contains("Scope/access"));
+    assert!(child_dispatch["description"].as_str().unwrap().contains("dependsOn siblings"));
+    assert!(sub_workers["description"].as_str().unwrap().contains("Paged/checkpoint read"));
+    assert!(sub_workers["description"].as_str().unwrap().contains("scope inherits"));
+    let parent_dispatch = dispatch["description"].as_str().unwrap();
+    assert!(parent_dispatch.contains("disjoint scopes") && parent_dispatch.contains("overlap"));
+    assert!(parent_dispatch.contains("[] reserves checkout") && parent_dispatch.contains("dependsOn IDs"));
+    assert!(followup["description"].as_str().unwrap().contains("omitted files/readOnly inherit"));
+}
+#[test]
+fn read_only_opencode_content_inspection_verification_is_accepted_with_exact_bytes_and_checkout_invariance() {
+    struct ScratchRepository(std::path::PathBuf);
+    impl Drop for ScratchRepository {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!("pandacode-byte-verification-{}", storage::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let scratch = ScratchRepository(root);
+    let checkout = scratch.0.join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output
+    };
+    let left = b"\x00PandaCode exact-byte fixture\n\x01\x7f\xff".to_vec();
+    let same = left.clone();
+    let mut right = left.clone();
+    right[7] ^= 0x01;
+    assert_eq!(left.iter().zip(&right).filter(|(a, b)| a != b).count(), 1);
+    std::fs::write(checkout.join("left.bin"), &left).unwrap();
+    std::fs::write(checkout.join("same.bin"), &same).unwrap();
+    std::fs::write(checkout.join("right.bin"), &right).unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "left.bin", "same.bin", "right.bin"]);
+    git(&["-c", "user.name=PandaCode Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Binary fixtures baseline"]);
+
+    let (state, sid) = auto_state();
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute(
+            "UPDATE projects SET path=?2 WHERE id=(SELECT project_id FROM sessions WHERE id=?1)",
+            params![sid, checkout.to_string_lossy().as_ref()],
+        ).unwrap();
+    }
+    let user_tables = |store: &Store| -> Vec<String> {
+        let mut statement = store.db.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        ).unwrap();
+        let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    };
+    let counts = |store: &Store| -> Vec<(String, i64)> {
+        user_tables(store).into_iter().map(|table| {
+            let quoted = table.replace('"', "\"\"");
+            let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM \"{quoted}\""), [], |row| row.get(0)).unwrap();
+            (table, count)
+        }).collect()
+    };
+    let assert_clean = |checkout: &std::path::Path| {
+        let status = std::process::Command::new("git").current_dir(checkout).args(["status", "--porcelain"]).output().unwrap();
+        assert!(status.status.success());
+        assert!(status.stdout.is_empty(), "checkout changed: {}", String::from_utf8_lossy(&status.stdout));
+        let diff = std::process::Command::new("git").current_dir(checkout).args(["diff", "--exit-code"]).output().unwrap();
+        assert!(diff.status.success(), "git diff --exit-code failed");
+        let check = std::process::Command::new("git").current_dir(checkout).args(["diff", "--check"]).output().unwrap();
+        assert!(check.status.success(), "git diff --check failed: {}", String::from_utf8_lossy(&check.stderr));
+    };
+    let assert_bytes = |checkout: &std::path::Path| {
+        assert_eq!(std::fs::read(checkout.join("left.bin")).unwrap(), left);
+        assert_eq!(std::fs::read(checkout.join("same.bin")).unwrap(), same);
+        assert_eq!(std::fs::read(checkout.join("right.bin")).unwrap(), right);
+    };
+    assert_clean(&checkout);
+    assert_bytes(&checkout);
+    for (key, other, equal) in [("bytes-positive", "same.bin", true), ("bytes-negative", "right.bin", false)] {
+        assert_clean(&checkout);
+        assert_bytes(&checkout);
+        let before = counts(&state.store.lock().unwrap());
+        let task = auto_assignment(key, json!({
+            "provider":"opencode",
+            "model":"openrouter/google/gemini-4-neon",
+            "readOnly":true,
+            "verification":"content-inspection",
+            "prompt":format!("Inspect left.bin and {other} byte-for-byte by native file read/search inspection (no shell commands); compare their exact bytes and sha256 digests.")
+        }));
+        let result = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[task]})).unwrap();
+        let store = state.store.lock().unwrap();
+        let team = load(&store, &sid).unwrap().unwrap();
+        let worker = team.workers.iter().find(|worker| worker.id == result["workerIds"][0].as_str().unwrap()).unwrap();
+        assert!(worker.read_only);
+        assert_eq!((worker.provider.as_str(), worker.model.as_str()), ("opencode", "openrouter/google/gemini-4-neon"));
+        assert_eq!(store.session(&worker.session_id).unwrap().mode, "plan");
+        let content: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2 AND kind='dispatch'",
+            params![&sid, key], |row| row.get(0),
+        ).unwrap();
+        assert!(content.contains("\"verification\":\"content-inspection\""), "{content}");
+        // Genuine exact-byte inspection through production's bounded file-evidence reader.
+        let (_, left_ref, left_lines) = verified_council_file_evidence(&store, &sid, "left.bin").unwrap();
+        let (_, other_ref, other_lines) = verified_council_file_evidence(&store, &sid, other).unwrap();
+        let left_digest = left_ref.rsplit_once("#sha256:").unwrap().1;
+        let other_digest = other_ref.rsplit_once("#sha256:").unwrap().1;
+        assert!(left_lines > 0 && other_lines > 0);
+        let left_bytes = std::fs::read(checkout.join("left.bin")).unwrap();
+        let other_bytes = std::fs::read(checkout.join(other)).unwrap();
+        if equal {
+            assert_eq!(left_bytes, other_bytes);
+            assert_eq!(left_digest, other_digest);
+        } else {
+            assert_ne!(left_bytes, other_bytes);
+            assert_ne!(left_digest, other_digest);
+            assert_eq!(left_bytes.iter().zip(&other_bytes).filter(|(a, b)| a != b).count(), 1);
+        }
+        let after = counts(&store);
+        drop(store);
+        assert_eq!(before.len(), after.len(), "all user tables captured before and after");
+        for ((before_name, before_count), (after_name, after_count)) in before.iter().zip(after.iter()) {
+            assert_eq!(before_name, after_name);
+            let expected_delta = if matches!(before_name.as_str(), "sessions" | "architect_workers" | "architect_requests") { 1 } else { 0 };
+            assert_eq!(after_count - before_count, expected_delta, "{before_name} unrelated write");
+        }
+        assert_clean(&checkout);
+        assert_bytes(&checkout);
+    }
+}
+#[test]
+fn command_verification_on_read_only_opencode_is_rejected_atomically_before_allocation() {
+    let (state, sid) = auto_state();
+    let snapshot = |state: &AppState| {
+        let store = state.store.lock().unwrap();
+        let counts = ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+        });
+        (counts, serde_json::to_value(load(&store, &sid).unwrap().unwrap()).unwrap())
+    };
+    let before = snapshot(&state);
+    assert_eq!(before.0, [("sessions", 1), ("architect_workers", 0), ("architect_requests", 0)]);
+    let bad = auto_assignment("bytes-command", json!({
+        "provider":"opencode",
+        "model":"openrouter/google/gemini-4-neon",
+        "readOnly":true,
+        "verification":"command",
+        "prompt":"Run `cmp -s src/left.bin src/right.bin`, `od -An -tx1 src/left.bin`, and `sha256sum src/left.bin src/right.bin`, then compare the exact bytes and digests."
+    }));
+    for command in ["cmp -s src/left.bin src/right.bin", "od -An -tx1 src/left.bin", "sha256sum src/left.bin src/right.bin"] {
+        assert!(bad["prompt"].as_str().unwrap().contains(command), "{command}");
+    }
+    let good = auto_assignment("writer", json!({
+        "provider":"codex",
+        "model":"gpt-6.1-sol",
+        "prompt":"Implement the unrelated change."
+    }));
+    let error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[good, bad]})).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("opencode"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert!(error.contains("writable worker"), "{error}");
+    assert!(error.contains("architect"), "{error}");
+    assert_eq!(snapshot(&state), before, "rejected batch must not allocate a session, worker, or request");
+}
+#[test]
+fn issue_236_command_verification_on_read_only_opencode_tsc_playwright_is_rejected_pre_allocation() {
+    let (state, sid) = auto_state();
+    let commands = [
+        "cmp -s src/left.bin src/right.bin",
+        "od -An -tx1 src/left.bin",
+        "sha256sum src/left.bin src/right.bin",
+        "npx tsc --noEmit",
+        "npx playwright test",
+    ];
+    let prompt = "Verify with `cmp -s src/left.bin src/right.bin`, `od -An -tx1 src/left.bin`, `sha256sum src/left.bin src/right.bin`, `npx tsc --noEmit`, and `npx playwright test`; report exact output and exit status.";
+    let task = auto_assignment("verify-commands", json!({
+        "provider":"opencode",
+        "model":"openrouter/google/gemini-4-neon",
+        "readOnly":true,
+        "verification":"command",
+        "prompt":prompt
+    }));
+    for command in commands {
+        assert!(task["prompt"].as_str().unwrap().contains(command), "{command}");
+    }
+    let error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[task]})).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("opencode/openrouter/google/gemini-4-neon"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert!(!error.contains("has no shell"), "only OpenCode Plan's evidenced policy denial may be named: {error}");
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    assert!(team.workers.is_empty(), "no worker may be created for unsupported command verification");
+    for (table, expected) in [("sessions", 1), ("architect_workers", 0), ("architect_requests", 0)] {
+        let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+        assert_eq!(count, expected, "{table}");
+    }
+}
+#[test]
+fn synthetic_bounded_dispatch_count_compares_failed_repeat_baseline_to_prelaunch_rejection() {
+    // DISPATCH-COUNT PROXY ONLY: this compares real bounded worker-launch dispatch attempts in
+    // deterministic local fixtures; it is NOT a paid-token, billing, or cost-savings claim.
+    let commands = ["cmp -s src/left.bin src/right.bin", "od -An -tx1 src/left.bin", "sha256sum src/left.bin src/right.bin"];
+
+    // Synthetic baseline: old behavior would accept the read-only OpenCode worker, launch it once,
+    // receive NOT RUN for the command verification, and require one repeat dispatch attempt.
+    let (baseline_state, baseline_sid) = auto_state();
+    let baseline_first = auto_assignment("baseline-first", json!({
+        "provider":"opencode",
+        "model":"openrouter/google/gemini-4-neon",
+        "readOnly":true,
+        "verification":"content-inspection",
+        "prompt":format!("Synthetic baseline: attempt {}; report NOT RUN if shell commands are unavailable.", commands.join(", "))
+    }));
+    call(&baseline_state, &baseline_sid, "pandacode_dispatch_workers", json!({"assignments":[baseline_first]})).unwrap();
+    let action = next_action_state(&baseline_state, &mut |_| {}).unwrap().expect("baseline worker launches");
+    let (run, _rx) = claim(&baseline_state, action);
+    let baseline_launches = {
+        let team = team_of(&baseline_state, &baseline_sid);
+        let agents = baseline_state.agents.lock().unwrap();
+        team.workers.iter().filter(|worker| {
+            worker.status == "running"
+                || worker.started_at.is_some()
+                || agents.contains_key(&worker.session_id)
+        }).count()
+    };
+    assert_eq!(baseline_launches, 1, "one claimed scheduler launch must be observable in team/agent state");
+    finish(&baseline_state, &run, "NOT RUN: shell commands unavailable for the declared verification.", false);
+    let failed = team_of(&baseline_state, &baseline_sid).workers[0].clone();
+    assert_eq!(failed.status, "failed");
+    let baseline_repeat = auto_assignment("baseline-repeat", json!({
+        "provider":"opencode",
+        "model":"openrouter/google/gemini-4-neon",
+        "readOnly":true,
+        "verification":"content-inspection",
+        "replaces":failed.id,
+        "replaceReason":"NOT RUN: command verification unavailable.",
+        "prompt":format!("Synthetic baseline repeat: attempt {}.", commands.join(", "))
+    }));
+    call(&baseline_state, &baseline_sid, "pandacode_dispatch_workers", json!({"assignments":[baseline_repeat]})).unwrap();
+    let baseline_dispatch_attempts = {
+        let store = baseline_state.store.lock().unwrap();
+        let requests: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND kind='dispatch'",
+            [&baseline_sid], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(requests, 2, "one failed dispatch plus one bounded repeat");
+        let workers: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM architect_workers WHERE parent_session_id=?1",
+            [&baseline_sid], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(workers, 2, "baseline replacement row exists, but only one launch was claimed");
+        requests as usize
+    };
+    assert_eq!(baseline_dispatch_attempts, 2);
+    assert!(baseline_dispatch_attempts <= 2, "baseline must be bounded to one launch plus one repeat");
+    assert_eq!(baseline_launches, 1);
+
+    // Candidate: the same command verification is rejected before any session, worker, request,
+    // or launch exists; the actual launch count is derived from scheduler/DB state.
+    let (candidate_state, candidate_sid) = auto_state();
+    let candidate_task = auto_assignment("candidate-verify", json!({
+        "provider":"opencode",
+        "model":"openrouter/google/gemini-4-neon",
+        "readOnly":true,
+        "verification":"command",
+        "prompt":format!("Candidate verification: run {}.", commands.join(", "))
+    }));
+    let error = call(&candidate_state, &candidate_sid, "pandacode_dispatch_workers", json!({"assignments":[candidate_task]})).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    let candidate_rows = {
+        let store = candidate_state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap()
+        })
+    };
+    // The lead turn ended after the refusal (answered), so the scheduler rests with no launch.
+    candidate_state.store.lock().unwrap().message(&candidate_sid, "assistant", "Rejected before dispatch.").unwrap();
+    let mut candidate_launches = 0usize;
+    if next_action_state(&candidate_state, &mut |_| {}).unwrap().is_some() {
+        candidate_launches += 1;
+    }
+    assert_eq!(candidate_launches, 0, "candidate must not launch a worker");
+    assert_eq!(candidate_rows, [1, 0, 0], "only the pre-existing parent session may remain");
+    assert!(candidate_launches < baseline_launches, "{} < {}", candidate_launches, baseline_launches);
+    assert!(candidate_rows[1] < 2, "candidate allocates no worker rows versus the synthetic baseline");
+}
+#[test]
+fn selected_bot_verification_error_uses_frozen_binding_after_live_profile_changes() {
+    use council::SelectedReviewerMode as Mode;
+    let (state, sid) = state_fixture();
+    install_two_phase_team(&state, &sid, 0, &[("frozen-a", Mode::Direct), ("frozen-b", Mode::Direct)]);
+    let initial = council_review_assignment("frozen-initial", None, Some("frozen-a"), "security");
+    let generation = team_of(&state, &sid).generation;
+    let worker_id = dispatch_state_runtime_test(
+        &state, &sid, generation, "pandacode_dispatch_workers",
+        json!({"assignments":[initial]}),
+    ).unwrap().0["workerIds"][0]
+        .as_str().unwrap().to_string();
+    let counts = |state: &AppState| {
+        let store = state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            (table, count)
+        })
+    };
+    {
+        let store = state.store.lock().unwrap();
+        store.db.execute("UPDATE bots SET provider='codex', model='gpt-5-mini' WHERE id='frozen-a'", []).unwrap();
+        store.db.execute("UPDATE bots SET provider='codex', model='gpt-5-mini' WHERE id='frozen-b'", []).unwrap();
+    }
+    let before_team = serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before_counts = counts(&state);
+    // Replacement uses the old seat's frozen reviewer binding snapshot.
+    let mut replacement = council_review_assignment("frozen-replace-command", None, Some("frozen-a"), "security");
+    replacement["replaces"] = json!(worker_id);
+    replacement["replaceReason"] = json!("NOT RUN: command verification unavailable.");
+    replacement["verification"] = json!("command");
+    let error = dispatch_state_runtime_test(
+        &state, &sid, generation, "pandacode_dispatch_workers",
+        json!({"assignments":[replacement]}),
+    ).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("codex/gpt-5-nano"), "frozen binding label expected: {error}");
+    assert!(!error.contains("gpt-5-mini"), "{error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team);
+    assert_eq!(counts(&state), before_counts);
+    // A fresh explicit selected_bot seat resolves the frozen round profile, not the live bot edit.
+    let mut fresh = council_review_assignment("frozen-fresh-command", None, Some("frozen-b"), "security");
+    fresh["verification"] = json!("command");
+    let error = dispatch_state_runtime_test(
+        &state, &sid, generation, "pandacode_dispatch_workers",
+        json!({"assignments":[fresh]}),
+    ).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("codex/gpt-5-nano"), "frozen round profile expected: {error}");
+    assert!(!error.contains("gpt-5-mini"), "{error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team);
+    assert_eq!(counts(&state), before_counts);
+    assert!(state.agents.lock().unwrap().is_empty(), "rejected dispatches must not launch a worker");
+}
+
+#[test]
+fn s2_automatic_verification_error_names_exact_ranked_candidate_preallocation() {
+    let prepare = || {
+        let (state, sid) = state_fixture();
+        install_two_phase_team(&state, &sid, 2, &[]);
+        let mut team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+        team.config.auto = true;
+        team.config.workers = vec![
+            profile("priced-micro", "codex", "gpt-5-mini", "Priced micro reviewer"),
+            profile("priced-nano", "codex", "gpt-5-nano", "Priced nano reviewer"),
+        ];
+        team.config.catalog.clear();
+        team.config.council.as_mut().unwrap().composition.as_mut().unwrap().strategy = council::CouncilStrategy::Escalated;
+        save(&state.store.lock().unwrap(), &mut team).unwrap();
+        let generation = team.generation;
+        (state, sid, generation)
+    };
+    let (state, sid, generation) = prepare();
+    let chosen = dispatch_state_runtime_test(
+        &state, &sid, generation, "pandacode_dispatch_workers",
+        json!({"assignments":[council_review_assignment("s2-reference", None, None, "security")]}),
+    ).unwrap();
+    let expected = {
+        let store = state.store.lock().unwrap();
+        let worker = load(&store, &sid).unwrap().unwrap().workers
+            .iter().find(|worker| worker.id == chosen.0["workerIds"][0].as_str().unwrap()).unwrap().clone();
+        (worker.provider, worker.model)
+    };
+    assert!(expected.1 == "gpt-5-mini" || expected.1 == "gpt-5-nano", "{expected:?}");
+
+    let (state, sid, generation) = prepare();
+    let counts = |state: &AppState| {
+        let store = state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            (table, count)
+        })
+    };
+    let before_team = serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before_counts = counts(&state);
+    let mut command = council_review_assignment("s2-command", None, None, "security");
+    command["verification"] = json!("command");
+    let error = dispatch_state_runtime_test(
+        &state, &sid, generation, "pandacode_dispatch_workers",
+        json!({"assignments":[command]}),
+    ).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains(&format!("{}/{}", expected.0, expected.1)), "exact ranked candidate label expected: {error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team);
+    assert_eq!(counts(&state), before_counts);
+    let store = state.store.lock().unwrap();
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM architect_requests", [], |row| row.get::<_, i64>(0)).unwrap(), 0,
+        "preflight rejection must not persist S2 estimates, signals, or frozen rounds");
+}
+
+#[test]
+fn followup_verification_respects_effective_worker_mode_and_rejects_command_before_mutation() {
+    // A writable worker accepts command verification and records the declaration.
+    let (state, sid) = state_fixture();
+    let mut writer = assignment("writer", "fast", "src");
+    writer["verification"] = json!("content-inspection");
+    let writer_id = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[writer]})).unwrap()["workerIds"][0].clone();
+    let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+    finish(&state, &run, "Done", true);
+    let result = call(&state, &sid, "pandacode_followup_worker", json!({
+        "workerId":writer_id, "key":"command-followup", "prompt":"Run cargo check and report exact output.", "verification":"command"
+    })).unwrap();
+    assert_eq!(result["queued"], true);
+    assert_eq!(team_of(&state, &sid).workers[0].attempt, 2);
+    {
+        let store = state.store.lock().unwrap();
+        let content: String = store.db.query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key='command-followup'",
+            [&sid], |row| row.get(0),
+        ).unwrap();
+        assert!(content.contains("\"verification\":\"command\""), "{content}");
+    }
+
+    // A read-only worker rejects command verification before any mutation.
+    let (state, sid) = state_fixture();
+    let mut reader = assignment("reader", "fast", "src");
+    reader["readOnly"] = json!(true);
+    reader["verification"] = json!("content-inspection");
+    let reader_id = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[reader]})).unwrap()["workerIds"][0].clone();
+    let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+    finish(&state, &run, "Reviewed", true);
+    let before_team = serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before_counts = {
+        let store = state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+        })
+    };
+    let error = call(&state, &sid, "pandacode_followup_worker", json!({
+        "workerId":reader_id, "key":"readonly-command", "prompt":"Run npx tsc --noEmit.", "verification":"command"
+    })).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team, "refused follow-up must not mutate worker state");
+    let store = state.store.lock().unwrap();
+    let after_counts = ["sessions", "architect_workers", "architect_requests"].map(|table| {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+    });
+    assert_eq!(after_counts, before_counts);
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM architect_requests WHERE parent_session_id=?1 AND key='readonly-command'", [&sid], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    drop(store);
+
+    // A Plan-mode parent makes a writable worker's follow-up effectively read-only.
+    let (state, sid) = state_fixture();
+    let writer_id = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[assignment("plan-writer", "fast", "src")]})).unwrap()["workerIds"][0].clone();
+    let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+    finish(&state, &run, "Done", true);
+    let worker_session = team_of(&state, &sid).workers[0].session_id.clone();
+    state.store.lock().unwrap().db.execute("UPDATE sessions SET mode='plan' WHERE id=?1", [&sid]).unwrap();
+    let before_team = serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before_counts = {
+        let store = state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests"].map(|table| {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+        })
+    };
+    let error = call(&state, &sid, "pandacode_followup_worker", json!({
+        "workerId":writer_id, "key":"plan-command", "prompt":"Run cargo test.", "verification":"command"
+    })).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team, "Plan parent refusal must not mutate the worker");
+    let store = state.store.lock().unwrap();
+    assert_eq!(store.session(&worker_session).unwrap().mode, "ask", "refused follow-up must not update the session mode");
+    let after_counts = ["sessions", "architect_workers", "architect_requests"].map(|table| {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        (table, store.db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap())
+    });
+    assert_eq!(after_counts, before_counts);
+    drop(store);
+    // Content inspection stays accepted even in Plan mode.
+    call(&state, &sid, "pandacode_followup_worker", json!({
+        "workerId":writer_id, "key":"plan-inspect", "prompt":"Inspect the files and report findings.", "verification":"content-inspection"
+    })).unwrap();
+    assert_eq!(team_of(&state, &sid).workers[0].attempt, 2);
+}
+#[test]
+fn nested_sub_worker_command_verification_is_rejected_before_allocation_or_mutation() {
+    let counts = |state: &AppState, _sid: &str| -> Vec<(String, i64)> {
+        let store = state.store.lock().unwrap();
+        ["sessions", "architect_workers", "architect_requests", "messages"].map(|table| {
+            let count: i64 = store.db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            (table.to_string(), count)
+        }).to_vec()
+    };
+
+    // A Plan-mode parent makes a sub-worker with readOnly omitted effectively Plan.
+    let (state, sid, _lead, _run, engine) = nested_fixture();
+    state.store.lock().unwrap().db.execute("UPDATE sessions SET mode='plan' WHERE id=?1", [&sid]).unwrap();
+    let before_team = serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before_counts = counts(&state, &sid);
+    let mut child = assignment("plan-child", "fast", "src/plan-child");
+    child["verification"] = json!("command");
+    let error = sub_call(&state, &sid, &engine, "pandacode_dispatch_workers", json!({"assignments":[child]})).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("effective worker mode is read-only Plan"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert!(!error.contains("has no shell"), "{error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team);
+    assert_eq!(counts(&state, &sid), before_counts);
+
+    // A read-only child's sub_workers follow-up likewise rejects command verification before mutation.
+    let (state, sid, _lead, _run, engine) = nested_fixture();
+    let mut child = assignment("ro-child", "fast", "src/ro-child");
+    child["readOnly"] = json!(true);
+    child["verification"] = json!("content-inspection");
+    let child_id = sub_call(&state, &sid, &engine, "pandacode_dispatch_workers", json!({"assignments":[child]})).unwrap()["workerIds"][0]
+        .as_str().unwrap().to_string();
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        team.workers.iter_mut().find(|w| w.id == child_id).unwrap().status = "completed".into();
+        save(&store, &mut team).unwrap();
+    }
+    let before_team = serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before_counts = counts(&state, &sid);
+    let error = sub_call(&state, &sid, &engine, "pandacode_sub_workers", json!({
+        "action":"followup","workerId":child_id,"key":"ro-command","prompt":"Run cargo test.","verification":"command"
+    })).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert_eq!(serde_json::to_value(team_of(&state, &sid)).unwrap(), before_team);
+    assert_eq!(counts(&state, &sid), before_counts);
+    // Content-inspection remains accepted for the same read-only child.
+    sub_call(&state, &sid, &engine, "pandacode_sub_workers", json!({
+        "action":"followup","workerId":child_id,"key":"ro-inspect","prompt":"Inspect the files.","verification":"content-inspection"
+    })).unwrap();
+    assert_eq!(team_of(&state, &sid).workers.iter().find(|w| w.id == child_id).unwrap().attempt, 2);
+}
+
+#[test]
+fn capability_wording_scopes_plan_and_opencode_shell_claims_to_effective_mode() {
+    let (state, sid) = auto_state();
+    let codex_command = auto_assignment("codex-command", json!({
+        "provider":"codex","model":"gpt-6.1-sol","readOnly":true,"verification":"command","prompt":"Run cargo test."
+    }));
+    let error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[codex_command]})).unwrap_err();
+    assert!(error.contains("verification_unsupported"), "{error}");
+    assert!(error.contains("effective worker mode is read-only Plan"), "{error}");
+    assert!(error.contains("content-inspection"), "{error}");
+    assert!(!error.contains("has no shell"), "non-OpenCode harnesses get no general no-shell claim: {error}");
+    assert!(!error.contains("OpenCode"), "{error}");
+
+    let opencode_command = auto_assignment("opencode-command-wording", json!({
+        "provider":"opencode","model":"openrouter/google/gemini-4-neon","readOnly":true,"verification":"command","prompt":"Run cargo test."
+    }));
+    let open_error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[opencode_command]})).unwrap_err();
+    assert!(open_error.contains("verification_unsupported"), "{open_error}");
+    assert!(open_error.contains("OpenCode Plan denies shell commands in its permission policy"), "{open_error}");
+    assert!(!open_error.contains("has no shell"), "{open_error}");
+
+    let codex_inspect = auto_assignment("codex-inspect", json!({
+        "provider":"codex","model":"gpt-6.1-sol","readOnly":true,"verification":"content-inspection","prompt":"Inspect files."
+    }));
+    call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[codex_inspect]})).unwrap();
+    let opencode_inspect = auto_assignment("opencode-inspect", json!({
+        "provider":"opencode","model":"openrouter/google/gemini-4-neon","readOnly":true,"verification":"content-inspection","prompt":"Inspect files."
+    }));
+    call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[opencode_inspect]})).unwrap();
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    let codex = team.workers.iter().find(|w| w.name == "codex-inspect").unwrap();
+    let codex_rules = rules(&store, &team, &codex.session_id).unwrap().0;
+    assert!(codex_rules.contains("Effective Plan capability"), "{codex_rules}");
+    assert!(codex_rules.contains("content-inspection"), "{codex_rules}");
+    assert!(!codex_rules.contains("has no shell"), "{codex_rules}");
+    assert!(!codex_rules.contains("OpenCode Plan denies"), "{codex_rules}");
+    let opencode = team.workers.iter().find(|w| w.name == "opencode-inspect").unwrap();
+    let opencode_rules = rules(&store, &team, &opencode.session_id).unwrap().0;
+    assert!(opencode_rules.contains("OpenCode Plan denies shell commands in its permission policy"), "{opencode_rules}");
+    assert!(opencode_rules.contains("content-inspection"), "{opencode_rules}");
+}
+
 #[test]
 fn unlimited_team_launches_more_than_four_agents_without_bypassing_scope_ownership() {
     let (state, sid) = state_fixture();
@@ -5974,7 +6594,8 @@ fn direct_workers_may_dispatch_sub_workers_but_sub_workers_may_not() {
     let (state, sid, _lead, _run, engine) = nested_fixture();
     let tools = sub_worker_catalog();
     assert_eq!(tools.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), SUB_WORKER_TOOLS);
-    assert!(tools[0]["description"].as_str().unwrap().contains("otherwise do it yourself"));
+    assert!(tools[0]["description"].as_str().unwrap().contains("dependsOn siblings"));
+    assert!(tools[0]["description"].as_str().unwrap().contains("Scope/access"));
     let docs = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[assignment("docs","fast","docs")]})).unwrap()["workerIds"][0].as_str().unwrap().to_string();
     let child = sub_call(&state, &sid, &engine, "pandacode_dispatch_workers", json!({"assignments":[assignment("lexer","fast","src/lexer")]})).unwrap()["workerIds"][0].as_str().unwrap().to_string();
     // The same key is the caller's own: it does not collide with the architect's "docs" or "engine".

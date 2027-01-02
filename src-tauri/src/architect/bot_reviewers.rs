@@ -170,6 +170,109 @@ fn validate_roster_inner(store: &Store, session_id: &str, council: &CouncilConfi
     Ok(())
 }
 
+/// Read-only target preview for preflight verification errors: resolves the exact frozen round
+/// profile (or the legacy rotating selection) dispatch would choose, without writing a frozen
+/// round record or any other state. Returns `None` when no selected target is resolvable.
+pub(super) fn preview_selected_bot_target(
+    store: &Store,
+    team: &TeamSnapshot,
+    round: usize,
+    replaces: Option<&str>,
+    source: Option<super::CouncilAssignmentSource>,
+    reviewer_bot_id: Option<&str>,
+) -> Option<(String, String)> {
+    let config = team.config.council.as_ref()?;
+    let roster = selected_roster(config);
+    if roster.is_empty() {
+        return None;
+    }
+    let old = replaces.and_then(|id| team.workers.iter().find(|w| w.id == id));
+    let inherited = old
+        .and_then(|worker| worker.reviewer_binding.as_ref())
+        .and_then(|binding| binding.reviewer_bot_id.as_deref());
+    let key = format!("native-reviewer-round:{}:{round}", team.council_since);
+    let saved: Option<String> = store
+        .db
+        .query_row(
+            "SELECT content FROM architect_requests WHERE parent_session_id=?1 AND key=?2 AND kind='reviewer_round'",
+            rusqlite::params![team.session_id, key],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some(raw) = saved {
+        let reviewers: Vec<SelectedReviewer> = serde_json::from_str(&raw).ok()?;
+        if reviewers.is_empty() {
+            return None;
+        }
+        let selected = match inherited {
+            Some(id) => id.to_string(),
+            None if source == Some(super::CouncilAssignmentSource::SelectedBot) => {
+                reviewer_bot_id?.to_string()
+            }
+            None => {
+                let occupied = occupied_bot_ids(team, round, replaces);
+                reviewers
+                    .iter()
+                    .cycle()
+                    .skip(round.saturating_sub(1) % reviewers.len())
+                    .take(reviewers.len())
+                    .find(|bot| !occupied.contains(bot.id.as_str()))?
+                    .id
+                    .clone()
+            }
+        };
+        let frozen = reviewers.iter().find(|bot| bot.id == selected)?;
+        return Some((
+            frozen.profile.provider.clone(),
+            frozen.profile.model.clone(),
+        ));
+    }
+    // Older rounds without a frozen record can only be resolved for a fresh round; when a legacy
+    // seat already exists, dispatch itself will refuse the missing frozen roster.
+    if team.workers.iter().any(|worker| {
+        worker.created_at >= team.council_since
+            && worker
+                .council
+                .as_ref()
+                .is_some_and(|seat| seat.round == round)
+    }) {
+        return None;
+    }
+    let profiles: Vec<(String, String, String)> = roster
+        .iter()
+        .map(|(id, _, _)| {
+            let bot = crate::bots::get(store, id).ok()?;
+            Some((id.clone(), bot.provider, bot.model))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if profiles.is_empty() {
+        return None;
+    }
+    let selected = match inherited {
+        Some(id) => id.to_string(),
+        None if source == Some(super::CouncilAssignmentSource::SelectedBot) => {
+            reviewer_bot_id?.to_string()
+        }
+        None => {
+            let occupied = occupied_bot_ids(team, round, replaces);
+            profiles
+                .iter()
+                .cycle()
+                .skip(round.saturating_sub(1) % profiles.len())
+                .take(profiles.len())
+                .find(|(id, _, _)| !occupied.contains(id.as_str()))?
+                .0
+                .clone()
+        }
+    };
+    profiles
+        .into_iter()
+        .find(|(id, _, _)| *id == selected)
+        .map(|(_, provider, model)| (provider, model))
+}
+
 /// A previously scored bot reserves its identity; an abandoned unscored or
 /// historical-cycle seat does not. This must be identical for retries and new rounds.
 pub(super) fn occupied_bot_ids<'a>(team: &'a TeamSnapshot, round: usize, replaces: Option<&str>) -> HashSet<&'a str> {

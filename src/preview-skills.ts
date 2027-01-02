@@ -367,7 +367,10 @@ ${skill.description}`,{kind:'github',location,gitRef:source.gitRef,commit:source
         }
         case 'skills_github_preview_file': {
           const skill=previewSource(args.repo,args.path,args.commit).skills.find(x=>x.path===args.path);
-          const text=`# ${skill?.name??'Skill'}\n\nRead-only GitHub preview.`;
+          const name=skill?.name??'Skill';
+          const text=args.file==='SKILL.md'
+            ? `---\nname: ${name}\ndescription: ${skill?.description??'Preview skill.'}\n---\n# ${name}\n`
+            : `# ${name}\n\nRead-only GitHub preview.`;
           return {path:args.file,text,size:text.length,binary:false};
         }
         case 'skills_import_zip': case 'skills_import_zip_tracked': {

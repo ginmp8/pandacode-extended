@@ -780,3 +780,29 @@ test('switching skill tabs restores their independent scroll positions after ref
   await expect(scroll()).resolves.toBe(0);
 });
 
+test('preview update shows static revision validation before applying an update', async ({page}) => {
+  await openCustomize(page);
+  await page.getByRole('button',{name:'Add',exact:true}).click();
+  await page.getByRole('menuitem',{name:'GitHub link'}).click();
+  await page.getByRole('textbox',{name:'GitHub URL'}).fill('https://github.com/you/agent-skills');
+  await page.getByRole('button',{name:'Scan repository'}).click();
+  const found=page.getByRole('region',{name:'Discovered GitHub skills'});
+  await found.getByRole('checkbox').nth(1).check();
+  await found.getByRole('button',{name:'Import selected (1)'}).click();
+  await expect(page.getByRole('region',{name:'Skill operation status'})).toContainText('Completed successfully');
+  await page.locator('[data-customize="preview-update"][data-id="changelog"]').click();
+  const preview=page.getByRole('region',{name:'Skill update preview'});
+  await expect(preview.getByRole('heading',{name:'Update preview — Changelog'})).toBeVisible();
+  await expect(preview).toContainText('Check set v1');
+  await expect(preview).toContainText('Installed revision:');
+  await expect(preview).toContainText('Candidate commit:');
+  await expect(preview).toContainText('New findings');
+  await expect(preview).toContainText('Resolved findings');
+  await expect(preview).toContainText('Unchanged findings');
+  await expect(preview).toContainText('Not evaluated');
+  await expect(preview).toContainText('These are static package checks, not proof of compatibility or agent behavior. Previewing installs nothing, activates nothing, runs no package code, and uploads no content.');
+  await expect(preview.getByRole('button',{name:'Close preview'})).toBeVisible();
+  await preview.getByRole('button',{name:'Close preview'}).click();
+  await expect(page.getByRole('heading',{name:'Update preview — Changelog'})).toHaveCount(0);
+});
+

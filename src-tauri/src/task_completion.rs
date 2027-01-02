@@ -2422,18 +2422,25 @@ mod tests {
         let fixture = Fixture::new();
         fixture.enable_global(None);
         let store = fixture.lock();
+        const RAW_TITLE_SENTINEL: &str = "TITLE_SENTINEL_Q7X";
+        const RAW_PROJECT_SENTINEL: &str = "PROJECT_SENTINEL_K3M";
         store
             .db
             .execute(
                 "UPDATE sessions SET title=?2 WHERE id=?1",
-                params![TASK, "Ship <@UOTHER> <!channel> & <!here>"],
+                params![
+                    TASK,
+                    format!("{RAW_TITLE_SENTINEL} <@UOTHER> <!channel> & <!here>")
+                ],
             )
             .unwrap();
         store
             .db
             .execute(
                 "UPDATE projects SET display_name=?1 WHERE id='project-1'",
-                params!["Proj <@UOTHER> & <!channel> <!here>"],
+                params![
+                    format!("{RAW_PROJECT_SENTINEL} <@UOTHER> & <!channel> <!here>")
+                ],
             )
             .unwrap();
         store
@@ -2447,8 +2454,8 @@ mod tests {
         let receipt = record_completion(&store, TASK, "run-escape", true, false, false)
             .unwrap()
             .unwrap();
-        assert!(!receipt.text.contains("Ship"), "{}", receipt.text);
-        assert!(!receipt.text.contains("Proj"), "{}", receipt.text);
+        assert!(!receipt.text.contains(RAW_TITLE_SENTINEL), "{}", receipt.text);
+        assert!(!receipt.text.contains(RAW_PROJECT_SENTINEL), "{}", receipt.text);
         assert!(
             receipt
                 .text
@@ -2459,6 +2466,9 @@ mod tests {
         assert!(!receipt.text.contains("<@UOTHER>"));
         assert!(!receipt.text.contains("<!channel>"));
         assert!(!receipt.text.contains("<!here>"));
+        assert!(receipt.text.contains("Project ref:"), "{}", receipt.text);
+        let project_ref = opaque_ref_value(&receipt.text, "Project ref");
+        assert_opaque_ref(&project_ref, "project");
     }
 
     #[test]

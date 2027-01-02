@@ -4,10 +4,11 @@
 import type { Project, Session } from './types';
 import { previewSlackSources } from './preview-bots';
 import {
-  FIXED_NOTICE,
   isTaskCompletionScope,
+  previewTaskCompletionMessage,
   validSlackMention,
   type ResolvedTaskCompletionSetting,
+  type TaskCompletionOutcome,
   type TaskCompletionReceipt,
   type TaskCompletionScope,
   type TaskCompletionSetting,
@@ -139,8 +140,13 @@ function seededReceipts(): TaskCompletionReceipt[] {
     channelId: 'preview-slack-ops',
     thread: 'C123|1700.1',
   };
-  const text = (title: string, outcome: string) =>
-    `Task "${title}" (session-) — ${outcome}\nProject: orbit\nOutcome: ${outcome}\nScope: global\n${FIXED_NOTICE}`;
+  const text = (
+    taskRef: string,
+    runRef: string,
+    projectRef: string,
+    outcome: TaskCompletionOutcome,
+    scope: TaskCompletionScope,
+  ) => previewTaskCompletionMessage({ taskRef, runRef, projectRef, outcome, scope });
   return [
     {
       ...base,
@@ -148,7 +154,7 @@ function seededReceipts(): TaskCompletionReceipt[] {
       runKey: 'session-1:preview-run-sent',
       sessionId: 'session-1',
       outcome: 'success',
-      text: text('Make search feel instant', 'Succeeded'),
+      text: text('task-000000000001', 'run-000000000001', 'project-000000000001', 'success', 'global'),
       state: 'sent',
       attempts: 1,
       lastError: '',
@@ -162,7 +168,7 @@ function seededReceipts(): TaskCompletionReceipt[] {
       runKey: 'session-1:preview-run-failed',
       sessionId: 'session-1',
       outcome: 'failure',
-      text: text('Make search feel instant', 'Failed'),
+      text: text('task-000000000001', 'run-000000000002', 'project-000000000001', 'failure', 'global'),
       state: 'failed',
       attempts: MAX_ATTEMPTS,
       lastError: 'Slack: channel_not_found',
@@ -176,7 +182,7 @@ function seededReceipts(): TaskCompletionReceipt[] {
       runKey: 'session-2:preview-run-pending',
       sessionId: 'session-2',
       outcome: 'review',
-      text: text('Refine the navigation', 'Ready for review'),
+      text: text('task-000000000002', 'run-000000000003', 'project-000000000001', 'review', 'global'),
       state: 'pending',
       attempts: 0,
       lastError: '',
@@ -193,7 +199,7 @@ function seededReceipts(): TaskCompletionReceipt[] {
       runKey: 'session-4:preview-run-sending',
       sessionId: 'session-4',
       outcome: 'cancelled',
-      text: text('Explore the project', 'Cancelled'),
+      text: text('task-000000000004', 'run-000000000004', 'project-000000000002', 'cancelled', 'project'),
       state: 'sending',
       attempts: 1,
       lastError: '',

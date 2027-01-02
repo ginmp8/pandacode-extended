@@ -70,6 +70,16 @@ test('privacy policy says PandaCode collects nothing, with a contents rail', asy
     'our web host may keep standard server logs',
     'Agents act with the permissions you give them',
   ]) await expect(page.locator('main')).toContainText(fact);
+  // Opt-in task completion Slack notices: destination, opaque refs and uncertain delivery.
+  for (const fact of [
+    'Task completion Slack notices',
+    'chat.postMessage',
+    'task-<12 lowercase hex>',
+    'run-<12 lowercase hex>',
+    'project-<12 lowercase hex>',
+    'uncertain and are not automatically resent',
+    'never send to real Slack',
+  ]) await expect(prose.locator('#providers')).toContainText(fact);
   await expect(page.locator('main')).not.toContainText(/Cloudflare Web Analytics|Stripe|Featurebase|__Host-|license key|subscription|Standard Contractual Clauses/i);
   await expect(prose.locator('section')).toHaveCount(await page.locator('.legal-toc a').count());
   await page.locator('.legal-toc').getByRole('link', { name: 'This website' }).click();

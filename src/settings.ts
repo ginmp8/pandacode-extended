@@ -16,7 +16,6 @@ import { USER_STYLESHEET_CHANGE, loadUserStylesheet, setUserStylesheetEnabled, u
 import { reducedMotionEnabled, setReducedMotionEnabled } from './reduced-motion';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
-import { mountTaskCompletionSettings } from './task-completion-settings';
 import type { Project, Provider, ProviderId } from './types';
 import { mountOverlaySettings } from './overlay-settings';
 import { mountVoiceSettings } from './voice-settings';
@@ -524,7 +523,20 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     }
     if (id === 'notifications') {
       cleanups.push(mountNotificationsSettings(panel.querySelector<HTMLElement>('#notifications-settings')!));
-      cleanups.push(mountTaskCompletionSettings(panel.querySelector<HTMLElement>('#task-completion-global')!, { scope: 'global' }));
+      const slot = panel.querySelector<HTMLElement>('#task-completion-global')!;
+      let taskCompletionCleanup: (() => void) | undefined, taskCompletionClosed = false;
+      slot.innerHTML = '<p class="dialog-loading" role="status">Loading…</p>';
+      void import('./task-completion-settings').then(({ mountTaskCompletionSettings }) => {
+        if (taskCompletionClosed || disposed) return;
+        taskCompletionCleanup = mountTaskCompletionSettings(slot, { scope: 'global' });
+      }).catch(() => {
+        if (!taskCompletionClosed && !disposed) slot.innerHTML = '<p class="settings-embed-error" role="alert">This section couldn’t load. Close Settings and try again.</p>';
+      });
+      cleanups.push(() => {
+        taskCompletionClosed = true;
+        taskCompletionCleanup?.();
+        taskCompletionCleanup = undefined;
+      });
     }
     if (id === 'remote' && options.remote) cleanups.push(mountRemoteSettings(panel.querySelector<HTMLElement>('#remote-settings')!, options.remote));
     if (id === 'general' && options.projects) cleanups.push(mountProjects(panel.querySelector<HTMLElement>('#projects-settings')!, options.projects));

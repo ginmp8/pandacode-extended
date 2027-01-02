@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   FIXED_NOTICE,
+  MAX_MENTION,
   MAX_MESSAGE,
+  MAX_PR_STATE,
+  REF_HEX_LEN,
   describeEffective,
   eligibleSlackDestinations,
   formatSlackThread,
@@ -94,13 +97,23 @@ test('effective descriptions name the source, inheritance and explicit overrides
   assert.equal(describeEffective(resolved('global', 'global', false), 'global').detail, 'Disabled at Global scope.');
 });
 
-test('message preview is bounded summary copy with fixed notice and no secrets', () => {
+test('message preview is bounded opaque summary copy with fixed notice and no secrets', () => {
+  assert.equal(REF_HEX_LEN, 12);
+  assert.equal(MAX_PR_STATE, 32);
+  assert.equal(MAX_MENTION, 64);
+  assert.equal(MAX_MESSAGE, 1200);
+
   const longTitle = 'T'.repeat(200) + ' SECRET_PROMPT_MARKER';
   const longProject = 'P'.repeat(150) + '/private/SECRET_PATH';
+  const longState = '<!channel>' + 'x'.repeat(22) + 'SECRET_STATE_MARKER';
   const text = previewTaskCompletionMessage({
+    taskRef: 'task-abcdef123456',
+    runRef: 'run-0123456789ab',
+    projectRef: 'project-fedcba654321',
+    // Legacy fields passed by older callers must never leak into the message.
     title: 'Ship <@UOTHER> <!channel> & <!here>',
     project: 'Proj <!here>',
-    sessionId: 'abcdef12-3456',
+    sessionId: 'cafebabe-9999',
     scope: 'project',
     outcome: 'review',
     mention: 'UOWNER123',
@@ -108,29 +121,96 @@ test('message preview is bounded summary copy with fixed notice and no secrets',
     pullState: '<!channel>&<@UOTHER>',
   });
   assert.ok(text.startsWith('<@UOWNER123> '), text);
-  assert.ok(text.includes('Task "Ship &lt;@UOTHER&gt; &lt;!channel&gt; &amp; &lt;!here&gt;" (abcdef12) — Ready for review'), text);
-  assert.ok(text.includes('Project: Proj &lt;!here&gt;'), text);
-  assert.ok(text.includes('Outcome: Ready for review'), text);
-  assert.ok(text.includes('Scope: project'), text);
-  assert.ok(text.includes('Linked PR: #42 (&lt;!channel&gt;&amp;&lt;@UOTHER&gt;)'), text);
+  assert.ok(text.includes('Task ref: task-abcdef123456\n'), text);
+  assert.ok(text.includes('Run ref: run-0123456789ab\n'), text);
+  assert.ok(text.includes('Project ref: project-fedcba654321\n'), text);
+  assert.ok(text.includes('Outcome: Ready for review\n'), text);
+  assert.ok(text.includes('Scope: project\n'), text);
+  assert.ok(text.includes('Linked PR: #42 (&lt;!channel&gt;&amp;&lt;@UOTHER&gt;)\n'), text);
   assert.ok(text.endsWith(FIXED_NOTICE), text);
+  assert.equal(text.split(FIXED_NOTICE).length, 2);
   assert.equal(text.includes('<@UOTHER>'), false);
   assert.equal(text.includes('<!channel>'), false);
   assert.equal(text.includes('<!here>'), false);
+  assert.equal(text.includes('Task "'), false);
+  assert.equal(text.includes('Project:'), false);
+  for (const leaked of ['Ship', 'Proj <!here>', 'cafebabe', '9999']) {
+    assert.equal(text.includes(leaked), false, leaked);
+  }
 
-  const bounded = previewTaskCompletionMessage({ title: longTitle, project: longProject, sessionId: 's', scope: 'task' });
-  assert.ok(bounded.includes(`Task "${'T'.repeat(80)}"`), bounded);
-  assert.ok(bounded.includes(`Project: ${'P'.repeat(60)}`), bounded);
-  assert.ok(bounded.length <= MAX_MESSAGE && bounded.length < 3500);
-  for (const secret of ['SECRET_PROMPT_MARKER', 'SECRET_PATH', '/private/', 'xoxb-']) {
+  const bounded = previewTaskCompletionMessage({
+    title: longTitle,
+    project: longProject,
+    sessionId: 's',
+    scope: 'task',
+    mention: 'U'.repeat(MAX_MENTION),
+    pullNumber: 7,
+    pullState: longState,
+  });
+  assert.ok(bounded.includes('Task ref: task-000000000000\n'), bounded);
+  assert.ok(bounded.includes('Run ref: run-000000000000\n'), bounded);
+  assert.ok(bounded.includes('Project ref: project-000000000000\n'), bounded);
+  assert.ok(bounded.includes(`Linked PR: #7 (&lt;!channel&gt;${'x'.repeat(22)})`), bounded);
+  assert.ok(bounded.length <= MAX_MESSAGE && bounded.length < 1200);
+  for (const secret of [
+    'SECRET_PROMPT_MARKER',
+    'SECRET_PATH',
+    'SECRET_STATE_MARKER',
+    'SECRET_TITLE',
+    '/private/',
+    'xoxb-',
+    'T'.repeat(20),
+    'P'.repeat(20),
+  ]) {
     assert.equal(bounded.includes(secret), false, secret);
   }
+
+  const malformedRefs = previewTaskCompletionMessage({
+    taskRef: 'task-UPPERCASED123',
+    runRef: `run-${'a'.repeat(13)}`,
+    projectRef: 'project-../SECRET_PATH',
+    scope: 'task',
+  });
+  for (const leaked of ['UPPERCASED', 'a'.repeat(13), 'SECRET_PATH', '../']) {
+    assert.equal(malformedRefs.includes(leaked), false, leaked);
+  }
+  assert.ok(malformedRefs.includes('Task ref: task-000000000000\n'), malformedRefs);
+  assert.ok(malformedRefs.includes('Run ref: run-000000000000\n'), malformedRefs);
+  assert.ok(malformedRefs.includes('Project ref: project-000000000000\n'), malformedRefs);
+  assert.equal(malformedRefs.endsWith(FIXED_NOTICE), true);
+
+  const shortRefs = previewTaskCompletionMessage({
+    taskRef: 'task-abc123',
+    runRef: 'run-abc123',
+    projectRef: 'project-abc123',
+    scope: 'global',
+  });
+  assert.equal(shortRefs.includes('abc123'), false, shortRefs);
+  assert.ok(shortRefs.includes('Task ref: task-000000000000\n'), shortRefs);
+  assert.ok(shortRefs.includes('Run ref: run-000000000000\n'), shortRefs);
+  assert.ok(shortRefs.includes('Project ref: project-000000000000\n'), shortRefs);
+  assert.equal(shortRefs.endsWith(FIXED_NOTICE), true);
+
+  const badMention = previewTaskCompletionMessage({ scope: 'global', mention: 'U<@bad>' });
+  assert.equal(badMention.startsWith('<@'), false, badMention);
+
   for (const value of ['success', 'review', 'failure', 'blocked', 'cancelled']) {
     assert.notEqual(outcomeLabel(value), 'Unknown');
   }
-  for (const state of ['pending', 'sending', 'sent', 'failed']) {
+  assert.equal(outcomeLabel('success'), 'Succeeded');
+  assert.equal(outcomeLabel('review'), 'Ready for review');
+  assert.equal(outcomeLabel('failure'), 'Failed');
+  assert.equal(outcomeLabel('blocked'), 'Blocked');
+  assert.equal(outcomeLabel('cancelled'), 'Cancelled');
+  for (const state of ['pending', 'sending', 'sent', 'failed', 'uncertain']) {
     assert.notEqual(receiptStateLabel(state), 'Unknown');
   }
+  assert.equal(receiptStateLabel('pending'), 'Pending');
+  assert.equal(receiptStateLabel('sending'), 'Sending');
+  assert.equal(receiptStateLabel('sent'), 'Sent');
+  assert.equal(receiptStateLabel('failed'), 'Failed');
+  assert.equal(receiptStateLabel('uncertain'), 'Uncertain');
+  assert.equal(receiptStateLabel('something-else'), 'Unknown');
 });
 
 test('mentions and thread labels stay bounded', () => {

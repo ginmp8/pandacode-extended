@@ -9527,11 +9527,13 @@ async fn start_prepared_run(
             &app,
             &session_id,
             &settle_id,
-            successful,
-            was_stopped,
-            unresolved.is_some(),
-            native_desktop.is_some(),
-            skip_task_completion,
+            task_completion::RunFinishedOptions {
+                successful,
+                stopped: was_stopped,
+                unresolved: unresolved.is_some(),
+                skip_native_seat: native_desktop.is_some(),
+                skip_run: skip_task_completion,
+            },
         );
         Some((idle, agents, store))
     });

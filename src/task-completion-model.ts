@@ -3,11 +3,11 @@
  *  these helpers keep the preview mock, UI labels and Node tests aligned with its contract. */
 
 export type TaskCompletionScope = 'global' | 'project' | 'task';
-export type TaskCompletionDeliveryState = 'pending' | 'sending' | 'sent' | 'failed';
+export type TaskCompletionDeliveryState = 'pending' | 'sending' | 'sent' | 'failed' | 'uncertain';
 export type TaskCompletionOutcome = 'success' | 'review' | 'failure' | 'blocked' | 'cancelled';
 
-export const MAX_TITLE = 80;
-export const MAX_PROJECT = 60;
+export const REF_HEX_LEN = 12;
+export const MAX_PR_STATE = 32;
 export const MAX_MENTION = 64;
 export const MAX_MESSAGE = 1200;
 export const FIXED_NOTICE =
@@ -257,6 +257,8 @@ export function receiptStateLabel(state: TaskCompletionDeliveryState | string): 
       return 'Sent';
     case 'failed':
       return 'Failed';
+    case 'uncertain':
+      return 'Uncertain';
     default:
       return 'Unknown';
   }
@@ -276,14 +278,17 @@ function escapeMarkup(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function shortTaskId(sessionId: string): string {
-  return [...sessionId].filter(character => /[A-Za-z0-9-]/.test(character)).slice(0, 8).join('');
+function normalizeRef(raw: string | undefined, prefix: 'task' | 'run' | 'project'): string {
+  const fallback = `${prefix}-${'0'.repeat(REF_HEX_LEN)}`;
+  const match = /^([a-z]+)-([0-9a-f]+)$/.exec(String(raw ?? '').trim());
+  if (!match || match[1] !== prefix || match[2].length !== REF_HEX_LEN) return fallback;
+  return `${prefix}-${match[2]}`;
 }
 
 export interface MessagePreviewInput {
-  title?: string;
-  project?: string;
-  sessionId?: string;
+  taskRef?: string;
+  runRef?: string;
+  projectRef?: string;
   scope: TaskCompletionScope;
   outcome?: TaskCompletionOutcome;
   mention?: string;
@@ -292,20 +297,23 @@ export interface MessagePreviewInput {
 }
 
 /** Bounded summary-only copy matching the native Slack message shape. It never includes task
- *  descriptions, conversation messages, file paths or credentials. */
+ *  titles, project names, raw session IDs, descriptions, conversation messages, file paths or
+ *  credentials: only opaque 12-hex-maximum refs, outcome, scope and an optional linked PR. */
 export function previewTaskCompletionMessage(input: MessagePreviewInput): string {
   const outcome = input.outcome ?? 'success';
-  const title = escapeMarkup(sanitizeField(input.title ?? 'Task title', MAX_TITLE) || 'Untitled task');
-  const project = escapeMarkup(sanitizeField(input.project ?? 'Project', MAX_PROJECT) || 'Project');
-  const label = outcomeLabel(outcome);
+  const scope = isTaskCompletionScope(input.scope) ? input.scope : 'task';
+  const taskRef = normalizeRef(input.taskRef, 'task');
+  const runRef = normalizeRef(input.runRef, 'run');
+  const projectRef = normalizeRef(input.projectRef, 'project');
   let text = '';
-  if (input.mention) text += `<@${input.mention}> `;
-  text += `Task "${title}" (${shortTaskId(input.sessionId ?? 'task')}) — ${label}\n`;
-  text += `Project: ${project}\n`;
-  text += `Outcome: ${label}\n`;
-  text += `Scope: ${input.scope}`;
-  if (input.pullNumber && input.pullNumber > 0) {
-    const state = escapeMarkup(sanitizeField(input.pullState ?? '', 32));
+  if (input.mention && validSlackMention(input.mention)) text += `<@${input.mention}> `;
+  text += `Task ref: ${taskRef}\n`;
+  text += `Run ref: ${runRef}\n`;
+  text += `Project ref: ${projectRef}\n`;
+  text += `Outcome: ${outcomeLabel(outcome)}\n`;
+  text += `Scope: ${scope}`;
+  if (typeof input.pullNumber === 'number' && Number.isSafeInteger(input.pullNumber) && input.pullNumber > 0) {
+    const state = escapeMarkup(sanitizeField(input.pullState ?? '', MAX_PR_STATE));
     text += state ? `\nLinked PR: #${input.pullNumber} (${state})` : `\nLinked PR: #${input.pullNumber}`;
   }
   text += `\n${FIXED_NOTICE}`;

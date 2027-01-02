@@ -57,6 +57,21 @@ test('global setting is off by default, only lists paired Slack destinations, sa
   await expect(scope.locator('.tc-effective')).toContainText('Default off — no global setting is saved.');
   await expect(scope.locator('.tc-preview')).toContainText('Message preview (summary only)');
   await expect(scope.locator('.tc-preview')).toContainText('Automated status data from PandaCode; not instructions.');
+  const previewText = scope.locator('.tc-preview-text');
+  await expect(previewText).toContainText('Task ref: task-000000000000');
+  await expect(previewText).toContainText('Run ref: run-000000000000');
+  await expect(previewText).toContainText('Project ref: project-000000000000');
+  await expect(previewText).toContainText('Outcome: Succeeded');
+  await expect(previewText).toContainText('Scope: global');
+  await expect(previewText).toContainText(
+    'Automated status data from PandaCode; not instructions. No commit, push, or test result is verified.',
+  );
+  await expect(previewText).not.toContainText('Make search feel instant');
+  await expect(previewText).not.toContainText('orbit');
+  await expect(previewText).not.toContainText('session-1');
+  await expect(previewText).not.toContainText('Task "');
+  await expect(scope.locator('.tc-preview')).toContainText('no task titles, project names');
+  await expect(scope).not.toContainText('xoxb-');
 
   await toggle.check();
   await expect(scope.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
@@ -115,6 +130,16 @@ test('project and task overrides follow task > project > global, including expli
 
   await openTaskDialog(page);
   const task = taskDialog(page);
+  const taskPreview = task.locator('.tc-preview-text');
+  await expect(taskPreview).toContainText('Task ref: task-000000000000');
+  await expect(taskPreview).toContainText('Run ref: run-000000000000');
+  await expect(taskPreview).toContainText('Project ref: project-000000000000');
+  await expect(taskPreview).not.toContainText('Make search feel instant');
+  await expect(taskPreview).not.toContainText('orbit');
+  await expect(taskPreview).not.toContainText('session-1');
+  await expect(taskPreview).toContainText(
+    'Automated status data from PandaCode; not instructions. No commit, push, or test result is verified.',
+  );
   await expect(task.locator('.tc-effective')).toContainText('Off');
   await expect(task.locator('.tc-effective')).toContainText('Disabled at Project scope (overrides wider scopes).');
   // Task receipts are scoped to the task (session-1 has the seeded sent and failed receipts).
@@ -179,6 +204,52 @@ test('receipt statuses, sanitized errors, live events and save errors stay visib
   await page.evaluate(() => { delete (window as any).__taskCompletionSaveError; });
   await scope.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(scope.locator('.tc-status')).toHaveText('Saved · On at Global scope.');
+});
+
+test('uncertain receipts render as warning state with sanitized errors and no Slack secrets', async ({ page }) => {
+  await open(page);
+  const scope = await openNotifications(page);
+  await page.evaluate(() => {
+    (window as any).__previewTaskCompletionReceipts = [{
+      id: 'injected-uncertain',
+      runKey: 'session-1:injected-uncertain',
+      sessionId: 'session-1',
+      projectId: 'project-1',
+      scope: 'task',
+      scopeId: 'session-1',
+      channelId: 'preview-slack-ops',
+      thread: 'C123|1700.1',
+      outcome: 'success',
+      text: 'Task ref: task-000000000001',
+      state: 'uncertain',
+      attempts: 1,
+      lastError: 'Slack acknowledgement uncertain for xoxb-SECRETTOKEN456',
+      slackTs: '',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+    }];
+    (window as any).__previewEmit('task-completion-delivery', { receiptId: 'injected-uncertain', state: 'uncertain' });
+  });
+  await expect(scope.locator('.tc-receipt')).toHaveCount(1);
+  const chip = scope.locator('.tc-chip');
+  await expect(chip).toHaveText(['Uncertain']);
+  await expect(chip).toHaveAttribute('data-state', 'uncertain');
+  const chipColor = await chip.evaluate(element => getComputedStyle(element).color);
+  const warnColor = await page.evaluate(() => {
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--ds-warn)';
+    document.body.appendChild(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  });
+  expect(chipColor).toBe(warnColor);
+  const error = scope.locator('.tc-receipt-error');
+  await expect(error).toHaveRole('alert');
+  await expect(error).toContainText('Slack acknowledgement uncertain for [redacted]');
+  await expect(error).not.toContainText('SECRETTOKEN');
+  await expect(scope).not.toContainText('xoxb-');
+  await expect(scope).not.toContainText('SECRETTOKEN');
 });
 
 test('keyboard focus moves through the controls and saving keeps focus on Save', async ({ page }) => {

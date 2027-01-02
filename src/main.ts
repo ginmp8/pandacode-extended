@@ -121,7 +121,6 @@ import { contextFill, contextSummary, fallbackModel, parseContextUsage } from '.
 import { chooseThreadPaneClosed, syncThreadPane, THREAD_PANE_SHORTCUT, threadPaneTip } from './thread-pane';
 import type { OpenCodeModels } from './preview-opencode';
 import { SECTIONS } from './settings-sections';
-import { mountTaskCompletionSettings } from './task-completion-settings';
 import { MODE_TONES, approvalMode, approvalModes, toned, type ApprovalMode } from './approval-modes';
 import { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-locks';
 import { syncTrayState } from './tray-motion';
@@ -10744,23 +10743,34 @@ function closeCustomize(restoreFocus = true): void {
   customizeReturnFocus = null;
 }
 
+const loadTaskCompletionSettings = lazyModule(() => import('./task-completion-settings'));
 function showTaskCompletionDialog(scope: 'project' | 'task', id: string): void {
   const task = scope === 'task' ? taskOf(id) : undefined;
   const projectId = scope === 'project' ? id : task?.projectId;
   const project = projectOf(projectId);
   if (scope === 'task' && !task) return;
   if (scope === 'project' && !project) return;
-  const dialog = modal('Task completion Slack notices', '<div id="task-completion-dialog-host"></div>', 'task-completion-dialog');
+  const dialog = modal('Task completion Slack notices', '<div id="task-completion-dialog-host"><p class="dialog-loading" role="status">Loading…</p></div>', 'task-completion-dialog');
   const host = dialog.querySelector<HTMLElement>('#task-completion-dialog-host')!;
-  const cleanup = mountTaskCompletionSettings(host, {
-    scope,
-    scopeId: id,
-    sessionId: scope === 'task' ? id : undefined,
-    projectId: projectId ?? undefined,
-    projectName: projectTitle(project),
-    taskTitle: task?.title,
+  let cleanup: (() => void) | undefined, closed = false;
+  dialog.addEventListener('close', () => {
+    closed = true;
+    cleanup?.();
+    cleanup = undefined;
+  }, { once: true });
+  void loadTaskCompletionSettings().then(({ mountTaskCompletionSettings }) => {
+    if (closed || !dialog.open || !host.isConnected) return;
+    cleanup = mountTaskCompletionSettings(host, {
+      scope,
+      scopeId: id,
+      sessionId: scope === 'task' ? id : undefined,
+      projectId: projectId ?? undefined,
+      projectName: projectTitle(project),
+      taskTitle: task?.title,
+    });
+  }).catch(() => {
+    if (!closed && dialog.open && host.isConnected) host.innerHTML = '<p role="alert">Unable to load task completion settings. Close this window and try again.</p>';
   });
-  dialog.addEventListener('close', cleanup, { once: true });
 }
 
 /** Settings is a full page over the workspace; Back or Escape returns to where you were. */

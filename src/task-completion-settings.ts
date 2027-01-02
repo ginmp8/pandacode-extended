@@ -230,9 +230,6 @@ export function mountTaskCompletionSettings(
       ),
     ].join('');
     const preview = previewTaskCompletionMessage({
-      title: options.scope === 'task' ? options.taskTitle : 'Task title',
-      project: options.projectName ?? 'Project',
-      sessionId: options.scope === 'task' ? options.sessionId : 'task',
       scope: resolved?.scope ?? options.scope,
       outcome: 'success',
       mention: mention || undefined,
@@ -262,19 +259,19 @@ export function mountTaskCompletionSettings(
       ? `<div class="tc-card"><p class="tc-error" role="alert">${escape(loadError)}</p><div class="tc-actions"><button type="button" class="secondary-button" data-tc-retry data-tc-focus="retry">${icon('refresh')}Retry</button></div></div>`
       : `<div class="tc-card">
           <div class="tc-row">
-            <div><strong>Enable completion notices</strong><small>Off by default. When on, PandaCode sends one summary message to the paired Slack thread after a task or team settles. Maintenance, command and goal-control runs never send notices.</small></div>
+            <div><strong class="tc-row-label">Enable completion notices</strong><small>Off by default. When on, PandaCode sends one summary message to the paired Slack thread after a task or team settles. Maintenance, command and goal-control runs never send notices.</small></div>
             <input type="checkbox" role="switch" class="ds-toggle" data-tc-toggle data-tc-focus="enable" aria-label="Enable task completion notices" ${enabled ? 'checked' : ''} ${configDisabled ? 'disabled' : ''}>
           </div>
           <div class="tc-row">
-            <div><strong>Slack channel</strong><small>Only enabled Slack channels with a saved bot token, an approved pairing and a saved thread are listed.</small></div>
+            <div><strong class="tc-row-label">Slack channel</strong><small>Only enabled Slack channels with a saved bot token, an approved pairing and a saved thread are listed.</small></div>
             <select class="tc-select" data-tc-channel data-tc-focus="channel" aria-label="Slack channel" ${configDisabled || destinationsLoading || Boolean(destinationsError) || !destinations.length ? 'disabled' : ''}>${channelOptions}</select>
           </div>
           <div class="tc-row">
-            <div><strong>Saved Slack thread</strong><small>Choose one of this channel's existing conversations.</small></div>
+            <div><strong class="tc-row-label">Saved Slack thread</strong><small>Choose one of this channel's existing conversations.</small></div>
             <select class="tc-select" data-tc-thread data-tc-focus="thread" aria-label="Slack thread" ${configDisabled || destinationsLoading || Boolean(destinationsError) || !destination ? 'disabled' : ''}>${threadOptions}</select>
           </div>
           <div class="tc-row">
-            <div><strong>Mention (optional)</strong><small>Only senders already approved for this Slack channel can be mentioned.</small></div>
+            <div><strong class="tc-row-label">Mention (optional)</strong><small>Only senders already approved for this Slack channel can be mentioned.</small></div>
             <select class="tc-select" data-tc-mention data-tc-focus="mention" aria-label="Slack mention" ${configDisabled || destinationsLoading || Boolean(destinationsError) || !destination ? 'disabled' : ''}>${mentionOptions}</select>
           </div>
           ${destinationsLoading ? '<p class="tc-note tc-warning" role="status">Loading paired Slack destinations…</p>' : ''}
@@ -294,12 +291,12 @@ export function mountTaskCompletionSettings(
       ${configMarkup}
       <section class="tc-panel tc-effective" aria-label="Effective setting">
         <h3 class="tc-title">Effective ${options.scope === 'global' ? 'default' : options.scope === 'project' ? 'for this project' : 'for this task'}</h3>
-        ${loading ? '<p class="tc-note" role="status">Checking the effective setting…</p>' : `<p class="tc-effective-line" data-effective-state="${effective.state}"><strong>${effective.label}</strong><span>${escape(effective.detail)}</span></p>`}
+        ${loading ? '<p class="tc-note" role="status">Checking the effective setting…</p>' : `<p class="tc-effective-line" data-effective-state="${effective.state}"><strong class="tc-effective-label">${effective.label}</strong><span>${escape(effective.detail)}</span></p>`}
       </section>
       <section class="tc-panel tc-preview" aria-label="Message preview">
         <h3 class="tc-title">Message preview (summary only)</h3>
         <p class="tc-preview-text">${escape(preview)}</p>
-        <p class="tc-note">No prompts, conversation messages, file paths or credentials are included. The fixed notice is included in every message.</p>
+        <p class="tc-note">Summary only: no task titles, project names, prompts, conversation messages, file paths or credentials are included. Opaque 12-hex refs identify the task, run and project, and the fixed notice is included in every message.</p>
       </section>
       <section class="tc-panel tc-receipts" aria-label="Delivery receipts">
         <div class="tc-section-head">

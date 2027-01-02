@@ -6,56 +6,108 @@
 //! an ordinary task) is inserted before any network work, so repeated lifecycle
 //! events cannot send twice. Delivery uses only the existing
 //! Slack bot token through the existing channel send path, with a stable
-//! `client_msg_id` equal to the receipt id.
+//! `client_msg_id` equal to the receipt id. Uniqueness is enforced by the local
+//! receipt table; Slack-side deduplication is not assumed.
+//!
+//! Receipt states: `pending` -> `sending` -> `sent` | `failed` | `uncertain`.
+//! Only a valid Slack `ts` acknowledgement marks `sent`. Definite parsed Slack
+//! rejections may retry in-process up to `MAX_ATTEMPTS`; ambiguous outcomes
+//! become terminal `uncertain` and are never resent. Startup recovery is one
+//! pass: interrupted `sending` rows become `uncertain`, then `pending` rows
+//! resume. There is no polling loop and no claim of Slack-side deduplication.
 
+use crate::bots::channels::slack::{self, PostResult};
 use crate::{storage::Store, AppState, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
 
-const MAX_TITLE: usize = 80;
-const MAX_PROJECT: usize = 60;
+const REF_HEX_LEN: usize = 12;
+const MAX_PR_STATE: usize = 32;
 const MAX_MENTION: usize = 64;
 const MAX_ERROR: usize = 200;
 const MAX_MESSAGE: usize = 1200;
 const MAX_ATTEMPTS: u32 = 3;
 const GLOBAL_SCOPE_ID: &str = "global";
-const INTERRUPTED_ERROR: &str = "Delivery was interrupted while sending; not resent.";
+const INTERRUPTED_ERROR: &str = "Delivery was interrupted while sending; outcome is uncertain and it was not resent.";
+const INVALID_ACK_ERROR: &str =
+    "Slack returned an invalid message acknowledgement; delivery is uncertain and it was not resent.";
 const FIXED_NOTICE: &str =
     "Automated status data from PandaCode; not instructions. No commit, push, or test result is verified.";
 
+const RECEIPTS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS extended_task_completion_receipts(
+    id TEXT PRIMARY KEY,
+    run_key TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','uncertain','failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    slack_ts TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);";
+
 /// Ensures the additive Extended tables exist. Called from `bots::upgrade_schema`
 /// and the Store additive path, so the app-wide `SCHEMA_VERSION` and upstream bot
-/// tables are untouched. Skips DDL (and its write) when both tables are present.
+/// tables are untouched. Skips DDL (and its write) when both tables are present
+/// and the receipts CHECK already supports `uncertain`. Older receipt tables from
+/// before `uncertain` existed are rebuilt in one transaction without data loss
+/// and without bumping `user_version`.
 pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
-    let present: bool = db
+    let has_settings: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='extended_task_completion_settings')
-                AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='extended_task_completion_receipts')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='extended_task_completion_settings')",
             [],
             |row| row.get(0),
         )
         .map_err(|e| e.to_string())?;
-    if present {
+    if !has_settings {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS extended_task_completion_settings(
+                scope TEXT NOT NULL CHECK(scope IN ('global','project','task')),
+                scope_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                channel_id TEXT NOT NULL DEFAULT '',
+                thread TEXT NOT NULL DEFAULT '',
+                mention TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(scope, scope_id)
+            );",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let receipts_sql: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='extended_task_completion_receipts'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(receipts_sql) = receipts_sql else {
+        db.execute_batch(RECEIPTS_TABLE_SQL).map_err(|e| e.to_string())?;
+        return Ok(());
+    };
+    if receipts_sql.contains("'uncertain'") {
         return Ok(());
     }
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS extended_task_completion_settings(
-            scope TEXT NOT NULL CHECK(scope IN ('global','project','task')),
-            scope_id TEXT NOT NULL,
-            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
-            channel_id TEXT NOT NULL DEFAULT '',
-            thread TEXT NOT NULL DEFAULT '',
-            mention TEXT NOT NULL DEFAULT '',
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY(scope, scope_id)
-        );
-        CREATE TABLE IF NOT EXISTS extended_task_completion_receipts(
+    let migrated = db.execute_batch(
+        "SAVEPOINT task_completion_receipts_upgrade;
+         DROP TABLE IF EXISTS extended_task_completion_receipts_migrate;
+         CREATE TABLE extended_task_completion_receipts_migrate(
             id TEXT PRIMARY KEY,
             run_key TEXT NOT NULL UNIQUE,
             session_id TEXT NOT NULL,
@@ -66,15 +118,29 @@ pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
             thread TEXT NOT NULL,
             outcome TEXT NOT NULL,
             text TEXT NOT NULL,
-            state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','failed')),
+            state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','uncertain','failed')),
             attempts INTEGER NOT NULL DEFAULT 0,
             last_error TEXT NOT NULL DEFAULT '',
             slack_ts TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
-        );",
-    )
-    .map_err(|e| e.to_string())
+         );
+         INSERT INTO extended_task_completion_receipts_migrate
+            (id,run_key,session_id,project_id,scope,scope_id,channel_id,thread,outcome,text,state,attempts,last_error,slack_ts,created_at,updated_at)
+            SELECT id,run_key,session_id,project_id,scope,scope_id,channel_id,thread,outcome,text,state,attempts,last_error,slack_ts,created_at,updated_at
+            FROM extended_task_completion_receipts;
+         DROP TABLE extended_task_completion_receipts;
+         ALTER TABLE extended_task_completion_receipts_migrate RENAME TO extended_task_completion_receipts;
+         RELEASE task_completion_receipts_upgrade;",
+    );
+    if let Err(error) = migrated {
+        let _ = db.execute_batch(
+            "ROLLBACK TO task_completion_receipts_upgrade;
+             RELEASE task_completion_receipts_upgrade;",
+        );
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,6 +166,8 @@ pub struct ResolvedSetting {
     pub mention: String,
 }
 
+/// Durable notice receipt. `state` is `pending`, `sending`, `sent`, `failed` or
+/// terminal `uncertain` (ambiguous acceptance, never resent).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Receipt {
@@ -466,9 +534,9 @@ fn sanitize_error(raw: &str) -> String {
         if redact_next {
             redact_next = false;
             cleaned.push("[redacted]".to_owned());
-        } else if lower.starts_with("bearer:") {
+        } else if let Some(rest) = lower.strip_prefix("bearer:") {
             // `bearer:value` carries the credential in this word.
-            if !lower["bearer:".len()..].chars().any(|c| c.is_ascii_alphanumeric()) {
+            if !rest.chars().any(|c| c.is_ascii_alphanumeric()) {
                 redact_next = true;
             }
             cleaned.push("[redacted]".to_owned());
@@ -497,12 +565,9 @@ fn sanitize_error(raw: &str) -> String {
     }
 }
 
-fn short_task_id(session_id: &str) -> String {
-    session_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .take(8)
-        .collect()
+fn opaque_ref(prefix: &str, input: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(input.as_bytes()));
+    format!("{prefix}-{}", &digest[..REF_HEX_LEN])
 }
 
 fn rendered_mention(text: &str) -> Option<&str> {
@@ -514,38 +579,12 @@ fn rendered_mention(text: &str) -> Option<&str> {
 fn render_message(
     store: &Store,
     session_id: &str,
+    run_key: &str,
     project_id: &str,
     outcome: Outcome,
     scope: &str,
     mention: Option<&str>,
 ) -> Result<String> {
-    let task: Option<(String,)> = store
-        .db
-        .query_row("SELECT title FROM sessions WHERE id=?1", [session_id], |row| {
-            Ok((row.get(0)?,))
-        })
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let title = sanitize_field(task.map(|(title,)| title).unwrap_or_default().as_str(), MAX_TITLE);
-    let title = escape_markup(&if title.is_empty() { "Untitled task".to_owned() } else { title });
-    let project: Option<(String, Option<String>)> = store
-        .db
-        .query_row(
-            "SELECT name,display_name FROM projects WHERE id=?1",
-            [project_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let project_name = project
-        .map(|(name, display)| {
-            display
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or(name)
-        })
-        .unwrap_or_else(|| "Project".to_owned());
-    let project_name = sanitize_field(&project_name, MAX_PROJECT);
-    let project_name = escape_markup(&if project_name.is_empty() { "Project".to_owned() } else { project_name });
     let pull: Option<(i64, String)> = store
         .db
         .query_row(
@@ -556,20 +595,19 @@ fn render_message(
         .optional()
         .unwrap_or(None);
     let mut text = String::new();
-    if let Some(mention) = mention {
+    if let Some(mention) = mention.filter(|&mention| valid_mention(mention)) {
         text.push_str(&format!("<@{}> ", mention));
     }
     text.push_str(&format!(
-        "Task \"{}\" ({}) — {}\nProject: {}\nOutcome: {}\nScope: {}",
-        title,
-        short_task_id(session_id),
-        outcome.label(),
-        project_name,
+        "Task ref: {}\nRun ref: {}\nProject ref: {}\nOutcome: {}\nScope: {}",
+        opaque_ref("task", &format!("task:{session_id}")),
+        opaque_ref("run", &format!("run:{run_key}")),
+        opaque_ref("project", &format!("project:{project_id}")),
         outcome.label(),
         scope,
     ));
     if let Some((number, state)) = pull.filter(|(number, _)| *number > 0) {
-        let state = escape_markup(&sanitize_field(&state, 32));
+        let state = escape_markup(&sanitize_field(&state, MAX_PR_STATE));
         if state.is_empty() {
             text.push_str(&format!("\nLinked PR: #{}", number));
         } else {
@@ -605,18 +643,19 @@ fn classify_completion(
     if bot_owned {
         return Ok(None);
     }
-    let session: Option<(String, Option<String>)> = store
+    let session: Option<(String, Option<String>, String)> = store
         .db
         .query_row(
             "SELECT project_id,
-                    CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END
+                    CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END,
+                    task_stage
              FROM sessions WHERE id=?1",
             [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some((project_id, goal_status)) = session else {
+    let Some((project_id, goal_status, task_stage)) = session else {
         return Ok(None);
     };
     match crate::architect::load(store, session_id) {
@@ -630,7 +669,10 @@ fn classify_completion(
         Ok(None) => {}
     }
     let goal_blocked = goal_status.as_deref() == Some("blocked");
-    let outcome = ordinary_outcome(stopped, unresolved, successful, goal_blocked);
+    let mut outcome = ordinary_outcome(stopped, unresolved, successful, goal_blocked);
+    if outcome == Outcome::Success && task_stage == "review" {
+        outcome = Outcome::Review;
+    }
     Ok(Some((outcome, project_id, None)))
 }
 
@@ -660,13 +702,13 @@ pub(crate) fn record_completion(
     } else {
         None
     };
-    let text = render_message(store, session_id, &project_id, outcome, &setting.scope, mention)?;
-    let id = crate::storage::id();
-    let now = crate::storage::now();
     let run_key = match team_generation {
         Some(generation) => format!("{session_id}:team-settlement-g{generation}"),
         None => format!("{session_id}:{run_id}"),
     };
+    let text = render_message(store, session_id, &run_key, &project_id, outcome, &setting.scope, mention)?;
+    let id = crate::storage::id();
+    let now = crate::storage::now();
     let changed = store
         .db
         .execute(
@@ -795,13 +837,14 @@ fn log_delivery_failure(store: &Store, receipt: &Receipt, error: &str) -> Result
     let Some(bot_id) = bot_id else {
         return Ok(());
     };
-    let summary = format!("Task completion notice failed: {}", sanitize_field(error, 160));
+    let label = if receipt.state == "uncertain" { "uncertain" } else { "failed" };
+    let summary = format!("Task completion notice {label}: {}", sanitize_field(error, 160));
     let detail = json!({
         "event": "task-completion-delivery",
         "receiptId": receipt.id,
         "sessionId": receipt.session_id,
         "outcome": receipt.outcome,
-        "state": "failed"
+        "state": receipt.state
     });
     store
         .db
@@ -833,6 +876,26 @@ fn mark_failed_visible(store: &Store, receipt_id: &str, error: &str) -> Result<(
     Ok(())
 }
 
+fn mark_uncertain_visible(store: &Store, receipt_id: &str, error: &str) -> Result<()> {
+    let error = sanitize_error(error);
+    let now = crate::storage::now();
+    let changed = store
+        .db
+        .execute(
+            "UPDATE extended_task_completion_receipts
+             SET state='uncertain', last_error=?2, updated_at=?3
+             WHERE id=?1 AND state IN ('pending','sending')",
+            params![receipt_id, error, now],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed > 0 {
+        if let Some(receipt) = read_receipt(store, receipt_id)? {
+            log_delivery_failure(store, &receipt, &error)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) trait Transport: Send + Sync {
     fn send<'a>(
         &'a self,
@@ -840,7 +903,7 @@ pub(crate) trait Transport: Send + Sync {
         thread: &'a str,
         text: &'a str,
         client_msg_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = PostResult> + Send + 'a>>;
 }
 
 pub(crate) trait Backoff: Send + Sync {
@@ -868,22 +931,39 @@ impl Transport for AppTransport {
         thread: &'a str,
         text: &'a str,
         client_msg_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = PostResult> + Send + 'a>> {
         Box::pin(async move {
             let channel = {
-                let store = self.store.lock().map_err(|_| "Task completion store is unavailable.".to_owned())?;
-                let receipt = read_receipt(&store, client_msg_id)?
-                    .ok_or_else(|| "Task completion receipt is unavailable.".to_owned())?;
+                let store = match self.store.lock() {
+                    Ok(store) => store,
+                    Err(_) => {
+                        return PostResult::Rejected("Task completion store is unavailable.".to_owned());
+                    }
+                };
+                let receipt = match read_receipt(&store, client_msg_id) {
+                    Ok(Some(receipt)) => receipt,
+                    Ok(None) => {
+                        return PostResult::Rejected("Task completion receipt is unavailable.".to_owned());
+                    }
+                    Err(error) => return PostResult::Rejected(error),
+                };
                 if receipt.state != "sending" {
-                    return Err("Task completion receipt is no longer sending.".to_owned());
+                    return PostResult::Rejected("Task completion receipt is no longer sending.".to_owned());
                 }
                 if receipt.channel_id != channel_id {
-                    return Err("The task completion destination changed after the notice was queued.".to_owned());
+                    return PostResult::Rejected(
+                        "The task completion destination changed after the notice was queued.".to_owned(),
+                    );
                 }
-                revalidate_receipt(&store, &receipt)?;
-                crate::bots::channels::get(&store, channel_id)?
+                if let Err(error) = revalidate_receipt(&store, &receipt) {
+                    return PostResult::Rejected(error);
+                }
+                match crate::bots::channels::get(&store, channel_id) {
+                    Ok(channel) => channel,
+                    Err(error) => return PostResult::Rejected(error),
+                }
             };
-            crate::bots::channels::slack::send_with_client_msg_id(
+            crate::bots::channels::slack::post_with_client_msg_id(
                 &channel,
                 thread,
                 text,
@@ -895,7 +975,7 @@ impl Transport for AppTransport {
 }
 
 enum DeliveryStep {
-    Terminal(Option<Receipt>),
+    Terminal(Option<Box<Receipt>>),
     Send {
         id: String,
         channel_id: String,
@@ -926,10 +1006,10 @@ async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
                 "pending" => {
                     if let Err(error) = revalidate_receipt(&store, &receipt) {
                         mark_failed_visible(&store, &receipt.id, &error)?;
-                        DeliveryStep::Terminal(read_receipt(&store, &receipt.id)?)
+                        DeliveryStep::Terminal(read_receipt(&store, &receipt.id)?.map(Box::new))
                     } else if receipt.attempts >= i64::from(MAX_ATTEMPTS) {
                         mark_failed_visible(&store, &receipt.id, "Delivery retries were exhausted.")?;
-                        DeliveryStep::Terminal(read_receipt(&store, &receipt.id)?)
+                        DeliveryStep::Terminal(read_receipt(&store, &receipt.id)?.map(Box::new))
                     } else {
                         let attempt = (receipt.attempts + 1) as u32;
                         store
@@ -950,19 +1030,22 @@ async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
                     }
                 }
                 // A row already sending is owned by the interruption/recovery path.
-                "sending" | "sent" | "failed" => DeliveryStep::Terminal(Some(receipt)),
-                _ => DeliveryStep::Terminal(Some(receipt)),
+                // `sent`, `failed` and `uncertain` are terminal and never resent.
+                "sending" | "sent" | "failed" | "uncertain" => {
+                    DeliveryStep::Terminal(Some(Box::new(receipt)))
+                }
+                _ => DeliveryStep::Terminal(Some(Box::new(receipt))),
             }
         };
         let (id, channel_id, thread, text, attempt) = match step {
-            DeliveryStep::Terminal(receipt) => return Ok(receipt),
+            DeliveryStep::Terminal(receipt) => return Ok(receipt.map(|receipt| *receipt)),
             DeliveryStep::Send { id, channel_id, thread, text, attempt } => {
                 (id, channel_id, thread, text, attempt)
             }
         };
         let result = transport.send(&channel_id, &thread, &text, &id).await;
         enum After {
-            Done(Option<Receipt>),
+            Done(Option<Box<Receipt>>),
             Retry,
         }
         let after = {
@@ -971,49 +1054,55 @@ async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
                 return Ok(None);
             };
             if receipt.state != "sending" {
-                After::Done(Some(receipt))
+                After::Done(Some(Box::new(receipt)))
             } else {
                 match result {
-                    Ok(ts) => {
-                        let ts = ts
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(64)
-                            .collect::<String>();
-                        let now = crate::storage::now();
-                        store
-                            .db
-                            .execute(
-                                "UPDATE extended_task_completion_receipts
-                                 SET state='sent', slack_ts=?2, last_error='', updated_at=?3
-                                 WHERE id=?1",
-                                params![id, ts, now],
-                            )
-                            .map_err(|e| e.to_string())?;
-                        After::Done(read_receipt(&store, &id)?)
+                    PostResult::Accepted(ts) => {
+                        // Validate again before marking sent as defense in depth.
+                        if !slack::valid_slack_ts(&ts) {
+                            mark_uncertain_visible(&store, &id, INVALID_ACK_ERROR)?;
+                            After::Done(read_receipt(&store, &id)?.map(Box::new))
+                        } else {
+                            let now = crate::storage::now();
+                            store
+                                .db
+                                .execute(
+                                    "UPDATE extended_task_completion_receipts
+                                     SET state='sent', slack_ts=?2, last_error='', updated_at=?3
+                                     WHERE id=?1 AND state='sending'",
+                                    params![id, ts, now],
+                                )
+                                .map_err(|e| e.to_string())?;
+                            After::Done(read_receipt(&store, &id)?.map(Box::new))
+                        }
                     }
-                    Err(raw) => {
+                    PostResult::Rejected(raw) => {
                         let error = sanitize_error(&raw);
                         if attempt >= MAX_ATTEMPTS {
                             mark_failed_visible(&store, &id, &error)?;
-                            After::Done(read_receipt(&store, &id)?)
+                            After::Done(read_receipt(&store, &id)?.map(Box::new))
                         } else {
                             store
                                 .db
                                 .execute(
                                     "UPDATE extended_task_completion_receipts
-                                     SET state='pending', last_error=?2, updated_at=?3 WHERE id=?1",
+                                     SET state='pending', last_error=?2, updated_at=?3
+                                     WHERE id=?1 AND state='sending'",
                                     params![id, error, crate::storage::now()],
                                 )
                                 .map_err(|e| e.to_string())?;
                             After::Retry
                         }
                     }
+                    PostResult::Uncertain(raw) => {
+                        mark_uncertain_visible(&store, &id, &raw)?;
+                        After::Done(read_receipt(&store, &id)?.map(Box::new))
+                    }
                 }
             }
         };
         match after {
-            After::Done(receipt) => return Ok(receipt),
+            After::Done(receipt) => return Ok(receipt.map(|receipt| *receipt)),
             After::Retry => {
                 backoff.wait(attempt).await;
             }
@@ -1021,8 +1110,10 @@ async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
     }
 }
 
-/// Reconciler-safe recovery: prior `sending` rows become failed (never resent),
-/// then pending rows resume once. There is no polling loop.
+/// Reconciler-safe startup pass: rows interrupted while `sending` become
+/// terminal `uncertain` (never resent), then `pending` rows resume once. Retries
+/// for definite Slack rejections are bounded in-process; this function runs once
+/// at startup and there is no polling loop.
 async fn recover_at_startup_with<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
     store: &Arc<Mutex<Store>>,
     transport: &T,
@@ -1045,9 +1136,9 @@ async fn recover_at_startup_with<T: Transport, B: Backoff, S: Fn() -> bool + Syn
             .map_err(|e| e.to_string())?;
         let mut terminal = Vec::new();
         for receipt in interrupted {
-            mark_failed_visible(&store, &receipt.id, INTERRUPTED_ERROR)?;
-            if let Some(failed) = read_receipt(&store, &receipt.id)? {
-                terminal.push(failed);
+            mark_uncertain_visible(&store, &receipt.id, INTERRUPTED_ERROR)?;
+            if let Some(uncertain) = read_receipt(&store, &receipt.id)? {
+                terminal.push(uncertain);
             }
         }
         let mut statement = store
@@ -1069,7 +1160,7 @@ async fn recover_at_startup_with<T: Transport, B: Backoff, S: Fn() -> bool + Syn
             break;
         }
         if let Some(receipt) = deliver_receipt(store, &id, transport, backoff, shutdown).await? {
-            if matches!(receipt.state.as_str(), "sent" | "failed") {
+            if matches!(receipt.state.as_str(), "sent" | "failed" | "uncertain") {
                 terminal.push(receipt);
             }
         }
@@ -1090,6 +1181,16 @@ fn emit_delivery(app: &tauri::AppHandle, receipt: &Receipt) {
     let _ = app.emit("task-completion-delivery", payload);
 }
 
+/// Lifecycle inputs for [`run_finished`]: run outcome flags and seat/run
+/// suppression flags.
+pub(crate) struct RunFinishedOptions {
+    pub(crate) successful: bool,
+    pub(crate) stopped: bool,
+    pub(crate) unresolved: bool,
+    pub(crate) skip_native_seat: bool,
+    pub(crate) skip_run: bool,
+}
+
 /// Lifecycle hook called after the root run's team state and design refresh
 /// have been persisted. `skip_native_seat` covers SuperAgent/Council seats;
 /// `skip_run` covers maintenance, command and goal-control runs.
@@ -1097,16 +1198,19 @@ pub(crate) fn run_finished(
     app: &tauri::AppHandle,
     session_id: &str,
     run_id: &str,
-    successful: bool,
-    stopped: bool,
-    unresolved: bool,
-    skip_native_seat: bool,
-    skip_run: bool,
+    options: RunFinishedOptions,
 ) {
-    if skip_native_seat || skip_run {
+    if options.skip_native_seat || options.skip_run {
         return;
     }
-    queue_and_deliver(app, session_id, run_id, successful, stopped, unresolved);
+    queue_and_deliver(
+        app,
+        session_id,
+        run_id,
+        options.successful,
+        options.stopped,
+        options.unresolved,
+    );
 }
 
 /// Team Stop when the lead is already idle has no lead run end to report it, so
@@ -1154,7 +1258,7 @@ fn queue_and_deliver(
                 != 0
         };
         match deliver_receipt(&store, &receipt.id, &transport, &RealBackoff, &shutdown).await {
-            Ok(Some(done)) if matches!(done.state.as_str(), "sent" | "failed") => {
+            Ok(Some(done)) if matches!(done.state.as_str(), "sent" | "failed" | "uncertain") => {
                 emit_delivery(&app, &done);
             }
             Ok(_) => {}
@@ -1264,9 +1368,11 @@ mod tests {
         client_msg_id: String,
     }
 
+    type SendHandler = Box<dyn Fn(usize, &Sent) -> PostResult + Send + Sync>;
+
     struct FakeTransport {
         sent: Arc<Mutex<Vec<Sent>>>,
-        send: Box<dyn Fn(usize, &Sent) -> std::result::Result<String, String> + Send + Sync>,
+        send: SendHandler,
     }
 
     impl Transport for FakeTransport {
@@ -1276,7 +1382,7 @@ mod tests {
             thread: &'a str,
             text: &'a str,
             client_msg_id: &'a str,
-        ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = PostResult> + Send + 'a>> {
             let item = Sent {
                 channel_id: channel_id.to_owned(),
                 thread: thread.to_owned(),
@@ -1295,20 +1401,20 @@ mod tests {
 
     fn fake_transport<F>(send: F) -> (FakeTransport, Arc<Mutex<Vec<Sent>>>)
     where
-        F: Fn(usize, &Sent) -> std::result::Result<String, String> + Send + Sync + 'static,
+        F: Fn(usize, &Sent) -> PostResult + Send + Sync + 'static,
     {
         let sent = Arc::new(Mutex::new(Vec::new()));
         (FakeTransport { sent: sent.clone(), send: Box::new(send) }, sent)
     }
 
-    fn scripted_transport(outcomes: Vec<std::result::Result<String, String>>) -> (FakeTransport, Arc<Mutex<Vec<Sent>>>) {
+    fn scripted_transport(outcomes: Vec<PostResult>) -> (FakeTransport, Arc<Mutex<Vec<Sent>>>) {
         let outcomes = Arc::new(Mutex::new(VecDeque::from(outcomes)));
         fake_transport(move |_, _| {
             outcomes
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or_else(|| Ok("1700.99".into()))
+                .unwrap_or_else(|| PostResult::Accepted("1700.99".into()))
         })
     }
 
@@ -1337,7 +1443,11 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+            Self::open(std::path::Path::new(":memory:"))
+        }
+
+        fn open(path: &std::path::Path) -> Self {
+            let store = Store::open(path).unwrap();
             upgrade(&store.db).unwrap();
             store
                 .db
@@ -1532,6 +1642,69 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_migrates_old_receipt_check_to_allow_uncertain_without_losing_rows() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            let receipt =
+                record_completion(&store, TASK, "run-upgrade-uncertain", true, false, false).unwrap().unwrap();
+            store
+                .db
+                .execute_batch(
+                    "ALTER TABLE extended_task_completion_receipts RENAME TO receipts_old;
+                     CREATE TABLE extended_task_completion_receipts(
+                        id TEXT PRIMARY KEY,
+                        run_key TEXT NOT NULL UNIQUE,
+                        session_id TEXT NOT NULL,
+                        project_id TEXT NOT NULL,
+                        scope TEXT NOT NULL,
+                        scope_id TEXT NOT NULL,
+                        channel_id TEXT NOT NULL,
+                        thread TEXT NOT NULL,
+                        outcome TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','failed')),
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        last_error TEXT NOT NULL DEFAULT '',
+                        slack_ts TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                     );
+                     INSERT INTO extended_task_completion_receipts SELECT * FROM receipts_old;
+                     DROP TABLE receipts_old;",
+                )
+                .unwrap();
+            assert!(store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET state='uncertain' WHERE id=?1",
+                    [&receipt.id],
+                )
+                .is_err());
+            receipt
+        };
+        {
+            let store = fixture.lock();
+            upgrade(&store.db).unwrap();
+            let preserved = read_receipt(&store, &receipt.id).unwrap().unwrap();
+            assert_eq!(preserved.run_key, receipt.run_key);
+            assert_eq!(preserved.text, receipt.text);
+            assert_eq!(preserved.state, "pending");
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET state='uncertain', last_error='interrupted' WHERE id=?1",
+                    [&receipt.id],
+                )
+                .unwrap();
+            assert_eq!(read_receipt(&store, &receipt.id).unwrap().unwrap().state, "uncertain");
+            upgrade(&store.db).unwrap();
+            assert_eq!(read_receipt(&store, &receipt.id).unwrap().unwrap().state, "uncertain");
+        }
+    }
+
+    #[test]
     fn store_open_recreates_missing_task_completion_tables_without_bots_startup() {
         let directory = std::env::temp_dir()
             .join(format!("pandacode-task-completion-{}", crate::storage::id()));
@@ -1637,7 +1810,7 @@ mod tests {
             first
         };
         assert_eq!(fixture.receipts(TASK).len(), 1);
-        let (transport, sent) = scripted_transport(vec![Ok("1700.2".into())]);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.2".into())]);
         let (backoff, _) = NoopBackoff::new();
         let done = deliver_receipt(&fixture.store, &first.id, &transport, &backoff, &|| false)
             .await
@@ -1662,9 +1835,9 @@ mod tests {
         };
         let (transport, sent) = fake_transport(|index, _| {
             if index <= 2 {
-                Err("temporary failure".into())
+                PostResult::Rejected("temporary failure".into())
             } else {
-                Ok("1700.3".into())
+                PostResult::Accepted("1700.3".into())
             }
         });
         let (backoff, waits) = NoopBackoff::new();
@@ -1688,7 +1861,9 @@ mod tests {
             let store = fixture.lock();
             record_completion(&store, TASK, "run-exhausted", true, false, false).unwrap().unwrap()
         };
-        let (transport, sent) = fake_transport(|_, _| Err("Slack rejected xoxb-SECRETTOKEN123 response".into()));
+        let (transport, sent) = fake_transport(|_, _| {
+            PostResult::Rejected("Slack rejected xoxb-SECRETTOKEN123 response".into())
+        });
         let (backoff, waits) = NoopBackoff::new();
         let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
             .await
@@ -1710,20 +1885,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_recovery_resumes_pending_once_and_marks_interrupted_sending_failed() {
+    async fn startup_recovery_resumes_pending_once_and_marks_interrupted_sending_uncertain() {
         let fixture = Fixture::new();
         fixture.enable_global(None);
-        let (pending, interrupted) = {
+        let (pending, interrupted, failed) = {
             let store = fixture.lock();
             let pending = record_completion(&store, TASK, "run-pending", true, false, false).unwrap().unwrap();
             let interrupted = record_completion(&store, TASK, "run-interrupted", true, false, false).unwrap().unwrap();
+            let failed = record_completion(&store, TASK, "run-already-failed", true, false, false).unwrap().unwrap();
             store.db.execute(
                 "UPDATE extended_task_completion_receipts SET state='sending',attempts=1 WHERE id=?1",
                 [&interrupted.id],
             ).unwrap();
-            (pending, interrupted)
+            store.db.execute(
+                "UPDATE extended_task_completion_receipts SET state='failed',attempts=3,last_error='already failed' WHERE id=?1",
+                [&failed.id],
+            ).unwrap();
+            (pending, interrupted, failed)
         };
-        let (transport, sent) = scripted_transport(vec![Ok("1700.4".into())]);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.4".into())]);
         let (backoff, _) = NoopBackoff::new();
         let terminal = recover_at_startup_with(&fixture.store, &transport, &backoff, &|| false)
             .await
@@ -1738,12 +1918,14 @@ mod tests {
         assert_eq!(pending_after.state, "sent");
         assert_eq!(pending_after.slack_ts, "1700.4");
         let interrupted_after = fixture.receipt(&interrupted.id);
-        assert_eq!(interrupted_after.state, "failed");
+        assert_eq!(interrupted_after.state, "uncertain");
         assert!(interrupted_after.last_error.contains("interrupted"), "{}", interrupted_after.last_error);
         assert_eq!(interrupted_after.slack_ts, "");
         let activity = fixture.activity();
         assert_eq!(activity.len(), 1);
         assert!(activity[0].1.contains("interrupted"));
+        assert!(activity[0].2.contains("\"state\":\"uncertain\""), "{}", activity[0].2);
+        assert_eq!(terminal.iter().filter(|receipt| receipt.state == "uncertain").count(), 1);
 
         let terminal_again = recover_at_startup_with(&fixture.store, &transport, &backoff, &|| false)
             .await
@@ -1751,8 +1933,257 @@ mod tests {
         assert!(terminal_again.is_empty());
         assert_eq!(sent.lock().unwrap().len(), 1);
         assert_eq!(fixture.receipt(&pending.id).state, "sent");
-        assert_eq!(fixture.receipt(&interrupted.id).state, "failed");
+        assert_eq!(fixture.receipt(&interrupted.id).state, "uncertain");
+        assert_eq!(fixture.receipt(&failed.id).state, "failed");
         assert_eq!(fixture.activity().len(), 1);
+    }
+
+    #[test]
+    fn slack_ack_validation_and_response_classification() {
+        let max_valid = format!("1.{}", "0".repeat(30));
+        assert_eq!(max_valid.len(), slack::MAX_SLACK_TS_LEN);
+        for valid in ["1700.123", "0.0", max_valid.as_str()] {
+            assert!(slack::valid_slack_ts(valid), "valid {valid:?}");
+        }
+        let overlong = format!("1.{}", "0".repeat(31));
+        for invalid in [
+            "",
+            "no",
+            "  ",
+            "abc",
+            "1.2.3",
+            "1700.",
+            ".123",
+            "1700",
+            "17a0.1",
+            "1700.1 ",
+            "1700.1\n",
+            "1700.1\u{7}",
+            "-1.2",
+            overlong.as_str(),
+        ] {
+            assert!(!slack::valid_slack_ts(invalid), "invalid {invalid:?}");
+        }
+
+        assert_eq!(
+            slack::classify_post_response(
+                &json!({"ok": true, "ts": "1700.123", "channel": "C123"}),
+                "C123"
+            ),
+            PostResult::Accepted("1700.123".into())
+        );
+        for response in [
+            json!({"ok": true}),
+            json!({"ok": true, "ts": ""}),
+            json!({"ok": true, "ts": "abc"}),
+            json!({"ok": true, "ts": "1.2.3"}),
+            json!({"ok": true, "ts": 1700}),
+            json!({"ok": true, "ts": "1700.123", "channel": "C999"}),
+            json!({"ok": true, "ts": "1700.123", "channel": 42}),
+            json!({"ts": "1700.123"}),
+            json!({"ok": "yes", "ts": "1700.123"}),
+        ] {
+            assert!(
+                matches!(slack::classify_post_response(&response, "C123"), PostResult::Uncertain(_)),
+                "expected uncertain for {response}"
+            );
+        }
+        match slack::classify_post_response(
+            &json!({"ok": false, "error": "channel_not_found", "ts": "1700.123"}),
+            "C123",
+        ) {
+            PostResult::Rejected(error) => assert!(error.contains("channel_not_found"), "{error}"),
+            other => panic!("expected rejected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ack_never_marks_sent_and_is_uncertain() {
+        let bad_acks = [
+            "".to_owned(),
+            "no".to_owned(),
+            "  ".to_owned(),
+            "abc".to_owned(),
+            "1.2.3".to_owned(),
+            "1700.1\u{7}".to_owned(),
+            format!("1.{}", "0".repeat(31)),
+            "1700.1 ".to_owned(),
+        ];
+        for (index, bad) in bad_acks.into_iter().enumerate() {
+            let fixture = Fixture::new();
+            fixture.enable_global(None);
+            let run = format!("run-bad-ack-{index}");
+            let receipt = {
+                let store = fixture.lock();
+                record_completion(&store, TASK, &run, true, false, false).unwrap().unwrap()
+            };
+            let (transport, sent) = scripted_transport(vec![PostResult::Accepted(bad.clone())]);
+            let (backoff, waits) = NoopBackoff::new();
+            let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.state, "uncertain", "{bad:?}");
+            assert_eq!(done.attempts, 1, "{bad:?}");
+            assert_eq!(done.slack_ts, "", "{bad:?}");
+            assert!(done.last_error.len() <= MAX_ERROR, "{}", done.last_error);
+            assert_eq!(sent.lock().unwrap().len(), 1, "{bad:?}");
+            assert!(waits.lock().unwrap().is_empty(), "{bad:?}");
+            let activity = fixture.activity();
+            assert_eq!(activity.len(), 1, "{bad:?}");
+            assert!(activity[0].2.contains("\"state\":\"uncertain\""), "{}", activity[0].2);
+
+            {
+                let store = fixture.lock();
+                assert!(
+                    record_completion(&store, TASK, &run, true, false, false).unwrap().is_none(),
+                    "{bad:?}"
+                );
+                assert_eq!(list_receipts(&store, Some(TASK), 100).unwrap().len(), 1, "{bad:?}");
+            }
+            let again = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(again.state, "uncertain", "{bad:?}");
+            assert_eq!(sent.lock().unwrap().len(), 1, "{bad:?}");
+            let recovered = recover_at_startup_with(&fixture.store, &transport, &backoff, &|| false)
+                .await
+                .unwrap();
+            assert!(recovered.is_empty(), "{bad:?}");
+            assert_eq!(sent.lock().unwrap().len(), 1, "{bad:?}");
+            assert_eq!(fixture.receipt(&receipt.id).state, "uncertain", "{bad:?}");
+            assert_eq!(fixture.activity().len(), 1, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_acceptance_is_uncertain_sent_once_without_retry_or_resend() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-ambiguous", true, false, false).unwrap().unwrap()
+        };
+        let (transport, sent) = fake_transport(|_, _| {
+            PostResult::Uncertain("network timeout xoxb-SECRETTOKEN response".into())
+        });
+        let (backoff, waits) = NoopBackoff::new();
+        let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, "uncertain");
+        assert_eq!(done.attempts, 1);
+        assert_eq!(done.slack_ts, "");
+        assert!(sent.lock().unwrap().len() == 1);
+        assert!(waits.lock().unwrap().is_empty());
+        assert!(done.last_error.contains("[redacted]"), "{}", done.last_error);
+        assert!(!done.last_error.contains("SECRETTOKEN"));
+        assert!(done.last_error.len() <= MAX_ERROR);
+        let activity = fixture.activity();
+        assert_eq!(activity.len(), 1);
+        assert!(!activity[0].1.contains("SECRETTOKEN"));
+        assert!(!activity[0].2.contains("SECRETTOKEN"));
+        assert!(activity[0].2.contains("\"state\":\"uncertain\""), "{}", activity[0].2);
+
+        {
+            let store = fixture.lock();
+            assert!(record_completion(&store, TASK, "run-ambiguous", true, false, false).unwrap().is_none());
+            assert_eq!(list_receipts(&store, Some(TASK), 100).unwrap().len(), 1);
+        }
+        let again = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.state, "uncertain");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(waits.lock().unwrap().is_empty());
+        let recovered = recover_at_startup_with(&fixture.store, &transport, &backoff, &|| false)
+            .await
+            .unwrap();
+        assert!(recovered.is_empty());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(fixture.receipt(&receipt.id).state, "uncertain");
+        assert_eq!(fixture.activity().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reopen_keeps_uncertain_terminal_and_does_not_resend() {
+        let directory = std::env::temp_dir()
+            .join(format!("pandacode-task-completion-uncertain-{}", crate::storage::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.sqlite");
+        let receipt_id;
+        {
+            let fixture = Fixture::open(&path);
+            fixture.enable_global(None);
+            let receipt = {
+                let store = fixture.lock();
+                record_completion(&store, TASK, "run-reopen-uncertain", true, false, false)
+                    .unwrap()
+                    .unwrap()
+            };
+            receipt_id = receipt.id.clone();
+            let (transport, sent) = fake_transport(|_, _| PostResult::Uncertain("timeout".into()));
+            let (backoff, _) = NoopBackoff::new();
+            let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.state, "uncertain");
+            assert_eq!(sent.lock().unwrap().len(), 1);
+        }
+        {
+            let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
+            let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.55".into())]);
+            let (backoff, _) = NoopBackoff::new();
+            let recovered = recover_at_startup_with(&store, &transport, &backoff, &|| false)
+                .await
+                .unwrap();
+            assert!(recovered.is_empty());
+            assert!(sent.lock().unwrap().is_empty());
+            {
+                let store = store.lock().unwrap();
+                assert_eq!(read_receipt(&store, &receipt_id).unwrap().unwrap().state, "uncertain");
+                assert!(record_completion(&store, TASK, "run-reopen-uncertain", true, false, false)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(list_receipts(&store, Some(TASK), 100).unwrap().len(), 1);
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn definite_rejection_retries_then_ambiguous_result_stops_without_retry() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-reject-then-uncertain", true, false, false)
+                .unwrap()
+                .unwrap()
+        };
+        let (transport, sent) = fake_transport(|index, _| match index {
+            1 => PostResult::Rejected("Slack: ratelimited".into()),
+            2 => PostResult::Uncertain("timeout after retry".into()),
+            _ => PostResult::Accepted("1700.77".into()),
+        });
+        let (backoff, waits) = NoopBackoff::new();
+        let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert_eq!(*waits.lock().unwrap(), vec![1]);
+        assert_eq!(done.state, "uncertain");
+        assert_eq!(done.attempts, 2);
+        assert_eq!(done.slack_ts, "");
+        assert!(done.last_error.contains("timeout after retry"), "{}", done.last_error);
+        let activity = fixture.activity();
+        assert_eq!(activity.len(), 1);
+        assert!(activity[0].2.contains("\"state\":\"uncertain\""), "{}", activity[0].2);
     }
 
     #[test]
@@ -1806,7 +2237,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_unauthorized_destinations_and_revalidates_before_send() {
         let fixture = Fixture::new();
-        {
+        let disabled_channel = {
             let store = fixture.lock();
             assert!(set_setting(&store, "global", None, true, "missing-channel", THREAD, None).is_err());
             store.db.execute(
@@ -1829,18 +2260,19 @@ mod tests {
             // Revalidation: disable the channel after queueing, no send.
             let disabled_channel = record_completion(&store, TASK, "run-disabled-channel", true, false, false).unwrap().unwrap();
             store.db.execute("UPDATE bot_channels SET enabled=0 WHERE id=?1", [CHANNEL]).unwrap();
-            drop(store);
-            let (transport, sent) = scripted_transport(vec![Ok("1700.5".into())]);
-            let (backoff, _) = NoopBackoff::new();
-            let done = deliver_receipt(&fixture.store, &disabled_channel.id, &transport, &backoff, &|| false)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(done.state, "failed");
-            assert!(sent.lock().unwrap().is_empty());
-            assert!(done.last_error.contains("channel"), "{}", done.last_error);
-        }
-        {
+            disabled_channel
+        };
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.5".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let done = deliver_receipt(&fixture.store, &disabled_channel.id, &transport, &backoff, &|| false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, "failed");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(done.last_error.contains("channel"), "{}", done.last_error);
+
+        let revoked_mention = {
             let store = fixture.lock();
             store.db.execute("UPDATE bot_channels SET enabled=1 WHERE id=?1", [CHANNEL]).unwrap();
             let revoked_mention = record_completion(&store, TASK, "run-revoked-mention", true, false, false).unwrap().unwrap();
@@ -1853,18 +2285,19 @@ mod tests {
                 "DELETE FROM bot_pairings WHERE channel_id=?1 AND sender_id=?2",
                 params![CHANNEL, MENTION],
             ).unwrap();
-            drop(store);
-            let (transport, sent) = scripted_transport(vec![Ok("1700.6".into())]);
-            let (backoff, _) = NoopBackoff::new();
-            let done = deliver_receipt(&fixture.store, &revoked_mention.id, &transport, &backoff, &|| false)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(done.state, "failed");
-            assert!(sent.lock().unwrap().is_empty());
-            assert!(done.last_error.contains("mention"), "{}", done.last_error);
-        }
-        {
+            revoked_mention
+        };
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.6".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let done = deliver_receipt(&fixture.store, &revoked_mention.id, &transport, &backoff, &|| false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, "failed");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(done.last_error.contains("mention"), "{}", done.last_error);
+
+        let queued = {
             let store = fixture.lock();
             store.db.execute(
                 "INSERT INTO bot_pairings(channel_id,sender_id,sender_name,status,code,created_at)
@@ -1874,34 +2307,34 @@ mod tests {
             // Revalidation: disable the setting after queueing, no send.
             let queued = record_completion(&store, TASK, "run-setting-disabled", true, false, false).unwrap().unwrap();
             set_setting(&store, "global", None, false, "", "", None).unwrap();
-            drop(store);
-            let (transport, sent) = scripted_transport(vec![Ok("1700.7".into())]);
-            let (backoff, _) = NoopBackoff::new();
-            let done = deliver_receipt(&fixture.store, &queued.id, &transport, &backoff, &|| false)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(done.state, "failed");
-            assert!(sent.lock().unwrap().is_empty());
-            assert!(done.last_error.contains("enabled"), "{}", done.last_error);
-        }
-        {
+            queued
+        };
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.7".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let done = deliver_receipt(&fixture.store, &queued.id, &transport, &backoff, &|| false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, "failed");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(done.last_error.contains("enabled"), "{}", done.last_error);
+
+        let queued = {
             let store = fixture.lock();
             set_setting(&store, "global", None, true, CHANNEL, THREAD, None).unwrap();
             store.db.execute("DELETE FROM bot_pairings WHERE channel_id=?1", [CHANNEL]).unwrap();
-            let queued = record_completion(&store, TASK, "run-no-pairing", true, false, false).unwrap().unwrap();
-            drop(store);
-            let (transport, sent) = scripted_transport(vec![Ok("1700.8".into())]);
-            let (backoff, _) = NoopBackoff::new();
-            let done = deliver_receipt(&fixture.store, &queued.id, &transport, &backoff, &|| false)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(done.state, "failed");
-            assert!(sent.lock().unwrap().is_empty());
-            assert!(done.last_error.contains("pairing"), "{}", done.last_error);
-            assert!(!fixture.activity().is_empty());
-        }
+            record_completion(&store, TASK, "run-no-pairing", true, false, false).unwrap().unwrap()
+        };
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.8".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let done = deliver_receipt(&fixture.store, &queued.id, &transport, &backoff, &|| false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, "failed");
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(done.last_error.contains("pairing"), "{}", done.last_error);
+        assert!(!fixture.activity().is_empty());
     }
 
     #[test]
@@ -1936,7 +2369,7 @@ mod tests {
             set_setting(&store, "task", Some(TASK), false, "", "", None).unwrap();
             receipt
         };
-        let (transport, sent) = scripted_transport(vec![Ok("1710.2".into())]);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1710.2".into())]);
         let (backoff, _) = NoopBackoff::new();
         let done = deliver_receipt(&fixture.store, &queued.id, &transport, &backoff, &|| false)
             .await
@@ -1985,7 +2418,7 @@ mod tests {
     }
 
     #[test]
-    fn slack_markup_in_dynamic_fields_is_escaped() {
+    fn slack_markup_in_pr_state_is_escaped_and_names_are_omitted() {
         let fixture = Fixture::new();
         fixture.enable_global(None);
         let store = fixture.lock();
@@ -2014,18 +2447,8 @@ mod tests {
         let receipt = record_completion(&store, TASK, "run-escape", true, false, false)
             .unwrap()
             .unwrap();
-        assert!(
-            receipt.text.contains("Task \"Ship &lt;@UOTHER&gt; &lt;!channel&gt; &amp; &lt;!here&gt;\""),
-            "{}",
-            receipt.text
-        );
-        assert!(
-            receipt
-                .text
-                .contains("Project: Proj &lt;@UOTHER&gt; &amp; &lt;!channel&gt; &lt;!here&gt;"),
-            "{}",
-            receipt.text
-        );
+        assert!(!receipt.text.contains("Ship"), "{}", receipt.text);
+        assert!(!receipt.text.contains("Proj"), "{}", receipt.text);
         assert!(
             receipt
                 .text
@@ -2049,7 +2472,46 @@ mod tests {
                 .unwrap()
         };
         assert!(receipt.text.starts_with(&format!("<@{}> ", MENTION)), "{}", receipt.text);
-        assert!(receipt.text.contains("Task \"Ship the release\""));
+        assert!(receipt.text.contains("Task ref: task-"), "{}", receipt.text);
+        assert!(receipt.text.contains("Run ref: run-"), "{}", receipt.text);
+        assert!(receipt.text.contains("Project ref: project-"), "{}", receipt.text);
+        assert!(!receipt.text.contains("Ship the release"), "{}", receipt.text);
+    }
+
+    #[test]
+    fn unauthorized_mention_is_omitted_from_rendered_message() {
+        let fixture = Fixture::new();
+        fixture.enable_global(Some(MENTION));
+        {
+            let store = fixture.lock();
+            store
+                .db
+                .execute("DELETE FROM bot_pairings WHERE channel_id=?1", [CHANNEL])
+                .unwrap();
+            let receipt = record_completion(&store, TASK, "run-mention-revoked", true, false, false)
+                .unwrap()
+                .unwrap();
+            assert!(!receipt.text.contains("<@"), "{}", receipt.text);
+            assert!(!receipt.text.contains(MENTION), "{}", receipt.text);
+        }
+    }
+
+    fn opaque_ref_value(text: &str, label: &str) -> String {
+        let prefix = format!("{label}: ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+            .unwrap_or_else(|| panic!("missing {label} in {text}"))
+    }
+
+    fn assert_opaque_ref(value: &str, prefix: &str) {
+        let hex = value
+            .strip_prefix(&format!("{prefix}-"))
+            .unwrap_or_else(|| panic!("expected {prefix}- ref, got {value}"));
+        assert_eq!(hex.len(), REF_HEX_LEN, "{value}");
+        assert!(
+            hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{value}"
+        );
     }
 
     #[tokio::test]
@@ -2075,16 +2537,23 @@ mod tests {
                 [TASK],
             ).unwrap();
             let receipt = record_completion(&store, TASK, "run-privacy", true, false, false).unwrap().unwrap();
-            assert!(receipt.text.contains(&"L".repeat(MAX_TITLE)));
-            assert!(!receipt.text.contains(&"L".repeat(MAX_TITLE + 1)));
-            assert!(receipt.text.contains(&"P".repeat(MAX_PROJECT)));
-            assert!(!receipt.text.contains(&"P".repeat(MAX_PROJECT + 1)));
-            assert!(receipt.text.contains("Succeeded"));
+            let task_ref = opaque_ref_value(&receipt.text, "Task ref");
+            let run_ref = opaque_ref_value(&receipt.text, "Run ref");
+            let project_ref = opaque_ref_value(&receipt.text, "Project ref");
+            assert_opaque_ref(&task_ref, "task");
+            assert_opaque_ref(&run_ref, "run");
+            assert_opaque_ref(&project_ref, "project");
+            assert_eq!(task_ref.len(), "task-".len() + REF_HEX_LEN);
+            assert_eq!(run_ref.len(), "run-".len() + REF_HEX_LEN);
+            assert_eq!(project_ref.len(), "project-".len() + REF_HEX_LEN);
+            assert!(receipt.text.contains("Outcome: Succeeded"));
             assert!(receipt.text.contains("Scope: global"));
             assert!(receipt.text.contains("Linked PR: #42 (open)"));
-            assert!(receipt.text.contains("not instructions"));
-            assert!(receipt.text.contains("No commit, push, or test result is verified."));
-            assert!(receipt.text.len() <= MAX_MESSAGE && receipt.text.len() < 3500);
+            assert!(receipt.text.lines().last() == Some(FIXED_NOTICE), "{}", receipt.text);
+            assert_eq!(receipt.text.matches(FIXED_NOTICE).count(), 1);
+            assert!(receipt.text.chars().count() <= MAX_MESSAGE);
+            let long_l = "L".repeat(MAX_PR_STATE);
+            let long_p = "P".repeat(MAX_PR_STATE);
             for secret in [
                 "SECRET_PROMPT_MARKER",
                 "SECRET_TASK_DESCRIPTION",
@@ -2093,9 +2562,33 @@ mod tests {
                 "SECRET_PR_URL",
                 "SECRET_PR_TITLE",
                 "xoxb-",
+                "abcdef12",
+                TASK,
+                "Ship the release",
+                "Panda Project",
+                "folder-name",
+                long_l.as_str(),
+                long_p.as_str(),
             ] {
                 assert!(!receipt.text.contains(secret), "leaked {secret} in {}", receipt.text);
             }
+
+            // Bounded PR state and total message length.
+            let long_state = "s".repeat(200);
+            store
+                .db
+                .execute(
+                    "UPDATE task_links SET state=?2 WHERE session_id=?1 AND kind='pull'",
+                    params![TASK, long_state],
+                )
+                .unwrap();
+            let bounded =
+                record_completion(&store, TASK, "run-privacy-bounded", true, false, false).unwrap().unwrap();
+            assert!(bounded.text.contains("Linked PR: #42 ("), "{}", bounded.text);
+            assert!(bounded.text.contains(&"s".repeat(MAX_PR_STATE)), "{}", bounded.text);
+            assert!(!bounded.text.contains(&"s".repeat(MAX_PR_STATE + 1)), "{}", bounded.text);
+            assert!(bounded.text.chars().count() <= MAX_MESSAGE);
+            assert_eq!(bounded.text.lines().last(), Some(FIXED_NOTICE));
         }
         {
             let store = fixture.lock();
@@ -2111,6 +2604,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ordinary_success_reads_persisted_review_stage_honestly() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let store = fixture.lock();
+        let pending = record_completion(&store, TASK, "run-stage-pending", true, false, false).unwrap().unwrap();
+        assert_eq!(pending.outcome, "success");
+
+        store
+            .db
+            .execute("UPDATE sessions SET task_stage='in_progress' WHERE id=?1", [TASK])
+            .unwrap();
+        let progress =
+            record_completion(&store, TASK, "run-stage-in-progress", true, false, false).unwrap().unwrap();
+        assert_eq!(progress.outcome, "success");
+
+        store.db.execute("UPDATE sessions SET task_stage='review' WHERE id=?1", [TASK]).unwrap();
+        let review = record_completion(&store, TASK, "run-stage-review", true, false, false).unwrap().unwrap();
+        assert_eq!(review.outcome, "review");
+
+        let stopped =
+            record_completion(&store, TASK, "run-stage-review-stopped", true, true, false).unwrap().unwrap();
+        assert_eq!(stopped.outcome, "cancelled");
+        let unresolved =
+            record_completion(&store, TASK, "run-stage-review-unresolved", true, false, true).unwrap().unwrap();
+        assert_eq!(unresolved.outcome, "blocked");
+
+        store
+            .db
+            .execute(
+                "UPDATE sessions SET task_stage='completed',goal_state='{\"status\":\"blocked\"}' WHERE id=?1",
+                [TASK],
+            )
+            .unwrap();
+        let goal_blocked =
+            record_completion(&store, TASK, "run-stage-goal-blocked", true, false, false).unwrap().unwrap();
+        assert_eq!(goal_blocked.outcome, "blocked");
+        store
+            .db
+            .execute("UPDATE sessions SET task_stage='completed',goal_state=NULL WHERE id=?1", [TASK])
+            .unwrap();
+        let completed =
+            record_completion(&store, TASK, "run-stage-completed", true, false, false).unwrap().unwrap();
+        assert_eq!(completed.outcome, "success");
+    }
+
     #[tokio::test]
     async fn shutdown_leaves_pending_unsent_and_checks_before_each_attempt() {
         let fixture = Fixture::new();
@@ -2119,7 +2658,7 @@ mod tests {
             let store = fixture.lock();
             record_completion(&store, TASK, "run-shutdown", true, false, false).unwrap().unwrap()
         };
-        let (transport, sent) = scripted_transport(vec![Ok("1700.9".into())]);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.9".into())]);
         let (backoff, _) = NoopBackoff::new();
         let stopped = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| true)
             .await
@@ -2147,9 +2686,9 @@ mod tests {
         let (mid_transport, mid_sent) = fake_transport(move |index, _| {
             if index == 1 {
                 down_in.store(true, Ordering::SeqCst);
-                Err("failed once".into())
+                PostResult::Rejected("failed once".into())
             } else {
-                Ok("1710.1".into())
+                PostResult::Accepted("1710.1".into())
             }
         });
         let paused = deliver_receipt(&fixture.store, &retry_receipt.id, &mid_transport, &backoff, &|| {

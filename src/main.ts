@@ -11204,6 +11204,9 @@ let sidebarBots: import('./bots').Bot[] = [];
 let sidebarChannels: SharedChannelSummary[] = [];
 let botProjects = new Set<string>();
 let botProjectsLoad: Promise<void> | undefined;
+/** Channels permanently deleted in this window: their ids never return from a list snapshot. */
+const deletedChannelIds = new Set<string>();
+let sharedChannelsListRequest = 0;
 const botSwitches = new Map<string, BotActivity[]>();
 const botMessages = new Map<string, BotMessageMarker[]>();
 const botFailovers = new Map<string, FailoverAsk>();
@@ -11213,17 +11216,28 @@ const botThreadMetaLoaded = new Set<string>();
 const botThreadMetaRequests = new Map<string, number>();
 function ensureBotProjects(): Promise<void> { return botProjectsLoad ??= reloadBotProjects(false); }
 let channelDraftsChecked = false;
+const liveSidebarChannels = (channels: SharedChannelSummary[]): SharedChannelSummary[] =>
+  channels.filter(channel => !deletedChannelIds.has(channel.id));
+/** One channel-list read. Only the newest request may replace the list, failed or stale responses
+ * keep the current list, and a permanently deleted channel is filtered out of every snapshot. */
+async function loadSidebarChannels(): Promise<SharedChannelSummary[] | undefined> {
+  const request = ++sharedChannelsListRequest;
+  try {
+    const channels = await call<SharedChannelSummary[]>('bot_shared_channels');
+    if (request !== sharedChannelsListRequest || !Array.isArray(channels)) return undefined;
+    const live = liveSidebarChannels(channels);
+    if (!channelDraftsChecked) { dropRemovedChannelDrafts(state.drafts, live.map(channel => channel.id)); channelDraftsChecked = true; }
+    return live;
+  } catch { return undefined; }
+}
 async function reloadBotProjects(withProjects = true): Promise<void> {
-  const [nextBots, nextChannels] = await Promise.all([
+  const [nextBots, loadedChannels] = await Promise.all([
     call<import('./bots').Bot[]>('bots_list').catch(() => sidebarBots),
-    call<SharedChannelSummary[]>('bot_shared_channels').then(channels => {
-      if (!channelDraftsChecked && Array.isArray(channels)) { dropRemovedChannelDrafts(state.drafts, channels.map(c => c.id)); channelDraftsChecked = true; }
-      return channels;
-    }).catch(() => sidebarChannels),
+    loadSidebarChannels(),
     loadBotThread().catch(() => undefined),
   ]);
   sidebarBots = nextBots;
-  sidebarChannels = nextChannels;
+  sidebarChannels = liveSidebarChannels(loadedChannels ?? sidebarChannels);
   botsLoaded = true;
   botProjects = new Set(sidebarBots.map(bot => bot.projectId));
   taskBots = new Map(Object.entries(await call<Record<string, string>>('bot_task_links').catch(() => Object.fromEntries(taskBots))));
@@ -11793,19 +11807,32 @@ function activateSharedChannel(channelId: string): void {
   render(); renderInspector(); renderBots();
   void refreshSharedChannel(channelId);
 }
-/** Leave the channel before showing any task, preserving its draft and discarding late refreshes. */
-function leaveSharedChannel(): void {
+/** Leave the channel before showing any task, preserving its draft and discarding late refreshes.
+ * `discardDraft` drops the saved text instead of writing the composer's back (permanent delete). */
+function leaveSharedChannel(discardDraft = false): void {
   if (!state.sharedChannelId) return;
-  const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
-  if (prompt) state.drafts.set(channelDraftKey(state.sharedChannelId), prompt.value);
-  state.drafts.flush();
+  if (discardDraft) state.drafts.delete(channelDraftKey(state.sharedChannelId));
+  else {
+    const prompt = document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt');
+    if (prompt) state.drafts.set(channelDraftKey(state.sharedChannelId), prompt.value);
+    state.drafts.flush();
+  }
   state.sharedChannelId = ''; state.sharedChannelDetail = null;
   state.sharedChannelRequest++;
   syncChannelWorkingLabel();
 }
-function closeSharedChannel(): void {
-  leaveSharedChannel();
+function closeSharedChannel(discardDraft = false): void {
+  leaveSharedChannel(discardDraft);
   render(); renderInspector(); renderBots();
+}
+/** After a native permanent delete succeeds: tombstone and evict exactly this channel, drop its
+ * draft and close its selected view without writing that draft back. Other channels stay. */
+function forgetSharedChannel(channelId: string): void {
+  deletedChannelIds.add(channelId);
+  sidebarChannels = sidebarChannels.filter(channel => channel.id !== channelId);
+  state.drafts.delete(channelDraftKey(channelId));
+  if (state.sharedChannelId === channelId) closeSharedChannel(true);
+  else renderBots();
 }
 function sharedChannelUi(): SharedChannelUiOptions {
   return {
@@ -11865,9 +11892,9 @@ function showDeleteSharedChannelPermanently(channel: SharedChannelSummary): void
     void (async () => {
       try {
         await call('bot_shared_channel_delete_permanently', { channelId: channel.id });
+        forgetSharedChannel(channel.id);
         if (ownsDialog()) closeModal();
         await reloadBotProjects(false);
-        if (state.sharedChannelId === channel.id) closeSharedChannel();
         notify('Channel deleted permanently');
       } catch (failure) {
         if (ownsDialog()) { error.textContent = String(failure instanceof Error ? failure.message : failure); error.hidden = false; }

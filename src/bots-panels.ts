@@ -1,6 +1,7 @@
 import { escape, icon } from './dom';
 import { infoMark } from './tooltip';
 import { renderCapabilityPanel, capabilityClick, capabilitySubmit } from './bot-capability-panel';
+import { discoveredSkillChange, discoveredSkills, invalidateDiscovered, linkDiscoveredClick, mergeDiscovered, renderHarnessSkills } from './bot-harness-skills';
 import type { Activity, BotDetail, Channel, Schedule } from './bots';
 import { channelGuide, connectChange, connectClick, connectSection, connectSubmit, kindLabel } from './bots-connect';
 import { errorText } from './error-text';
@@ -222,8 +223,9 @@ function skillsPanel(detail: BotDetail, context: PanelContext): string {
   if (!capabilities) { loadCapabilities(context); return '<p class="dialog-loading" role="status">Loading skills…</p>'; }
   const bot = detail.bot;
   const delivery = SKILL_FOLDERS.includes(bot.provider) ? 'Files in the bot\'s workspace' : 'In the bot\'s brief';
-  const known = new Set(capabilities.skills.map(skill => skill.id));
-  const skills = [...capabilities.skills, ...bot.skills.filter(id => !known.has(id)).map(id => ({ id, name: id, description: '' }))];
+  const library = mergeDiscovered(bot, capabilities.skills, discoveredSkills(detail));
+  const known = new Set(library.map(skill => skill.id));
+  const skills = [...library, ...bot.skills.filter(id => !known.has(id)).map(id => ({ id, name: id, description: '' }))];
   const skillRow = (skill: { id: string; name: string; description: string }) => {
     const on = bot.skills.includes(skill.id), missing = !known.has(skill.id);
     return `<li><span class="bots-item-main"><b>${escape(skill.name)}</b><small>${missing ? 'Not in the library' : on ? escape(delivery) : escape(skill.description)}</small></span><input type="checkbox" class="bots-switch" data-bot-skill="${escape(skill.id)}" ${on ? 'checked' : ''} aria-label="Use ${escape(skill.name)}"></li>`;
@@ -236,6 +238,7 @@ function skillsPanel(detail: BotDetail, context: PanelContext): string {
   };
   return `<h4>Skills ${infoMark('Chosen skills are turned on only in this bot\'s workspace, or for a project task started with this bot, where they ride in its brief. Switches in Settings → Tools → Skills also apply to bots: a skill switched off there stays off here.', 'About bot skills')}</h4>
     ${skills.length ? `<ul class="bots-items bots-skills">${skills.map(skillRow).join('')}</ul>` : '<p class="bots-empty-note">The skills library is empty. Add skills in Settings → Tools → Skills → Add skill, with Install to set to Bot library.</p>'}
+    ${renderHarnessSkills(detail, context)}
     <h4>MCP servers ${infoMark('Servers come from each harness\'s own configuration and keep their credentials there. PandaCode passes no server definitions per run, so a server is usable only when the bot\'s harness already has it; others show as unsupported.', 'About MCP servers')}</h4>
     ${names.length ? `<ul class="bots-items bots-mcp">${names.map(mcpRow).join('')}</ul>` : '<p class="bots-empty-note">No MCP servers are configured in your harnesses.</p>'}`;
 }
@@ -264,14 +267,14 @@ export function renderPanel(tab: Tab, detail: BotDetail, context: PanelContext):
 /** Fresh activity after any change, so the Activity tab never shows a stale page. */
 export function invalidateActivity(): void { activity = { botId: '', items: [], done: false, loading: false }; }
 /** Re-read the skills library and MCP inventory next time the Skills section opens. */
-export function invalidateCapabilities(): void { capabilities = null; capabilitiesLoad = null; }
+export function invalidateCapabilities(): void { capabilities = null; capabilitiesLoad = null; invalidateDiscovered(); }
 
 export function panelClick(target: HTMLElement, _tab: Tab, context: PanelContext): void {
   const detail = context.detail(); if (!detail) return;
   const bot = detail.bot;
   const data = target.dataset;
   const done = async (text: string) => { invalidateActivity(); context.notify(text); await context.reload(); };
-  if (connectClick(target, context) || capabilityClick(target, context)) return;
+  if (linkDiscoveredClick(target, context) || connectClick(target, context) || capabilityClick(target, context)) return;
   if (data.openTask) context.openTask(data.openTask);
   else if (data.forget) void context.work(async () => { await context.call('bot_forget', { botId: bot.id, memoryId: data.forget }); await done('Forgotten'); });
   else if (data.runSchedule) void context.work(async () => { await context.call('bot_run_schedule_now', { scheduleId: data.runSchedule }); await done('Started'); });
@@ -289,6 +292,7 @@ export function panelChange(target: HTMLElement, _tab: Tab, context: PanelContex
   const detail = context.detail(); if (!detail) return;
   const input = target as HTMLInputElement;
   if (connectChange(target, context)) return;
+  if (discoveredSkillChange(input, () => saveCapabilities(target, context))) return;
   if (input.dataset.botSkill !== undefined || input.dataset.botMcp !== undefined) saveCapabilities(target, context);
   else if (target.matches('.bots-schedule select[name=kind]')) {
     scheduleKind = (target as HTMLSelectElement).value as Schedule['kind'];

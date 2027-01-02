@@ -391,6 +391,86 @@ test.describe('bots', () => {
     expect(await page.evaluate(() => (window as any).__botTaskBriefs.filter((item: any) => item.brief).length)).toBe(1);
   });
 
+  test('discovers installed harness skills and links one explicitly for one bot', async ({ page }) => {
+    await newBot(page, 'Scout');
+    await openSettings(page, 'Skills');
+    const scoutPanel = panel(page);
+    const discovered = scoutPanel.getByRole('region', { name: 'Discovered in Claude Code' });
+    await expect(discovered).toBeVisible();
+
+    const codeReview = discovered.locator('li[data-bot-discovered="Code review"]');
+    await expect(codeReview).toContainText('User skills');
+    await expect(codeReview).toContainText('Claude Code');
+    await expect(codeReview).toContainText('Available');
+    await expect(codeReview.getByRole('button', { name: 'Link to bot' })).toBeEnabled();
+
+    const workspaceChecks = discovered.locator('li[data-bot-discovered="Workspace checks"]');
+    await expect(workspaceChecks).toContainText('Project skills');
+    await expect(workspaceChecks).toContainText('Available');
+
+    const disabled = discovered.locator('li[data-bot-discovered="Release checklist"]');
+    await expect(disabled).toContainText('Off in Settings');
+    await expect(disabled).toContainText('Turn this skill on in Settings → Tools → Skills first.');
+    await expect(disabled.getByRole('button', { name: 'Link to bot' })).toBeDisabled();
+
+    const quarantined = discovered.locator('li[data-bot-discovered="Unsafe helper"]');
+    await expect(quarantined).toContainText('Quarantined');
+    await expect(quarantined).toContainText('Settings → Tools → Skills');
+    await expect(quarantined.getByRole('button', { name: 'Link to bot' })).toBeDisabled();
+
+    const collision = discovered.locator('li[data-bot-discovered="Release notes"]');
+    await expect(collision).toContainText('Name conflict');
+    await expect(collision.getByRole('button', { name: 'Link to bot' })).toBeDisabled();
+
+    // Link a discovered skill on Scout only; the curated library row appears checked with its delivery line.
+    await codeReview.getByRole('button', { name: 'Link to bot' }).click();
+    const scoutSkill = scoutPanel.getByRole('checkbox', { name: 'Use Code review' });
+    await expect(scoutSkill).toBeChecked();
+    await expect(scoutPanel.locator('.bots-skills')).toContainText("Files in the bot's workspace");
+    await expect(discovered.locator('li[data-bot-discovered="Code review"]')).toContainText('Assigned');
+    await page.keyboard.press('Escape');
+
+    // A second bot shares the library link but keeps its own empty assignment.
+    await showBotsView(page);
+    await sidebar(page).getByRole('button', { name: 'Bot actions' }).click();
+    await sidebar(page).getByRole('menu', { name: 'Bot actions' }).getByRole('menuitem', { name: 'New bot' }).click();
+    await bots(page).getByRole('region', { name: 'Suggestions' }).getByRole('button', { name: /Researcher/ }).click();
+    await bots(page).getByRole('textbox', { name: 'Name' }).fill('Writer');
+    await bots(page).getByRole('button', { name: 'Create bot' }).click();
+    await expect(crumb(page)).toContainText('Writer');
+    await openSettings(page, undefined, 'Writer');
+    const writerPanel = panel(page, 'Writer');
+    await writerPanel.getByRole('tab', { name: 'Skills' }).click();
+    const writerDiscovered = writerPanel.getByRole('region', { name: 'Discovered in Claude Code' });
+    await expect(writerDiscovered.locator('li[data-bot-discovered="Code review"]')).toContainText('Linked in library');
+    await expect(writerPanel.getByRole('checkbox', { name: 'Use Code review' })).not.toBeChecked();
+    await expect(writerPanel.locator('.bots-skills')).not.toContainText("Files in the bot's workspace");
+    await page.keyboard.press('Escape');
+
+    // Back on Scout: unassign via the library checkbox, reopen settings, then re-link via the checkbox.
+    await showBotsView(page);
+    await sidebar(page).getByRole('button', { name: 'Chat with Scout' }).click();
+    await expect(crumb(page)).toContainText('Scout');
+    await openSettings(page, 'Skills');
+    await panel(page).getByRole('checkbox', { name: 'Use Code review' }).uncheck();
+    await expect(panel(page).getByRole('checkbox', { name: 'Use Code review' })).not.toBeChecked();
+    await expect(panel(page).getByRole('region', { name: 'Discovered in Claude Code' }).locator('li[data-bot-discovered="Code review"]')).toContainText('Linked in library');
+    await page.keyboard.press('Escape');
+    await openSettings(page, 'Skills');
+    const reopened = panel(page);
+    await expect(reopened.getByRole('checkbox', { name: 'Use Code review' })).toBeVisible();
+    await expect(reopened.getByRole('checkbox', { name: 'Use Code review' })).not.toBeChecked();
+    await reopened.getByRole('checkbox', { name: 'Use Code review' }).check();
+    await expect(reopened.getByRole('checkbox', { name: 'Use Code review' })).toBeChecked();
+    await expect(reopened.locator('.bots-skills')).toContainText("Files in the bot's workspace");
+    await expect(reopened.getByRole('region', { name: 'Discovered in Claude Code' }).locator('li[data-bot-discovered="Code review"]')).toContainText('Assigned');
+    await page.keyboard.press('Escape');
+    await openSettings(page, 'Skills');
+    await expect(panel(page).getByRole('checkbox', { name: 'Use Code review' })).toBeChecked();
+    await expect(panel(page).locator('.bots-skills')).toContainText("Files in the bot's workspace");
+    await expect(panel(page).getByRole('region', { name: 'Discovered in Claude Code' }).locator('li[data-bot-discovered="Release checklist"]').getByRole('button', { name: 'Link to bot' })).toBeDisabled();
+  });
+
   test('fresh context stays in Profile; shared history has its own settings', async ({ page }) => {
     await newBot(page, 'Scout');
     await openSettings(page);

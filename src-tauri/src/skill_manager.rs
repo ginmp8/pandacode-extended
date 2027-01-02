@@ -81,37 +81,37 @@ static LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SkillAgent {
-    harness: String,
-    scope: String,
+    pub(crate) harness: String,
+    pub(crate) scope: String,
     #[serde(serialize_with = "safety::serialize_warning")]
-    path: String,
+    pub(crate) path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    project_id: Option<String>,
+    pub(crate) project_id: Option<String>,
     /// A quarantined copy listed on a row that also has a clean install of the same name: the
     /// row keeps its switch, and this location is restored with `skill_manager_restore`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    quarantined: bool,
+    pub(crate) quarantined: bool,
     /// The installed folder with links resolved, so one folder reached through two roots
     /// (a link, or a configured home that is a default one) is listed once.
     #[serde(skip)]
-    real: Option<PathBuf>,
+    pub(crate) real: Option<PathBuf>,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ManagedSkill {
     #[serde(serialize_with = "safety::serialize_warning")]
-    name: String,
+    pub(crate) name: String,
     #[serde(serialize_with = "safety::serialize_warning")]
-    description: String,
-    agents: Vec<SkillAgent>,
-    off_in_panda_code: bool,
-    off_in_project: bool,
-    off_in_projects: Vec<String>,
+    pub(crate) description: String,
+    pub(crate) agents: Vec<SkillAgent>,
+    pub(crate) off_in_panda_code: bool,
+    pub(crate) off_in_project: bool,
+    pub(crate) off_in_projects: Vec<String>,
     #[serde(serialize_with = "serialize_optional_warning")]
-    source: Option<String>,
-    switchable: bool,
+    pub(crate) source: Option<String>,
+    pub(crate) switchable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    unswitchable_reason: Option<&'static str>,
+    pub(crate) unswitchable_reason: Option<&'static str>,
     /// Effective modes for harnesses that treat this name differently from their defaults.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     enforcement_overrides: BTreeMap<&'static str, matrix::Modes>,
@@ -120,14 +120,14 @@ pub(crate) struct ManagedSkill {
     flags: Vec<quarantine::Flag>,
     /// Flagged on install and moved to PandaCode's quarantine; `skill_manager_restore` returns it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    quarantined: bool,
+    pub(crate) quarantined: bool,
     /// The row is a clean install that stays switchable, and a same-named copy is also in
     /// quarantine (its locations carry `quarantined: true`): the page shows the switch and Restore.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     quarantined_copy: bool,
     /// A saved switch for a name that is no longer installed; turning it on clears the switch.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    missing: bool,
+    pub(crate) missing: bool,
 }
 impl ManagedSkill {
     fn new(name: String, description: String, source: Option<String>, resolved: bool) -> Self {
@@ -169,9 +169,9 @@ pub(crate) struct Harness {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SkillInventory {
-    project_id: Option<String>,
+    pub(crate) project_id: Option<String>,
     harnesses: Vec<Harness>,
-    skills: Vec<ManagedSkill>,
+    pub(crate) skills: Vec<ManagedSkill>,
     #[serde(skip_serializing_if = "Option::is_none")]
     not_shown: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -462,8 +462,18 @@ pub(crate) async fn skill_manager_list(
     state: State<'_, crate::AppState>,
     project_id: Option<String>,
 ) -> crate::Result<SkillInventory> {
-    let (home, project, prefs) = locations(&app, &state, project_id.as_deref())?;
-    let homes = command_homes(&state, project_id.as_deref())?;
+    inventory_for(&app, &state, project_id.as_deref()).await
+}
+/// The same read-only scan `skill_manager_list` serves, for other native callers such as bots
+/// discovering the harness skills already installed for their provider.
+pub(crate) async fn inventory_for(
+    app: &AppHandle,
+    state: &crate::AppState,
+    project_id: Option<&str>,
+) -> Result<SkillInventory, String> {
+    let (home, project, prefs) = locations(app, state, project_id)?;
+    let homes = command_homes(state, project_id)?;
+    let project_id = project_id.map(str::to_owned);
     crate::blocking(move || list_at(&home, project.as_deref(), project_id, &prefs, &homes)).await
 }
 /// Composer catalogs keep each checkout's skill roots as they were scanned. Every add, restore,

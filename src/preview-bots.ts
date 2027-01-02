@@ -2,6 +2,7 @@
 import type { Activity, Bot, BotDetail, BotInput, Channel, FailoverAsk, Memory, Pairing, Rule, Schedule, SharedChannelHistoryMode, SharedChannelHistoryPreference, Thread } from './bots';
 import type { Project, Session } from './types';
 import type { SharedChannelDetail, SharedChannelMessage, SharedChannelSummary } from './bot-shared-channels';
+import type { DiscoveredSkill } from './bot-harness-skills';
 
 export interface PreviewBotsHost {
   invoke<T>(command: string, args: Record<string, any>): Promise<T>;
@@ -16,6 +17,33 @@ const channelHistoryOverrides = new Map<string, Map<string, 'include' | 'exclude
 const capabilityPreferences = new Map<string, { visibility: string; summary: string }>();
 export function previewCapabilityVisibility(id: string): string {
   return capabilityPreferences.get(id)?.visibility ?? 'local_bots';
+}
+type DiscoveredFixture = { name: string; description: string; scope: 'user' | 'project'; location: string; staticStatus?: DiscoveredSkill['status']; staticReason?: string };
+const DISCOVERED_FIXTURES: DiscoveredFixture[] = [
+  { name: 'Code review', description: 'Review diffs for bugs, risky changes and missing tests.', scope: 'user', location: '~/.agents/skills/code-review' },
+  { name: 'Workspace checks', description: 'Run this workspace’s checks before a review.', scope: 'project', location: '.agents/skills/workspace-checks' },
+  { name: 'Release checklist', description: 'Check release notes and version bumps before tagging.', scope: 'user', location: '~/.agents/skills/release-checklist', staticStatus: 'disabled', staticReason: 'Turn this skill on in Settings → Tools → Skills first.' },
+  { name: 'Unsafe helper', description: 'Sample skill flagged by the safety check.', scope: 'user', location: '~/.agents/skills/unsafe-helper', staticStatus: 'quarantined', staticReason: 'This skill is quarantined. Review it in Settings → Tools → Skills.' },
+  { name: 'Release notes', description: 'Draft release notes from merged changes.', scope: 'user', location: '~/.agents/skills/release-notes', staticStatus: 'collision', staticReason: 'The library already has a skill named release-notes from github anthropics/skills/release-notes. Review it in Settings → Tools → Skills.' },
+];
+const discoveredLinks = new Map<string, { id: string; name: string; description: string; scope: 'user' | 'project'; projectId?: string; location: string }>();
+const discoveredSlug = (name: string): string => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+function previewDiscovered(bot: Bot): DiscoveredSkill[] {
+  return DISCOVERED_FIXTURES.map(fixture => {
+    const projectId = fixture.scope === 'project' ? bot.projectId : undefined;
+    const base = { name: fixture.name, description: fixture.description, harness: bot.provider, scope: fixture.scope, ...(projectId ? { projectId } : {}), location: fixture.location };
+    if (fixture.staticStatus) {
+      return { ...base, ...(fixture.name === 'Release notes' ? { libraryId: 'release-notes' } : {}), status: fixture.staticStatus, ...(fixture.staticReason ? { reason: fixture.staticReason } : {}) };
+    }
+    const id = discoveredSlug(fixture.name);
+    const link = discoveredLinks.get(id);
+    if (link) {
+      const same = link.location === fixture.location && link.scope === fixture.scope && (link.projectId ?? undefined) === projectId;
+      if (same) return { ...base, libraryId: id, status: bot.skills.includes(id) ? 'assigned' : 'linked' };
+      return { ...base, libraryId: id, status: 'collision', reason: `The library already has a skill named ${id} from link ${link.location}. Review it in Settings → Tools → Skills.` };
+    }
+    return { ...base, status: 'available' };
+  });
 }
 let activityId = 1;
 /** Ordinary tasks started with a bot, and those that have had its brief. */
@@ -415,6 +443,33 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       const entry = store(args.botId);
       entry.bot = { ...entry.bot, skills: [...new Set<string>(args.skills ?? [])], mcp: [...new Set<string>(args.mcp ?? [])], memoryVersion: entry.bot.memoryVersion + 1, updatedAt: Date.now() };
       log(entry, 'updated', 'Skills and MCP servers changed'); result = structuredClone(entry.bot); changed(); break;
+    }
+    case 'bot_discovered_skills': result = previewDiscovered(store(args.botId).bot); break;
+    case 'bot_link_discovered_skill': {
+      const entry = store(args.botId);
+      const name = String(args.name ?? '');
+      const requestedScope = args.scope == null ? undefined : String(args.scope);
+      if (requestedScope !== undefined && !['user', 'project'].includes(requestedScope)) throw new Error('Choose user or project scope for this skill.');
+      const candidates = previewDiscovered(entry.bot);
+      const candidate = requestedScope !== undefined
+        ? candidates.find(item => item.name === name && item.scope === requestedScope)
+        : candidates.find(item => item.name === name && item.scope === 'project') ?? candidates.find(item => item.name === name && item.scope === 'user');
+      if (!candidate) throw new Error(`${name} is not installed for this bot's harness. Refresh Settings → Tools → Skills and try again.`);
+      if (!['available', 'linked', 'assigned'].includes(candidate.status)) {
+        throw new Error(candidate.reason ?? 'This skill cannot be linked. Review it in Settings → Tools → Skills.');
+      }
+      const id = candidate.libraryId ?? discoveredSlug(candidate.name);
+      if (!/^[a-z0-9-]+$/.test(id) || id.length > 64) throw new Error(`The linked skill id "${id}" is not valid for a bot. Rename the skill or review it in Settings → Tools → Skills.`);
+      if (candidate.status === 'assigned' && entry.bot.skills.includes(id)) { result = structuredClone(entry.bot); break; }
+      if (candidate.status === 'available') {
+        discoveredLinks.set(id, { id, name: candidate.name, description: candidate.description, scope: candidate.scope, ...(candidate.projectId ? { projectId: candidate.projectId } : {}), location: candidate.location });
+      }
+      if (!entry.bot.skills.includes(id)) {
+        entry.bot = { ...entry.bot, skills: [...entry.bot.skills, id], memoryVersion: entry.bot.memoryVersion + 1, updatedAt: Date.now() };
+        log(entry, 'updated', 'Skills and MCP servers changed');
+        changed();
+      }
+      result = structuredClone(entry.bot); break;
     }
     case 'bot_assign_task': {
       if ([...bots.values()].some(entry => entry.threads.some(thread => thread.sessionId === args.sessionId))) throw new Error('A bot\'s own conversations already use that bot.');

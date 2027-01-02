@@ -2283,7 +2283,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     // Only caller-supplied Markdown/source. The bridge delivers raw replies as ArrayBuffer.
     "loom_compile_segment", "loom_compile_highlights",
     // PandaOS relay/install commands are intentionally unavailable in this desktop milestone.
-    "bot_set_capabilities", "bot_assign_task", "bot_task_links",
+    "bot_set_capabilities", "bot_discovered_skills", "bot_link_discovered_skill", "bot_assign_task", "bot_task_links",
     "voice_configuration", "voice_save_profile", "voice_select_profile", "voice_delete_profile",
     "voice_local_catalog", "voice_local_download", "voice_local_cancel_download", "voice_local_delete",
     "voice_local_select", "voice_local_test_model", "voice_preferences", "voice_update_preferences",

@@ -2,7 +2,8 @@
  * the native skills_* commands share one library with Settings -> Skills & rules. */
 import './customize-skills.css';
 import { escape, fileIcon, icon, markdownHtml } from './dom';
-import { switchedOff, type SkillItem, type CatalogSkill, type SkillMatrix } from './skills-library';
+import { switchedOff, SKILL_VALIDATION_CHECK_SET_VERSION, type SkillItem, type CatalogSkill, type SkillMatrix, type SkillUpdatePreview, type SkillValidationGroup, type SkillValidationNotEvaluated } from './skills-library';
+import { compareSkillRevisions, checkLabel, previewStillCurrent, validationScopeNote, type SkillRevisionInput } from './skill-update-validation';
 import { SKILLS_CHANGED_EVENT, type SkillInventory } from './skill-manager-model';
 
 type SavedSource = {
@@ -134,6 +135,8 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
   let resizeDrag: ResizeDrag | null = null;
   let previewText: PreviewFile | null = null;
   let previewSerial = 0;
+  let updatePreview: SkillUpdatePreview | null = null;
+  let updatePreviewNotice = '';
   let pendingRemove: string | null = null;
   let busy = false, busyLabel = '', error = '', note = '', disposed = false;
   let operation: Operation | null = null;
@@ -462,6 +465,52 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     applyInspectorWidth(null, true);
   }
 
+  function updatePreviewHtml(): string {
+    if (updatePreviewNotice) {
+      return `<section class="customize-update-preview ds-card" aria-label="Skill update preview">
+        <p class="customize-update-notice" role="status">${esc(updatePreviewNotice)}</p>
+        <div class="customize-update-preview-header"><button type="button" class="secondary-button" data-customize="close-update-preview">Close preview</button></div>
+      </section>`;
+    }
+    const preview = updatePreview;
+    if (!preview) return '';
+    const item = installed.find(entry => entry.id === preview.skillId);
+    const name = item?.name ?? preview.skillId;
+    const installedRevision = preview.installed.commit
+      ? shaShort(preview.installed.commit)
+      : preview.installed.sha256 ? `content ${preview.installed.sha256.slice(0, 12)}` : 'Not pinned';
+    const groupHtml = (title: string, groups: SkillValidationGroup[]): string => `<div class="customize-update-group">
+      <h4>${title}</h4>
+      ${groups.length ? groups.map(group => `<div class="customize-update-check">
+        <strong>${esc(checkLabel(group.check))}</strong>
+        <ul class="customize-update-findings">${group.findings.map(finding =>
+          `<li class="customize-update-finding">${esc(finding.file)}${finding.line !== null ? `:${finding.line}` : ''} · ${esc(finding.message)}</li>`).join('')}</ul>
+      </div>`).join('') : '<p class="customize-update-finding">None.</p>'}
+    </div>`;
+    const revisionsLabel = (entry: SkillValidationNotEvaluated): string =>
+      entry.revisions.map(revision => revision === 'installed' ? 'Installed' : 'Candidate').join(' and ');
+    const notEvaluatedHtml = `<div class="customize-update-group">
+      <h4>Not evaluated</h4>
+      ${preview.comparison.notEvaluated.length ? preview.comparison.notEvaluated.map(entry =>
+        `<p class="customize-update-finding"><strong>${esc(checkLabel(entry.check))}</strong> · ${esc(revisionsLabel(entry))}: ${esc(entry.reason)}</p>`).join('') : '<p class="customize-update-finding">None.</p>'}
+    </div>`;
+    return `<section class="customize-update-preview ds-card" aria-label="Skill update preview">
+      <div class="customize-update-preview-header">
+        <div><h3>Update preview — ${esc(name)}</h3>
+          <p class="customize-update-meta"><span>Installed revision: <code>${esc(installedRevision)}</code></span><span>Candidate commit: <code>${esc(preview.candidate.commit)}</code></span><span>Check set v${SKILL_VALIDATION_CHECK_SET_VERSION}</span></p>
+        </div>
+        <button type="button" class="secondary-button" data-customize="close-update-preview">Close preview</button>
+      </div>
+      <p class="customize-update-scope">${esc(validationScopeNote())}</p>
+      <div class="customize-update-groups">
+        ${groupHtml('New findings', preview.comparison.new)}
+        ${groupHtml('Resolved findings', preview.comparison.resolved)}
+        ${groupHtml('Unchanged findings', preview.comparison.unchanged)}
+        ${notEvaluatedHtml}
+      </div>
+    </section>`;
+  }
+
   function installedHtml(): string {
 
     const visible = installed.filter(item => item.kind==='skill' && [item.name, item.id, item.description, item.source.location]
@@ -491,6 +540,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
         </button>
         <span class="customize-skill-trailing">
           <small class="customize-skill-activity ${active && live ? 'customize-active-text' : ''}">${active ? plural(active,'activation') : 'Not enabled'}</small>
+          ${item.source.kind === 'github' ? `<button type="button" class="secondary-button" data-customize="preview-update" data-id="${esc(item.id)}" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Preview update</button>` : ''}
           ${item.source.kind === 'github' ? `<button type="button" class="secondary-button" data-customize="sync-skill" data-id="${esc(item.id)}" ${busy || operation?.state === 'running' ? 'disabled' : ''}>Sync</button>` : ''}
         </span>
       </li>`;
@@ -757,7 +807,7 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
           <div id="customize-operation-slot">${operationHtml()}</div>
           ${firstLoad || loadFailed ? `<section class="customize-loading" role="status" aria-label="${refreshing ? 'Loading installed skills' : 'Unable to load installed skills'}">
             ${refreshing ? '<span class="customize-spinner" aria-hidden="true"></span><strong>Loading installed skills…</strong><p>Reading your library and harness activations.</p><div class="customize-skeleton"></div><div class="customize-skeleton"></div>' : '<strong>Unable to load the skill library.</strong><p>Use Refresh to retry. Installed skills have not been changed.</p>'}
-          </section>` : (tab === 'installed' ? installedHtml() : sourcesHtml())}
+          </section>` : (tab === 'installed' ? `${updatePreviewHtml()}${installedHtml()}` : sourcesHtml())}
         </section>
       </div>
     </div>${detailHtml()}`;
@@ -793,6 +843,57 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     if (detail) void loadPreview();
   }
 
+  async function previewUpdate(id: string): Promise<void> {
+    if (busy || operation?.state === 'running') return;
+    const item = installed.find(entry => entry.id === id && entry.kind === 'skill' && entry.source.kind === 'github');
+    if (!item) { error = 'That skill is not installed from GitHub.'; draw(); return; }
+    const segments = item.source.location.split('/');
+    if (segments.length < 2 || !segments[0] || !segments[1]) { error = 'The installed GitHub source location is invalid.'; draw(); return; }
+    const repo = `${segments[0]}/${segments[1]}`;
+    const path = segments.slice(2).join('/');
+    busy = true; busyLabel = `Checking update for ${item.name}…`; error = ''; updatePreview = null; updatePreviewNotice = ''; draw();
+    try {
+      const preview = await options.call<SourcePreview>('skills_source_preview', { repo, path, gitRef: item.source.gitRef ?? null });
+      const candidateCommit = preview.commit;
+      const entry = preview.skills.find(skill => skill.path === path);
+      if (!entry) throw new Error('The candidate commit no longer contains this skill package at its source path.');
+      const installedFiles = [...item.files];
+      let installedInput: SkillRevisionInput;
+      try {
+        const file = await options.call<PreviewFile>('skills_preview_file', { id: item.id, file: 'SKILL.md' });
+        if (file && typeof file.text === 'string') {
+          installedInput = { files: installedFiles, mainText: file.text, available: true };
+        } else {
+          installedInput = { files: installedFiles, mainText: null, available: false, unavailableReason: file?.binary ? 'The installed SKILL.md is binary and cannot be read as text.' : 'The installed SKILL.md text is unavailable.' };
+        }
+      } catch (cause) {
+        installedInput = { files: installedFiles, mainText: null, available: false, unavailableReason: message(cause) };
+      }
+      const candidateFiles = entry.filePaths?.length ? [...entry.filePaths] : ['SKILL.md'];
+      let candidateInput: SkillRevisionInput;
+      try {
+        const file = await options.call<PreviewFile>('skills_github_preview_file', { repo, path, commit: candidateCommit, file: 'SKILL.md' });
+        if (file && typeof file.text === 'string') {
+          candidateInput = { files: candidateFiles, mainText: file.text, available: true };
+        } else {
+          candidateInput = { files: candidateFiles, mainText: null, available: false, unavailableReason: file?.binary ? 'The candidate SKILL.md is binary and cannot be read as text.' : 'The candidate SKILL.md text is unavailable.' };
+        }
+      } catch (cause) {
+        candidateInput = { files: candidateFiles, mainText: null, available: false, unavailableReason: message(cause) };
+      }
+      const comparison = compareSkillRevisions(installedInput, candidateInput, item.id);
+      updatePreview = { skillId: item.id, installed: { commit: item.source.commit, sha256: item.sha256 }, candidate: { commit: candidateCommit }, comparison };
+      updatePreviewNotice = '';
+      error = '';
+      draw();
+    } catch (cause) {
+      error = message(cause);
+    } finally {
+      busy = false;
+      draw();
+    }
+  }
+
   async function refresh(): Promise<void> {
     const serial = ++refreshSerial;
     const managerSerial = ++managerReadSerial;
@@ -809,6 +910,15 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
       ]);
       if (disposed || serial !== refreshSerial) return;
       installed=items; installedIcons=icons; sources=saved; policy=current; matrix=statuses; syncReport=recent;
+      if (updatePreview) {
+        const preview = updatePreview;
+        const current = installed.find(entry => entry.id === preview.skillId);
+        if (!current || current.source.kind !== 'github') updatePreview = null;
+        else if (!previewStillCurrent(preview, { commit: current.source.commit, sha256: current.sha256 }, preview.candidate.commit)) {
+          updatePreview = null;
+          if (!updatePreviewNotice) updatePreviewNotice = 'The installed revision or source moved after this preview; results are hidden. Run Preview update again.';
+        }
+      }
       if (managerSerial === managerReadSerial && managerSwitches !== null) managerOff=managerSwitches;
       pruneUninstalledTabs();
       loadFailed=false;
@@ -974,6 +1084,14 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
     try {
       const command='skills_sync_tracked';
       const report=await options.call<SyncReport>(command,{scope:kind,id:id??null,ids:kind==='ids'?retryIds:null,operationId:op.id});
+      if (updatePreview) {
+        const preview = updatePreview;
+        const event = report.events.find(result => result.id === preview.skillId);
+        if (event?.newCommit && event.newCommit !== preview.candidate.commit) {
+          updatePreview = null;
+          updatePreviewNotice = 'The source moved after the preview; results are not shown for the new revision. Preview again before syncing.';
+        }
+      }
       const returned = new Set<string>();
       for (const result of report.events) {
         const item = op.packages.get(result.id);
@@ -1133,6 +1251,8 @@ export function mountCustomizeSkills(host: HTMLElement, options: CustomizeSkills
         }
         break;
       case 'view-installed':tab='installed';search='';draw();break;
+      case 'preview-update':void previewUpdate(id);break;
+      case 'close-update-preview':updatePreview=null;updatePreviewNotice='';draw();break;
       case 'sync-skill':void synchronize('skill',id);break;
       case 'sync-source':void synchronize('source',id);break;
       case 'sync-all':void synchronize('all');break;

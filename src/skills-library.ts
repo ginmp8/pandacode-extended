@@ -37,6 +37,8 @@ export type CatalogSkill = { path: string; id: string; name: string; description
 export type CatalogSource = { repo: string; gitRef: string | null; commit: string | null; origin: 'manual' | 'discovered'; state: 'enabled' | 'disabled' | 'ignored'; private: boolean; pushedAt: string | null; scannedAt: number; skills: CatalogSkill[] };
 export type SkillCatalogs = { sources: CatalogSource[]; discovery: { at: number; checked: number; registered: string[]; failures: string[]; note: string | null } | null };
 export type CatalogImport = { items: SkillItem[]; imported: string[]; skipped: { path: string; name: string; reason: string }[] };
+export type { SkillRevisionInput, SkillRevisionEvaluation, SkillValidationCheckId, SkillValidationCheckResult, SkillUpdatePreview, SkillUpdateComparison, SkillValidationFinding, SkillValidationGroup, SkillValidationNotEvaluated } from './skill-update-validation';
+export { SKILL_VALIDATION_CHECK_SET_VERSION } from './skill-update-validation';
 
 export type SkillsLibraryHost = {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;

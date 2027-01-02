@@ -169,7 +169,7 @@ fn fresh_paused_attempt_persists_without_prior_desktop_thread() {
          VALUES('post','channel','user','Nightly check','in_progress',1);",
     ).unwrap();
     assert_eq!(store.db.query_row("SELECT COUNT(*) FROM bot_threads WHERE bot_id='dozy'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-    super::record_failed_attempt(&store, "channel", "post", "dozy", "delivery-1", 1_000, 0, false, DeliveryFailure::Paused).unwrap();
+    super::record_failed_attempt(&store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "dozy", delivery_id: "delivery-1", created_at: 1_000, depth: 0, provisioned: false, failure: DeliveryFailure::Paused }).unwrap();
     // The structured failure is stored on the delivery itself, never inferred from activity history.
     let threads: i64 = store.db.query_row(
         "SELECT COUNT(*) FROM bot_threads WHERE bot_id='dozy' AND channel_id='desktop' AND external_id='desktop'",
@@ -206,8 +206,8 @@ fn old_paused_attempt_and_new_provider_failure_keep_distinct_stored_failures() {
          INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
          VALUES('post','channel','user','Retry check','failed',1);",
     ).unwrap();
-    super::record_failed_attempt(&store, "channel", "post", "dozy", "paused-attempt", 1, 0, false, DeliveryFailure::Paused).unwrap();
-    super::record_failed_attempt(&store, "channel", "post", "dozy", "provider-attempt", 2, 0, false, DeliveryFailure::Failed).unwrap();
+    super::record_failed_attempt(&store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "dozy", delivery_id: "paused-attempt", created_at: 1, depth: 0, provisioned: false, failure: DeliveryFailure::Paused }).unwrap();
+    super::record_failed_attempt(&store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "dozy", delivery_id: "provider-attempt", created_at: 2, depth: 0, provisioned: false, failure: DeliveryFailure::Failed }).unwrap();
     // Mutable activity history must not affect the per-attempt classification.
     store.db.execute("DELETE FROM bot_activity", []).unwrap();
     let detail = detail(&store, "channel", 100).unwrap();
@@ -241,8 +241,8 @@ fn failed_attempt_recording_is_atomic_and_duplicate_safe() {
          VALUES('post','channel','user','Once','in_progress',1),
                ('rolled-back','channel','user','Atomic','in_progress',2);",
     ).unwrap();
-    super::record_failed_attempt(&store, "channel", "post", "dozy", "delivery-1", 1_000, 0, false, DeliveryFailure::Paused).unwrap();
-    super::record_failed_attempt(&store, "channel", "post", "dozy", "delivery-1", 1_001, 0, false, DeliveryFailure::Failed).unwrap();
+    super::record_failed_attempt(&store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "dozy", delivery_id: "delivery-1", created_at: 1_000, depth: 0, provisioned: false, failure: DeliveryFailure::Paused }).unwrap();
+    super::record_failed_attempt(&store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "dozy", delivery_id: "delivery-1", created_at: 1_001, depth: 0, provisioned: false, failure: DeliveryFailure::Failed }).unwrap();
     let (count, kind): (i64, Option<String>) = store.db.query_row(
         "SELECT COUNT(*),MIN(failure_kind) FROM bot_shared_channel_deliveries WHERE message_id='post'",
         [], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -254,7 +254,7 @@ fn failed_attempt_recording_is_atomic_and_duplicate_safe() {
         "CREATE TRIGGER refuse_failed_post BEFORE UPDATE OF status ON bot_shared_channel_messages
          WHEN NEW.id='rolled-back' BEGIN SELECT RAISE(ABORT,'post status refused'); END;",
     ).unwrap();
-    assert!(super::record_failed_attempt(&store, "channel", "rolled-back", "dozy", "delivery-2", 2_000, 0, false, DeliveryFailure::Failed).is_err());
+    assert!(super::record_failed_attempt(&store, super::FailedAttempt { channel_id: "channel", message_id: "rolled-back", bot_id: "dozy", delivery_id: "delivery-2", created_at: 2_000, depth: 0, provisioned: false, failure: DeliveryFailure::Failed }).is_err());
     assert_eq!(store.db.query_row("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE message_id='rolled-back'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(store.db.query_row("SELECT status FROM bot_shared_channel_messages WHERE id='rolled-back'", [], |r| r.get::<_, String>(0)).unwrap(), "in_progress");
 }
@@ -341,7 +341,7 @@ fn same_wave_sibling_completion_does_not_supersede_paused_failure() {
          VALUES('post','channel','user','Sibling wave','failed',1);
          INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,failure_kind,depth,created_at,updated_at)
          VALUES('paused-a','channel','post','dozy','task','failed','paused',0,1000,1000),
-               ('completed-b','channel','post','scout','task','completed',0,1000,1001);",
+               ('completed-b','channel','post','scout','task','completed',NULL,0,1000,1001);",
     ).unwrap();
     assert_eq!(super::message_status(&store, "post").unwrap(), "failed");
 }
@@ -423,7 +423,7 @@ fn same_millisecond_failed_retry_keeps_post_failed_and_continueable() {
     assert_eq!(bot.id, "lead");
     store.db.execute("UPDATE bot_shared_channel_deliveries SET status='in_progress' WHERE id='retry-attempt'", []).unwrap();
     super::record_failed_attempt(
-        &store, "channel", "post", "lead", "retry-attempt", retry_created, 0, true, DeliveryFailure::Failed,
+        &store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "lead", delivery_id: "retry-attempt", created_at: retry_created, depth: 0, provisioned: true, failure: DeliveryFailure::Failed },
     ).unwrap();
     let (status, failure_kind, created_at, updated_at): (String, Option<String>, i64, i64) = store.db.query_row(
         "SELECT status,failure_kind,created_at,updated_at FROM bot_shared_channel_deliveries WHERE id='retry-attempt'",
@@ -520,7 +520,7 @@ fn failed_retry_write_rollback_preserves_prior_state_and_attempt_count() {
              WHEN NEW.id='post' BEGIN SELECT RAISE(ABORT,'retry settlement refused'); END;",
         ).unwrap();
         let error = super::record_failed_attempt(
-            &store, "channel", "post", "lead", "retry-attempt", 1001, 0, false, DeliveryFailure::Failed,
+            &store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "lead", delivery_id: "retry-attempt", created_at: 1001, depth: 0, provisioned: false, failure: DeliveryFailure::Failed },
         ).unwrap_err();
         assert!(error.contains("retry settlement refused"), "{error}");
         let attempts: Vec<(String, String, Option<String>, i64, i64)> = {
@@ -549,7 +549,7 @@ fn failed_retry_write_rollback_preserves_prior_state_and_attempt_count() {
              WHEN NEW.id='post' BEGIN SELECT RAISE(ABORT,'retry settlement refused'); END;",
         ).unwrap();
         let error = super::record_failed_attempt(
-            &store, "channel", "post", "lead", "queued-retry", 1001, 0, true, DeliveryFailure::Failed,
+            &store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "lead", delivery_id: "queued-retry", created_at: 1001, depth: 0, provisioned: true, failure: DeliveryFailure::Failed },
         ).unwrap_err();
         assert!(error.contains("retry settlement refused"), "{error}");
         let retry: (String, Option<String>, i64) = store.db.query_row(
@@ -665,7 +665,7 @@ fn older_queued_delivery_blocks_continue_until_newest_stopped_wave_wins() {
     assert_eq!(store.db.query_row("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE message_id='post'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
     assert_eq!(store.db.query_row("SELECT status FROM bot_shared_channel_messages WHERE id='post'", [], |r| r.get::<_, String>(0)).unwrap(), "queued");
 
-    super::record_failed_attempt(&store, "channel", "post", "lead", "old-queued", 1000, 0, true, DeliveryFailure::Failed).unwrap();
+    super::record_failed_attempt(&store, super::FailedAttempt { channel_id: "channel", message_id: "post", bot_id: "lead", delivery_id: "old-queued", created_at: 1000, depth: 0, provisioned: true, failure: DeliveryFailure::Failed }).unwrap();
     assert_eq!(super::message_status(&store, "post").unwrap(), "stopped");
     assert_eq!(store.db.query_row("SELECT status FROM bot_shared_channel_messages WHERE id='post'", [], |r| r.get::<_, String>(0)).unwrap(), "stopped");
     let (_, text, bot_id) = super::continue_target(&store, "channel", "post", None).unwrap();

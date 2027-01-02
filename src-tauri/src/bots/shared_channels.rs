@@ -549,6 +549,17 @@ pub(crate) const MESSAGE_DELIVERIES_SQL: &str = "SELECT status,created_at,update
 /// Posts with unfinished work for a bot (index `bot_shared_channel_deliveries_bot_status`).
 pub(crate) const OPEN_POSTS_SQL: &str = "SELECT DISTINCT message_id FROM bot_shared_channel_deliveries WHERE bot_id=?1 AND status IN ('queued','in_progress')";
 
+struct ChannelDeliveryRow {
+    delivery_id: String,
+    bot_id: String,
+    bot_name: String,
+    status: String,
+    created_at: i64,
+    session_id: String,
+    message_id: String,
+    failure_kind: Option<String>,
+}
+
 /// The channel and its latest `limit` history rows (posts, replies and assignments), oldest first.
 pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChannelDetail> {
     let limit = limit.clamp(1, 10_000);
@@ -560,16 +571,21 @@ pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChan
         messages.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?);
     }
     {
-        let rows: Vec<(String, String, String, String, i64, String, String, Option<String>)> = {
+        let rows: Vec<ChannelDeliveryRow> = {
             let mut statement = store.db.prepare_cached(CHANNEL_DELIVERIES_SQL).map_err(|e| e.to_string())?;
             let rows = statement.query_map(params![id,limit as i64+1], |r| {
                 let bot_id: String = r.get(1)?; let bot_name: String = r.get(2)?;
                 let delivery_id: String = r.get(0)?;
-                Ok((delivery_id, bot_id, bot_name, r.get::<_,String>(3)?, r.get::<_,i64>(4)?, r.get::<_,String>(5)?, r.get::<_,String>(6)?, r.get::<_,Option<String>>(7)?))
+                Ok(ChannelDeliveryRow {
+                    delivery_id, bot_id, bot_name,
+                    status: r.get(3)?, created_at: r.get(4)?, session_id: r.get(5)?,
+                    message_id: r.get(6)?, failure_kind: r.get(7)?,
+                })
             }).map_err(|e| e.to_string())?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
         };
-        for (delivery_id, bot_id, bot_name, status, created_at, session_id, message_id, failure_kind) in rows {
+        for row in rows {
+            let ChannelDeliveryRow { delivery_id, bot_id, bot_name, status, created_at, session_id, message_id, failure_kind } = row;
             let failure = if status == "failed" {
                 failure_kind.filter(|kind| matches!(kind.as_str(), "paused" | "failed"))
             } else { None };
@@ -1002,14 +1018,23 @@ fn assignment_failure_summary(store: &Store, bot_id: &str, failure: DeliveryFail
     }
 }
 
+struct FailedAttempt<'a> {
+    channel_id: &'a str,
+    message_id: &'a str,
+    bot_id: &'a str,
+    delivery_id: &'a str,
+    created_at: i64,
+    depth: u8,
+    provisioned: bool,
+    failure: DeliveryFailure,
+}
+
 /// Persist one failed delivery attempt and its post status atomically without executing
 /// anything: a pre-insert admission error lazily creates the bot's desktop thread and failed
 /// row; a post-insert gateway error marks that same delivery id failed. A repeated report for
 /// the same delivery id is a no-op, so one attempt never creates duplicate failure rows.
-fn record_failed_attempt(
-    store: &Store, channel_id: &str, message_id: &str, bot_id: &str,
-    delivery_id: &str, created_at: i64, depth: u8, provisioned: bool, failure: DeliveryFailure,
-) -> Result<()> {
+fn record_failed_attempt(store: &Store, attempt: FailedAttempt<'_>) -> Result<()> {
+    let FailedAttempt { channel_id, message_id, bot_id, delivery_id, created_at, depth, provisioned, failure } = attempt;
     store.in_transaction_immediate(|| {
         if provisioned {
             store.db.execute(
@@ -1056,7 +1081,8 @@ pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: 
             Err(error) => {
                 let bot = super::get(&store, bot_id).ok();
                 let failure = if is_paused_error(&error, bot.as_ref()) { DeliveryFailure::Paused } else { DeliveryFailure::Failed };
-                if let Err(record_error) = record_failed_attempt(&store, channel_id, message_id, bot_id, &delivery_id, created_at, depth, false, failure) {
+                let attempt = FailedAttempt { channel_id, message_id, bot_id, delivery_id: &delivery_id, created_at, depth, provisioned: false, failure };
+                if let Err(record_error) = record_failed_attempt(&store, attempt) {
                     eprintln!("Could not record failed channel delivery {delivery_id}: {record_error}");
                 }
                 let summary = assignment_failure_summary(&store, bot_id, failure);
@@ -1076,7 +1102,8 @@ pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: 
         let recorded = match state.store.lock() {
             Ok(store) => {
                 let failure = if error == "This bot is paused." { DeliveryFailure::Paused } else { DeliveryFailure::Failed };
-                let recorded = record_failed_attempt(&store, channel_id, message_id, &bot.id, &delivery_id, created_at, depth, true, failure);
+                let attempt = FailedAttempt { channel_id, message_id, bot_id: &bot.id, delivery_id: &delivery_id, created_at, depth, provisioned: true, failure };
+                let recorded = record_failed_attempt(&store, attempt);
                 (recorded, failure, assignment_failure_summary(&store, &bot.id, failure))
             }
             Err(error) => (Err(error.to_string()), DeliveryFailure::Failed, "Channel assignment failed.".to_owned()),

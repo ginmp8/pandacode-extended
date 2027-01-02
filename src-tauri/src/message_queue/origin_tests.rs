@@ -32,7 +32,7 @@ fn a_webview_supplied_origin_is_ignored() {
     let architect = include_str!("../architect.rs");
     let start = &architect[architect.find("pub async fn architect_start(").unwrap()..];
     let start = &start[..start.find("\n}").unwrap()];
-    assert!(start.contains("let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);") && start.contains("None, origin).await?;") && start.contains("crate::turn_origin::delivered(queue_entry_id.as_deref());"), "{start}");
+    assert!(start.contains("let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);") && start.contains("if let Err(error) = architect_start_from(") && start.contains("None, origin,") && start.contains("crate::turn_origin::delivered(queue_entry_id.as_deref());"), "{start}");
     // No per-task mark is left for a later send to pick up.
     assert!(!source.contains(concat!("PENDING", "_UNATTENDED")));
 }
@@ -157,7 +157,7 @@ fn the_webviews_automatic_follow_ups_say_so_and_its_own_failed_steer_does_not() 
     assert!(limit[..limit.find("\n}\n").unwrap()].contains("createdAt: at, updatedAt: at }, origin);"));
     // Only the timer's resume is automatic; a click on the banner is attended.
     assert!(main.contains("run(continueAfterLimit(task, undefined, { followUp: true }));") && main.contains("if (action === 'limit-continue') return continueAfterLimit(s, undefined, { attended: true });"));
-    assert!(ops.contains("...(entry.id ? { queueEntryId: entry.id } : {}), ...origin });"));
+    assert!(ops.contains("...(entry.id ? { queueEntryId: entry.id } : {}), ...(entry.takeDigest ? { queueEntryDigest: entry.takeDigest } : {}), ...origin });"));
     assert!(include_str!("../../../src/turn-checks.ts").contains("'queue_add', { sessionId, text: repairPrompt(report), attachments: [], followUp: true }"));
     // A queued entry's steer names it, so native code knows its origin.
     let steer = &ops[ops.find("async function steerQueued(").unwrap()..];
@@ -179,6 +179,68 @@ fn steering_an_unattended_entry_into_a_computer_run_is_refused() {
     let source = include_str!("../message_queue.rs").split_whitespace().collect::<String>();
     let command = &source[source.find("pubasyncfnsteer_task(").unwrap()..];
     assert!(command[..command.find("pub(crate)asyncfnsteer_task_from(").unwrap()].contains("steer_unattended(&*state.store.lock().map_err(|e|e.to_string())?,&session_id,queue_entry_id.as_deref(),attended)?"));
+}
+
+#[test]
+fn webview_delivery_digest_accepts_the_native_take_token_or_exact_payload() {
+    let plain = turn_origin::entry_digest("hello", &json!([]));
+    assert_eq!(crate::turn_launch::taken_delivery_digest("hello", None, None).unwrap(), plain);
+    let hex = turn_origin::digest_hex(plain);
+    assert_eq!(turn_origin::parse_digest_hex(&hex), Some(plain));
+    assert!(turn_origin::parse_digest_hex("not-a-digest").is_none());
+    assert_eq!(
+        crate::turn_launch::taken_delivery_digest("other text", None, Some(&hex)).unwrap(),
+        plain,
+        "the opaque take token still names the exact native taken entry when webview content adds context",
+    );
+    assert!(crate::turn_launch::taken_delivery_digest("hello", None, Some("bad")).is_err());
+    let images = vec!["img-1".to_string()];
+    let expected = turn_origin::entry_digest("hello", &crate::bots::gateway::image_attachments(&images));
+    assert_eq!(crate::turn_launch::taken_delivery_digest("hello", Some(&images), None).unwrap(), expected);
+    let substituted = turn_origin::entry_digest("hello", &json!(["different"]));
+    assert_ne!(substituted, plain);
+}
+
+#[test]
+fn webview_and_native_delivery_callers_validate_before_promote_and_launch() {
+    let launch = include_str!("../turn_launch.rs");
+    let send = &launch[launch.find("pub(crate) async fn send_message(").unwrap()..];
+    let send = &send[..send.find("\n    }\n}").unwrap()];
+    let digest = send.find("taken_delivery_digest(").unwrap();
+    let promote = send.find("promote_webview_taken_entry(").unwrap();
+    let launch_call = send.find("send_message_from(").unwrap();
+    let rollback = send.find("rollback_promotion(").unwrap();
+    let release = send.find("release_promoted(").unwrap();
+    let delivered = send.find("crate::turn_origin::delivered(").unwrap();
+    assert!(digest < promote && promote < launch_call && launch_call < rollback && rollback < release && release < delivered, "{send}");
+    assert!(send.contains("promote_webview_taken_entry(\n                &store, &session_id, entry_id, &text, digest,\n                image_ids.as_deref().unwrap_or(&[]), moodboard_ids.as_deref().unwrap_or(&[]),\n            )"));
+    assert!(!send.contains("promote_native_taken_entry"));
+
+    let architect = include_str!("../architect.rs");
+    let start = &architect[architect.find("pub async fn architect_start(").unwrap()..];
+    let start = &start[..start.find("\n}\n").unwrap()];
+    let digest = start.find("taken_delivery_digest(").unwrap();
+    let promote = start.find("promote_webview_taken_entry(").unwrap();
+    let launch_call = start.find("architect_start_from(").unwrap();
+    let rollback = start.find("rollback_promotion(").unwrap();
+    let release = start.find("release_promoted(").unwrap();
+    let delivered = start.find("crate::turn_origin::delivered(").unwrap();
+    assert!(digest < promote && promote < launch_call && launch_call < rollback && rollback < release && release < delivered, "{start}");
+    assert!(start.contains("moodboard_ids: Option<Vec<String>>") && start.contains("queue_entry_digest: Option<String>"));
+    assert!(start.contains("promote_webview_taken_entry(\n            &store, &session_id, entry_id, &text, digest,\n            image_ids.as_deref().unwrap_or(&[]), moodboard_ids.as_deref().unwrap_or(&[]),\n        )"));
+    assert!(!start.contains("promote_native_taken_entry"));
+
+    let gateway = include_str!("../bots/gateway.rs");
+    let taken = &gateway[gateway.find("let entry = message_queue::take(&store, &entry.id).ok()?;").unwrap()..];
+    let taken = &taken[..taken.find("Some((entry, delivery))").unwrap()];
+    let take = taken.find("message_queue::take(").unwrap();
+    let promote = taken.find("promote_native_taken_entry(").unwrap();
+    let delivered = taken.find("crate::turn_origin::delivered(Some(&entry.id))").unwrap();
+    let restore = taken.find("message_queue::restore(&store, &entry)").unwrap();
+    assert!(take < promote && promote < delivered && delivered < restore, "{taken}");
+    assert!(!taken[..promote].contains("turn_origin::delivered"));
+    assert!(gateway.contains("promote_native_taken_entry(&store, session_id, &entry)"));
+    assert!(!gateway.contains("shared_channels::promote_queued_entry(") && !gateway.contains("promote_webview_taken_entry("));
 }
 
 /// With computer use off (the default, and in tests), admission marks no run: an unattended

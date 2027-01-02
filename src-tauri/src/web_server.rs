@@ -2320,7 +2320,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "bot_detail", "bot_create", "bot_update", "bot_set_paused", "bot_reset", "bot_delete", "bot_remember",
     "bot_forget", "bot_activity", "bot_project_ids", "bot_message", "bot_shared_channels",
     "bot_shared_channel_detail", "bot_shared_channel_create", "bot_shared_channel_update",
-    "bot_shared_channel_archive", "bot_shared_channel_post", "bot_shared_channel_stop",
+    "bot_shared_channel_archive", "bot_shared_channel_delete_permanently", "bot_shared_channel_post", "bot_shared_channel_stop",
     "bot_shared_channel_continue", "bot_shared_channel_reassign", "bot_message_markers", "bot_failover_decide",
     "bot_failover_pending", "bot_model_switches", "bot_task_brief", "bot_schedule_create",
     "bot_schedule_set_enabled", "bot_schedule_delete", "bot_run_schedule_now", "schedules_list",
@@ -3716,7 +3716,7 @@ mod tests {
             assert!(body.contains("Origin::Unattended") && !body.contains("Origin::Attended") && !body.contains("from_unattended"), "{head}");
         }
         let start = body_of(lib, "async fn start_task(");
-        assert!(start.contains("architect::architect_start(app, state, session_id, prompt, None, None, None, Some(true), None)"), "the board's team Start is `from_task`");
+        assert!(start.contains("architect::architect_start(app, state, session_id, prompt, None, None, None, None, Some(true), None, None)"), "the board's team Start is `from_task`");
         assert!(start.contains("launch_task_in_project(app, state, session_id, None, None, None)"));
         assert!(body_of(architect, "pub async fn architect_start(").contains("if from_task == Some(true) { Origin::Unattended } else { origin }"));
         let firing = include_str!("schedules/firing.rs");

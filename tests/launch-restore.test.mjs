@@ -760,11 +760,16 @@ test('channel text goes once a loaded channel list lacks its channel; thread and
   assert.deepEqual([...drafts.keys()].sort(), [NEW_TASK_DRAFT + 'p', 'thread']);
 });
 
-test('main.ts keeps shared channel text in the persisted drafts and drops it only after bot_shared_channels answered', async () => {
+test('main.ts keeps shared channel text in the persisted drafts, drops it only after bot_shared_channels answered, and discards it with a permanently deleted channel', async () => {
   const { readFile } = await import('node:fs/promises');
   const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
   assert.ok(!source.includes('sharedChannelDrafts'), 'no in-memory-only channel drafts');
-  assert.match(source, /call<SharedChannelSummary\[\]>\('bot_shared_channels'\)\.then\(channels => \{[^]*?dropRemovedChannelDrafts\(state\.drafts[^]*?\}\)\.catch\(/);
+  assert.match(source, /const channels = await call<SharedChannelSummary\[\]\>\('bot_shared_channels'\);[^]*?return \{ request, channels \};/);
+  assert.match(source, /if \(request !== sharedChannelsListRequest \|\| !Array\.isArray\(channels\)\) return undefined;/);
+  assert.match(source, /if \(loadedChannels && loadedChannels\.request === sharedChannelsListRequest\) \{[^]*?if \(!channelDraftsChecked\) \{[^]*?dropRemovedChannelDrafts\(state\.drafts, live\.map/);
+  assert.match(source, /function forgetSharedChannel\(channelId: string\): void \{[^]*?deletedChannelIds\.add\(channelId\)[^]*?sidebarChannels = sidebarChannels\.filter\(channel => channel\.id !== channelId\)[^]*?state\.drafts\.delete\(channelDraftKey\(channelId\)\)[^]*?closeSharedChannel\(true\)/);
+  assert.match(source, /await call\('bot_shared_channel_delete_permanently', \{ channelId: channel\.id \}\);\s*forgetSharedChannel\(channel\.id\);[\s\S]*?if \(ownsDialog\(\)\) closeModal\(\);\s*focusAfterChannelDelete\(neighbors\);/);
+  assert.match(source, /function focusAfterChannelDelete\(neighborIds: readonly string\[\]\): void \{[^]*?active !== document\.body[^]*?document\.querySelectorAll<HTMLElement>\('#sidebar-bots-panel \.channel-row\[data-channel\]'\)[^]*?target\?\.focus\(\{ preventScroll: true \}\);/);
 });
 
 test('clearing saved drafts removes every stored one, keeps only the shown composer text in memory, unstored until its next change', () => {

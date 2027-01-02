@@ -7352,7 +7352,7 @@ async fn start_task(
         }
     };
     if let Some(prompt) = team_prompt {
-        return architect::architect_start(app, state, session_id, prompt, None, None, None, Some(true), None).await;
+        return architect::architect_start(app, state, session_id, prompt, None, None, None, None, Some(true), None, None).await;
     }
     // The board's Start sends the task's description or title, which an agent tool or a
     // paired device may have written: unattended (fail closed).
@@ -15210,6 +15210,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bots::shared_channels::bot_shared_channel_create,
         bots::shared_channels::bot_shared_channel_update,
         bots::shared_channels::bot_shared_channel_archive,
+        bots::shared_channels::bot_shared_channel_delete_permanently,
         bots::shared_channels::bot_shared_channel_post,
     bots::shared_channels::bot_shared_channel_council_accept,
         bots::shared_channels::bot_shared_channel_stop,

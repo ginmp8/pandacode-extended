@@ -181,25 +181,44 @@ function stopChannelWork(channel: SharedChannelDetail, botIds?: string[]): void 
   if (latest && !channel.activeBotIds.length) latest.status = 'Stopped';
 }
 
-type SharedChannelPreviewOperation = 'detail' | 'post';
+type SharedChannelPreviewOperation = 'detail' | 'post' | 'list' | 'delete';
 
 // Browser tests can hold a real preview operation without rewriting Vite modules.
 function waitForSharedChannelPreviewOperation(operation: SharedChannelPreviewOperation, channelId: string): Promise<void> | undefined {
   const w = window as Window & { __previewSharedChannelGate?: (operation: SharedChannelPreviewOperation, channelId: string) => Promise<void> | undefined };
   return w.__previewSharedChannelGate?.(operation, channelId);
 }
+function waitForBotsListPreviewGate(): Promise<void> | undefined {
+  const w = window as Window & { __previewBotsListGate?: () => Promise<void> | undefined };
+  return w.__previewBotsListGate?.();
+}
 
 export async function invokeBots<T>(command: string, args: Record<string, any>, host: PreviewBotsHost): Promise<T> {
   const changed = () => host.emit('bots-changed', null);
   let result: unknown = null;
   switch (command) {
-    case 'bots_list': await seedSamples(host); if (params.has('botsDelay')) await new Promise(done => window.setTimeout(done, Number(params.get('botsDelay')) || 0)); result = await Promise.all([...bots.values()].map(async entry => {
-      const desktopSession = entry.threads.find(thread => thread.channelId === 'desktop')?.sessionId ?? null;
-      return { ...structuredClone(entry.bot), desktopSession, lastMessage: desktopSession ? await lastMessage(host, desktopSession) : null };
-    })); break;
+    case 'bots_list': {
+      await seedSamples(host);
+      if (params.has('botsDelay')) await new Promise(done => window.setTimeout(done, Number(params.get('botsDelay')) || 0));
+      const pending = waitForBotsListPreviewGate();
+      if (pending) await pending;
+      result = await Promise.all([...bots.values()].map(async entry => {
+        const desktopSession = entry.threads.find(thread => thread.channelId === 'desktop')?.sessionId ?? null;
+        return { ...structuredClone(entry.bot), desktopSession, lastMessage: desktopSession ? await lastMessage(host, desktopSession) : null };
+      }));
+      break;
+    }
     case 'bot_desktop_thread': { const entry = store(args.botId); const known = entry.threads.length; result = (await desktopThread(host, entry)).sessionId; if (entry.threads.length !== known) { host.emit('sessions-changed', null); changed(); } break; }
     case 'bot_project_ids': result = [...bots.values()].map(entry => entry.bot.projectId); break;
-    case 'bot_shared_channels': await seedSamples(host); result = [...sharedChannels.values()].map(({ messages: _messages, activeBotIds: _active, ...channel }) => structuredClone(channel)); break;
+    case 'bot_shared_channels': {
+      await seedSamples(host);
+      // Capture the snapshot before the optional test gate so a held response stays genuinely stale.
+      const snapshot = [...sharedChannels.values()].map(({ messages: _messages, activeBotIds: _active, ...channel }) => structuredClone(channel));
+      const pending = waitForSharedChannelPreviewOperation('list', '');
+      if (pending) await pending;
+      result = snapshot;
+      break;
+    }
     case 'bot_shared_channel_detail': {
       const channelId = String(args.channelId);
       const pending = waitForSharedChannelPreviewOperation('detail', channelId);
@@ -240,6 +259,20 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
         for (const overrides of channelHistoryOverrides.values()) overrides.delete(channel.id);
       }
       channel.archived = Boolean(args.archived); channel.updatedAt = Date.now(); result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
+    }
+    case 'bot_shared_channel_delete_permanently': {
+      const channelId = String(args.channelId);
+      const pending = waitForSharedChannelPreviewOperation('delete', channelId);
+      if (pending) await pending;
+      const channel = sharedChannels.get(channelId);
+      if (!channel) throw new Error('This channel no longer exists.');
+      if (!channel.archived) throw new Error('Archive this channel before deleting it permanently.');
+      stopChannelWork(channel);
+      for (const overrides of channelHistoryOverrides.values()) overrides.delete(channel.id);
+      sharedChannels.delete(channel.id);
+      result = null;
+      host.emit('bot-shared-channel-changed', { channelId: channel.id });
+      break;
     }
     case 'bot_shared_channel_post': {
       const channelId = String(args.channelId);

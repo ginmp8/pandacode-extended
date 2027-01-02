@@ -216,6 +216,7 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
             sender_id: "schedule",
             force_queue: false,
             scheduled: true,
+            owner: None,
         },
         |_| {
             steered += 1;
@@ -248,6 +249,7 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
             sender_id: "desktop",
             force_queue: false,
             scheduled: false,
+            owner: None,
         },
         |_| {
             steered += 1;
@@ -279,6 +281,7 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
             sender_id: "schedule",
             force_queue: false,
             scheduled: true,
+            owner: None,
         },
         |_| {
             steered += 1;
@@ -311,6 +314,7 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
             sender_id: "desktop",
             force_queue: false,
             scheduled: false,
+            owner: None,
         },
         |_| {
             steered += 1;
@@ -325,4 +329,67 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
     .await;
     assert!(res.is_ok());
     assert_eq!((steered, queue_emits, launched), (2, 1, 0), "normal busy turn still steers when not shutting down");
+}
+
+#[tokio::test]
+async fn busy_bot_queue_admission_is_atomic_with_its_owner_sidecar() {
+    let (state, project) = crate::concurrent_task_tests::test_state();
+    let session_id = {
+        let store = state.store.lock().unwrap();
+        store.create_session(&project, "codex", "default", "ask").unwrap().id
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    crate::run_requests::lock_agents(&state.agents)
+        .unwrap()
+        .insert(session_id.clone(), crate::RunningAgent::new(tx, Default::default()));
+    let steer_bot = bot("steer");
+    let owner = super::super::shared_channels::Running::Message("p158-admission-owner".into());
+    let run = |owner: Option<super::super::shared_channels::Running>| {
+        let state = &state;
+        let session_id = &session_id;
+        let steer_bot = &steer_bot;
+        async move {
+            start_or_queue_with(
+                state,
+                TurnRequest {
+                    bot: steer_bot,
+                    session_id,
+                    text: "queued bot request".into(),
+                    image_ids: None,
+                    sender_id: "bot:scout",
+                    force_queue: false,
+                    scheduled: false,
+                    owner,
+                },
+                |_| std::future::ready(false),
+                || {},
+                |_, _| std::future::ready(Ok(())),
+            ).await
+        }
+    };
+    state.store.lock().unwrap().db.execute_batch(
+        "CREATE TRIGGER p158_fail_owner BEFORE INSERT ON extended_bot_queue_owners
+         BEGIN SELECT RAISE(ABORT,'forced sidecar failure'); END;",
+    ).unwrap();
+    let error = run(Some(owner.clone())).await.unwrap_err();
+    assert!(error.contains("forced sidecar failure"), "{error}");
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(message_queue::list(&store, Some(&session_id)).unwrap().len(), 0);
+        assert_eq!(store.db.query_row(
+            "SELECT COUNT(*) FROM extended_bot_queue_owners", [], |row| row.get::<_, i64>(0),
+        ).unwrap(), 0);
+    }
+    state.store.lock().unwrap().db.execute_batch("DROP TRIGGER p158_fail_owner;").unwrap();
+    run(Some(owner)).await.unwrap();
+    let store = state.store.lock().unwrap();
+    let queued = message_queue::list(&store, Some(&session_id)).unwrap();
+    assert_eq!(queued.len(), 1);
+    let (kind, request_id, owner_session): (String, String, String) = store.db.query_row(
+        "SELECT request_kind,request_id,session_id FROM extended_bot_queue_owners
+         WHERE queue_message_id=?1", [&queued[0].id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!((kind.as_str(), request_id.as_str(), owner_session.as_str()),
+        ("message", "p158-admission-owner", session_id.as_str()));
 }

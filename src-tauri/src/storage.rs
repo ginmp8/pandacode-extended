@@ -243,7 +243,10 @@ pub struct Store {
     team_trackers_disabled: AtomicBool,
     model_audit_usable: bool,
     strata_cursor: Arc<AtomicUsize>,
+    /// In-memory effects queued until the outermost `Store` transaction commits.
+    after_commit: std::sync::Mutex<Vec<AfterCommitEffect>>,
 }
+type AfterCommitEffect = Box<dyn FnOnce() + Send + 'static>;
 type Result<T> = std::result::Result<T, String>;
 /// The WAL size limit (64 MiB) after a reset, set by `Store::open`.
 macro_rules! journal_size_limit_pragma {
@@ -450,6 +453,7 @@ impl Store {
             path: PathBuf::from(":memory:"),
             bot_startup_recovery: Default::default(),
             strata_cursor: Default::default(),
+            after_commit: Default::default(),
             restart_interrupted: 0,
             trackers_usable: false,
             team_trackers_disabled: AtomicBool::new(false),
@@ -473,7 +477,8 @@ impl Store {
     require_reconciled_superagent_lineage(&db)?;
     protect_cloud_provider_updates(&db)?;
     Ok(Self { db, path: database_path.into(), bot_startup_recovery: Default::default(),
-        strata_cursor: Default::default(), model_audit_usable: false, restart_interrupted: 0,
+        strata_cursor: Default::default(), after_commit: Default::default(),
+        model_audit_usable: false, restart_interrupted: 0,
         trackers_usable: false, team_trackers_disabled: AtomicBool::new(false) })
     }
 
@@ -501,6 +506,7 @@ impl Store {
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable: false,
             strata_cursor: Default::default(),
+            after_commit: Default::default(),
         })
     }
 
@@ -693,6 +699,7 @@ impl Store {
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable,
             strata_cursor: Default::default(),
+            after_commit: Default::default(),
         };
         store.finish_startup_recovery(recovery_version)?;
         Ok(store)

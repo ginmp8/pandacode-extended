@@ -315,7 +315,7 @@ fn steer_while_busy(bot: &Bot, image_ids: &[String], sender_id: &str, fresh: boo
         && !sender_id.starts_with("bot:") && !sender_id.starts_with("channel:")
 }
 
-fn image_attachments(image_ids: &[String]) -> Value {
+pub(crate) fn image_attachments(image_ids: &[String]) -> Value {
     json!(image_ids.iter().map(|id| json!({"kind": "image", "id": id, "name": "Attached image"})).collect::<Vec<_>>())
 }
 
@@ -337,7 +337,10 @@ fn allow_team_turn(store: &Store, bot: &Bot, session_id: &str) -> Result<()> {
 /// held through the launch, which awaits. Passing here means no team is saved, so the turn launches
 /// as a plain task; a team saved after this point is refused by that launch's own admission check
 /// (`architect::validate_admission`: "Start this task using its architect team controls.").
-pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str) -> Result<(bool, Option<super::shared_channels::Running>)> {
+pub(super) fn claim_turn(
+    store: &Store, bot: &Bot, session_id: &str,
+    owner: Option<&super::shared_channels::Running>,
+) -> Result<(bool, Option<super::shared_channels::Running>)> {
     // Both checks run before the promotion, so a refusal or an unreadable team leaves the bot
     // message or channel assignment queued and only the remembered images need clearing.
     let is_team = allow_team_turn(store, bot, session_id).and_then(|()| crate::architect::load(store, session_id));
@@ -348,8 +351,12 @@ pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str)
             return Err(error);
         }
     };
-    // The bot message or channel assignment this turn carries is now the one running.
-    Ok((is_team, super::shared_channels::promote_taken(store, session_id, text)))
+    // The exact bot message or channel assignment this launch owns is now the one running.
+    let request = match owner {
+        Some(owner) => Some(super::shared_channels::promote_owned(store, session_id, owner)?),
+        None => None,
+    };
+    Ok((is_team, request))
 }
 
 struct TurnRequest<'a> {
@@ -360,12 +367,14 @@ struct TurnRequest<'a> {
     sender_id: &'a str,
     force_queue: bool,
     scheduled: bool,
+    owner: Option<super::shared_channels::Running>,
 }
 
 async fn start_or_queue(app: &tauri::AppHandle, request: TurnRequest<'_>) -> Result<()> {
     let state = app.state::<AppState>();
     let bot = request.bot;
     let session_id = request.session_id;
+    let launch_owner = request.owner.clone();
     start_or_queue_with(
         &state,
         request,
@@ -381,7 +390,7 @@ async fn start_or_queue(app: &tauri::AppHandle, request: TurnRequest<'_>) -> Res
         || {
             let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
         },
-        |text, image_ids| launch_turn(app, bot, session_id, text, image_ids),
+        |text, image_ids| launch_turn(app, bot, session_id, text, image_ids, launch_owner),
     )
     .await
 }
@@ -400,7 +409,7 @@ where
     if crate::feature_controls::get().bots_paused {
         return Err("All bots are paused in Settings > Feature controls.".into());
     }
-    let TurnRequest { bot, session_id, text, image_ids, sender_id, force_queue, scheduled } = request;
+    let TurnRequest { bot, session_id, text, image_ids, sender_id, force_queue, scheduled, owner } = request;
     let image_ids = image_ids.unwrap_or_default();
     if image_ids.len() > 4 {
         return Err("Attach up to four images per message.".into());
@@ -428,7 +437,13 @@ where
                 return Err(crate::SHUTDOWN_ERROR.into());
             }
             allow_team_turn(&store, bot, session_id)?;
-            message_queue::add(&store, session_id, &text, &image_attachments(&image_ids))?;
+            store.in_transaction_immediate(|| {
+                let entry = message_queue::add(&store, session_id, &text, &image_attachments(&image_ids))?;
+                if let Some(owner) = &owner {
+                    super::shared_channels::record_queue_owner(&store, &entry.id, owner, session_id)?;
+                }
+                Ok(entry)
+            })?;
         }
         emit_queue_changed();
         return Ok(());
@@ -439,7 +454,10 @@ where
     launch(text, image_ids).await
 }
 
-async fn launch_turn(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: String, image_ids: Vec<String>) -> Result<()> {
+async fn launch_turn(
+    app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: String, image_ids: Vec<String>,
+    owner: Option<super::shared_channels::Running>,
+) -> Result<()> {
     let state = app.state::<AppState>();
     {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -449,7 +467,14 @@ async fn launch_turn(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: 
     }
     super::failover::remember_images(session_id, &image_ids);
     super::failover::before_turn(app, bot, session_id);
-    let (is_team, request) = claim_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id, &text)?;
+    let claimed = claim_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id, owner.as_ref());
+    let (is_team, request) = match claimed {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            super::failover::clear_images(session_id);
+            return Err(error);
+        }
+    };
     let launched = if is_team {
         crate::architect::architect_start_in_project(app.clone(), state, session_id.to_owned(), text, Some(image_ids), Some(bot.project_id.clone())).await
     } else {
@@ -457,7 +482,11 @@ async fn launch_turn(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: 
     };
     if launched.is_err() {
         super::failover::clear_images(session_id);
-        if let (Some(request), Ok(store)) = (&request, app.state::<AppState>().store.lock()) { super::shared_channels::launch_failed(&store, session_id, request); }
+        if let (Some(request), Ok(store)) = (&request, app.state::<AppState>().store.lock()) {
+            if let Err(error) = super::shared_channels::launch_failed(&store, session_id, request) {
+                eprintln!("Could not restore bot request after failed launch: {error}");
+            }
+        }
     }
     launched
 }
@@ -643,6 +672,19 @@ pub(crate) async fn deliver(app: &tauri::AppHandle, inbound: Inbound) -> Result<
 }
 
 pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound, force_queue: bool) -> Result<String> {
+    deliver_with_queue_owned(app, inbound, force_queue, None).await
+}
+
+pub(crate) async fn deliver_owned(
+    app: &tauri::AppHandle, inbound: Inbound, owner: super::shared_channels::Running,
+) -> Result<String> {
+    deliver_with_queue_owned(app, inbound, false, Some(owner)).await
+}
+
+async fn deliver_with_queue_owned(
+    app: &tauri::AppHandle, inbound: Inbound, force_queue: bool,
+    owner: Option<super::shared_channels::Running>,
+) -> Result<String> {
     if inbound.channel_id == crate::superagent::CHANNEL {
         return Err("A SuperAgent assignment requires native launch ownership.".into());
     }
@@ -662,6 +704,16 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
             return Err("This sender is not paired with the bot.".into());
         }
         let kind = channel_kind(&store, &inbound.channel_id);
+        // A delayed callback or retry must never recreate a deleted Council-only thread.
+        if inbound.channel_id == super::DESKTOP {
+            if let Some(delivery_id) = inbound.thread.strip_prefix("channel-council:") {
+                let exists: bool = store.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE id=?1 AND bot_id=?2)",
+                    rusqlite::params![delivery_id, inbound.bot_id], |row| row.get(0),
+                ).map_err(|e| e.to_string())?;
+                if !exists { return Err("This Council delivery no longer exists.".into()); }
+            }
+        }
         let (session, created) = match crate::local_models::require_desktop_review(&bot.provider, Some(&bot.mode)) {
             Ok(()) => super::thread_session(&store, &bot, &inbound.channel_id, &inbound.thread, &format!("{} · {}", bot.name, inbound.sender_name))?,
             Err(error) => {
@@ -747,6 +799,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
             sender_id: &inbound.sender_id,
             force_queue,
             scheduled: false,
+            owner,
         },
     )
     .await
@@ -837,6 +890,7 @@ pub(crate) async fn run_scheduled(app: &tauri::AppHandle, bot_id: &str, label: &
             sender_id: "schedule",
             force_queue: false,
             scheduled: true,
+            owner: None,
         },
     )
     .await;
@@ -963,12 +1017,46 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         if message_queue::is_queue_held(session_id) || allow_team_turn(&store, &bot, session_id).is_err() {
             return None;
         }
+        let owner = match super::shared_channels::queue_entry_owner(&store, session_id, &entry.id, &entry.text) {
+            Ok(owner) => owner,
+            Err(error) => {
+                eprintln!("bot {}: queued message held: {error}", bot.id);
+                return None;
+            }
+        };
         let entry = message_queue::take(&store, &entry.id).ok()?;
-        // Launched here, never by the webview: no origin record to keep.
-        crate::turn_origin::delivered(Some(&entry.id));
-        // This launch is unattended whatever the entry says: a bot's thread never gets
-        // computer tools (`computer::tools`).
-        let delivery = super::shared_channels::promote_taken(&store, session_id, &entry.text);
+        // Native gateway internal take: derive the receipt digest from the exact entry this
+        // take returned, not from webview-supplied fields. The router receipt stays until
+        // promotion validates it, then the record is dropped because launch is native.
+        let delivery = match owner {
+            Some(_) => match super::shared_channels::promote_native_taken_entry(&store, session_id, &entry) {
+                Ok(Some(request)) => {
+                    crate::turn_origin::delivered(Some(&entry.id));
+                    // This launch is unattended whatever the entry says: a bot's thread never
+                    // gets computer tools (`computer::tools`).
+                    Some(request)
+                }
+                Ok(None) => {
+                    crate::turn_origin::delivered(Some(&entry.id));
+                    if let Err(lost) = message_queue::restore(&store, &entry) {
+                        eprintln!("bot {}: queued message lost after missing promotion: {lost}", bot.id);
+                    }
+                    return None;
+                }
+                Err(error) => {
+                    crate::turn_origin::delivered(Some(&entry.id));
+                    eprintln!("bot {}: queued request promotion failed: {error}", bot.id);
+                    if let Err(lost) = message_queue::restore(&store, &entry) {
+                        eprintln!("bot {}: queued message lost after failed promotion: {lost}", bot.id);
+                    }
+                    return None;
+                }
+            },
+            None => {
+                crate::turn_origin::delivered(Some(&entry.id));
+                None
+            }
+        };
         Some((entry, delivery))
     }));
     if let Some((entry, delivery)) = taken {
@@ -1004,7 +1092,14 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
                     Ok(_) => restored = true,
                     Err(lost) => eprintln!("bot {}: queued message lost after failed launch: {lost}", bot.id),
                 }
-                if let Some(request) = &delivery { super::shared_channels::launch_failed(&store, session_id, request); }
+                if let Some(request) = &delivery {
+                    let queue_binding = restored.then_some(entry.id.as_str());
+                    if let Err(rollback) = super::shared_channels::rollback_promotion(
+                        &store, session_id, queue_binding, request,
+                    ) {
+                        eprintln!("bot {}: could not restore bot request after failed launch: {rollback}", bot.id);
+                    }
+                }
                 let _ = super::log(&store, &bot.id, "error", &format!("Couldn't send a queued message: {}", error.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
             }
             let _ = app.emit("bots-changed", ());
@@ -1595,7 +1690,7 @@ mod policy_tests {
             rusqlite::params![task.id, r#"{"config":{"workers":[{"provider":"local"}]}}"#]).unwrap();
         assert_eq!(allow_team_turn(&store, &bot, &task.id).unwrap_err(),
             crate::local_models::LOCAL_WORKERS_REQUIRE_DESKTOP);
-        assert!(claim_turn(&store, &bot, &task.id, "fixture").is_err());
+        assert!(claim_turn(&store, &bot, &task.id, None).is_err());
     }
 
     #[test]

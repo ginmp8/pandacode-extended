@@ -334,6 +334,46 @@ fn is_sqlite_lock_error(error: &rusqlite::Error) -> bool {
 }
 
 impl Store {
+    fn after_commit_mark(&self) -> usize {
+        self.after_commit.lock().unwrap_or_else(|error| error.into_inner()).len()
+    }
+
+    fn discard_after_commit(&self, mark: usize) {
+        let mut pending = self.after_commit.lock().unwrap_or_else(|error| error.into_inner());
+        if pending.len() > mark {
+            pending.truncate(mark);
+        }
+    }
+
+    fn flush_after_commit(&self, mark: usize) {
+        let pending = {
+            let mut queue = self.after_commit.lock().unwrap_or_else(|error| error.into_inner());
+            if queue.len() > mark {
+                queue.split_off(mark)
+            } else {
+                Vec::new()
+            }
+        };
+        for effect in pending {
+            effect();
+        }
+    }
+
+    /// Runs an in-memory effect now in autocommit mode, or after the outermost Store
+    /// transaction commits when one is open. A rolled-back savepoint/transaction drops its
+    /// queued effects with it, so cached counts and running identities never outlive the rows
+    /// that justify them.
+    pub(crate) fn after_commit(&self, effect: impl FnOnce() + Send + 'static) {
+        if self.db.is_autocommit() {
+            effect();
+            return;
+        }
+        self.after_commit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Box::new(effect));
+    }
+
     /// Runs `work` in one (deferred) transaction, or in a savepoint inside the caller's when one
     /// is already open. Either way an error rolls back exactly what `work` wrote: standalone its
     /// own transaction, nested its savepoint, leaving the caller's earlier and later writes in
@@ -356,36 +396,73 @@ impl Store {
         &self,
         work: impl FnOnce() -> Result<T>,
     ) -> std::result::Result<T, ImmediateTxError> {
+        let mark = self.after_commit_mark();
         if self.db.is_autocommit() {
-            let transaction = rusqlite::Transaction::new_unchecked(
+            let transaction = match rusqlite::Transaction::new_unchecked(
                 &self.db,
                 rusqlite::TransactionBehavior::Immediate,
-            )
-            .map_err(|e| {
-                if is_sqlite_lock_error(&e) {
-                    ImmediateTxError::Busy(e.to_string())
-                } else {
-                    ImmediateTxError::Other(e.to_string())
+            ) {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    self.discard_after_commit(mark);
+                    return Err(if is_sqlite_lock_error(&error) {
+                        ImmediateTxError::Busy(error.to_string())
+                    } else {
+                        ImmediateTxError::Other(error.to_string())
+                    });
                 }
-            })?;
-            let value = work().map_err(ImmediateTxError::Other)?;
-            transaction
-                .commit()
-                .map_err(|e| ImmediateTxError::Other(e.to_string()))?;
+            };
+            let value = match work() {
+                Ok(value) => value,
+                Err(error) => {
+                    self.discard_after_commit(mark);
+                    return Err(ImmediateTxError::Other(error));
+                }
+            };
+            if let Err(error) = transaction.commit() {
+                self.discard_after_commit(mark);
+                return Err(ImmediateTxError::Other(error.to_string()));
+            }
+            self.flush_after_commit(mark);
             return Ok(value);
         }
-        run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
-            .map_err(ImmediateTxError::Other)
+        let result = run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
+            .map_err(ImmediateTxError::Other);
+        if result.is_err() {
+            self.discard_after_commit(mark);
+        }
+        result
     }
 
     fn run_in_transaction<T>(&self, behavior: rusqlite::TransactionBehavior, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mark = self.after_commit_mark();
         if self.db.is_autocommit() {
-            let transaction = rusqlite::Transaction::new_unchecked(&self.db, behavior).map_err(|e| e.to_string())?;
-            let value = work()?;
-            transaction.commit().map_err(|e| e.to_string())?;
+            let transaction = match rusqlite::Transaction::new_unchecked(&self.db, behavior) {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    self.discard_after_commit(mark);
+                    return Err(error.to_string());
+                }
+            };
+            let value = match work() {
+                Ok(value) => value,
+                Err(error) => {
+                    self.discard_after_commit(mark);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = transaction.commit() {
+                self.discard_after_commit(mark);
+                return Err(error.to_string());
+            }
+            self.flush_after_commit(mark);
             return Ok(value);
         }
-        run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
+        let result = run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string());
+        if result.is_err() {
+            self.discard_after_commit(mark);
+        }
+        result
     }
 }
 

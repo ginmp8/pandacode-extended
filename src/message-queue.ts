@@ -13,6 +13,8 @@ export interface QueuedMessage {
   updatedAt: number;
   /** Nobody at this Mac queued it (native sets it; a value sent back is ignored). */
   unattended?: boolean;
+  /** Native `queue_take` receipt for this exact taken payload; only present on the take response. */
+  takeDigest?: string;
 }
 export type QueuedAttachment = { kind: 'path'; path: string } | ({ kind: 'image' | 'document' | 'folder' | 'sketch' } & Record<string, unknown>);
 

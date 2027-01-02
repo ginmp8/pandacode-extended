@@ -206,9 +206,28 @@ pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_js
     get(store, id)
 }
 
-pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
-    store.db.prepare_cached("DELETE FROM queued_messages WHERE id=?1").and_then(|mut delete| delete.execute([id])).map_err(|e| e.to_string())?;
+/// The bot ownership sidecar only exists after the bot schema upgrade; generic queue
+/// databases (and legacy rollouts) must keep working without it.
+fn prune_queue_owner(store: &Store, id: &str) -> Result<()> {
+    let present: bool = store.db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='extended_bot_queue_owners')")
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+        .map_err(|e| e.to_string())?;
+    if present {
+        store.db
+            .prepare_cached("DELETE FROM extended_bot_queue_owners WHERE queue_message_id=?1")
+            .and_then(|mut delete| delete.execute([id]))
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
+}
+
+pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
+    store.in_transaction_immediate(|| {
+        prune_queue_owner(store, id)?;
+        store.db.prepare_cached("DELETE FROM queued_messages WHERE id=?1").and_then(|mut delete| delete.execute([id])).map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 /// Reorders a task's queue to `ids`, which must name exactly its current entries.
@@ -238,9 +257,17 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
 /// `turn_origin::delivered` straight after, so no record outlives it.
 pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
     let entry = withdraw(store, id)?;
-    record_deliveries(&entry.session_id, 1);
+    let session = entry.session_id.clone();
+    store.after_commit(move || record_deliveries(&session, 1));
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
-    turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
+    let origin = turn_origin::Origin::from_unattended(entry.unattended);
+    let (entry_id, entry_session, text, attachments) =
+        (entry.id.clone(), entry.session_id.clone(), entry.text.clone(), entry.attachments.clone());
+    // The receipt is an in-memory effect of the committed take: a rolled-back outer
+    // transaction must not leave a receipt for a row that is still queued.
+    store.after_commit(move || {
+        turn_origin::mark_taken_payload(&entry_id, &entry_session, digest, origin, &text, &attachments);
+    });
     Ok(entry)
 }
 
@@ -312,6 +339,7 @@ pub(crate) fn withdraw(store: &Store, id: &str) -> Result<QueuedMessage> {
 /// [`take`] and this never both count.
 pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
     let session: Option<String> = store.in_transaction_immediate(|| {
+        prune_queue_owner(store, id)?;
         store
             .db
             .prepare_cached("DELETE FROM queued_messages WHERE id=?1 RETURNING session_id")
@@ -319,7 +347,7 @@ pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
             .map_err(|e| e.to_string())
     })?;
     if let Some(session) = session {
-        record_deliveries(&session, 1);
+        store.after_commit(move || record_deliveries(&session, 1));
     }
     Ok(())
 }
@@ -359,7 +387,8 @@ pub(crate) fn deliveries(session_id: &str) -> u64 {
 /// entry already held its place. The [`take`] it undoes no longer counts as a delivery.
 pub(crate) fn restore(store: &Store, entry: &QueuedMessage) -> Result<QueuedMessage> {
     let restored = reinsert(store, entry)?;
-    record_deliveries(&entry.session_id, -1);
+    let session = entry.session_id.clone();
+    store.after_commit(move || record_deliveries(&session, -1));
     Ok(restored)
 }
 
@@ -519,14 +548,26 @@ pub async fn queue_reorder(app: tauri::AppHandle, state: State<'_, AppState>, se
     Ok(entries)
 }
 
+/// `queue_take`'s response: the entry plus an opaque digest of its exact taken payload. The
+/// webview must return the digest with `queueEntryId`; promotion requires it to match the
+/// native receipt, while `queue_list` never exposes a receipt token.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakenQueuedMessage {
+    #[serde(flatten)]
+    pub entry: QueuedMessage,
+    pub take_digest: String,
+}
+
 #[tauri::command]
-pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<QueuedMessage> {
+pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<TakenQueuedMessage> {
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         take(&store, &id)?
     };
     let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
-    Ok(entry)
+    let take_digest = turn_origin::digest_hex(turn_origin::entry_digest(&entry.text, &entry.attachments));
+    Ok(TakenQueuedMessage { entry, take_digest })
 }
 
 #[tauri::command]

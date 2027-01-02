@@ -47,7 +47,8 @@ pub(super) const WEB_READ_COMMANDS: &[&str] = &[
     "jj_log", "worktree_status", "git_branches", "github_status", "github_repos", "github_repo_pulls",
     "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
     "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_pull_request",
-    "github_pull_request_diff", "github_detect_pull_request", "github_link_pull_request", "jev_start",
+    "github_pull_request_diff", "github_detect_pull_request", "github_link_pull_request",
+    "resolve_worktree_pull_request", "jev_start",
     "codex_command", "fork_codex_task", "archive_codex_task", "list_slash_commands", "resolve_slash_command",
     "list_provider_models", "provider_check_connection", "stop_session", "delete_session", "update_session", "architect_get",
 ];

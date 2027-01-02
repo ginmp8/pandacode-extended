@@ -10436,45 +10436,48 @@ async fn resolve_worktree_pull_request(
         let task = store.session(&session_id)?;
         store.workspace_root(&task.project_id, Some(&session_id))?
     };
-    blocking_as(unattended(attended), move || {
-        let (number, named) = workspace::pull_request_reference(&reference)?;
-        let repo = github_hub::project_repo(&root)
-            .ok_or_else(|| "This project's origin remote is not a GitHub repository.".to_string())?;
-        if let Some(named) = named {
-            if !named.eq_ignore_ascii_case(&repo) {
-                return Err(format!(
-                    "Pull request {named} is from a different repository than this project's origin ({repo})."
-                ));
+    tab_scoped(attended, async move {
+        blocking(move || {
+            let (number, named) = workspace::pull_request_reference(&reference)?;
+            let repo = github_hub::project_repo(&root)
+                .ok_or_else(|| "This project's origin remote is not a GitHub repository.".to_string())?;
+            if let Some(named) = named {
+                if !named.eq_ignore_ascii_case(&repo) {
+                    return Err(format!(
+                        "Pull request {named} is from a different repository than this project's origin ({repo})."
+                    ));
+                }
+            } else if repo.is_empty() {
+                return Err("This project's origin remote is not a GitHub repository.".into());
             }
-        } else if repo.is_empty() {
-            return Err("This project's origin remote is not a GitHub repository.".into());
-        }
-        let number_i64 = i64::try_from(number)
-            .map_err(|_| "Pull request number is too large.".to_string())?;
-        let value = github::view_in_as(
-            &root,
-            Some(&repo),
-            "pull",
-            number_i64,
-            "number,url,headRefName,headRefOid",
-            workspace::Trust::Desktop,
-        )?;
-        let sha = github::text(&value, "headRefOid").trim().to_ascii_lowercase();
-        if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("GitHub did not return the pull request head commit.".into());
-        }
-        let branch = github::text(&value, "headRefName").trim().to_string();
-        if branch.is_empty() {
-            return Err("The pull request has no head branch.".into());
-        }
-        let url = github::text(&value, "url");
-        Ok(workspace::PullRequestSource {
-            number,
-            repo,
-            branch,
-            sha,
-            url,
+            let number_i64 = i64::try_from(number)
+                .map_err(|_| "Pull request number is too large.".to_string())?;
+            let value = github::view_in_as(
+                &root,
+                Some(&repo),
+                "pull",
+                number_i64,
+                "number,url,headRefName,headRefOid",
+                workspace::Trust::Desktop,
+            )?;
+            let sha = github::text(&value, "headRefOid").trim().to_ascii_lowercase();
+            if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("GitHub did not return the pull request head commit.".into());
+            }
+            let branch = github::text(&value, "headRefName").trim().to_string();
+            if branch.is_empty() {
+                return Err("The pull request has no head branch.".into());
+            }
+            let url = github::text(&value, "url");
+            Ok(workspace::PullRequestSource {
+                number,
+                repo,
+                branch,
+                sha,
+                url,
+            })
         })
+        .await
     })
     .await
 }

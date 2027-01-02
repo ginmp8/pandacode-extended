@@ -2118,6 +2118,7 @@ struct InvokeCall {
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
     const DESKTOP_ONLY: &[&str] = &[
+        "checkout_delta",
         // Extended-only operations need a separate web authority review; never expose native
         // SuperAgent, Council approvals, host configuration, or external skills by accident.
         "retry_last_turn",
@@ -5132,7 +5133,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_only_commands_are_refused_even_with_the_token() {
         let h = harness().await;
-        for command in ["browser_open", "browser_capture", "read_clipboard_image", "read_clipboard_text", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "app_update_download", "app_update_install", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
+        for command in ["checkout_delta", "browser_open", "browser_capture", "read_clipboard_image", "read_clipboard_text", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "app_update_download", "app_update_install", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
             let body = serde_json::json!({ "command": command }).to_string();
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &body).await;
             assert_eq!(reply.status, 403, "{command}");

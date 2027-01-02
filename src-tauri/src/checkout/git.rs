@@ -528,6 +528,13 @@ impl CheckoutDir {
         }
     }
 
+    pub(crate) fn open_tracked_file(&self, name: &str, limit: u64) -> Option<(std::fs::File, u64)> {
+        super::files::filename_component(name).ok()?;
+        let file = self.open_git_file(name)?;
+        let len = checked_git_file_len(&file, limit)?;
+        Some((file, len))
+    }
+
     fn open_git_file(&self, name: &str) -> Option<std::fs::File> {
         #[cfg(unix)]
         let file = {

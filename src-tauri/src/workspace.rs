@@ -1770,7 +1770,7 @@ fn git_checkout_error(error: String) -> String {
 /// Runs `action` with Git bound to the verified repository at `root`. The checkout is
 /// confined like Design's (pinned root, no-follow opens) but may sit on a network or
 /// FUSE mount ([`crate::checkout::with_any_mount`]).
-fn with_verified_git<T>(
+pub(crate) fn with_verified_git<T>(
     root: &Path,
     action: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {

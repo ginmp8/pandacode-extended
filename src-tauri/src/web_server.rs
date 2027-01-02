@@ -239,10 +239,11 @@ pub(crate) fn parse_host(text: &str) -> Result<IpAddr, String> {
     bare.parse::<IpAddr>().map_err(|_| format!("`{text}` is not an IP address (for example 127.0.0.1 or ::1)."))
 }
 
-/// The desktop's `--port`/`--web-port <PORT>`, `--host`/`--web-host <ADDR>` and repeatable
-/// `--allowed-host <NAME>` (also `--flag=value`), falling back to `PANDACODE_WEB_PORT`,
-/// `PANDACODE_WEB_HOST` and comma-separated `PANDACODE_WEB_ALLOWED_HOSTS`. Other arguments
-/// are not ours and are skipped. `None` when no port was asked for.
+/// The desktop's `--port`/`-p`/`--web-port <PORT>`, `--host`/`--web-host <ADDR>` and
+/// repeatable `--allowed-host <NAME>` (also `--flag=value`, `-p=value`), falling back to
+/// `PANDACODE_WEB_PORT`, `PANDACODE_WEB_HOST` and comma-separated
+/// `PANDACODE_WEB_ALLOWED_HOSTS`. Other arguments are not ours and are skipped. `None` when
+/// no port was asked for.
 pub(crate) fn parse_cli(
     args: &[String],
     env_port: Option<&str>,
@@ -257,10 +258,10 @@ pub(crate) fn parse_cli(
     while index < args.len() {
         let arg = args[index].as_str();
         let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            Some((flag, value)) if flag.starts_with("--") || flag == "-p" => (flag, Some(value)),
             _ => (arg, None),
         };
-        let is_port = matches!(flag, "--port" | "--web-port");
+        let is_port = matches!(flag, "--port" | "-p" | "--web-port");
         let is_host = matches!(flag, "--host" | "--web-host");
         let is_allowed = flag == "--allowed-host";
         if is_port || is_host || is_allowed {
@@ -3234,6 +3235,8 @@ mod tests {
         };
         assert_eq!(parse_cli(&args(""), None, None, None), Ok(None));
         assert_eq!(parse_cli(&args("--port 8080"), None, None, None), Ok(Some(web(8080, None, &[]))));
+        assert_eq!(parse_cli(&args("-p 8081"), None, None, None), Ok(Some(web(8081, None, &[]))));
+        assert_eq!(parse_cli(&args("-p=8082 --host 0.0.0.0"), None, None, None), Ok(Some(web(8082, Some("0.0.0.0"), &[]))));
         assert_eq!(parse_cli(&args("--web-port=9 --web-host ::1"), None, None, None), Ok(Some(web(9, Some("::1"), &[]))));
         assert_eq!(parse_cli(&args("--host [::1] --port 1"), None, None, None).unwrap().unwrap().host, Some("::1".parse().unwrap()));
         assert_eq!(parse_cli(&args("--other x"), Some("7000"), Some("0.0.0.0"), None), Ok(Some(web(7000, Some("0.0.0.0"), &[]))));
@@ -3256,10 +3259,41 @@ mod tests {
         // A bad environment host is not read (so not an error) once `--port` was given.
         assert!(parse_cli(&args("--port 1"), None, Some("nope"), None).is_ok());
         assert!(parse_cli(&args(""), Some("1"), Some("nope"), None).is_err());
-        for bad in ["--port", "--port x", "--port 65536", "--host nope --port 1", "--web-port=-1"] {
+        for bad in [
+            "--port", "-p", "-p x", "-p=65536", "--port x", "--port 65536", "--host nope --port 1",
+            "--web-port=-1",
+        ] {
             assert!(parse_cli(&args(bad), None, None, None).is_err(), "{bad}");
         }
+        assert_eq!(parse_cli(&args("-p"), None, None, None), Err("-p needs a value.".into()));
+        assert_eq!(parse_cli(&args("-p x"), None, None, None), Err("`x` is not a port (0-65535; 0 picks a free one).".into()));
+        assert_eq!(parse_cli(&args("-p has no host"), None, None, None), Err("`has` is not a port (0-65535; 0 picks a free one).".into()));
         assert!(parse_cli(&args(""), Some("abc"), None, None).is_err());
+    }
+
+    #[test]
+    fn dash_p_accepts_environment_fallbacks_and_trusted_hosts() {
+        let args = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            parse_cli(&args(""), Some("8080"), Some("0.0.0.0"), Some("a.ts.net")).unwrap().unwrap(),
+            CliWeb {
+                port: 8080,
+                host: Some("0.0.0.0".parse().unwrap()),
+                allowed_hosts: vec!["a.ts.net".into()],
+            },
+        );
+        assert_eq!(
+            parse_cli(&args("-p=9000 --allowed-host Box.Local --host ::1"), None, None, Some("ignored.ts.net")).unwrap().unwrap(),
+            CliWeb {
+                port: 9000,
+                host: Some("::1".parse().unwrap()),
+                allowed_hosts: vec!["box.local".into()],
+            },
+        );
+        assert_eq!(parse_cli(&args("-p 1"), Some("2"), None, None).unwrap().unwrap().port, 1);
+        assert_eq!(parse_cli(&args("--host ::1"), None, None, None), Err("--host requires --port.".into()));
+        assert_eq!(parse_cli(&args("--allowed-host box.local"), None, None, None), Err("--allowed-host requires --port.".into()));
+        assert!(parse_cli(&args("-p 1 --allowed-host box.local --allowed-host BOX.local"), None, None, None).is_err());
     }
 
     #[test]

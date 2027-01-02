@@ -199,23 +199,29 @@ which is how you ask a server over SSH what it is running.
 ## Local web UI (`--port`)
 
 ```sh
-pandacode serve --port 8787        # or -p 8787; 0 picks a free port
+pandacode serve --port 8787        # or -p 8787 / --web-port 8787; 0 picks a free port
 ```
 
-serves the live PandaCode workspace over HTTP + WebSocket on `127.0.0.1:<PORT>` by default
-and prints its address to stdout:
+`serve` accepts the same web-server flags as the desktop app: `--port` / `-p` /
+`--web-port <PORT>`, `--host` / `--web-host <ADDR>`, and repeatable `--allowed-host <NAME>`
+(separate value or `--flag=value`, including `-p=8080`), with the environment fallbacks
+`PANDACODE_WEB_PORT`, `PANDACODE_WEB_HOST` and comma-separated
+`PANDACODE_WEB_ALLOWED_HOSTS`. It serves the live PandaCode workspace over HTTP + WebSocket
+on `127.0.0.1:<PORT>` by default and prints its address to stdout:
 
 ```text
 http://127.0.0.1:8787/#token=<token>
 ```
 
 Open that URL in a browser to get the full PandaCode UI, driving the same tasks, queue and
-providers as the host. It works on its own, with no PandaCode Connect sign-in. When you are
-signed in, Connect hosting runs alongside it.
+providers as the host. It works on its own, with no PandaCode Connect configuration or
+sign-in required. When Connect is configured and signed in, Connect hosting runs alongside
+it. On a headless host the `main` webview stays hidden and blank (`about:blank`) because the
+web API replays its commands through it; a plain `serve` still closes that window.
 
-- `--host <ADDR>` picks the bind address (default `127.0.0.1`). The recommended way to
-  reach a server's web UI from another machine is to keep the loopback default and tunnel
-  over SSH:
+- `--host <ADDR>` (or `--web-host <ADDR>`) picks the bind address (default `127.0.0.1`).
+  The recommended way to reach a server's web UI from another machine is to keep the
+  loopback default and tunnel over SSH:
 
   ```sh
   ssh -L 8787:127.0.0.1:8787 build-server   # then open the printed URL locally
@@ -228,9 +234,9 @@ signed in, Connect hosting runs alongside it.
   On a private network such as Tailscale or WireGuard you can instead bind the machine's
   address on that interface (`--host 100.x.y.z`): WireGuard encrypts the traffic, and
   nothing is exposed as plain HTTP on your LAN. Avoid `--host 0.0.0.0` on untrusted
-  networks: pages, API calls and the token all travel as **unencrypted HTTP**.
-  `--host` (and `--allowed-host`) without `--port` is refused, by `serve` and the desktop
-  app alike.
+  networks: pages, API calls and the token all travel as **unencrypted HTTP**, and a
+  non-loopback bind prints that exposure warning to stderr. `--host` (and `--allowed-host`)
+  without `--port` is refused, by `serve` and the desktop app alike.
 - **The bind address persists.** **Settings → Connections → Remote access → Web access**
   saves the chosen address next to the port in `web-server.json` (as `host`; absent means
   `127.0.0.1`). A saved server therefore restarts on the same address, and turning Web
@@ -335,7 +341,8 @@ Security:
    virtual X server; PandaCode shows nothing).
 2. Install and log in each agent CLI (`claude`, `codex`, …) and `gh` (pull-request links
    and private clones use it), with the server's own logins.
-3. Sign in (above), then enable the service:
+3. Sign in (above) for PandaCode Connect, or skip sign-in for a web-only host started
+   with `--port` (or `PANDACODE_WEB_PORT`), then enable the service:
 
 ```ini
 # /etc/systemd/system/pandacode.service

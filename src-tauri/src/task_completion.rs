@@ -1182,7 +1182,9 @@ async fn deliver_receipt_inner<T: Transport, B: Backoff, S: Fn() -> bool + Sync>
     }
 }
 
-/// Existing delivery entry point for direct callers and tests.
+/// Test-only delivery entry point for existing direct-delivery tests; production
+/// paths use [`deliver_receipt_inner`].
+#[cfg(test)]
 async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
     store: &Arc<Mutex<Store>>,
     receipt_id: &str,
@@ -1278,7 +1280,7 @@ fn pending_receipt_ids(store: &Arc<Mutex<Store>>) -> Result<Vec<String>> {
 /// never mutates `sending`, `sent`, `failed` or `uncertain` rows; startup
 /// recovery remains the sole interrupted-`sending` handler. Rows already owned
 /// by launch, startup recovery or another pass are skipped through the shared
-/// receipt lease in [`deliver_receipt`].
+/// receipt lease in [`deliver_receipt_inner`].
 async fn reconcile_pending_with<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
     store: &Arc<Mutex<Store>>,
     transport: &T,
@@ -1657,6 +1659,12 @@ mod tests {
         }
     }
 
+    type TestNotifyArc = Arc<tokio::sync::Notify>;
+    type SentLogArc = Arc<Mutex<Vec<Sent>>>;
+    type WaitLogArc = Arc<Mutex<Vec<u32>>>;
+    type GatedTransportParts = (GatedTransport, SentLogArc, TestNotifyArc, TestNotifyArc);
+    type GatedBackoffParts = (GatedBackoff, TestNotifyArc, TestNotifyArc, WaitLogArc);
+
     struct GatedTransport {
         sent: Arc<Mutex<Vec<Sent>>>,
         entered: Arc<tokio::sync::Notify>,
@@ -1665,14 +1673,7 @@ mod tests {
     }
 
     impl GatedTransport {
-        fn new(
-            outcomes: Vec<PostResult>,
-        ) -> (
-            Self,
-            Arc<Mutex<Vec<Sent>>>,
-            Arc<tokio::sync::Notify>,
-            Arc<tokio::sync::Notify>,
-        ) {
+        fn new(outcomes: Vec<PostResult>) -> GatedTransportParts {
             let sent = Arc::new(Mutex::new(Vec::new()));
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
@@ -1728,12 +1729,7 @@ mod tests {
     }
 
     impl GatedBackoff {
-        fn new() -> (
-            Self,
-            Arc<tokio::sync::Notify>,
-            Arc<tokio::sync::Notify>,
-            Arc<Mutex<Vec<u32>>>,
-        ) {
+        fn new() -> GatedBackoffParts {
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
             let waits = Arc::new(Mutex::new(Vec::new()));
@@ -4090,7 +4086,7 @@ mod tests {
                 if index == 1 {
                     stop.store(true, Ordering::SeqCst);
                 }
-                PostResult::Accepted(format!("1700.{}", 37 + index).into())
+                PostResult::Accepted(format!("1700.{}", 37 + index))
             }
         });
         let stop_for_closure = stop.clone();

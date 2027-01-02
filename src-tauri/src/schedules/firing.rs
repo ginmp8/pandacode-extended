@@ -430,6 +430,7 @@ pub(super) async fn tick(app: &tauri::AppHandle) {
     .await;
 }
 
+#[cfg(test)]
 async fn tick_with<F: Future<Output = DeliverStatus>>(
     state: &AppState,
     claim_cleanup: &ClaimCleanup,

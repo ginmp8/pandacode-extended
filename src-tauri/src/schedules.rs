@@ -694,7 +694,7 @@ fn note_outcome(store: &Store, schedule: &TaskSchedule, error: Option<&str>) -> 
 #[cfg(test)]
 thread_local! {
     static TEST_NOTIFY_OVERRIDE: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Notify>>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

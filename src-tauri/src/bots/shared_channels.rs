@@ -2309,7 +2309,7 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
             }
             for message_id in &stopped_messages { update_message_status(&store,message_id)?; }
             Ok((stop_sessions, stopped_deliveries))
-        })
+        })?
     };
     for id in stop_sessions {
         if let Err(error)=crate::stop_session(app.clone(),app.state::<AppState>(),id).await {

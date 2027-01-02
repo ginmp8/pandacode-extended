@@ -536,14 +536,14 @@ fn the_additive_unattended_column_marks_existing_entries_unattended() {
 #[test]
 fn native_drains_leave_no_origin_record() {
     let headless = include_str!("../headless.rs");
-    let take = headless.find("message_queue::take(&store, &entry.id)").unwrap();
+    let take_at = headless.find("message_queue::take(&store, &entry.id)").unwrap();
     let delivered = headless.find("crate::turn_origin::delivered(Some(&entry.id));").unwrap();
-    assert!(take < delivered && delivered - take < 300, "headless forgets the take straight after it");
+    assert!(take_at < delivered && delivered - take_at < 300, "headless forgets the take straight after it");
     let gateway = include_str!("../bots/gateway.rs");
-    let take = gateway.find("message_queue::take(&store, &entry.id)").unwrap();
+    let take_at = gateway.find("message_queue::take(&store, &entry.id)").unwrap();
     let promote = gateway.find("promote_native_taken_entry(").unwrap();
     let delivered = gateway.find("crate::turn_origin::delivered(Some(&entry.id));").unwrap();
-    assert!(take < promote && promote < delivered, "gateway validates the receipt before dropping its origin record");
+    assert!(take_at < promote && promote < delivered, "gateway validates the receipt before dropping its origin record");
     // The headless drain sends each entry with its own origin, never as attended.
     assert!(include_str!("../headless.rs").contains("crate::turn_origin::Origin::from_unattended(entry.unattended),"));
     let (store, task) = store();

@@ -47,7 +47,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Queue entries `message_queue::take` handed out, entry id → native receipt, until their
 /// delivery succeeds ([`delivered`]) or the entry goes back to its queue ([`take_back`]).
-static TAKEN: LazyLock<Mutex<HashMap<String, Taken>>> = LazyLock::new(Default::default());
+static TAKEN: LazyLock<Mutex<HashMap<String, Taken>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// A taken entry's task, content digest, origin, exact taken payload and whether one delivery
 /// already promoted it.
 #[derive(Debug, Clone)]

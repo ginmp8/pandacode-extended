@@ -6,6 +6,7 @@
 
 use std::future::Future;
 use crate::{message_queue, AppState};
+use crate::web_server::CliWeb;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ pub(crate) fn active() -> bool {
 /// What this `serve` invocation does. One per process.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Serve,
+    Serve { web: Option<CliWeb> },
     SignIn { name: Option<String> },
     SignOut,
     FullAccess { enabled: bool },
@@ -114,10 +115,79 @@ fn read_bounded_objective(path: &std::path::Path) -> Result<String, String> {
     Ok(objective.to_owned())
 }
 
+/// What a `serve` startup plan allows: Connect hosting is only enabled by a Connect-only
+/// invocation, never by a web-only `--port` one.
+#[derive(Debug, PartialEq, Eq)]
+struct ServePlan {
+    enable_connect: bool,
+}
+
+/// Decides `serve` startup from the facts read before any state mutation. A web-only
+/// invocation never validates or changes Connect; it requires the hidden `main` webview.
+/// A Connect-only invocation keeps requiring configuration and sign-in.
+fn serve_plan(
+    web: bool,
+    main_webview_present: bool,
+    connect_configured: bool,
+    connect_signed_in: bool,
+    host_enabled: bool,
+    connection_enabled: bool,
+) -> Result<ServePlan, String> {
+    if web {
+        if !main_webview_present {
+            return Err(
+                "The hidden main webview is missing, so the PandaCode web UI cannot start.".into(),
+            );
+        }
+        return Ok(ServePlan { enable_connect: false });
+    }
+    if !connect_configured {
+        return Err(
+            "Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).".into(),
+        );
+    }
+    if !connect_signed_in {
+        return Err(
+            "This server is not signed in to PandaCode Connect. Run: pandacode serve --sign-in".into(),
+        );
+    }
+    Ok(ServePlan {
+        enable_connect: connect_configured
+            && connect_signed_in
+            && (!host_enabled || !connection_enabled),
+    })
+}
+
+/// One ordered step of `serve` startup.
+#[derive(Debug, PartialEq, Eq)]
+enum ServeStartupAction {
+    ImportBots,
+    StartWebUi,
+    EnableConnect,
+}
+
+/// Orders `serve` startup actions. An explicitly requested `--import-bots` is applied
+/// before the web listener starts and remains applied if the listener or a later
+/// Connect-enable step fails; only the listener and Connect hosting state roll back.
+/// Connect hosting is enabled only by a Connect-only invocation, never by web-only serve.
+fn serve_startup_actions(web: bool, import_requested: bool, enable_connect: bool) -> Vec<ServeStartupAction> {
+    let mut actions = Vec::new();
+    if import_requested {
+        actions.push(ServeStartupAction::ImportBots);
+    }
+    if web {
+        actions.push(ServeStartupAction::StartWebUi);
+    }
+    if !web && enable_connect {
+        actions.push(ServeStartupAction::EnableConnect);
+    }
+    actions
+}
+
 // Reject unsupported commands before storage or provider initialization.
 fn validate_host_command(command: &Command) -> Result<(), String> {
     match command {
-        Command::Serve | Command::SignIn { .. } | Command::SignOut
+        Command::Serve { .. } | Command::SignIn { .. } | Command::SignOut
         | Command::FullAccess { .. } | Command::ExportBots { .. }
         | Command::InspectBotCapabilities { .. } | Command::SyncBots { .. } => Ok(()),
         _ => Err("SuperAgent is desktop-only. Open PandaCode to manage or run Demands.".into()),
@@ -174,7 +244,10 @@ pub fn handle_version() -> bool {
 
 /// Builds the app with no window and runs it until an explicit exit. Never returns.
 fn serve(command: Command, import: Option<PathBuf>) -> ! {
-    let host = matches!(command, Command::Serve | Command::SignIn { .. });
+    let host = matches!(command, Command::Serve { .. } | Command::SignIn { .. });
+    // The web UI replays its invokes through "main", so a web-serving host keeps it hidden
+    // and blank instead of closing it.
+    let keep_main = matches!(&command, Command::Serve { web: Some(_) });
     let builder = tauri::Builder::default();
     // Recovery of the web host's hidden main may need the native restart dialog.
     #[cfg(any(windows, target_os = "linux"))]
@@ -768,10 +841,15 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
             let dir = crate::setup_common(app)?;
             // No window on a server: close the one from tauri.conf.json right away; the
             // run loop keeps the process alive (see on_run_event). Users watch from their
-            // devices, never from here.
+            // devices, never from here. A web-serving host keeps it hidden and on about:blank
+            // because the browser web UI forwards its invokes through this webview.
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.hide();
-                let _ = window.close();
+                if keep_main {
+                    let _ = window.navigate(tauri::Url::parse("about:blank").expect("static URL"));
+                } else {
+                    let _ = window.close();
+                }
             }
             start(app.handle(), &dir, command, import);
             Ok(())
@@ -923,26 +1001,59 @@ fn start(app: &tauri::AppHandle, dir: &std::path::Path, command: Command, import
                 start_services(app);
             });
         }
-        Command::Serve => {
-            if !crate::remote::configured() {
-                eprintln!("Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).");
-                std::process::exit(1)
-            }
-            if !crate::remote::signed_in(dir) {
-                eprintln!("This server is not signed in to PandaCode Connect. Run: pandacode serve --sign-in");
-                std::process::exit(1)
-            }
-            if let Some(path) = import {
-                crate::headless_bots::run_import(app, &path);
-            }
-            // serve exists to host: flip the host switch if a saved sign-in left it off.
-            if !crate::remote::host_enabled(dir) || !crate::remote::connection_enabled(dir) {
-                if let Err(error) = crate::remote::headless_set_host_enabled(dir, true) {
-                    eprintln!("Could not enable hosting: {error}");
+        Command::Serve { web } => {
+            // Compute the plan before any state mutation. An explicit --import-bots is then
+            // applied before the web listener starts and stays applied if listener startup
+            // fails; only the listener and Connect hosting state roll back.
+            let plan = match serve_plan(
+                web.is_some(),
+                app.get_webview_window("main").is_some(),
+                crate::remote::configured(),
+                crate::remote::signed_in(dir),
+                crate::remote::host_enabled(dir),
+                crate::remote::connection_enabled(dir),
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    eprintln!("{error}");
                     std::process::exit(1)
                 }
-                crate::remote::headless_reload(app, dir);
-                println!("Hosting and PandaCode Connect are enabled for this headless server.");
+            };
+            for action in serve_startup_actions(web.is_some(), import.is_some(), plan.enable_connect) {
+                match action {
+                    ServeStartupAction::ImportBots => {
+                        if let Some(path) = &import {
+                            crate::headless_bots::run_import(app, path);
+                        }
+                    }
+                    ServeStartupAction::StartWebUi => {
+                        if let Some(web) = &web {
+                            match crate::web_server::start_from_cli(app, web.port, web.host, &web.allowed_hosts) {
+                                Ok(status) => crate::web_server::print_start_notice(&status, web.host),
+                                Err(error) => {
+                                    eprintln!("PandaCode web UI could not start: {error}");
+                                    if let Some(server) = app.try_state::<crate::web_server::WebServer>() {
+                                        server.shutdown();
+                                    }
+                                    if let Some(window) = app.get_webview_window("main") {
+                                        let _ = window.close();
+                                    }
+                                    std::process::exit(1)
+                                }
+                            }
+                        }
+                    }
+                    ServeStartupAction::EnableConnect => {
+                        // With Connect configured and signed in, a Connect-only serve flips the
+                        // host switch if a saved sign-in left it off.
+                        if let Err(error) = crate::remote::headless_set_host_enabled(dir, true) {
+                            eprintln!("Could not enable hosting: {error}");
+                            std::process::exit(1)
+                        }
+                        crate::remote::headless_reload(app, dir);
+                        println!("Hosting and PandaCode Connect are enabled for this headless server.");
+                    }
+                }
             }
             start_services(app.clone());
         }
@@ -1273,14 +1384,48 @@ fn drains_natively(headless: bool) -> bool {
 }
 
 fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
+    let port = std::env::var("PANDACODE_WEB_PORT").ok();
+    let host = std::env::var("PANDACODE_WEB_HOST").ok();
+    let allowed = std::env::var("PANDACODE_WEB_ALLOWED_HOSTS").ok();
+    parse_with_web_env(args, port.as_deref(), host.as_deref(), allowed.as_deref())
+}
+
+fn is_web_flag(flag: &str) -> bool {
+    matches!(flag, "--port" | "-p" | "--web-port" | "--host" | "--web-host" | "--allowed-host")
+}
+
+fn parse_with_web_env(
+    args: &[String],
+    env_port: Option<&str>,
+    env_host: Option<&str>,
+    env_allowed: Option<&str>,
+) -> Result<(Command, Option<PathBuf>), String> {
     let mut name: Option<String> = None;
     let mut import: Option<PathBuf> = None;
     let mut sign_in = false;
-    let mut command = Command::Serve;
+    let mut command = Command::Serve { web: None };
+    let mut web_args: Vec<String> = Vec::new();
     let mut confirmation_hash: Option<String> = None;
     let mut ops = 0;
     let mut index = 0;
     while index < args.len() {
+        let raw = args[index].as_str();
+        let (web_flag, inline) = match raw.split_once('=') {
+            Some((flag, _)) if is_web_flag(flag) => (true, true),
+            None if is_web_flag(raw) => (true, false),
+            _ => (false, false),
+        };
+        if web_flag {
+            web_args.push(raw.to_owned());
+            if !inline {
+                index += 1;
+                if let Some(value) = args.get(index) {
+                    web_args.push(value.clone());
+                }
+            }
+            index += 1;
+            continue;
+        }
         match args[index].as_str() {
             "--help" | "-h" => return Err(help()),
             "--sign-in" => {
@@ -2095,8 +2240,16 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
     }
     // An import composes only with serving (or a first-run sign-in): the exiting ops
     // would silently ignore the file.
-    if import.is_some() && !matches!(command, Command::Serve | Command::SignIn { .. }) {
+    if import.is_some() && !matches!(command, Command::Serve { .. } | Command::SignIn { .. }) {
         return Err(format!("--import-bots only works with serve or --sign-in.\n\n{}", help()));
+    }
+    let web = crate::web_server::parse_cli(&web_args, env_port, env_host, env_allowed)?;
+    if let Some(web) = web {
+        match &mut command {
+            Command::Serve { web: slot } => *slot = Some(web),
+            _ if web_args.is_empty() => {}
+            _ => return Err(format!("Web server flags only work with serving.\n\n{}", help())),
+        }
     }
     Ok((command, import))
 }
@@ -2192,11 +2345,16 @@ fn parse_confirmation_hash(value: &str) -> Result<String, String> {
 fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
-Usage: pandacode serve [--help | -h] [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--inspect-bot-capabilities <bot-id> | --ask-bot-capability <bot-id> <question>] [--import-bots <file>] [--sync-bots <sources.json>]
+Usage: pandacode serve [--help | -h] [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--port <PORT> | -p <PORT> | --web-port <PORT>] [--host <ADDR> | --web-host <ADDR>] [--allowed-host <NAME>]... [--export-bots <file>] [--inspect-bot-capabilities <bot-id> | --ask-bot-capability <bot-id> <question>] [--import-bots <file>] [--sync-bots <sources.json>]
 
-Runs this computer as an always-on PandaCode Connect host: your devices see it as a
-computer and can start, watch, steer and approve tasks on it. Linux servers run it
-under `xvfb-run -a pandacode serve …` (a display is required to start, none is used).
+Plain `serve` (no --port) hosts this computer in PandaCode Connect: your devices see it
+as a computer and can start, watch, steer and approve tasks on it; it requires Connect
+configuration and sign-in. --port serves the local browser web UI on 127.0.0.1:<PORT>
+and needs no Connect configuration or sign-in; a web-only `serve --port` invocation
+never changes or enables PandaCode Connect hosting (when Connect hosting is already
+configured, signed in and enabled, it runs alongside).
+Linux servers run it under `xvfb-run -a pandacode serve …` (a display is required to
+start, none is used).
 
   --help, -h             Show this help and exit.
   --sign-in              First run: sign in with the GitHub device flow, enable hosting, then serve.
@@ -2204,8 +2362,20 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
   --full-access          Let remote devices pick Full access (no approvals); exits after saving.
   --no-full-access       Require approvals again (the default); exits after saving.
   --device-name <name>   Name shown to your devices when signing in (default: the hostname).
+  --port, -p, --web-port <PORT>
+                         Serve the local browser web UI on 127.0.0.1:<PORT> (0 picks a
+                         free port); needs no PandaCode Connect configuration or sign-in,
+                         and never changes or enables Connect hosting. Falls back to
+                         PANDACODE_WEB_PORT.
+  --host, --web-host <ADDR>
+                         Bind the web UI to ADDR (default 127.0.0.1); needs --port.
+                         Falls back to PANDACODE_WEB_HOST with PANDACODE_WEB_PORT.
+  --allowed-host <NAME>  Accept this trusted Host name (repeatable); needs --port.
+                         Falls back to comma-separated PANDACODE_WEB_ALLOWED_HOSTS.
   --import-bots <file>   Create/update bots, channels, schedules and rules from a JSON file
-                         (docs/headless.md), then serve. Re-applying a file converges.
+                         (docs/headless.md) before the web listener starts, then serve.
+                         An applied import stays applied if listener startup fails;
+                         re-applying converges.
   --export-bots <file>   Write every bot's configuration (no secrets) to a JSON file and exit.
   --inspect-bot-capabilities <bot-id>
                          Read a live sanitized bot capability profile as JSON; exit.
@@ -2252,9 +2422,73 @@ mod tests {
         }
     }
 
+    fn parsed_args(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
+        parse_with_web_env(args, None, None, None)
+    }
+
     /// The command half of a parse, for tests that don't care about the import path.
     fn parsed(flags: &str) -> Result<Command, String> {
-        parse(&argv(flags)).map(|(command, _)| command)
+        parse_with_web_env(&argv(flags), None, None, None).map(|(command, _)| command)
+    }
+
+    #[test]
+    fn serve_plan_web_only_never_enables_or_requires_connect() {
+        assert_eq!(
+            serve_plan(true, true, true, true, false, false),
+            Ok(ServePlan { enable_connect: false }),
+        );
+        assert_eq!(
+            serve_plan(true, true, false, false, false, false),
+            Ok(ServePlan { enable_connect: false }),
+        );
+    }
+
+    #[test]
+    fn serve_plan_web_only_requires_hidden_main_webview() {
+        let error = serve_plan(true, false, false, false, false, false).unwrap_err();
+        assert!(error.contains("main webview"), "{error}");
+    }
+
+    #[test]
+    fn serve_plan_connect_only_enables_hosting_only_when_needed() {
+        for (host_enabled, connection_enabled) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(
+                serve_plan(false, false, true, true, host_enabled, connection_enabled),
+                Ok(ServePlan { enable_connect: true }),
+            );
+        }
+        assert_eq!(
+            serve_plan(false, false, true, true, true, true),
+            Ok(ServePlan { enable_connect: false }),
+        );
+    }
+
+    #[test]
+    fn serve_plan_connect_only_keeps_configuration_and_sign_in_errors() {
+        assert_eq!(
+            serve_plan(false, false, false, false, false, false),
+            Err("Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).".into()),
+        );
+        assert_eq!(
+            serve_plan(false, false, true, false, false, false),
+            Err("This server is not signed in to PandaCode Connect. Run: pandacode serve --sign-in".into()),
+        );
+    }
+
+    #[test]
+    fn serve_startup_actions_order_import_before_web_and_never_enable_connect_for_web() {
+        assert_eq!(
+            serve_startup_actions(true, true, true),
+            vec![ServeStartupAction::ImportBots, ServeStartupAction::StartWebUi],
+        );
+        assert_eq!(
+            serve_startup_actions(false, true, true),
+            vec![ServeStartupAction::ImportBots, ServeStartupAction::EnableConnect],
+        );
+        assert_eq!(
+            serve_startup_actions(true, false, false),
+            vec![ServeStartupAction::StartWebUi],
+        );
     }
 
     #[test]
@@ -2423,7 +2657,7 @@ mod tests {
 
     #[test]
     fn flags_parse_in_any_order() {
-        assert_eq!(parsed(""), Ok(Command::Serve));
+        assert_eq!(parsed(""), Ok(Command::Serve { web: None }));
         assert_eq!(parsed("--sign-in"), Ok(Command::SignIn { name: None }));
         assert_eq!(
             parsed("--sign-in --device-name build-server"),
@@ -2786,7 +3020,7 @@ mod tests {
         assert_eq!(parsed("--accept-ticket ticket_123 4"), Ok(Command::AcceptTicket {
             ticket_id: "ticket_123".into(), expected_revision: 4,
         }));
-        assert_eq!(parse(&["--reject-ticket".into(), "ticket_123".into(), "7".into(), "Needs changes".into()]),
+        assert_eq!(parsed_args(&["--reject-ticket".into(), "ticket_123".into(), "7".into(), "Needs changes".into()]),
             Ok((Command::RejectTicket {
                 ticket_id: "ticket_123".into(), expected_revision: 7, reason: "Needs changes".into(),
             }, None)));
@@ -2926,13 +3160,96 @@ mod tests {
 
     #[test]
     fn import_bots_is_a_modifier_not_an_op() {
-        let (_, import) = parse(&argv("--import-bots bots.json")).unwrap();
+        let (_, import) = parsed_args(&argv("--import-bots bots.json")).unwrap();
         assert_eq!(import, Some(PathBuf::from("bots.json")));
-        let (_, import) = parse(&argv("--sign-in --import-bots bots.json --device-name s")).unwrap();
+        let (_, import) = parsed_args(&argv("--sign-in --import-bots bots.json --device-name s")).unwrap();
         assert_eq!(import, Some(PathBuf::from("bots.json")));
-        assert_eq!(parse(&argv("--import-bots bots.json")).unwrap().0, Command::Serve);
+        assert_eq!(parsed_args(&argv("--import-bots bots.json")).unwrap().0, Command::Serve { web: None });
         // It still conflicts with the exclusive ops, which exit after saving.
-        assert!(parse(&argv("--sign-out --import-bots bots.json")).is_err());
+        assert!(parsed_args(&argv("--sign-out --import-bots bots.json")).is_err());
+    }
+
+    #[test]
+    fn serve_web_flags_parse_with_same_rules_as_desktop() {
+        let web = |port: u16, host: Option<&str>, allowed: &[&str]| CliWeb {
+            port,
+            host: host.map(|host| host.parse().unwrap()),
+            allowed_hosts: allowed.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        let parse_web = |flags: &str| parse_with_web_env(&argv(flags), None, None, None);
+        for flags in ["--port 8080", "--port=8080", "-p 8080", "-p=8080", "--web-port 8080", "--web-port=8080"] {
+            assert_eq!(
+                parse_web(flags),
+                Ok((Command::Serve { web: Some(web(8080, None, &[])) }, None)),
+                "{flags}",
+            );
+        }
+        assert_eq!(
+            parse_web("--port 1 --host 0.0.0.0 --allowed-host Box.Local --allowed-host=box2.local"),
+            Ok((Command::Serve {
+                web: Some(web(1, Some("0.0.0.0"), &["box.local", "box2.local"])),
+            }, None)),
+        );
+        assert_eq!(
+            parse_web("--allowed-host a.ts.net --web-host ::1 --host [::1] --web-port 2"),
+            Ok((Command::Serve {
+                web: Some(web(2, Some("::1"), &["a.ts.net"])),
+            }, None)),
+        );
+        assert_eq!(
+            parse_web("--port 1 --host [::1]"),
+            Ok((Command::Serve {
+                web: Some(web(1, Some("::1"), &[])),
+            }, None)),
+        );
+        // Environment fallbacks pair with one another; explicit flags win over them.
+        assert_eq!(
+            parse_with_web_env(&argv(""), Some("8787"), Some("0.0.0.0"), Some("my-mac.ts.net, box.local")),
+            Ok((Command::Serve {
+                web: Some(web(8787, Some("0.0.0.0"), &["my-mac.ts.net", "box.local"])),
+            }, None)),
+        );
+        assert_eq!(
+            parse_with_web_env(&argv("-p 1"), Some("2"), Some("0.0.0.0"), Some("env.ts.net")),
+            Ok((Command::Serve {
+                web: Some(web(1, None, &[])),
+            }, None)),
+        );
+        assert_eq!(parse_with_web_env(&argv("--import-bots bots.json --port 3"), None, None, None),
+            Ok((Command::Serve { web: Some(web(3, None, &[])) }, Some(PathBuf::from("bots.json")))));
+        // The web flags do not change the other serve subcommands or disable import checks.
+        assert_eq!(parse_web("--sign-in --device-name s"),
+            Ok((Command::SignIn { name: Some("s".into()) }, None)));
+        assert_eq!(parse_web("--import-bots bots.json --sign-in"),
+            Ok((Command::SignIn { name: None }, Some(PathBuf::from("bots.json")))));
+        assert!(parse_web("--sign-out --port 1").is_err());
+    }
+
+    #[test]
+    fn serve_web_flags_reject_invalid_values_and_combinations() {
+        let parse_web = |flags: &str| parse_with_web_env(&argv(flags), None, None, None);
+        assert_eq!(parse_web("--port"), Err("--port needs a value.".into()));
+        assert_eq!(parse_web("-p"), Err("-p needs a value.".into()));
+        for (flags, expected) in [
+            ("--port x", "`x` is not a port (0-65535; 0 picks a free one)."),
+            ("--port 65536", "`65536` is not a port (0-65535; 0 picks a free one)."),
+            ("--port=-1", "`-1` is not a port (0-65535; 0 picks a free one)."),
+            ("-p x", "`x` is not a port (0-65535; 0 picks a free one)."),
+            ("-p=70000", "`70000` is not a port (0-65535; 0 picks a free one)."),
+            ("--host 0.0.0.0", "--host requires --port."),
+            ("--web-host=::1", "--host requires --port."),
+            ("--allowed-host box.local", "--allowed-host requires --port."),
+        ] {
+            assert_eq!(parse_web(flags), Err(expected.to_owned()), "{flags}");
+        }
+        assert_eq!(parse_web("--port 1 --allowed-host box.local --allowed-host BOX.local"),
+            Err("`box.local` is listed twice.".into()));
+        assert!(parse_web("--port 1 --allowed-host bad/name").is_err());
+        assert!(parse_web("--port 1 --host nope").is_err());
+        assert!(parse_web("--port 8080 --unknown").unwrap_err().contains("Unknown flag `--unknown`."));
+        assert!(parse_web("--port 8080 --sign-out").unwrap_err().contains("Web server flags only work with serving."));
+        // Plain serve still has no web configuration and the legacy unknown-flag error.
+        assert_eq!(parse_with_web_env(&argv(""), None, None, None).unwrap().0, Command::Serve { web: None });
     }
 
     #[test]
@@ -2954,7 +3271,7 @@ mod tests {
             .find(|line| line.starts_with("Usage:"))
             .unwrap();
         for alias in ["--help", "-h"] {
-            assert_eq!(parse(&argv(alias)), Err(text.clone()), "{alias} is accepted by parse");
+            assert_eq!(parsed_args(&argv(alias)), Err(text.clone()), "{alias} is accepted by parse");
             assert!(usage.contains(alias), "{alias} is in Usage");
             assert!(text.lines().any(|line| line.starts_with("  --help, -h") && line.contains(alias)), "{alias} has a help detail");
         }
@@ -2971,6 +3288,15 @@ mod tests {
             "--inspect-bot-capabilities",
             "--ask-bot-capability",
             "--sync-bots",
+            "--port",
+            "-p",
+            "--web-port",
+            "--host",
+            "--web-host",
+            "--allowed-host",
+            "PANDACODE_WEB_PORT",
+            "PANDACODE_WEB_HOST",
+            "PANDACODE_WEB_ALLOWED_HOSTS",
             "xvfb-run",
         ] {
             assert!(text.contains(flag), "{flag}");
@@ -3007,7 +3333,7 @@ mod tests {
     #[test]
     fn serve_rejects_legacy_superagent_commands_before_runtime_setup() {
         for command in [
-            Command::Serve,
+            Command::Serve { web: None },
             Command::SignIn { name: None },
             Command::SignOut,
             Command::FullAccess { enabled: true },
@@ -3301,10 +3627,10 @@ mod tests {
 
     #[test]
     fn ops_conflict() {
-        assert!(parse(&argv("--sign-in --sign-out")).is_err());
-        assert!(parse(&argv("--full-access --no-full-access")).is_err());
-        assert!(parse(&argv("--sign-out --full-access")).is_err());
+        assert!(parsed_args(&argv("--sign-in --sign-out")).is_err());
+        assert!(parsed_args(&argv("--full-access --no-full-access")).is_err());
+        assert!(parsed_args(&argv("--sign-out --full-access")).is_err());
         // A name with a lone op is fine, in either order.
-        assert!(parse(&argv("--sign-in --device-name x")).is_ok());
+        assert!(parsed_args(&argv("--sign-in --device-name x")).is_ok());
     }
 }

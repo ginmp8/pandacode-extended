@@ -12,9 +12,16 @@ Nothing changes for the desktop app. `pandacode` with no arguments is the ordina
 `pandacode serve …` is the host. A host can serve Connect clients (when signed in), a local
 web UI in any browser (`--port`, see [Local web UI](#local-web-ui---port)), or both.
 
-When signed in, an explicit `serve` invocation enables Connect and hosting even if the
-saved desktop Connect switch was off. Web-only serving without a Connect sign-in remains
-available.
+When signed in, an explicit Connect-only `serve` invocation (without `--port`) enables
+Connect and hosting even if the saved desktop Connect switch was off. A web-only
+`serve --port` invocation never requires or changes PandaCode Connect hosting, even when
+Connect is configured and signed in. If the web listener cannot start or the hidden main
+webview is missing, serve fails closed: it prints a clear error, cleans up (stopping any
+web listener and closing the hidden webview), and exits nonzero — no leftover listener and
+no ghost Connect host. Startup is not mutation-free: an explicitly requested
+`--import-bots` is applied before the web listener starts and remains applied if listener
+startup or a later Connect-enable step fails; only the web listener and Connect hosting
+state are rolled back, and re-applying the same file converges.
 
 ## SuperAgent is desktop-only
 
@@ -199,23 +206,36 @@ which is how you ask a server over SSH what it is running.
 ## Local web UI (`--port`)
 
 ```sh
-pandacode serve --port 8787        # or -p 8787; 0 picks a free port
+pandacode serve --port 8787        # or -p 8787 / --web-port 8787; 0 picks a free port
 ```
 
-serves the live PandaCode workspace over HTTP + WebSocket on `127.0.0.1:<PORT>` by default
-and prints its address to stdout:
+`serve` accepts the same web-server flags as the desktop app: `--port` / `-p` /
+`--web-port <PORT>`, `--host` / `--web-host <ADDR>`, and repeatable `--allowed-host <NAME>`
+(separate value or `--flag=value`, including `-p=8080`), with the environment fallbacks
+`PANDACODE_WEB_PORT`, `PANDACODE_WEB_HOST` and comma-separated
+`PANDACODE_WEB_ALLOWED_HOSTS`. It serves the live PandaCode workspace over HTTP + WebSocket
+on `127.0.0.1:<PORT>` by default and prints its address to stdout:
 
 ```text
 http://127.0.0.1:8787/#token=<token>
 ```
 
 Open that URL in a browser to get the full PandaCode UI, driving the same tasks, queue and
-providers as the host. It works on its own, with no PandaCode Connect sign-in. When you are
-signed in, Connect hosting runs alongside it.
+providers as the host. It works on its own, with no PandaCode Connect configuration or
+sign-in required, and a web-only `serve --port` invocation never requires or changes
+PandaCode Connect hosting. When Connect hosting is already enabled and signed in, it runs
+alongside it. If the web listener cannot start or the hidden `main` webview is missing,
+serve fails closed with a clear error and a nonzero exit after cleanup (no leftover
+listener and no ghost host). An explicitly requested `--import-bots` runs before the web
+listener starts and stays applied if listener startup or a later Connect-enable step
+fails; only the web listener and Connect hosting state are rolled back (re-applying the
+same file converges). On a headless host the `main` webview stays hidden and blank
+(`about:blank`) because the web API replays its commands through it; a plain `serve` still
+closes that window.
 
-- `--host <ADDR>` picks the bind address (default `127.0.0.1`). The recommended way to
-  reach a server's web UI from another machine is to keep the loopback default and tunnel
-  over SSH:
+- `--host <ADDR>` (or `--web-host <ADDR>`) picks the bind address (default `127.0.0.1`).
+  The recommended way to reach a server's web UI from another machine is to keep the
+  loopback default and tunnel over SSH:
 
   ```sh
   ssh -L 8787:127.0.0.1:8787 build-server   # then open the printed URL locally
@@ -228,9 +248,9 @@ signed in, Connect hosting runs alongside it.
   On a private network such as Tailscale or WireGuard you can instead bind the machine's
   address on that interface (`--host 100.x.y.z`): WireGuard encrypts the traffic, and
   nothing is exposed as plain HTTP on your LAN. Avoid `--host 0.0.0.0` on untrusted
-  networks: pages, API calls and the token all travel as **unencrypted HTTP**.
-  `--host` (and `--allowed-host`) without `--port` is refused, by `serve` and the desktop
-  app alike.
+  networks: pages, API calls and the token all travel as **unencrypted HTTP**, and a
+  non-loopback bind prints that exposure warning to stderr. `--host` (and `--allowed-host`)
+  without `--port` is refused, by `serve` and the desktop app alike.
 - **The bind address persists.** **Settings → Connections → Remote access → Web access**
   saves the chosen address next to the port in `web-server.json` (as `host`; absent means
   `127.0.0.1`). A saved server therefore restarts on the same address, and turning Web
@@ -335,7 +355,8 @@ Security:
    virtual X server; PandaCode shows nothing).
 2. Install and log in each agent CLI (`claude`, `codex`, …) and `gh` (pull-request links
    and private clones use it), with the server's own logins.
-3. Sign in (above), then enable the service:
+3. Sign in (above) for PandaCode Connect, or skip sign-in for a web-only host started
+   with `--port` (or `PANDACODE_WEB_PORT`), then enable the service:
 
 ```ini
 # /etc/systemd/system/pandacode.service
@@ -442,10 +463,13 @@ pandacode serve --import-bots bots.json
   `signing_secret` and a `config.phoneNumberId`; web needs nothing).
 - Secret values are inline or `"env:NAME"`, read from the environment at import — put the
   tokens in the systemd unit's `Environment=`/`EnvironmentFile=`, not in the file.
-- `--import-bots` is a startup, one-shot action: it runs once when this `serve` starts.
-  A crash-guard restart deliberately drops the flag and its file rather than replaying
-  them (re-applying converges, but every restart re-importing is not wanted). Re-run the
-  command, or restart the unit that carries the flag, after editing the file.
+- `--import-bots` is a startup, one-shot action: it runs once when this `serve` starts,
+  before a `--port` web listener starts. If listener startup or a later Connect-enable
+  step fails, the import stays applied; only the web listener and Connect hosting state
+  are rolled back, and re-applying the same file converges. A crash-guard restart
+  deliberately drops the flag and its file rather than replaying them (re-applying
+  converges, but every restart re-importing is not wanted). Re-run the command, or
+  restart the unit that carries the flag, after editing the file.
 - Importing is idempotent: bots match by name (existing profiles are updated), channels
   by kind+label, schedules by title, and rules by pattern (an edited decision replaces
   the old rule) — re-applying converges, so keep the file in version control and

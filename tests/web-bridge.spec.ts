@@ -11,21 +11,33 @@ import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 type Controls = {
   fail: Map<string, { status: number; body: unknown; closeFirst?: number }>;
   refuseSockets: boolean;
+  localMode: boolean;
   beforeReply?: (command: string, args: Record<string, unknown>) => Promise<void> | void;
 };
-type WebPage = { page: Page; subscriptions: Set<string>; commands: string[]; socket: () => WebSocketRoute; controls: Controls };
+type OpenOptions = { local?: boolean; hash?: string; ready?: boolean };
+type WebPage = { page: Page; subscriptions: Set<string>; commands: string[]; invokeAuth: (string | undefined)[]; authFrames: { type: string; token?: string; local?: boolean }[]; socket: () => WebSocketRoute; controls: Controls };
 
-async function openWebMode(page: Page, host = page): Promise<WebPage> {
+async function openWebMode(page: Page, host = page, options: OpenOptions = {}): Promise<WebPage> {
   await page.route(url => url.pathname === '/', async route => {
     const response = await route.fetch();
     const html = (await response.text()).replace('<head>', '<head><meta name="pandacode-web" content="1"/>');
     await route.fulfill({ response, body: html });
   });
-  await page.route('**/api/auth', route => route.fulfill({ status: 200, body: '' }));
   const commands: string[] = [];
-  const controls: Controls = { fail: new Map(), refuseSockets: false };
+  const invokeAuth: (string | undefined)[] = [];
+  const controls: Controls = { fail: new Map(), refuseSockets: false, localMode: Boolean(options.local) };
+  await page.route('**/api/auth', async route => {
+    if (controls.localMode) {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, local: true, remote: false }) });
+      return;
+    }
+    const auth = route.request().headers()['authorization'];
+    const ok = auth === 'Bearer test-token';
+    await route.fulfill({ status: ok ? 200 : 401, body: '' });
+  });
   let current: WebSocketRoute | undefined;
   await page.route('**/api/invoke', async route => {
+    invokeAuth.push(route.request().headers()['authorization']);
     const { command, args } = route.request().postDataJSON() as { command: string; args: Record<string, unknown> };
     commands.push(command);
     const failure = controls.fail.get(command);
@@ -43,22 +55,30 @@ async function openWebMode(page: Page, host = page): Promise<WebPage> {
     await route.fulfill({ status: 200, contentType: 'application/json', body: reply.value === undefined ? '' : JSON.stringify(reply.value) });
   });
   const subscriptions = new Set<string>();
+  const authFrames: { type: string; token?: string; local?: boolean }[] = [];
   await page.routeWebSocket(/\/api\/events$/, ws => {
     if (controls.refuseSockets) { void ws.close({ code: 4000, reason: 'Unavailable' }); return; }
     current = ws;
     subscriptions.clear();
     ws.onMessage(message => {
-      const frame = JSON.parse(String(message)) as { type: string; token?: string; event?: string };
-      if (frame.type === 'auth') ws.send(JSON.stringify({ type: frame.token === 'test-token' ? 'ready' : 'error' }));
+      const frame = JSON.parse(String(message)) as { type: string; token?: string; local?: boolean; event?: string };
+      if (frame.type === 'auth') {
+        authFrames.push(frame);
+        const ok = frame.local === true ? controls.localMode : frame.token === 'test-token';
+        ws.send(JSON.stringify({ type: ok ? 'ready' : 'error' }));
+      }
       else if (frame.type === 'subscribe' && frame.event) subscriptions.add(frame.event);
       else if (frame.type === 'unsubscribe' && frame.event) subscriptions.delete(frame.event);
     });
   });
-  await page.goto('/#token=test-token');
-  await page.locator('#navigation .task-item').first().waitFor();
-  // Once the app has subscribed to the session list, the startup subscriptions are in.
-  await expect.poll(() => subscriptions.has('sessions-changed')).toBe(true);
-  return { page, subscriptions, commands, socket: () => current!, controls };
+  const hash = options.hash !== undefined ? options.hash : '#token=test-token';
+  await page.goto(`/${hash}`);
+  if (options.ready !== false) {
+    await page.locator('#navigation .task-item').first().waitFor();
+    // Once the app has subscribed to the session list, the startup subscriptions are in.
+    await expect.poll(() => subscriptions.has('sessions-changed')).toBe(true);
+  }
+  return { page, subscriptions, commands, invokeAuth, authFrames, socket: () => current!, controls };
 }
 
 const selected = (page: Page) => page.locator('#navigation .task-item.selected');
@@ -805,6 +825,112 @@ test.describe('web mode', () => {
     expect(await page.evaluate(() => sessionStorage.getItem('pandacode.web.token'))).toBe('test-token');
   });
 
+  test('local-only fresh browser connects with no token, special URL, or Authorization and reconnects after reload and restart', async ({ page }) => {
+    const logs: string[] = [];
+    const authHeaders: (string | undefined)[] = [];
+    page.on('console', message => logs.push(message.text()));
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === '/api/auth') authHeaders.push(request.headers()['authorization']);
+    });
+    const web = await openWebMode(page, page, { local: true, hash: '' });
+    expect(new URL(page.url()).hash).toBe('');
+    expect(page.url()).not.toContain('#token=');
+    expect(page.url()).not.toContain('#pair=');
+    await expect(page.locator('dialog.web-auth-gate')).toHaveCount(0);
+    expect(web.authFrames.length).toBeGreaterThan(0);
+    expect(web.authFrames.every(frame => frame.type === 'auth' && frame.local === true && frame.token === undefined)).toBe(true);
+    expect(web.invokeAuth.length).toBeGreaterThan(0);
+    expect(web.invokeAuth.every(auth => auth === undefined)).toBe(true);
+    expect(authHeaders.length).toBeGreaterThan(0);
+    expect(authHeaders.every(auth => auth === undefined)).toBe(true);
+    const stored = await page.evaluate(() => ({
+      session: JSON.stringify(Object.fromEntries(Object.entries(sessionStorage))),
+      local: JSON.stringify(Object.fromEntries(Object.entries(localStorage))),
+    }));
+    expect(stored.session).not.toContain('pandacode.web.token');
+    expect(stored.session).not.toContain('test-token');
+    expect(stored.local).not.toContain('test-token');
+    const cookies = await page.context().cookies();
+    expect(cookies.find(item => item.name === 'pandacode_local')).toBeUndefined();
+    expect(logs.join('\n')).not.toContain('test-token');
+
+    // Reload with no fragment: the same-machine local-only browser reconnects without a token.
+    await page.reload();
+    await expect.poll(() => web.subscriptions.has('sessions-changed')).toBe(true);
+    await expect.poll(() => web.authFrames.at(-1)).toEqual({ type: 'auth', local: true });
+    const framesAfterReload = web.authFrames.length;
+
+    // Simulate a server restart: the event socket drops and reconnects locally with no credential.
+    await disconnect(web);
+    web.controls.refuseSockets = false;
+    await expect.poll(() => web.authFrames.length).toBeGreaterThan(framesAfterReload);
+    await expect.poll(() => web.authFrames.at(-1)).toEqual({ type: 'auth', local: true });
+    await expect.poll(() => web.subscriptions.has('sessions-changed')).toBe(true);
+    expect(web.invokeAuth.every(auth => auth === undefined)).toBe(true);
+    expect(authHeaders.every(auth => auth === undefined)).toBe(true);
+    await expect(page.locator('dialog.web-auth-gate')).toHaveCount(0);
+  });
+
+  test('local-only restart clears a stale stored token and an old #token link without showing the gate', async ({ page }) => {
+    await page.addInitScript(() => { sessionStorage.setItem('pandacode.web.token', 'stale-local-token'); });
+    const web = await openWebMode(page, page, { local: true, hash: '' });
+    await expect(page.locator('dialog.web-auth-gate')).toHaveCount(0);
+    expect(await page.evaluate(() => sessionStorage.getItem('pandacode.web.token'))).toBeNull();
+    expect(web.authFrames.length).toBeGreaterThan(0);
+    expect(web.authFrames.every(frame => frame.type === 'auth' && frame.local === true && frame.token === undefined)).toBe(true);
+    expect(web.invokeAuth.every(auth => auth === undefined)).toBe(true);
+    // Opening an old #token link on the restarted local-only server also clears the token
+    // (a fresh document load, not just a same-document fragment navigation).
+    await page.goto('/#token=stale-link-token');
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('#navigation .task-item').first().waitFor();
+    await expect.poll(() => web.subscriptions.has('sessions-changed')).toBe(true);
+    expect(new URL(page.url()).hash).toBe('');
+    expect(await page.evaluate(() => sessionStorage.getItem('pandacode.web.token'))).toBeNull();
+    await expect(page.locator('dialog.web-auth-gate')).toHaveCount(0);
+    await expect.poll(() => web.authFrames.at(-1)).toEqual({ type: 'auth', local: true });
+    expect(web.invokeAuth.every(auth => auth === undefined)).toBe(true);
+  });
+
+  test('an open token-mode tab reconnects locally without the gate after the server restarts local-only', async ({ page }) => {
+    const web = await openWebMode(page);
+    expect(await page.evaluate(() => sessionStorage.getItem('pandacode.web.token'))).toBe('test-token');
+    expect(web.authFrames.at(-1)).toEqual({ type: 'auth', token: 'test-token' });
+    // Server restart in local-only mode: old token socket closes 4001 and auth route is local-only.
+    web.controls.localMode = true;
+    await web.socket().close({ code: 4001, reason: 'Server restarted local-only' });
+    await expect.poll(() => web.authFrames.length).toBeGreaterThan(1);
+    await expect.poll(() => web.authFrames.at(-1)).toEqual({ type: 'auth', local: true });
+    await expect(page.locator('dialog.web-auth-gate')).toHaveCount(0);
+    expect(await page.evaluate(() => sessionStorage.getItem('pandacode.web.token'))).toBeNull();
+    await expect.poll(() => web.subscriptions.has('sessions-changed')).toBe(true);
+    await page.evaluate(async () => { const bridge = await import('/src/bridge.ts'); await bridge.call('list_sessions'); });
+    await expect.poll(() => web.invokeAuth.at(-1)).toBeUndefined();
+  });
+
+  test('Remote access on localhost shows the token gate and connects with the token', async ({ page }) => {
+    const web = await openWebMode(page, page, { local: false, hash: '', ready: false });
+    const gate = page.locator('dialog.web-auth-gate');
+    await expect(gate).toBeVisible();
+    await expect(gate).toContainText('Connect to PandaCode');
+    await expect(gate).toContainText('Remote access');
+    expect(new URL(page.url()).hash).toBe('');
+    expect(web.authFrames).toEqual([]);
+    await gate.locator('input').fill('wrong-token');
+    await gate.getByRole('button', { name: 'Connect' }).click();
+    await expect(gate).toContainText('not accepted');
+    await gate.locator('input').fill('test-token');
+    await gate.getByRole('button', { name: 'Connect' }).click();
+    await expect(gate).toHaveCount(0);
+    await page.locator('#navigation .task-item').first().waitFor();
+    await expect.poll(() => web.subscriptions.has('sessions-changed')).toBe(true);
+    await expect.poll(() => web.authFrames.at(-1)).toEqual({ type: 'auth', token: 'test-token' });
+    expect(web.authFrames.every(frame => frame.local !== true)).toBe(true);
+    expect(web.invokeAuth.length).toBeGreaterThan(0);
+    expect(web.invokeAuth.every(auth => auth === 'Bearer test-token')).toBe(true);
+    expect(await page.evaluate(() => sessionStorage.getItem('pandacode.web.token'))).toBe('test-token');
+  });
+
   test('desktop navigation events never switch the task open in a browser tab', async ({ page }) => {
     const { subscriptions, socket } = await openWebMode(page);
     expect(subscriptions.has('overlay-open-task')).toBe(false);
@@ -851,7 +977,7 @@ test.describe('web mode', () => {
 
   test('web access: New token refused by the server asks for the new token instead of hanging', async ({ page }) => {
     const { controls } = await openWebMode(page);
-    await page.evaluate(() => import('/src/preview.ts' as string).then(preview => preview.invoke('web_server_configure', { enabled: true })));
+    await page.evaluate(() => import('/src/preview.ts' as string).then(preview => preview.invoke('web_server_configure', { enabled: true, remote: true, persist: true })));
     // Another client rotated first: the server closes this tab's socket (4001) and refuses our rotation (401).
     controls.fail.set('web_server_rotate_token', { status: 401, body: { error: 'Invalid access token.' }, closeFirst: 4001 });
     await page.getByRole('button', { name: 'Settings', exact: true }).click();

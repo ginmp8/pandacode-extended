@@ -90,36 +90,257 @@ const flush = async (times = 6) => { for (let i = 0; i < times; i++) await new P
 let instance = 0;
 
 /** `routes` maps a path to (request) => Response. Returns the loaded module and recorded requests. */
-async function load(routes, initialToken = 'tok1') {
-  const store = new Map();
+async function load(routes, initialToken = 'tok1', options = {}) {
+  const store = new Map(Object.entries(options.session ?? {}));
+  const local = new Map();
   const storage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)), removeItem: key => store.delete(key) };
+  const localStore = { getItem: key => local.get(key) ?? null, setItem: (key, value) => local.set(key, String(value)), removeItem: key => local.delete(key), get length() { return local.size; }, key: index => [...local.keys()][index] ?? null, clear: () => local.clear() };
   const win = new EventTarget();
   win.sessionStorage = storage;
+  win.localStorage = localStore;
   globalThis.window = win;
   globalThis.document = { querySelector: () => null, body: { append() {} }, activeElement: null };
-  globalThis.location = { hash: initialToken ? `#token=${initialToken}` : '', pathname: '/', search: '', protocol: 'http:', host: '127.0.0.1:4242' };
+  const hash = options.hash !== undefined ? options.hash : initialToken ? `#token=${initialToken}` : '';
+  globalThis.location = { hash, pathname: '/', search: '', protocol: 'http:', host: '127.0.0.1:4242' };
   globalThis.history = { replaceState: (_state, _title, url) => { globalThis.location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; } };
   globalThis.WebSocket = FakeSocket;
   FakeSocket.all = [];
   const requests = [];
   globalThis.fetch = async (path, init = {}) => {
-    const request = { path, auth: init.headers?.Authorization, body: init.body ? JSON.parse(init.body) : undefined };
+    const headers = init.headers ?? {};
+    const request = { path, method: init.method ?? 'GET', headers, auth: headers.Authorization ?? headers.authorization, body: init.body ? JSON.parse(init.body) : undefined, credentials: init.credentials, cache: init.cache };
     requests.push(request);
     const route = routes[path];
     if (!route) throw new TypeError('network down');
     return route(request);
   };
   const mod = await import(`../src/web-bridge.ts?transport=${++instance}`);
-  return { mod, requests, store, win };
+  return { mod, requests, store, local, win };
 }
 
 const okAuth = { '/api/auth': () => new Response('', { status: 200 }) };
+const localOk = () => json({ ok: true, local: true });
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 
 test('the token moves from the fragment to sessionStorage and out of the address bar', async () => {
   const { store } = await load(okAuth, 'abc');
   assert.equal(store.get('pandacode.web.token'), 'abc');
   assert.equal(globalThis.location.hash, '');
+});
+
+test('a fresh local-only browser authenticates without a token, cookie, pair URL or Authorization header', async () => {
+  const routes = {
+    '/api/auth': localOk,
+    '/api/invoke': () => json({ pong: true }),
+  };
+  const { mod, requests, store, local } = await load(routes, null, { hash: '' });
+  assert.deepEqual(await mod.webInvoke('list_sessions'), { pong: true });
+  assert.equal(mod.isLocalWebAuth(), true);
+  assert.equal(globalThis.location.hash, '');
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  assert.equal(local.size, 0);
+  const auth = requests.find(request => request.path === '/api/auth');
+  assert.equal(auth.method, 'POST');
+  assert.equal(auth.auth, undefined);
+  assert.equal(auth.credentials, 'same-origin');
+  assert.equal(auth.cache, 'no-store');
+  const invoke = requests.find(request => request.path === '/api/invoke');
+  assert.equal(invoke.auth, undefined);
+  assert.equal(invoke.headers.Authorization, undefined);
+  assert.equal(invoke.credentials, 'same-origin');
+  assert.equal(invoke.cache, 'no-store');
+  assert.equal(requests.filter(request => request.path === '/api/local/pair').length, 0);
+});
+
+test('a stale stored token in local-only mode is cleared and reconnects locally without the gate', async () => {
+  const routes = {
+    '/api/auth': request => {
+      assert.equal(request.auth, 'Bearer old-token');
+      return json({ ok: true, local: true });
+    },
+    '/api/invoke': () => json({ pong: true }),
+  };
+  const { mod, requests, store, local } = await load(routes, null, { hash: '', session: { 'pandacode.web.token': 'old-token' } });
+  assert.deepEqual(await mod.webInvoke('list_sessions'), { pong: true });
+  assert.equal(mod.isLocalWebAuth(), true);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  assert.equal(local.size, 0);
+  const invoke = requests.find(request => request.path === '/api/invoke');
+  assert.equal(invoke.auth, undefined);
+  assert.equal(invoke.headers.Authorization, undefined);
+  await mod.webListen('agent-event', () => {});
+  await flush();
+  const ws = FakeSocket.all[0];
+  ws.serverOpen();
+  assert.deepEqual(ws.sent[0], { type: 'auth', local: true });
+});
+
+test('an old #token link on a local-only server is cleared and connects locally without the gate', async () => {
+  const routes = {
+    '/api/auth': localOk,
+    '/api/invoke': () => json({ pong: true }),
+  };
+  const { mod, store } = await load(routes, null, { hash: '#token=old-link-token' });
+  assert.equal(globalThis.location.hash, '');
+  assert.deepEqual(await mod.webInvoke('ping'), { pong: true });
+  assert.equal(mod.isLocalWebAuth(), true);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+});
+
+test('a remote-mode token reply still requires the token and keeps sessionStorage auth', async () => {
+  const routes = {
+    '/api/auth': request => request.auth === 'Bearer tok1' ? json({ ok: true, local: false, remote: true }) : json({ error: 'Invalid access token.' }, 401),
+    '/api/invoke': () => json({ ok: true }),
+  };
+  const { mod, store, requests } = await load(routes, 'tok1');
+  assert.deepEqual(await mod.webInvoke('ping'), { ok: true });
+  assert.equal(mod.isLocalWebAuth(), false);
+  assert.equal(store.get('pandacode.web.token'), 'tok1');
+  assert.equal(requests.find(request => request.path === '/api/invoke').auth, 'Bearer tok1');
+});
+
+test('a token-mode socket receiving 4001 from a now-local-only server reconnects with local auth without the gate', async () => {
+  let localOnly = false;
+  const authCalls = [];
+  const routes = {
+    '/api/auth': request => {
+      authCalls.push(request.auth);
+      if (localOnly) return json({ ok: true, local: true });
+      return request.auth === 'Bearer tok1' ? json({ ok: true, local: false, remote: true }) : json({ error: 'Invalid access token.' }, 401);
+    },
+    '/api/invoke': () => json(true),
+  };
+  const { mod, store } = await load(routes, 'tok1');
+  await mod.webInvoke('ping');
+  assert.equal(mod.isLocalWebAuth(), false);
+  await mod.webListen('agent-event', () => {});
+  await flush();
+  const first = FakeSocket.all[0];
+  first.serverOpen();
+  assert.deepEqual(first.sent[0], { type: 'auth', token: 'tok1' });
+  first.serverSend({ type: 'ready' });
+  // The server restarts in local-only mode: the old token socket gets 4001.
+  localOnly = true;
+  first.serverClose(4001);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  await flush();
+  const second = FakeSocket.all.at(-1);
+  assert.notEqual(second, first, 'it reconnects');
+  second.serverOpen();
+  assert.deepEqual(second.sent[0], { type: 'auth', local: true });
+  assert.equal(mod.isLocalWebAuth(), true);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  assert.equal(authCalls.at(-1), undefined, 'the local-only probe sent no Bearer token');
+});
+
+test('a reload with local-only mode reconnects without a token or Authorization header', async () => {
+  const { mod, requests, store } = await load({
+    '/api/auth': localOk,
+    '/api/invoke': () => json({ ok: true }),
+  }, null, { hash: '' });
+  assert.deepEqual(await mod.webInvoke('list_sessions'), { ok: true });
+  assert.equal(mod.isLocalWebAuth(), true);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  const auth = requests.find(request => request.path === '/api/auth');
+  assert.equal(auth.auth, undefined);
+  assert.equal(auth.credentials, 'same-origin');
+  assert.equal(auth.cache, 'no-store');
+  const invoke = requests.find(request => request.path === '/api/invoke');
+  assert.equal(invoke.auth, undefined);
+  assert.equal(invoke.credentials, 'same-origin');
+  assert.equal(invoke.cache, 'no-store');
+  assert.equal(requests.filter(request => request.path === '/api/local/pair').length, 0);
+});
+
+test('local-only mode authenticates the event stream with {type:"auth",local:true} and reconnects the same way', async t => {
+  const { mod } = await load({ '/api/auth': localOk, '/api/invoke': () => json(true) }, null, { hash: '' });
+  await mod.webInvoke('ping');
+  assert.equal(mod.isLocalWebAuth(), true);
+  await mod.webListen('agent-event', () => {});
+  await flush();
+  const first = FakeSocket.all[0];
+  first.serverOpen();
+  assert.deepEqual(first.sent[0], { type: 'auth', local: true });
+  first.serverSend({ type: 'ready' });
+  assert.deepEqual(first.sent[1], { type: 'subscribe', event: 'agent-event' });
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    first.serverClose(1006);
+    t.mock.timers.tick(BACKOFF_BASE_MS + BACKOFF_JITTER_MS);
+    await flush();
+    const second = FakeSocket.all.at(-1);
+    assert.notEqual(second, first);
+    second.serverOpen();
+    assert.deepEqual(second.sent[0], { type: 'auth', local: true });
+  } finally { t.mock.timers.reset(); }
+});
+
+test('a 4001 on a local socket clears local auth, rechecks the current mode, and never reuses a credential', async () => {
+  const { mod, requests, store } = await load({ '/api/auth': localOk, '/api/invoke': () => json(true) }, null, { hash: '' });
+  await mod.webInvoke('ping');
+  const off = await mod.webListen('agent-event', () => {});
+  await flush();
+  const ws = FakeSocket.all[0];
+  ws.serverOpen();
+  assert.deepEqual(ws.sent[0], { type: 'auth', local: true });
+  ws.serverSend({ type: 'ready' });
+  ws.serverClose(4001);
+  assert.equal(mod.isLocalWebAuth(), false);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  await flush();
+  assert.equal(requests.filter(request => request.path === '/api/local/pair').length, 0, 'no pairing endpoint or ticket is involved');
+  assert.equal(requests.filter(request => request.path === '/api/auth').length >= 2, true, 'it rechecks the current server mode');
+  off();
+});
+
+test('a local-only 401 on token rotation fails at once and clears local mode', async () => {
+  const { mod, requests, store } = await load({
+    '/api/auth': localOk,
+    '/api/invoke': () => json({ error: 'Local access ended.' }, 401),
+  }, null, { hash: '' });
+  await assert.rejects(mod.webInvoke('web_server_rotate_token'), /Local access ended\./);
+  assert.equal(mod.isLocalWebAuth(), false);
+  assert.equal(store.get('pandacode.web.token'), undefined);
+  const invokes = requests.filter(request => request.path === '/api/invoke');
+  assert.equal(invokes.length, 1, 'not retried');
+  assert.equal(invokes[0].auth, undefined);
+});
+
+test('a local-only 401 marked ran never resends a command that already took effect', async () => {
+  let invokes = 0;
+  const { mod, requests } = await load({
+    '/api/auth': localOk,
+    '/api/invoke': () => {
+      invokes++;
+      return json({ error: 'Local access ended while request was running.', ran: true }, 401);
+    },
+  }, null, { hash: '' });
+  await assert.rejects(mod.webInvoke('send_message', { text: 'hi' }), /Local access ended while request was running\./);
+  assert.equal(invokes, 1, 'send_message ran once and was never retried');
+  assert.equal(requests.filter(request => request.path === '/api/invoke' && request.body.command === 'send_message').length, 1);
+  assert.equal(mod.isLocalWebAuth(), false);
+});
+
+test('adoptWebToken switches a local-only tab to token auth and Bearer requests', async () => {
+  const { mod, store, requests } = await load({ '/api/auth': localOk, '/api/invoke': () => json(true) }, null, { hash: '' });
+  await mod.webInvoke('ping');
+  await mod.webListen('agent-event', () => {});
+  await flush();
+  const old = FakeSocket.all[0];
+  old.serverOpen();
+  assert.deepEqual(old.sent[0], { type: 'auth', local: true });
+  old.serverSend({ type: 'ready' });
+  assert.equal(mod.adoptWebToken('http://127.0.0.1:4242/#token=tok2'), true);
+  assert.equal(mod.isLocalWebAuth(), false);
+  assert.equal(store.get('pandacode.web.token'), 'tok2');
+  await flush();
+  const fresh = FakeSocket.all.at(-1);
+  assert.notEqual(fresh, old);
+  fresh.serverOpen();
+  assert.deepEqual(fresh.sent[0], { type: 'auth', token: 'tok2' });
+  await mod.webInvoke('ping');
+  assert.equal(requests.at(-1).auth, 'Bearer tok2');
 });
 
 test('webInvoke posts the command and returns parsed JSON', async () => {

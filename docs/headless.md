@@ -198,132 +198,215 @@ which is how you ask a server over SSH what it is running.
 
 ## Local web UI (`--port`)
 
+PandaCode's web UI runs on loopback by default in **local-only** mode: an ordinary browser
+on the same computer opens it directly, with no token, cookie, pairing step or special
+launch URL, and reconnects after a reload or server restart without credentials.
+
 ```sh
-pandacode serve --port 8787        # or -p 8787; 0 picks a free port
+pandacode --port 8787              # desktop binary: start/move the local-only server
+pandacode serve --port 8787        # headless host: local-only web UI, no Connect sign-in needed
 ```
 
-serves the live PandaCode workspace over HTTP + WebSocket on `127.0.0.1:<PORT>` by default
-and prints its address to stdout:
+The desktop app starts the local-only listener by default on its saved/default port
+(`47322`) when it launches; an explicit saved stop keeps it off. `--port`/`--web-port`
+(or `-p` for `serve`) starts or moves it for that session only and prints only the plain
+loopback address:
 
 ```text
-http://127.0.0.1:8787/#token=<token>
+PandaCode web UI listening on http://127.0.0.1:8787
 ```
 
-Open that URL in a browser to get the full PandaCode UI, driving the same tasks, queue and
-providers as the host. It works on its own, with no PandaCode Connect sign-in. When you are
-signed in, Connect hosting runs alongside it.
+The printed address is safe to open in a browser on this computer. Local-only mode never
+prints, stores or requires a bearer token, pairing ticket, cookie or session file.
 
-- `--host <ADDR>` picks the bind address (default `127.0.0.1`). The recommended way to
-  reach a server's web UI from another machine is to keep the loopback default and tunnel
-  over SSH:
+### Local-only mode (default)
 
-  ```sh
-  ssh -L 8787:127.0.0.1:8787 build-server   # then open the printed URL locally
-  ```
+- **Loopback only.** The server binds `127.0.0.1` by default (an explicit loopback `--host`,
+  such as `::1`, is allowed). It never binds a LAN/public address while Remote access is
+  off. A non-loopback `--host`/`PANDACODE_WEB_HOST`, a non-loopback saved legacy host, or
+  trusted host names are rejected/ignored for local-only startup; trusted names require
+  Remote access.
+- **Strict same-machine admission.** Requests are admitted without credentials only from a
+  loopback peer to a loopback listener, with an exact loopback `Host` (`localhost` or the
+  bound loopback literal) naming the bound port, a matching `Origin` when present, and
+  **no forwarding headers** (`Forwarded`, `Via`, `X-Forwarded`, `X-Forwarded-*`,
+  `X-Original-*`, `X-Rewrite-*`, `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP`,
+  `Client-IP`, `Fastly-Client-IP`, `Proxy-Client-IP`, `WL-Proxy-Client-IP`, `X-Client-IP`,
+  `X-Cluster-Client-IP`, `X-Envoy-External-Address`, `X-ProxyUser-Ip`). Detectable
+  forwarding, a wrong `Host`, an SSH-tunnel-like `Host` on a different local port, or a
+  cross-site `Origin` is refused with `403` rather than treated as local identity.
+  `Host`/`Origin`/DNS-rebinding/CSRF checks, the command ACL and native approvals are
+  preserved.
+- **Loopback relay limitation.** Loopback isolation assumes a direct same-machine browser.
+  An externally configured same-machine proxy/relay that rewrites `Host` to the loopback
+  authority and strips forwarding headers is indistinguishable from a local process and can
+  defeat local-only admission. Do not put such a relay in front of local-only mode; turn on
+  Remote access (which requires the token) for proxied exposure.
+- **Same-machine trust limitation.** Loopback peer/`Host` checks are **not** a boundary
+  against another local process or malware running as the same OS user: any such process can
+  reach loopback, control the app or read its data directory. Local-only mode is a
+  convenience and exposure boundary, not isolation from a compromised local account.
+- **No persistent local credential.** There is no pairing endpoint (`/api/local/pair` is
+  gone), no `pandacode_local` cookie, no `web-local-sessions.json` session store, no launch
+  ticket and no `web_server_local_launch`/`web_server_revoke_local` command. An old
+  pairing-session file left by an earlier build is ignored and never accepted; existing
+  user/task data is untouched.
 
-  The local port does not have to match the remote one: with
-  `ssh -L 9000:127.0.0.1:8787 build-server`, open the printed URL with `8787` changed to
-  `9000`.
+### Remote access (explicit, OFF by default)
 
-  On a private network such as Tailscale or WireGuard you can instead bind the machine's
-  address on that interface (`--host 100.x.y.z`): WireGuard encrypts the traffic, and
-  nothing is exposed as plain HTTP on your LAN. Avoid `--host 0.0.0.0` on untrusted
-  networks: pages, API calls and the token all travel as **unencrypted HTTP**.
-  `--host` (and `--allowed-host`) without `--port` is refused, by `serve` and the desktop
-  app alike.
-- **The bind address persists.** **Settings → Connections → Remote access → Web access**
-  saves the chosen address next to the port in `web-server.json` (as `host`; absent means
-  `127.0.0.1`). A saved server therefore restarts on the same address, and turning Web
-  access off and on again keeps it instead of falling back to loopback. A command-line
-  `--host` or `PANDACODE_WEB_HOST` applies to that run only; the command line itself never
-  saves it, and Settings only writes an address it actually saves.
-- **Trusted host names (`--allowed-host`).** A listener normally only answers a `Host` that
-  is the bound address (or loopback); a DNS name is refused with `403`. Add the names it
-  should accept with the repeatable `--allowed-host <NAME>` flag, or the comma-separated
-  `PANDACODE_WEB_ALLOWED_HOSTS` environment variable (trimmed; empty entries ignored).
-  `--allowed-host` needs `--port`, and the environment list pairs only with
-  `PANDACODE_WEB_PORT`, exactly like `PANDACODE_WEB_HOST`. Names are bare DNS names or IP
-  literals: no scheme, port, path or wildcard, stored lowercased, at most 32. The same list
-  can be set in Settings, where it applies immediately without restarting the listener or
-  rotating the token. A trusted name never weakens anything else: it is only an *additional*
-  `Host`, the bearer token is still required on every API and WebSocket call, and a present
-  `Origin` must still match `Host` exactly.
-- **MagicDNS and Tailscale Serve.** Keep the loopback bind and put a TLS terminator in front
-  of it, then trust the name it forwards:
+Remote access is one explicit setting, **OFF by default**, in
+`web-server.json` (`remote`) and **Settings → Connections → Remote access → Web access**.
+A saved config from an earlier build without that `remote` flag loads local-only: its old
+non-loopback `host` and trusted names are not used or inferred as remote.
+
+- **Every new request needs the token, including localhost.** While Remote access is on,
+  `POST /api/auth`, `POST /api/invoke` and new `GET /api/events` WebSockets all require the
+  existing 256-bit bearer token; local loopback context is not authentication, and the old
+  local cookie/session is gone. Missing/wrong tokens fail (`401`), are rate limited per IP,
+  and rotation still works. Missing `Host`/`Origin`/CSRF protection, trusted-host rules and
+  the command ACL are unchanged.
+- **Explicit CLI/headless opt-in.** Add `--remote` with `--port` (or with
+  `PANDACODE_WEB_PORT` for the desktop/headless environment) to start that session in
+  Remote mode; a CLI `--port` session stays local-only unless `--remote` is given. A
+  non-loopback `--host` or any `--allowed-host` now requires `--remote`; otherwise it is
+  refused. `--host`/`--allowed-host` still require `--port`. In Remote mode the CLI prints
+  the token link (e.g. `http://127.0.0.1:8787/#token=<token>`) so it can be opened on
+  another machine, and warns when a non-loopback bind is plain HTTP. The token link is a
+  credential: keep service/terminal logs private and rotate the token if a log was shared.
+- **Remote ON does not imply LAN exposure.** Enabling Remote access keeps the listener on
+  loopback unless a bind address is explicitly chosen. Binding `0.0.0.0` or a private
+  WireGuard/Tailscale address exposes plain HTTP (and the access token) to that network:
+  prefer loopback plus an SSH tunnel (`ssh -L 8787:127.0.0.1:8787 <host>`) or Tailscale
+  Serve/a TLS reverse proxy with a trusted host name. Avoid `0.0.0.0` on untrusted
+  networks.
+- **Trusted host names (`--allowed-host`).** Only meaningful with Remote access on. A
+  listener normally answers a `Host` that is the bound address (or loopback); any other DNS
+  name is `403`. Add trusted names with the repeatable `--allowed-host <NAME>` flag (with
+  `--remote`) or the comma-separated `PANDACODE_WEB_ALLOWED_HOSTS` environment variable
+  (trimmed; empty entries ignored; pairs only with `PANDACODE_WEB_PORT` and requires
+  `--remote`). Names are bare DNS names or IP literals: no scheme, port, path or wildcard,
+  stored lowercased, at most 32. The same list can be set in desktop Settings, where it
+  applies immediately without restarting the listener or rotating the token. A trusted name
+  never weakens anything else: it is only an *additional* `Host`, the bearer token is still
+  required on every API/WebSocket call, and a present `Origin` must still match `Host`
+  exactly.
+- **MagicDNS and Tailscale Serve.** Keep the loopback bind, enable Remote access, and put a
+  TLS terminator in front, then trust the name it forwards:
 
   ```sh
   tailscale serve --bg 8787   # HTTPS for this machine's MagicDNS name -> 127.0.0.1:8787
-  pandacode serve --port 8787 --allowed-host my-mac.tailXXXX.ts.net
+  pandacode serve --port 8787 --remote --allowed-host my-mac.tailXXXX.ts.net
   ```
 
-  The printed link then starts with `https://my-mac.tailXXXX.ts.net` with no port: a
-  trusted name over a loopback bind reaches PandaCode through a TLS terminator such as
-  Tailscale Serve, whose public port is usually 443, not the local bind port. The same
-  works for any reverse proxy that terminates TLS and forwards to the loopback bind:
-  add the public name as a trusted host.
-- **The URL is a credential.** Holding the token gives full control of this PandaCode
-  session as the host user — starting coding agents, running terminal commands, and
-  reading or editing workspace files. `serve --port` prints the full `#token=` URL to
-  stdout, so it lands in journald or whatever log your service manager keeps. A
-  `pandacode --port` handed off to a running desktop app prints it to that running
-  instance's stdout too. Keep those service and launch logs private, and rotate the token
-  (see below) if a log was ever shared.
-- **Desktop app too.** The desktop session can be served the same way: `pandacode --port
-  <PORT>` (or `--web-port <PORT>`), `PANDACODE_WEB_PORT=<PORT>`, or **Settings →
-  Connections → Remote access → Web access**. On macOS the binary is inside the app bundle:
+  The printed link then starts with `https://my-mac.tailXXXX.ts.net` with no port (a name
+  reaches a loopback bind through a TLS terminator such as Tailscale Serve, whose public
+  port is usually 443). The same works for any reverse proxy that terminates TLS and
+  forwards to loopback with that trusted name. Remember the loopback relay limitation
+  above applies to local-only mode, not to Remote mode's token requirement.
+- **Desktop app and CLI handoff.** The desktop binary accepts `--port <PORT>`,
+  `--web-port <PORT>`, `PANDACODE_WEB_PORT=<PORT>`, and `--remote` (session-only flags;
+  saved settings are unchanged). On macOS the binary is inside the app bundle:
 
   ```sh
   /Applications/PandaCode.app/Contents/MacOS/pandacode --port 8787
+  /Applications/PandaCode.app/Contents/MacOS/pandacode --port 8787 --remote
   ```
 
-  The `--port` / `--web-port` flags also reach a desktop app that is already running: the
-  second `pandacode --port <PORT>` process hands the request to the running app and exits
-  silently in that terminal, printing nothing. The running instance starts its web server
-  (or moves it to the new port), and its desktop window shows the outcome: a notification
-  with **Copy link** and **Open** on success, or an error toast if the port could not be
-  used. It also updates **Settings → Connections → Remote access → Web access**.
-  `PANDACODE_WEB_PORT`, `PANDACODE_WEB_HOST` and `PANDACODE_WEB_ALLOWED_HOSTS` only apply
-  when they launch a new instance. `PANDACODE_WEB_HOST` and `PANDACODE_WEB_ALLOWED_HOSTS`
-  apply only together with `PANDACODE_WEB_PORT`: a `--port` passed on the command line
-  binds loopback and trusts nothing unless `--host` / `--allowed-host` are given too. The
-  browser and the desktop window then show the same live session.
+  When a desktop app is already running, a second `pandacode --port ...` (local-only or
+  with `--remote`) hands the request to the running app through the existing Tauri
+  single-instance same-user channel and exits silently in that terminal; the running
+  instance starts/moves the server and shows a desktop notification (with **Open** and
+  **Copy link**) or an error toast if the port could not be used. `PANDACODE_WEB_PORT`,
+  `PANDACODE_WEB_HOST` and `PANDACODE_WEB_ALLOWED_HOSTS` apply only when they launch a new
+  instance; environment host/trusted names pair only with the environment port and require
+  `--remote` for non-loopback/trusted values. A CLI session never inherits a saved bind
+  address or saved trusted host names: even with `--remote`, it binds loopback
+  (`127.0.0.1` unless an explicit `--host` says otherwise) and trusts no names unless
+  `--host`/`--allowed-host` (or their environment equivalents) are supplied, while the
+  saved config stays untouched.
+- **Settings and runtime mode switch.** Settings exposes the **Remote access** switch
+  (off = local-only loopback/no token; on = token required for every browser, including
+  this computer), plus port, status, **New token** rotation in Remote mode and stop/start.
+  Bind address and trusted host names are only shown/used while Remote access is on. A web
+  tab cannot change Remote access, the bind address or trusted host names — those are
+  desktop/native-IPC only (the server enforces `403` even with a valid tab token).
+  On a loopback bind, flipping Remote access ON/OFF applies live without restarting the
+  listener or rotating the token: existing local WebSockets and in-flight local requests
+  continue in their original local scope until they finish/close (they never become a
+  reusable credential or remote authority), while every new HTTP request or WebSocket
+  follows the current mode. Turning Remote OFF restores local-only admission for new
+  loopback connections; existing token sockets remain bounded by their token. Turning
+  Remote OFF while the listener is bound non-loopback is refused with a clear error and
+  stays authenticated (fail closed) — change the bind address to loopback first. Port or
+  bind changes still restart the listener as before.
+- **Desktop Open.** In local-only mode, **Open** and **Copy link** use the plain loopback
+  URL with no token. In Remote mode they use/keep the token link; **New token** rotates it
+  and ends other token-authenticated sessions immediately (locally established sockets are
+  unaffected). Rotation does **not** undo lasting changes a previous token holder may have
+  made: bots, schedules, Connect device grants, saved Web-access settings, or files/commands
+  run through agents or the terminal.
+- **Headless `serve`.** `pandacode serve --port <PORT>` starts the local-only web UI
+  without requiring PandaCode Connect sign-in or configuration (when signed in, Connect
+  hosting also runs alongside it). `--remote`, `--host`, `--allowed-host` and
+  `PANDACODE_WEB_PORT`/`PANDACODE_WEB_HOST`/`PANDACODE_WEB_ALLOWED_HOSTS` follow the same
+  local-only default and explicit-Remote rules; `serve` also accepts `-p <port>` and
+  `--port=<port>`.
 
 Security:
 
-- Each session gets a fresh 256-bit access token: 64 hex characters from the OS random
-  number generator (`OsRng`). It travels in the URL fragment
-  (`#token=…`), which browsers never send to the server. The page strips it from the address
-  bar on load (`replaceState`) and keeps it in `sessionStorage`, but the browser's history
-  may still record the first `#token=` URL: rotate the token (or clear that history) if
-  you ever share the browser profile.
-- Every API call carries it as a `Bearer` token, compared in constant time. Failed
-  attempts are counted per IPv4 address or IPv6 `/64` prefix and answered with `429` once
-  there are too many, while a request with the valid token always passes. The primary
-  defense against guessing is the 256-bit random token itself.
+- In Remote mode each session gets a fresh 256-bit access token: 64 hex characters from
+  the OS random number generator (`OsRng`). It travels in the URL fragment (`#token=…`),
+  which browsers never send to the server. The page strips it from the address bar on load
+  (`replaceState`) and keeps it in `sessionStorage`, but the browser's history may still
+  record the first `#token=` URL: rotate the token (or clear that history) if you ever
+  share the browser profile. Local-only mode issues and prints no token and needs no
+  fragment.
+- In Remote mode every new API call and WebSocket carries the `Bearer` token, compared in
+  constant time. Failed attempts are counted per IPv4 address or IPv6 `/64` prefix and
+  answered with `429` once there are too many, while a valid credential always passes. The
+  primary defense against guessing is the 256-bit random secret itself. In local-only mode
+  no credential is issued; admission is the strict loopback context above.
 - Remote peers share a 256-slot connection pool, separate from the 128-slot loopback
   pool, so remote traffic cannot lock out local or SSH-tunnelled access. On an
   off-loopback bind, unauthenticated peers can still fill the remote pool.
-- On loopback the `Host` header must name the loopback address, which blocks DNS
-  rebinding. A non-loopback bind also restricts `Host` to the bound address (on `0.0.0.0`
-  or `::`, to IP literals and `localhost`), so a public domain rebound to the machine is
-  refused too. A configured trusted name is accepted in addition, on either kind of bind,
-  but only that exact name and never without the token. When an API or WebSocket request
+- On loopback the `Host` header must name the loopback address (DNS rebinding). A
+  non-loopback bind restricts `Host` to the bound address (on `0.0.0.0` or `::`, to IP
+  literals and `localhost`), so a public domain rebound to the machine is refused too. A
+  configured trusted name is accepted in addition, on either kind of bind, but only that
+  exact name and never without the token (Remote mode). When an API or WebSocket request
   carries an `Origin` header, it must name exactly the same host and port as `Host`.
-  Requests without one, such as non-browser clients, still need the bearer token.
+  Local-only also rejects any detectable forwarding header.
 - No CORS wildcard, and pages are served with a strict Content Security Policy.
-- Browser tabs can change the port, stop the server or rotate the token, but cannot change
-  its listen address (`host`) or its trusted host names through the API. Those are the
-  same class of exposure change and stay desktop-only. That block is defense in depth, not
-  a privilege boundary: anyone holding the token already has full control of the session,
-  terminals and coding agents included (see above). Commands that only make sense on the host
-  machine (voice input from its microphone, the embedded browser, the native clipboard,
-  revealing or opening files, tray window controls) are refused over the web API.
-- The token can be rotated on demand (**New token** in Settings → Connections → Remote
-  access → Web access), which ends every other browser session immediately. Rotating from
-  a browser tab keeps that tab signed in and ends all the others. Rotation does **not**
-  undo lasting changes a previous token holder may have made: bots, schedules, Connect
-  device grants, saved Web access auto-start settings, or files and commands run through
-  agents or the terminal. Review those if a token leaked.
+- Browser tabs can change the port, stop the server (in local-only or with a valid Remote
+  token) or rotate the token in Remote mode, but cannot change Remote access, the listen
+  address (`host`) or trusted host names through the API — those exposure changes are
+  desktop-only and refused with `403`. That block is defense in depth, not a privilege
+  boundary for a token holder: a valid bearer token already has full control of the
+  session, terminals and coding agents (see above). Commands that only make sense on the
+  host machine (voice input from its microphone, the embedded browser, the native
+  clipboard, revealing or opening files, tray window controls) are refused over the web
+  API.
+- **Packaged smoke check.** `scripts/packaged-web-smoke.mjs` (Linux only) launches a
+  supplied packaged binary in an isolated temporary `HOME`/`XDG_*`/profile, on a free
+  loopback port and a **private session D-Bus it starts itself** (never the caller's
+  session bus, so same-identifier single-instance cannot hand off to a running app),
+  verifies the terminal output is the plain local-only URL (no token/#pair), opens a fresh
+  ordinary browser profile against that URL, confirms HTTP/UI access and cookie/token-free
+  reload/restart reconnection, refuses port `8787`, canonicalizes the binary and refuses
+  the production Rook path, and cleans up the private bus. Run it only with an isolated
+  packaged artifact, for example:
+
+  ```sh
+  xvfb-run -a node scripts/packaged-web-smoke.mjs --binary /path/to/packaged/pandacode
+  xvfb-run -a node scripts/packaged-web-smoke.mjs --binary /path/to/packaged/pandacode --check
+  ```
+
+  `--check` verifies the guards, Chrome/Chromium and private-bus setup without launching
+  the binary. It requires `dbus-daemon` and refuses non-Linux platforms because
+  same-identifier single-instance isolation is not proven there.
+
+  It never touches the running production PandaCode/Rook app, its data/profile or port
+  `8787`.
 
 ## Linux server
 
@@ -355,7 +438,7 @@ WantedBy=multi-user.target
 ```
 
 - `ExecStart` is the whole launch, on every boot: repeat every flag the host must keep there,
-  such as `--port 8787`, `--host` or `--device-name`. The crash guard is off under systemd,
+  such as `--port 8787`, `--remote`, `--host` or `--device-name`. The crash guard is off under systemd,
   so its relaunch flags are not involved; edit the unit to change what a restart keeps.
 - Set `RestartSec=` (for example `5s`) and a `StartLimitIntervalSec=`/`StartLimitBurst=`
   pair: `Restart=always` otherwise retries a host that keeps failing immediately, in a tight
@@ -501,8 +584,11 @@ their machines through server restarts.
 
 Unless systemd runs it as a service, `serve` starts the crash guard (once the app is built,
 before its run loop): after a crash it restarts `serve` with the serving modifiers from the
-original launch — `--port`/`-p`, `--host`, `--device-name` and `--allowed-host` keep their
-values and order, so a host started with `--port 8787` comes back with its web UI. One-shot
+original launch — `--port`/`-p`/`--web-port`, `--host`/`--web-host`, `--device-name`,
+`--allowed-host` and boolean `--remote` keep their values and order, including long
+`--flag=value` forms (duplicates of `--remote` are dropped), so a host started with
+`--port 8787 --remote` or `--port=8787 --remote` comes back with the same web UI mode and
+bind/trusted-host settings. One-shot
 flags are dropped instead: `--sign-in`, `--sign-out`, `--full-access`, `--no-full-access`,
 `--export-bots`, and `--import-bots <file>` (the file was applied at the original start; a
 restart does not replay it). The restarted host appends all its output (including its

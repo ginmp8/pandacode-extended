@@ -76,7 +76,9 @@ pub fn restart_mark(args: impl IntoIterator<Item = String>) -> Option<u64> {
 
 /// Flags that say *how* a `serve` hosts, kept with their values across a guard restart: a
 /// host started with `--port 8787` must come back serving the web UI, not as a plain host.
-const SERVE_VALUE_FLAGS: &[&str] = &["--port", "-p", "--host", "--device-name", "--allowed-host"];
+const SERVE_VALUE_FLAGS: &[&str] = &["--port", "-p", "--web-port", "--host", "--web-host", "--device-name", "--allowed-host"];
+/// Boolean serving modifiers kept across a `serve` restart (in their original order, once).
+const SERVE_BOOL_FLAGS: &[&str] = &["--remote"];
 
 /// Ops that exit after doing their work once, so a restart must never replay them.
 const SERVE_ONE_SHOT: &[&str] = &["--sign-in", "--sign-out", "--full-access", "--no-full-access", "--export-bots"];
@@ -105,12 +107,30 @@ pub fn relaunch_args(mode: Mode, original: &[String], crashed_at: u64) -> Vec<St
 /// than turned into a usage error.
 fn serve_args_to_restart(original: &[String]) -> Vec<String> {
     let mut kept = vec!["serve".to_string()];
+    let mut seen_bool: Vec<&str> = Vec::new();
     let mut index = 0;
     while index < original.len() {
         let arg = original[index].as_str();
         if arg == "serve" || is_restart_flag(arg) || SERVE_ONE_SHOT.contains(&arg) {
             index += 1;
             continue;
+        }
+        if SERVE_BOOL_FLAGS.contains(&arg) {
+            if !seen_bool.contains(&arg) {
+                kept.push(arg.to_owned());
+                seen_bool.push(arg);
+            }
+            index += 1;
+            continue;
+        }
+        if let Some((flag, value)) = arg.split_once('=') {
+            if flag.starts_with("--") && SERVE_VALUE_FLAGS.contains(&flag) {
+                if !value.is_empty() {
+                    kept.push(arg.to_owned());
+                }
+                index += 1;
+                continue;
+            }
         }
         if SERVE_VALUE_FLAGS.contains(&arg) {
             if let Some(value) = original.get(index + 1).filter(|value| !value.starts_with('-')) {
@@ -351,6 +371,39 @@ mod tests {
     fn serve_relaunch_replaces_old_restart_marks() {
         let original = strings(&["serve", "--crash-restart=5", "--port", "8787", "--crash-restart"]);
         assert_eq!(relaunch_args(Mode::Serve, &original, 10), strings(&["serve", "--port", "8787", "--crash-restart=10"]));
+    }
+
+    #[test]
+    fn serve_relaunch_preserves_remote_and_long_equals_forms() {
+        assert_eq!(
+            relaunch_args(Mode::Serve, &strings(&["serve", "--port", "8787", "--remote"]), 11),
+            strings(&["serve", "--port", "8787", "--remote", "--crash-restart=11"])
+        );
+        assert_eq!(
+            relaunch_args(Mode::Serve, &strings(&["serve", "--port=8787", "--remote"]), 12),
+            strings(&["serve", "--port=8787", "--remote", "--crash-restart=12"])
+        );
+        assert_eq!(
+            relaunch_args(
+                Mode::Serve,
+                &strings(&["serve", "--remote", "--port=8787", "--host=0.0.0.0", "--allowed-host=box.local", "--remote"]),
+                13
+            ),
+            strings(&["serve", "--remote", "--port=8787", "--host=0.0.0.0", "--allowed-host=box.local", "--crash-restart=13"])
+        );
+        assert_eq!(
+            relaunch_args(
+                Mode::Serve,
+                &strings(&["serve", "--web-port=9000", "--web-host=::1", "--allowed-host", "tail.ts.net", "--remote"]),
+                14
+            ),
+            strings(&["serve", "--web-port=9000", "--web-host=::1", "--allowed-host", "tail.ts.net", "--remote", "--crash-restart=14"])
+        );
+        // Empty long values and bare --remote=... are not accepted by serve; drop them.
+        assert_eq!(
+            relaunch_args(Mode::Serve, &strings(&["serve", "--port=", "--host=", "--remote=1", "--port=8787", "--remote"]), 15),
+            strings(&["serve", "--port=8787", "--remote", "--crash-restart=15"])
+        );
     }
 
     #[test]

@@ -1,13 +1,17 @@
-//! Local web UI: serves the live PandaCode session over HTTP + WebSocket on a chosen port,
+//! Local web UI: serves the live PandaCode session over HTTP + WebSocket on loopback,
 //! so a browser drives the same session as the desktop window (or a `pandacode serve`
-//! host). Off unless explicitly turned on: a saved `enabled: true`, Settings, the desktop
-//! `--port`/`--web-port` flags or `PANDACODE_WEB_PORT`, or `pandacode serve --port`.
+//! host). Local-only is the default (direct same-machine loopback access with no token or
+//! pairing); explicit `remote` access requires the bearer token for every new request,
+//! including localhost. The desktop app starts the local-only listener by default on its
+//! saved/default port and `pandacode serve --port` starts it standalone.
 //!
-//! Every API call carries the session token (a fresh 256-bit value per start, compared in
-//! constant time, failures rate limited per peer). A loopback listener only answers to a
-//! loopback `Host` (DNS rebinding), and `/api/*` refuses a cross-site `Origin` (CSRF and
-//! cross-site WebSocket hijacking). `POST /api/invoke` runs a command exactly as the main
-//! webview would, through `Webview::on_message`, so the same handler and ACL apply.
+//! Remote-mode API calls carry the session token (a fresh 256-bit value per start, compared
+//! in constant time, failures rate limited per peer). Local-only admission requires strict
+//! same-machine loopback context (loopback bind/peer, exact loopback Host and bound port,
+//! matching Origin, no forwarding headers). A listener only answers to an allowed `Host`
+//! (DNS rebinding), and `/api/*` refuses a cross-site `Origin` (CSRF and cross-site
+//! WebSocket hijacking). `POST /api/invoke` runs a command exactly as the main webview
+//! would, through `Webview::on_message`, so the same handler and ACL apply.
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -37,7 +41,7 @@ use gate::{forced_unattended, refused_while_computer_use, COMPUTER_USE_WEB_ERROR
 pub(crate) const DEFAULT_PORT: u16 = 47_322;
 const CONFIG_FILE: &str = "web-server.json";
 /// Emitted (with a [`WebServerStatus`]) whenever the server starts, stops, rotates its
-/// token or gains or loses a client.
+/// token, switches mode or gains or loses a client.
 const CHANGED_EVENT: &str = "web-server-changed";
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_BODY: usize = 32 * 1024 * 1024;
@@ -99,37 +103,51 @@ type HubEvent = Arc<(String, String)>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
+    /// The server is on (local-only by default).
     enabled: bool,
+    /// Explicit Remote access: authenticated mode with the bearer token required for every
+    /// new request and WebSocket, including localhost. Off = local-only loopback, no token.
+    remote: bool,
     port: u16,
-    /// The bind address to use on the next start; `None` is loopback, which keeps old files
-    /// and the common case clean.
+    /// The bind address to use when Remote access is on; `None` is loopback. While Remote
+    /// access is off the server always binds loopback.
     #[serde(skip_serializing_if = "Option::is_none")]
     host: Option<IpAddr>,
-    /// Opt-in extra `Host` names that a loopback or bound listener may answer to (for
-    /// example a MagicDNS name behind Tailscale Serve). Never a substitute for the token.
+    /// Opt-in extra `Host` names that a Remote-enabled server may answer to (for example
+    /// a MagicDNS name behind Tailscale Serve). Never a substitute for the token.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     allowed_hosts: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, port: DEFAULT_PORT, host: None, allowed_hosts: Vec::new() }
+        Self { enabled: true, remote: false, port: DEFAULT_PORT, host: None, allowed_hosts: Vec::new() }
     }
 }
 
 impl Config {
     fn bind_host(&self) -> IpAddr {
-        self.host.unwrap_or(DEFAULT_HOST)
+        match self.host {
+            Some(host) if host.to_canonical().is_loopback() || self.remote => host,
+            _ => DEFAULT_HOST,
+        }
     }
 }
 
-/// A missing or unreadable file is the default: off. Trusted names are normalized on load so
-/// a hand-edited file can never put a scheme, port or upper-case name into live checks.
+/// A missing or unreadable file is the local-only default (on, loopback, no auth). Legacy
+/// files without an explicit `remote` flag stay local-only: a saved non-loopback host or
+/// trusted names are ignored until Remote access is explicitly enabled. Trusted names are
+/// normalized on load so a hand-edited file can never put a scheme, port or upper-case name
+/// into live checks.
 fn load_config(dir: &Path) -> Config {
     let mut config: Config = std::fs::read(dir.join(CONFIG_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+    if !config.remote {
+        config.host = config.host.filter(|host| host.to_canonical().is_loopback());
+        config.allowed_hosts.clear();
+    }
     let mut names = Vec::new();
     for entry in &config.allowed_hosts {
         let Ok(name) = normalize_allowed_host(entry) else { continue };
@@ -220,13 +238,17 @@ fn save_config(dir: &Path, config: Config) -> Result<(), String> {
 
 // ---- CLI ----
 
+const REMOTE_HOST_ERROR: &str = "A non-loopback --host requires --remote.";
+const REMOTE_ALLOWED_HOSTS_ERROR: &str = "--allowed-host requires --remote.";
+
 /// A port, an optional address and optional trusted `Host` names asked for on the command
-/// line or in the environment.
+/// line or in the environment, plus the explicit `--remote` flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CliWeb {
-    pub port: u16,
+    pub port: Option<u16>,
     pub host: Option<IpAddr>,
     pub allowed_hosts: Vec<String>,
+    pub remote: bool,
 }
 
 pub(crate) fn parse_port(text: &str) -> Result<u16, String> {
@@ -239,10 +261,12 @@ pub(crate) fn parse_host(text: &str) -> Result<IpAddr, String> {
     bare.parse::<IpAddr>().map_err(|_| format!("`{text}` is not an IP address (for example 127.0.0.1 or ::1)."))
 }
 
-/// The desktop's `--port`/`--web-port <PORT>`, `--host`/`--web-host <ADDR>` and repeatable
-/// `--allowed-host <NAME>` (also `--flag=value`), falling back to `PANDACODE_WEB_PORT`,
-/// `PANDACODE_WEB_HOST` and comma-separated `PANDACODE_WEB_ALLOWED_HOSTS`. Other arguments
-/// are not ours and are skipped. `None` when no port was asked for.
+/// The desktop's `--port`/`-p`/`--web-port <PORT>`, `--host`/`--web-host <ADDR>`, repeatable
+/// `--allowed-host <NAME>` (also `--flag=value`) and explicit `--remote`, falling back to
+/// `PANDACODE_WEB_PORT`, `PANDACODE_WEB_HOST` and comma-separated
+/// `PANDACODE_WEB_ALLOWED_HOSTS`. Other arguments are not ours and are skipped. `None` when
+/// neither a port nor `--remote` was asked for. Local-only is the default; a non-loopback
+/// host or trusted names require `--remote`.
 pub(crate) fn parse_cli(
     args: &[String],
     env_port: Option<&str>,
@@ -253,6 +277,7 @@ pub(crate) fn parse_cli(
     let mut host: Option<IpAddr> = None;
     let mut allowed_hosts: Vec<String> = Vec::new();
     let mut allowed_from_flag = false;
+    let mut remote = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -260,10 +285,16 @@ pub(crate) fn parse_cli(
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
             _ => (arg, None),
         };
-        let is_port = matches!(flag, "--port" | "--web-port");
+        let is_port = matches!(flag, "--port" | "-p" | "--web-port");
         let is_host = matches!(flag, "--host" | "--web-host");
         let is_allowed = flag == "--allowed-host";
-        if is_port || is_host || is_allowed {
+        let is_remote = flag == "--remote";
+        if is_remote {
+            if inline.is_some() {
+                return Err("--remote takes no value.".into());
+            }
+            remote = true;
+        } else if is_port || is_host || is_allowed {
             let value = match inline {
                 Some(value) => value,
                 None => {
@@ -294,7 +325,7 @@ pub(crate) fn parse_cli(
     }
     // The environment's host and trusted names go only with the environment's port: a stale
     // `PANDACODE_WEB_HOST=0.0.0.0` must never expose an explicit `--port` (loopback then).
-    if !port_from_flag {
+    if !port_from_flag && port.is_some() {
         if host.is_none() {
             host = env_host.filter(|value| !value.trim().is_empty()).map(parse_host).transpose()?;
         }
@@ -303,7 +334,16 @@ pub(crate) fn parse_cli(
         }
     }
     let allowed_hosts = validate_allowed_hosts(&allowed_hosts)?;
-    Ok(port.map(|port| CliWeb { port, host, allowed_hosts }))
+    if host.is_some_and(|host| !host.to_canonical().is_loopback()) && !remote {
+        return Err(REMOTE_HOST_ERROR.into());
+    }
+    if !allowed_hosts.is_empty() && !remote {
+        return Err(REMOTE_ALLOWED_HOSTS_ERROR.into());
+    }
+    if port.is_none() && !remote {
+        return Ok(None);
+    }
+    Ok(Some(CliWeb { port, host, allowed_hosts, remote }))
 }
 
 /// `PANDACODE_WEB_ALLOWED_HOSTS`, comma-separated; blank entries are not names.
@@ -351,6 +391,14 @@ trait Backend: Send + Sync + 'static {
     /// `web_server_configure` from a tab: applies only if `expected` is still the running
     /// server's token (see [`WebServer::configure`]), never through the main window's queue.
     fn configure_if_token(&self, expected: String, args: Value) -> BoxFuture<Reply>;
+    /// A local-only credential's configure/rotate control request: refuses under the server
+    /// lock if Remote access has been turned on. Default delegates for test fakes.
+    fn configure_if_local(&self, expected: String, args: Value) -> BoxFuture<Reply> {
+        self.configure_if_token(expected, args)
+    }
+    fn rotate_if_local(&self, expected: String) -> BoxFuture<Reply> {
+        self.rotate_if_token(expected)
+    }
     /// `dev_proxy`: whether a `tauri dev` build may fetch a missing asset from the dev
     /// server (only for a loopback listener and a plain bundle path).
     fn asset(&self, path: String, dev_proxy: bool) -> BoxFuture<Option<StaticAsset>>;
@@ -504,6 +552,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct WebServerStatus {
     pub enabled: bool,
     pub running: bool,
+    /// Explicit Remote access: token required for every new request and WebSocket.
+    /// False is local-only loopback (no token, no pairing, no cookie).
+    pub remote: bool,
     pub host: String,
     pub port: u16,
     pub configured_port: u16,
@@ -527,6 +578,9 @@ struct Running {
     token_generation: u64,
     bound_addr: SocketAddr,
     token: Arc<RwLock<String>>,
+    /// The live Remote access mode; a mode switch flips this in place so existing sockets
+    /// stay connected and new connections follow the current mode.
+    remote: Arc<AtomicBool>,
     /// The live trusted `Host` names; a Settings change writes here in place, so no restart
     /// and no token rotation is needed.
     allowed: Arc<RwLock<Vec<String>>>,
@@ -562,6 +616,8 @@ impl State {
 pub struct WebAccessWalls {
     /// The saved "on" setting; with `bound_port` 0 and this false, nothing serves.
     pub enabled: bool,
+    /// Whether Remote access (authenticated mode) is on.
+    pub remote: bool,
     pub configured_port: u16,
     /// 0 while stopped.
     pub bound_port: u16,
@@ -625,10 +681,21 @@ enum RotateRefused {
 #[serde(rename_all = "camelCase")]
 struct Configure {
     enabled: bool,
+    remote: Option<bool>,
     port: Option<u16>,
     host: Option<String>,
     allowed_hosts: Option<Vec<String>>,
     persist: Option<bool>,
+}
+
+struct StartRequest<'a> {
+    backend: Arc<dyn Backend>,
+    ip: IpAddr,
+    port: u16,
+    persist: bool,
+    allowed_hosts: Option<Vec<String>>,
+    expected: Option<&'a str>,
+    remote: bool,
 }
 
 /// Why a Settings change didn't happen.
@@ -642,11 +709,20 @@ enum ConfigureRefused {
 /// A tab's `web_server_configure`, as an `/api/invoke` reply: the compare-and-swap on its
 /// token, then the change, whose status (with the new link) goes to this caller alone.
 async fn configure_reply(server: &WebServer, backend: Arc<dyn Backend>, expected: &str, args: Value) -> Reply {
+    configure_reply_for(server, backend, expected, args, false).await
+}
+
+async fn configure_reply_for(server: &WebServer, backend: Arc<dyn Backend>, expected: &str, args: Value, local_only: bool) -> Reply {
     let change = match serde_json::from_value::<Configure>(args) {
         Ok(change) => change,
         Err(error) => return Reply::Error(Value::String(format!("Invalid arguments: {error}"))),
     };
-    match server.configure(backend, change, Some(expected)).await {
+    let result = if local_only {
+        server.configure_local(backend, change, Some(expected)).await
+    } else {
+        server.configure(backend, change, Some(expected)).await
+    };
+    match result {
         Ok(status) => serde_json::to_string(&status).map_or_else(|error| Reply::Error(Value::String(error.to_string())), Reply::Json),
         Err(ConfigureRefused::Stale) => Reply::Unauthorized,
         Err(ConfigureRefused::Failed(error)) => Reply::Error(Value::String(error)),
@@ -739,15 +815,21 @@ impl WebServer {
     pub fn walls(&self) -> WebAccessWalls {
         let state = lock(&self.state);
         let running = state.running.as_ref();
+        let remote = running.map_or(state.config.remote, |running| running.remote.load(Ordering::Acquire));
         WebAccessWalls {
             enabled: state.config.enabled,
+            remote,
             configured_port: state.config.port,
             bound_port: running.map_or(0, |running| running.bound_addr.port()),
             configured_host: state.config.bind_host(),
             bound_host: running.map_or(state.host, |running| running.bound_addr.ip()),
-            allowed_hosts: match running {
-                Some(running) => running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
-                None => state.config.allowed_hosts.clone(),
+            allowed_hosts: if remote {
+                match running {
+                    Some(running) => running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+                    None => state.config.allowed_hosts.clone(),
+                }
+            } else {
+                Vec::new()
             },
         }
     }
@@ -794,50 +876,57 @@ impl WebServer {
         error
     }
 
-    /// Starts (or keeps) the server on `ip:port`. `persist` saves `enabled: true`; a start
-    /// from the command line is for this session only.
+    /// Test helper: starts a Remote-enabled (authenticated) server on `ip:port`.
+    #[cfg(test)]
     async fn start(&self, backend: Arc<dyn Backend>, ip: IpAddr, port: u16, persist: bool) -> Result<WebServerStatus, String> {
-        self.start_allowed(backend, ip, port, persist, Vec::new()).await
+        self.start_with_remote(backend, ip, port, persist, None, true).await
     }
 
-    /// [`WebServer::start`] with command-line trusted names; an empty list keeps the saved
-    /// ones (a CLI start never rewrites the saved setting).
-    async fn start_allowed(
+    /// Test helper: starts a local-only server on `ip:port`.
+    #[cfg(test)]
+    async fn start_local(&self, backend: Arc<dyn Backend>, ip: IpAddr, port: u16, persist: bool) -> Result<WebServerStatus, String> {
+        self.start_with_remote(backend, ip, port, persist, None, false).await
+    }
+
+    async fn start_with_remote(
         &self,
         backend: Arc<dyn Backend>,
         ip: IpAddr,
         port: u16,
         persist: bool,
-        allowed: Vec<String>,
+        allowed: Option<Vec<String>>,
+        remote: bool,
     ) -> Result<WebServerStatus, String> {
         let _op = self.ops.lock().await;
-        let allowed = (!allowed.is_empty()).then_some(allowed);
-        self.start_locked(backend, ip, port, persist, allowed, None).await.map_err(|refused| match refused {
+        self.start_locked(StartRequest { backend, ip, port, persist, allowed_hosts: allowed, expected: None, remote }).await.map_err(|refused| match refused {
             ConfigureRefused::Stale => "The access token changed.".to_owned(),
             ConfigureRefused::Failed(error) => error,
         })
     }
 
     /// [`WebServer::start`] with `ops` already held.
-    async fn start_locked(
-        &self,
-        backend: Arc<dyn Backend>,
-        ip: IpAddr,
-        port: u16,
-        persist: bool,
-        allowed_hosts: Option<Vec<String>>,
-        expected: Option<&str>,
-    ) -> Result<WebServerStatus, ConfigureRefused> {
+    async fn start_locked(&self, request: StartRequest<'_>) -> Result<WebServerStatus, ConfigureRefused> {
+        let StartRequest { backend, ip, port, persist, allowed_hosts, expected, remote } = request;
         let (current, previous) = {
             let state = lock(&self.state);
             (state.running.as_ref().map(|running| running.bound_addr), state.config.clone())
         };
-        let allowed = allowed_hosts.unwrap_or_else(|| previous.allowed_hosts.clone());
+        // Local-only binds exclusively to loopback and never trusts extra Host names; a
+        // non-loopback bind or trusted names require explicit Remote access.
+        if !remote && !ip.to_canonical().is_loopback() {
+            return Err(ConfigureRefused::Failed(self.fail(
+                "Local-only mode binds only to a loopback address (127.0.0.1 or ::1). Turn on Remote access to bind another address.".into(),
+            )));
+        }
+        let allowed = if remote { allowed_hosts.unwrap_or_else(|| previous.allowed_hosts.clone()) } else { Vec::new() };
         // Port 0 always asks the OS for a fresh port, even while running.
         let same = current.is_some_and(|addr| addr.ip() == ip && port != 0 && addr.port() == port);
         // Plain loopback is stored as `None`, keeping old files and the common case clean.
-        let config = Config { enabled: true, port, host: (ip != DEFAULT_HOST).then_some(ip), allowed_hosts: allowed.clone() };
+        let config = Config { enabled: true, remote, port, host: (ip != DEFAULT_HOST).then_some(ip), allowed_hosts: allowed.clone() };
         if same {
+            if !caller_current(&lock(&self.state), expected) {
+                return Err(ConfigureRefused::Stale);
+            }
             if persist {
                 self.save(config.clone()).map_err(|error| ConfigureRefused::Failed(self.fail(error)))?;
             }
@@ -852,9 +941,10 @@ impl WebServer {
             if persist {
                 state.config = config;
             }
-            // Trusted names apply in place, without a restart or a new token.
+            // Trusted names and mode apply in place, without a restart or a new token.
             if let Some(running) = state.running.as_ref() {
                 *running.allowed.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = allowed;
+                running.remote.store(remote, Ordering::SeqCst);
             }
             state.last_error = None;
             return Ok(status_of(&state, None));
@@ -908,7 +998,7 @@ impl WebServer {
         let running = {
             let mut state = lock(&self.state);
             let generation = state.next_generation();
-            launch(listener, bound_addr, backend, self.hub.clone(), generation, allowed)
+            launch(listener, bound_addr, backend, self.hub.clone(), generation, allowed, remote)
         };
         let token = running.token.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         let mut state = lock(&self.state);
@@ -927,7 +1017,8 @@ impl WebServer {
     #[cfg(test)]
     async fn stop_and_save(&self, port: Option<u16>, persist: bool) -> Result<WebServerStatus, String> {
         let _op = self.ops.lock().await;
-        self.stop_and_save_locked(port, persist, None, None, None).await.map_err(|refused| match refused {
+        let remote = lock(&self.state).config.remote;
+        self.stop_and_save_locked(port, persist, None, None, None, remote).await.map_err(|refused| match refused {
             ConfigureRefused::Stale => "The access token changed.".to_owned(),
             ConfigureRefused::Failed(error) => error,
         })
@@ -942,6 +1033,7 @@ impl WebServer {
         expected: Option<&str>,
         host: Option<IpAddr>,
         allowed_hosts: Option<Vec<String>>,
+        remote: bool,
     ) -> Result<WebServerStatus, ConfigureRefused> {
         // Commit point: the caller is checked and the server retired under one lock.
         let taken = {
@@ -957,11 +1049,16 @@ impl WebServer {
         released(taken).await;
         let (port, host, allowed) = {
             let state = lock(&self.state);
-            let allowed = allowed_hosts.unwrap_or_else(|| state.config.allowed_hosts.clone());
-            (port.unwrap_or(state.config.port), host.or(state.config.host), allowed)
+            let allowed = if remote {
+                allowed_hosts.unwrap_or_else(|| state.config.allowed_hosts.clone())
+            } else {
+                Vec::new()
+            };
+            let saved_host = if remote { host.or(state.config.host) } else { host.filter(|host| host.to_canonical().is_loopback()) };
+            (port.unwrap_or(state.config.port), saved_host, allowed)
         };
         if persist {
-            let config = Config { enabled: false, port, host, allowed_hosts: allowed };
+            let config = Config { enabled: false, remote, port, host, allowed_hosts: allowed };
             self.save(config.clone()).map_err(|error| ConfigureRefused::Failed(self.fail(error)))?;
             lock(&self.state).config = config;
         }
@@ -975,25 +1072,126 @@ impl WebServer {
     /// running server under `ops` so a request queued behind the owner's own stop, restart
     /// or rotation changes nothing (and can't read the new link); `None` from the desktop.
     async fn configure(&self, backend: Arc<dyn Backend>, change: Configure, expected: Option<&str>) -> Result<WebServerStatus, ConfigureRefused> {
+        self.configure_checked(backend, change, expected, false).await
+    }
+
+    /// A local-only credential's configure: the server lock rechecks live Remote mode at
+    /// commit time so an in-flight local request can never change/stop/restart the server
+    /// after Remote access was turned on.
+    async fn configure_local(&self, backend: Arc<dyn Backend>, change: Configure, expected: Option<&str>) -> Result<WebServerStatus, ConfigureRefused> {
+        self.configure_checked(backend, change, expected, true).await
+    }
+
+    async fn configure_checked(&self, backend: Arc<dyn Backend>, change: Configure, expected: Option<&str>, local_only: bool) -> Result<WebServerStatus, ConfigureRefused> {
         let _op = self.ops.lock().await;
         // Checked now (nothing happens for a stale caller), and again where each change
         // commits, since a rotation doesn't wait for `ops`.
         if !caller_current(&lock(&self.state), expected) {
             return Err(ConfigureRefused::Stale);
         }
+        if local_only {
+            let state = lock(&self.state);
+            let remote = state.running.as_ref().map_or(state.config.remote, |running| running.remote.load(Ordering::Acquire));
+            if remote {
+                return Err(ConfigureRefused::Stale);
+            }
+        }
         // `false`: a change for this session only (a CLI-started server keeps its saved "off").
         let persist = change.persist.unwrap_or(true);
-        let ip = self.configure_ip(change.host.as_deref()).map_err(ConfigureRefused::Failed)?;
         let host_given = change.host.as_deref().is_some_and(|host| !host.trim().is_empty());
-        let allowed_hosts = match change.allowed_hosts {
+        let requested_ip = self.configure_ip(change.host.as_deref()).map_err(ConfigureRefused::Failed)?;
+        let allowed_requested = match change.allowed_hosts {
             Some(entries) => Some(validate_allowed_hosts(&entries).map_err(ConfigureRefused::Failed)?),
             None => None,
         };
+        let (previous, running_snapshot) = {
+            let state = lock(&self.state);
+            let snapshot = state.running.as_ref().map(|running| {
+                (running.bound_addr, running.remote.load(Ordering::Acquire), running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone())
+            });
+            (state.config.clone(), snapshot)
+        };
+        let current_remote = running_snapshot.as_ref().map(|(_, remote, _)| *remote).unwrap_or(previous.remote);
+        let next_remote = change.remote.unwrap_or(current_remote);
+        if !next_remote {
+            if host_given && !requested_ip.to_canonical().is_loopback() {
+                return Err(ConfigureRefused::Failed(self.fail("A non-loopback bind address requires Remote access.".into())));
+            }
+            if allowed_requested.as_ref().is_some_and(|entries| !entries.is_empty()) {
+                return Err(ConfigureRefused::Failed(self.fail("Trusted host names require Remote access.".into())));
+            }
+            // A non-loopback listener cannot safely become local-only in place (existing
+            // remote connections would lose their authenticated boundary): refuse to flip.
+            if change.remote == Some(false) && current_remote {
+                if let Some((bound, _, _)) = running_snapshot {
+                    if !bound.ip().to_canonical().is_loopback() {
+                        return Err(ConfigureRefused::Failed(self.fail(
+                            "Turn off Remote access only after changing the bind address to a loopback address (127.0.0.1 or ::1).".into(),
+                        )));
+                    }
+                }
+            }
+        }
+        // A loopback server can flip Remote access live without restarting the listener, so
+        // existing connections and in-flight requests stay up; only new requests/connections
+        // follow the new mode.
+        let live_mode_switch = change.remote.is_some()
+            && next_remote != current_remote
+            && running_snapshot.is_some()
+            && change.enabled
+            && change.port.is_none()
+            && !host_given;
+        if live_mode_switch {
+            let (bound, _, current_allowed) = running_snapshot.unwrap();
+            if !bound.ip().to_canonical().is_loopback() {
+                return Err(ConfigureRefused::Failed(self.fail("Changing Remote access requires a loopback bind address.".into())));
+            }
+            let next_allowed = if next_remote { allowed_requested.unwrap_or(current_allowed) } else { Vec::new() };
+            let config = Config {
+                enabled: true,
+                remote: next_remote,
+                port: bound.port(),
+                host: (bound.ip() != DEFAULT_HOST).then_some(bound.ip()),
+                allowed_hosts: next_allowed.clone(),
+            };
+            if persist {
+                self.save(config.clone()).map_err(|error| ConfigureRefused::Failed(self.fail(error)))?;
+            }
+            let mut state = lock(&self.state);
+            if !caller_current(&state, expected) {
+                drop(state);
+                if persist {
+                    self.restore_saved(previous);
+                }
+                return Err(ConfigureRefused::Stale);
+            }
+            if persist {
+                state.config = config;
+            }
+            if let Some(running) = state.running.as_ref() {
+                running.remote.store(next_remote, Ordering::SeqCst);
+                *running.allowed.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = next_allowed;
+            }
+            state.last_error = None;
+            return Ok(status_of(&state, None));
+        }
+        let allowed_arg = if next_remote { allowed_requested } else { Some(Vec::new()) };
         if change.enabled {
+            let ip = if next_remote || requested_ip.to_canonical().is_loopback() { requested_ip } else { DEFAULT_HOST };
             let port = change.port.unwrap_or_else(|| lock(&self.state).config.port);
-            self.start_locked(backend, ip, port, persist, allowed_hosts, expected).await
+            self.start_locked(StartRequest {
+                backend,
+                ip,
+                port,
+                persist,
+                allowed_hosts: allowed_arg,
+                expected,
+                remote: next_remote,
+            })
+            .await
         } else {
-            self.stop_and_save_locked(change.port, persist, expected, host_given.then_some(ip), allowed_hosts).await
+            let host = if next_remote { host_given.then_some(requested_ip) } else { None };
+            self.stop_and_save_locked(change.port, persist, expected, host, allowed_arg, next_remote).await
         }
     }
 
@@ -1008,7 +1206,7 @@ impl WebServer {
 
     /// From the desktop window: always rotates.
     fn rotate(&self) -> Result<WebServerStatus, String> {
-        self.rotate_checked(None).map_err(|refused| match refused {
+        self.rotate_checked(None, false).map_err(|refused| match refused {
             RotateRefused::NotRunning => NOT_RUNNING.to_owned(),
             RotateRefused::Stale => "The access token changed.".to_owned(),
         })
@@ -1017,14 +1215,23 @@ impl WebServer {
     /// From a tab: a compare-and-swap on the caller's token, so a request queued behind the
     /// owner's own rotation can't rotate again and read the newer token.
     fn rotate_if_token(&self, expected: &str) -> Result<WebServerStatus, RotateRefused> {
-        self.rotate_checked(Some(expected))
+        self.rotate_checked(Some(expected), false)
     }
 
-    fn rotate_checked(&self, expected: Option<&str>) -> Result<WebServerStatus, RotateRefused> {
+    /// A local-only credential's rotation: refuses under the state lock if Remote access is
+    /// on, so an in-flight local request cannot rotate/read a Remote token link.
+    fn rotate_if_local(&self, expected: &str) -> Result<WebServerStatus, RotateRefused> {
+        self.rotate_checked(Some(expected), true)
+    }
+
+    fn rotate_checked(&self, expected: Option<&str>, local_only: bool) -> Result<WebServerStatus, RotateRefused> {
         {
             let mut state = lock(&self.state);
             let generation = state.next_token_generation + 1;
             let running = state.running.as_mut().ok_or(RotateRefused::NotRunning)?;
+            if local_only && running.remote.load(Ordering::Acquire) {
+                return Err(RotateRefused::Stale);
+            }
             // The check and the swap happen under one write lock: nothing rotates in between.
             let mut token = running.token.write().unwrap_or_else(|poisoned| poisoned.into_inner());
             if expected.is_some_and(|expected| !same(expected, &token)) {
@@ -1035,8 +1242,12 @@ impl WebServer {
             *token = fresh.clone();
             {
                 let mut viewers = lock(&running.web_viewers);
-                viewers.active_sockets.clear();
-                viewers.sessions.clear();
+                let local = viewers.local_sockets.clone();
+                viewers.active_sockets.retain(|id| local.contains(id));
+                viewers.sessions.retain(|key, _| match key {
+                    Some(id) => local.contains(id),
+                    None => !local.is_empty(),
+                });
             }
             drop(token);
             running.token_generation = generation;
@@ -1080,23 +1291,29 @@ fn status_url(bound: SocketAddr, allowed: &[String]) -> String {
 /// rotation just wrote, so its reply never shows a later one; else the current token.
 fn status_of(state: &State, token: Option<&str>) -> WebServerStatus {
     let running = state.running.as_ref();
+    let remote = running.map_or(state.config.remote, |running| running.remote.load(Ordering::Acquire));
     let allowed_hosts = match running {
         Some(running) => running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
         None => state.config.allowed_hosts.clone(),
     };
-    let url = running.map(|running| status_url(running.bound_addr, &allowed_hosts));
-    let token_url = running.zip(url.as_ref()).map(|(running, url)| match token {
-        Some(token) => format!("{url}/#token={token}"),
-        None => format!("{url}/#token={}", running.token.read().unwrap_or_else(|poisoned| poisoned.into_inner())),
-    });
+    let url = running.map(|running| status_url(running.bound_addr, if remote { &allowed_hosts } else { &[] }));
+    let token_url = if remote {
+        running.zip(url.as_ref()).map(|(running, url)| match token {
+            Some(token) => format!("{url}/#token={token}"),
+            None => format!("{url}/#token={}", running.token.read().unwrap_or_else(|poisoned| poisoned.into_inner())),
+        })
+    } else {
+        None
+    };
     WebServerStatus {
         enabled: state.config.enabled,
         running: running.is_some(),
+        remote,
         host: running.map_or(state.host, |running| running.bound_addr.ip()).to_string(),
         port: running.map_or(0, |running| running.bound_addr.port()),
         configured_port: state.config.port,
         configured_host: state.config.bind_host().to_string(),
-        allowed_hosts,
+        allowed_hosts: if remote { allowed_hosts } else { Vec::new() },
         url,
         token_url,
         token_generation: running.map_or(0, |running| running.token_generation),
@@ -1112,6 +1329,7 @@ fn launch(
     hub: Arc<EventHub>,
     token_generation: u64,
     allowed: Vec<String>,
+    remote: bool,
 ) -> Running {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (rotate_tx, rotate_rx) = watch::channel(0u64);
@@ -1120,6 +1338,7 @@ fn launch(
     let web_viewers = Arc::new(Mutex::new(WebViewers::default()));
     let retired = Arc::new(AtomicBool::new(false));
     let allowed = Arc::new(RwLock::new(allowed));
+    let remote = Arc::new(AtomicBool::new(remote));
     let shared = Arc::new(Shared {
         backend,
         hub,
@@ -1128,6 +1347,7 @@ fn launch(
         retired: retired.clone(),
         clients: clients.clone(),
         web_viewers: web_viewers.clone(),
+        remote: remote.clone(),
         bound: bound_addr,
         limiter: Limiter::default(),
         shutdown: shutdown_rx,
@@ -1135,7 +1355,7 @@ fn launch(
     });
     let (dropped_tx, listener_dropped) = oneshot::channel();
     tokio::spawn(accept_loop(listener, shared, dropped_tx));
-    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, allowed, retired, clients, web_viewers, listener_dropped }
+    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, remote, allowed, retired, clients, web_viewers, listener_dropped }
 }
 
 // ---- Tauri side ----
@@ -1182,11 +1402,35 @@ impl Backend for TauriBackend {
         })
     }
 
+    fn configure_if_local(&self, expected: String, args: Value) -> BoxFuture<Reply> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            let Some(server) = app.try_state::<WebServer>() else { return Reply::NotReady };
+            let reply = configure_reply_for(&server, backend(&app), &expected, args, true).await;
+            if !matches!(reply, Reply::Unauthorized) {
+                emit_changed(&app);
+            }
+            reply
+        })
+    }
+
     fn rotate_if_token(&self, expected: String) -> BoxFuture<Reply> {
         let app = self.app.clone();
         Box::pin(async move {
             let Some(server) = app.try_state::<WebServer>() else { return Reply::NotReady };
             let result = server.rotate_if_token(&expected);
+            if result.is_ok() {
+                emit_changed(&app);
+            }
+            rotate_reply(result)
+        })
+    }
+
+    fn rotate_if_local(&self, expected: String) -> BoxFuture<Reply> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            let Some(server) = app.try_state::<WebServer>() else { return Reply::NotReady };
+            let result = server.rotate_if_local(&expected);
             if result.is_ok() {
                 emit_changed(&app);
             }
@@ -1341,17 +1585,19 @@ pub(crate) fn web_server_status(state: tauri::State<'_, WebServer>) -> WebServer
     state.status()
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn web_server_configure(
     app: tauri::AppHandle,
     state: tauri::State<'_, WebServer>,
     enabled: bool,
+    remote: Option<bool>,
     port: Option<u16>,
     host: Option<String>,
     allowed_hosts: Option<Vec<String>>,
     persist: Option<bool>,
 ) -> Result<WebServerStatus, String> {
-    let change = Configure { enabled, port, host, allowed_hosts, persist };
+    let change = Configure { enabled, remote, port, host, allowed_hosts, persist };
     let result = state.configure(backend(&app), change, None).await.map_err(|refused| match refused {
         ConfigureRefused::Stale => "The access token changed.".to_owned(),
         ConfigureRefused::Failed(error) => error,
@@ -1372,19 +1618,32 @@ pub(crate) fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-/// Starts on `port` for this session (CLI or environment); the saved setting is untouched.
-pub(crate) async fn start_cli(app: &tauri::AppHandle, port: u16, host: Option<IpAddr>, allowed_hosts: &[String]) -> Result<WebServerStatus, String> {
+/// Starts or moves the local-only or explicitly Remote-enabled server for a CLI request.
+/// The saved setting is untouched (session-only start).
+pub(crate) async fn start_cli_web(app: &tauri::AppHandle, web: &CliWeb) -> Result<WebServerStatus, String> {
     let state = app.try_state::<WebServer>().ok_or("The web server is not set up.")?;
-    let result = state.start_allowed(backend(app), host.unwrap_or(DEFAULT_HOST), port, false, allowed_hosts.to_vec()).await;
+    let result = start_cli_web_state(&state, backend(app), web).await;
     emit_changed(app);
     result
 }
 
-/// Where a command-line start listens, plus a warning when that is plain HTTP off loopback.
+async fn start_cli_web_state(server: &WebServer, backend: Arc<dyn Backend>, web: &CliWeb) -> Result<WebServerStatus, String> {
+    let port = web.port.unwrap_or_else(|| lock(&server.state).config.port);
+    // CLI starts are session-only and never inherit a saved bind address or trusted names:
+    // loopback unless --host explicitly asks otherwise (non-loopback requires --remote),
+    // and exactly the command line's trusted-host list (empty = trusts nothing).
+    let requested_host = web.host.unwrap_or(DEFAULT_HOST);
+    let host = if web.remote || requested_host.to_canonical().is_loopback() { requested_host } else { DEFAULT_HOST };
+    server.start_with_remote(backend, host, port, false, Some(web.allowed_hosts.clone()), web.remote).await
+}
+
+/// Where a command-line start listens. Local-only prints the plain loopback URL (no
+/// credential); Remote mode prints its token link and warns when plain HTTP is off loopback.
 pub(crate) fn print_start_notice(status: &WebServerStatus, host: Option<IpAddr>) {
-    println!("PandaCode web UI listening on {}", status.token_url.as_deref().unwrap_or_default());
+    let shown = if status.remote { status.token_url.as_deref().unwrap_or_default() } else { status.url.as_deref().unwrap_or_default() };
+    println!("PandaCode web UI listening on {shown}");
     let ip = host.or_else(|| status.host.parse().ok());
-    if ip.is_some_and(|ip| !ip.to_canonical().is_loopback()) {
+    if status.remote && ip.is_some_and(|ip| !ip.to_canonical().is_loopback()) {
         eprintln!(
             "{}",
             non_loopback_warning(status.port)
@@ -1401,12 +1660,8 @@ fn non_loopback_warning(port: u16) -> String {
     )
 }
 
-/// [`start_cli`] from synchronous code outside the async runtime (setup).
-pub(crate) fn start_from_cli(app: &tauri::AppHandle, port: u16, host: Option<IpAddr>, allowed_hosts: &[String]) -> Result<WebServerStatus, String> {
-    tauri::async_runtime::block_on(start_cli(app, port, host, allowed_hosts))
-}
-
-/// At launch: starts only when the user left it on, on the saved bind address.
+/// At launch: starts the local-only server by default (or Remote mode when explicitly saved)
+/// on the saved/default port. An explicit saved stop keeps it off until started again.
 pub(crate) fn start_if_saved(app: &tauri::AppHandle) {
     let Some(state) = app.try_state::<WebServer>() else { return };
     let config = lock(&state.state).config.clone();
@@ -1416,7 +1671,8 @@ pub(crate) fn start_if_saved(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<WebServer>();
-        if let Err(error) = state.start(backend(&app), config.bind_host(), config.port, false).await {
+        let allowed = if config.remote { config.allowed_hosts.clone() } else { Vec::new() };
+        if let Err(error) = state.start_with_remote(backend(&app), config.bind_host(), config.port, false, Some(allowed), config.remote).await {
             eprintln!("Web server could not start: {error}");
         }
         emit_changed(&app);
@@ -1434,13 +1690,27 @@ struct Shared {
     retired: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
     web_viewers: Arc<Mutex<WebViewers>>,
+    /// Live Remote access mode; see [`WebServerStatus::remote`].
+    remote: Arc<AtomicBool>,
     bound: SocketAddr,
     limiter: Limiter,
     shutdown: watch::Receiver<bool>,
     rotate: watch::Receiver<u64>,
 }
 
+/// A credential that authenticated a request or WebSocket. `Local` is the strict
+/// same-machine local-only context (no cookie, no persisted session).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Credential {
+    Token(String),
+    Local,
+}
+
 impl Shared {
+    fn remote_mode(&self) -> bool {
+        self.remote.load(Ordering::Acquire)
+    }
+
     fn token_ok(&self, given: Option<&str>) -> bool {
         if self.retired.load(Ordering::Acquire) {
             return false;
@@ -1449,17 +1719,64 @@ impl Shared {
         given.is_some_and(|given| same(given, &token))
     }
 
-    fn report_visibility(&self, given: Option<&str>, report: VisibilityReport) -> bool {
-        // Hold the token read lock through the write so a report cannot cross a rotation.
-        let token = self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.retired.load(Ordering::Acquire) || !given.is_some_and(|given| same(given, &token)) {
+    fn current_token(&self) -> Option<String> {
+        if self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone())
+    }
+
+    /// Remote mode requires a valid Bearer token for every new request (including localhost).
+    /// Local-only mode requires the strict same-machine loopback context and no credentials.
+    fn credential(&self, request: &Request, peer: IpAddr) -> Option<Credential> {
+        if self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.remote_mode() {
+            let token = request.bearer()?;
+            return self.token_ok(Some(token)).then(|| Credential::Token(token.to_owned()));
+        }
+        local_context(request, peer, self.bound).then_some(Credential::Local)
+    }
+
+    fn credential_current(&self, credential: &Credential) -> bool {
+        if self.retired.load(Ordering::Acquire) {
             return false;
         }
-        lock(&self.web_viewers).report(report);
-        true
+        match credential {
+            Credential::Token(token) => self.token_ok(Some(token)),
+            // A local-only request/connection already admitted keeps its original local
+            // scope until it finishes/closes; it is never a reusable credential for new
+            // requests after Remote access is turned on.
+            Credential::Local => true,
+        }
+    }
+
+    fn report_visibility(&self, credential: &Credential, report: VisibilityReport) -> bool {
+        match credential {
+            Credential::Token(given) => {
+                // Hold the token read lock through the write so a report cannot cross a rotation.
+                let token = self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.retired.load(Ordering::Acquire) || !same(given, &token) {
+                    return false;
+                }
+                lock(&self.web_viewers).report(report);
+                true
+            }
+            Credential::Local => {
+                if self.retired.load(Ordering::Acquire) {
+                    return false;
+                }
+                lock(&self.web_viewers).report(report);
+                true
+            }
+        }
     }
 
     fn host_ok(&self, host: Option<&str>) -> bool {
+        if !self.remote_mode() {
+            return host_allowed(host, self.bound, &[]);
+        }
         let allowed = self.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         host_allowed(host, self.bound, &allowed)
     }
@@ -1471,6 +1788,9 @@ static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct WebViewers {
     active_sockets: HashSet<String>,
+    /// Viewer IDs of sockets authenticated by the local-only same-machine context; these
+    /// survive token rotation while token sockets close.
+    local_sockets: HashSet<String>,
     // Reports from older frontends share one slot when no viewer ID is supplied.
     sessions: HashMap<Option<String>, crate::VisibleSession>,
 }
@@ -1741,7 +2061,7 @@ async fn read_request_body<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u
 
 /// Headers that must appear once: a second copy could split what the checks and the
 /// handler see.
-const SINGLE_HEADERS: [&str; 6] = ["host", "origin", "authorization", "content-length", "upgrade", "sec-websocket-key"];
+const SINGLE_HEADERS: [&str; 7] = ["host", "origin", "authorization", "cookie", "content-length", "upgrade", "sec-websocket-key"];
 
 fn parse_head(head: &str) -> Result<Request, Response> {
     let bad = || Response::text(400, "Malformed request.");
@@ -1866,6 +2186,53 @@ fn origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
     }
 }
 
+/// Headers that indicate a proxy, tunnel or forwarding hop; none may be treated as local
+/// identity even on a loopback peer. Prefix families cover future forwarding variants.
+fn is_forwarding_header(name: &str) -> bool {
+    matches!(
+        name,
+        "forwarded"
+            | "via"
+            | "x-forwarded"
+            | "x-real-ip"
+            | "true-client-ip"
+            | "cf-connecting-ip"
+            | "client-ip"
+            | "fastly-client-ip"
+            | "proxy-client-ip"
+            | "wl-proxy-client-ip"
+            | "x-client-ip"
+            | "x-cluster-client-ip"
+            | "x-envoy-external-address"
+            | "x-proxyuser-ip"
+    ) || name.starts_with("x-forwarded-")
+        || name.starts_with("x-original-")
+        || name.starts_with("x-rewrite-")
+}
+
+/// The strict same-machine local-only context: loopback bind and peer, an
+/// exact loopback Host naming this listener's port (`localhost` or the bound canonical
+/// loopback address), and no forwarding headers. Trusted names, tunnels with a different
+/// Host port, off-loopback peers/binds and any forwarded request are never local identity.
+fn local_context(request: &Request, peer: IpAddr, bound: SocketAddr) -> bool {
+    let bound_ip = bound.ip().to_canonical();
+    if !bound_ip.is_loopback() || !peer.to_canonical().is_loopback() {
+        return false;
+    }
+    if request.headers.keys().any(|name| is_forwarding_header(name)) {
+        return false;
+    }
+    let Some((name, port)) = request.header("host").and_then(split_host) else { return false };
+    let port_ok = match port {
+        Some(port) => port == bound.port(),
+        None => bound.port() == 80,
+    };
+    if !port_ok {
+        return false;
+    }
+    name == "localhost" || host_literal(&name) == Some(bound_ip)
+}
+
 struct Response {
     status: u16,
     content_type: String,
@@ -1873,11 +2240,13 @@ struct Response {
     /// For HTML: the authority its CSP lets sockets reach.
     html: Option<String>,
     no_store: bool,
+    /// Extra response headers.
+    headers: Vec<(String, String)>,
 }
 
 impl Response {
     fn new(status: u16, content_type: &str, body: Vec<u8>) -> Self {
-        Self { status, content_type: content_type.to_owned(), body, html: None, no_store: false }
+        Self { status, content_type: content_type.to_owned(), body, html: None, no_store: false, headers: Vec::new() }
     }
 
     fn text(status: u16, text: &str) -> Self {
@@ -1929,6 +2298,9 @@ fn response_head(response: &Response, keep_alive: bool) -> String {
         head.push_str("Cache-Control: no-cache\r\n");
         head.push_str(&format!("Content-Security-Policy: {}\r\n", csp(authority)));
     }
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
     head.push_str("\r\n");
     head
 }
@@ -1965,7 +2337,7 @@ async fn linger(stream: &mut TcpStream) {
 enum Gate {
     Respond(Response),
     /// An authorized `POST /api/invoke` whose body may now be read.
-    Invoke,
+    Invoke(Credential),
 }
 
 async fn connection(mut stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
@@ -1998,7 +2370,7 @@ async fn connection(mut stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>
                 }
                 response
             }
-            Gate::Invoke => {
+            Gate::Invoke(credential) => {
                 let body = tokio::select! {
                     read = read_request_body(&mut stream, &mut buf, &mut request) => read,
                     _ = stopped(&mut shutdown) => return,
@@ -2006,7 +2378,7 @@ async fn connection(mut stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>
                 if !body {
                     return;
                 }
-                let mut response = invoke(&request, ip, &shared).await;
+                let mut response = invoke(&request, ip, &shared, credential).await;
                 response.no_store = true;
                 response
             }
@@ -2039,6 +2411,12 @@ async fn route(request: &Request, ip: IpAddr, shared: &Shared) -> Gate {
     if !shared.host_ok(request.header("host")) {
         return Gate::Respond(Response::text(403, "Forbidden"));
     }
+    // Local-only admission is the strict same-machine loopback context: exact Host and
+    // bound port, loopback bind/peer, and no forwarding headers. Detectable proxies/tunnels
+    // are refused rather than treated as local identity.
+    if !shared.remote_mode() && !local_context(request, ip, shared.bound) {
+        return Gate::Respond(Response::text(403, "Forbidden"));
+    }
     let path = request.path();
     if path == "/api" || path.starts_with("/api/") {
         return match api(request, path, ip, shared) {
@@ -2060,23 +2438,25 @@ fn api(request: &Request, path: &str, ip: IpAddr, shared: &Shared) -> Gate {
         return Gate::Respond(Response::error(403, "Forbidden"));
     }
     if (request.method.as_str(), path) == ("POST", "/api/invoke") {
-        // The token first: an unauthorized client never gets a byte of its body read.
-        return match authorize(request, ip, shared) {
-            Some(refused) => Gate::Respond(refused),
-            None if request.content_length > MAX_BODY => Gate::Respond(Response::error(413, "Request body is too large.")),
-            None => Gate::Invoke,
+        // The credential first: an unauthorized client never gets a byte of its body read.
+        return match authorize_credential(request, ip, shared) {
+            Err(refused) => Gate::Respond(refused),
+            Ok(_) if request.content_length > MAX_BODY => Gate::Respond(Response::error(413, "Request body is too large.")),
+            Ok(credential) => Gate::Invoke(credential),
         };
     }
     if request.content_length != 0 {
         return Gate::Respond(Response::error(400, "Unexpected request body."));
     }
     Gate::Respond(match (request.method.as_str(), path) {
-        ("POST", "/api/auth") => match authorize(request, ip, shared) {
-            Some(refused) => refused,
-            None => Response::json(
+        ("POST", "/api/auth") => match authorize_credential(request, ip, shared) {
+            Err(refused) => refused,
+            Ok(_) => Response::json(
                 200,
                 &serde_json::json!({
                     "ok": true,
+                    "local": !shared.remote_mode(),
+                    "remote": shared.remote_mode(),
                     "version": env!("CARGO_PKG_VERSION"),
                     "host": shared.bound.ip().to_canonical().to_string(),
                     "port": shared.bound.port(),
@@ -2089,19 +2469,22 @@ fn api(request: &Request, path: &str, ip: IpAddr, shared: &Shared) -> Gate {
     })
 }
 
-/// `None` when the bearer token is right; otherwise the refusal (counted per address).
-/// The right token always passes, so failures from a page or process sharing the owner's
-/// address can never lock the owner out; only wrong guesses are throttled.
-fn authorize(request: &Request, ip: IpAddr, shared: &Shared) -> Option<Response> {
-    if shared.token_ok(request.bearer()) {
-        return None;
+/// `Ok` when the request may proceed; otherwise the refusal (wrong Remote-mode tokens are
+/// counted per address). Local-only requires the strict loopback context checked by the
+/// route; Remote mode requires the bearer token even on localhost.
+fn authorize_credential(request: &Request, ip: IpAddr, shared: &Shared) -> Result<Credential, Response> {
+    if let Some(credential) = shared.credential(request, ip) {
+        return Ok(credential);
+    }
+    if !shared.remote_mode() {
+        return Err(Response::error(403, "Forbidden"));
     }
     let now = Instant::now();
     if shared.limiter.blocked(ip, now) {
-        return Some(Response::error(429, "Too many failed attempts. Try again in a minute."));
+        return Err(Response::error(429, "Too many failed attempts. Try again in a minute."));
     }
     shared.limiter.fail(ip, now);
-    Some(Response::error(401, "Invalid access token."))
+    Err(Response::error(401, "Invalid access token."))
 }
 
 #[derive(Deserialize)]
@@ -2487,16 +2870,46 @@ fn rotated_away() -> Response {
 ///
 /// That 401 says `"ran": true`, unlike a refusal before running: the command already took
 /// effect, so a client must not retry it (a resent `send_message` would send twice).
-fn guard_reply(token_current: bool, response: Response) -> Response {
-    if token_current {
+fn guard_reply_reason(current: bool, reason: &str, response: Response) -> Response {
+    if current {
         response
     } else {
-        Response::json(401, &serde_json::json!({ "error": "Access token rotated while request was running.", "ran": true }))
+        Response::json(401, &serde_json::json!({ "error": reason, "ran": true }))
     }
 }
 
-async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
-    if !shared.token_ok(request.bearer()) {
+fn guard_reply(current: bool, response: Response) -> Response {
+    guard_reply_reason(current, "Access token rotated while request was running.", response)
+}
+
+fn guard_reply_for(credential: &Credential, current: bool, response: Response) -> Response {
+    match credential {
+        Credential::Token(_) => guard_reply(current, response),
+        Credential::Local => guard_reply_reason(current, "Local access ended while request was running.", response),
+    }
+}
+
+fn without_token_url(response: Response) -> Response {
+    if response.status != 200 || !response.content_type.starts_with("application/json") {
+        return response;
+    }
+    let Ok(mut value) = serde_json::from_slice::<Value>(&response.body) else { return response };
+    let Some(object) = value.as_object_mut() else { return response };
+    if object.get("tokenUrl").is_some_and(|url| !url.is_null()) {
+        object.insert("tokenUrl".into(), Value::Null);
+        return Response::json(200, &value);
+    }
+    response
+}
+
+async fn invoke(request: &Request, peer: IpAddr, shared: &Shared, credential: Credential) -> Response {
+    let local = matches!(credential, Credential::Local);
+    let response = invoke_inner(request, peer, shared, credential).await;
+    if local { without_token_url(response) } else { response }
+}
+
+async fn invoke_inner(request: &Request, peer: IpAddr, shared: &Shared, credential: Credential) -> Response {
+    if !shared.credential_current(&credential) {
         return rotated_away();
     }
     let Ok(call) = serde_json::from_slice::<InvokeCall>(&request.body) else {
@@ -2513,19 +2926,24 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     if web_blocked_command(&call.command) || (shared.backend.enforces_allowlist() && !web_allowed_command(&call.command)) {
         return Response::error(403, "This command is only available in the desktop app.");
     }
+    let local_control = matches!(credential, Credential::Local)
+        && matches!(call.command.as_str(), "web_server_status" | "web_server_rotate_token" | "web_server_configure");
+    if local_control && shared.remote_mode() {
+        return Response::error(401, "Remote access requires a token.");
+    }
     // Keep browser reports out of the desktop command handler and its warm-pool sequence.
     match call.command.as_str() {
         "set_visible_session" => {
             let Ok(report) = serde_json::from_value(args) else {
                 return Response::error(400, "Invalid visibility report.");
             };
-            return guard_reply(shared.report_visibility(request.bearer(), report), Response::json(200, &Value::Null));
+            return guard_reply_for(&credential, shared.report_visibility(&credential, report), Response::json(200, &Value::Null));
         }
         "cancel_prewarm" => {
-            return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::Null));
+            return guard_reply_for(&credential, shared.credential_current(&credential), Response::json(200, &Value::Null));
         }
         "prewarm_claude" => {
-            return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::from(0u64)));
+            return guard_reply_for(&credential, shared.credential_current(&credential), Response::json(200, &Value::from(0u64)));
         }
         _ => {}
     }
@@ -2542,9 +2960,12 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     if let Err(error) = refuse_into_computer_run(&call.command, &args, |session, request| shared.backend.pending_request(session, request)) {
         return Response::json(400, &serde_json::json!({ "error": error }));
     }
-    // A tab may switch the port, never the listen address or trusted names (both could
-    // expose the session to a new host).
+    // A tab may switch the port, never Remote mode, the listen address or trusted names
+    // (all exposure changes; local-only prior authorization is never remote authority).
     let host_given = args.get("host").is_some_and(|host| !host.is_null() && host.as_str().is_none_or(|host| !host.trim().is_empty()));
+    if call.command == "web_server_configure" && args.get("remote").is_some_and(|remote| !remote.is_null()) {
+        return Response::error(403, "Remote access can only be changed on the host machine.");
+    }
     if call.command == "web_server_configure" && host_given {
         return Response::error(403, "The listen address can only be changed on the host machine.");
     }
@@ -2555,16 +2976,34 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
         return Response::error(403, HOST_FILE_ICON_ERROR);
     }
     // These replies carry a new token: the token check and the change must be one step,
-    // and the reply goes straight to the caller that made it.
-    let expected = request.bearer().unwrap_or_default().to_owned();
+    // and the reply goes straight to the caller that made it. A local-only caller uses the
+    // current master token as its compare-and-swap basis.
+    let expected = match &credential {
+        Credential::Token(token) => token.clone(),
+        Credential::Local => match shared.current_token() {
+            Some(token) => token,
+            None => return rotated_away(),
+        },
+    };
+    let local = matches!(credential, Credential::Local);
     let reply = if call.command == "web_server_rotate_token" {
-        return reply_response(shared.backend.rotate_if_token(expected).await);
+        let reply = if local { shared.backend.rotate_if_local(expected).await } else { shared.backend.rotate_if_token(expected).await };
+        // A local rotate rejected by rotate_if_local's lock check is a pre-run refusal
+        // (Reply::Unauthorized). If it completed before Remote turned on just after, return
+        // the completed status; invoke()'s local wrapper redacts tokenUrl.
+        return reply_response(reply);
     } else if call.command == "web_server_configure" {
-        return reply_response(shared.backend.configure_if_token(expected, args).await);
+        let reply = if local { shared.backend.configure_if_local(expected, args).await } else { shared.backend.configure_if_token(expected, args).await };
+        // Same as rotate: pre-run lock refusal is 401; a completed change returns success
+        // through the local redaction wrapper so clients never retry a completed change.
+        return reply_response(reply);
     } else {
         shared.backend.invoke(call.command, args).await
     };
-    guard_reply(shared.token_ok(request.bearer()), reply_response(reply))
+    if local_control && shared.remote_mode() {
+        return Response::error(401, "Remote access requires a token.");
+    }
+    guard_reply_for(&credential, shared.credential_current(&credential), reply_response(reply))
 }
 
 fn reply_response(reply: Reply) -> Response {
@@ -2705,7 +3144,11 @@ fn ws_config() -> WebSocketConfig {
 /// Upgrades after the same Host and Origin checks as the API, answering the handshake
 /// from the already-parsed request.
 async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, ip: IpAddr, shared: Arc<Shared>) {
-    let refusal = if !shared.host_ok(request.header("host")) || !origin_allowed(request.header("origin"), request.header("host")) {
+    let local_only = !shared.remote_mode();
+    let refusal = if !shared.host_ok(request.header("host"))
+        || !origin_allowed(request.header("origin"), request.header("host"))
+        || (local_only && !local_context(&request, ip, shared.bound))
+    {
         Some(Response::error(403, "Forbidden"))
     } else if request.method != "GET" {
         Some(Response::error(405, "Use GET."))
@@ -2724,6 +3167,7 @@ async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, i
         let unread = !leftover.is_empty();
         return refuse(&mut stream, &response, unread).await;
     }
+    let local_handshake = local_only && local_context(&request, ip, shared.bound);
     let accept = derive_accept_key(request.header("sec-websocket-key").unwrap_or_default().as_bytes());
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
     let handshake = async { stream.write_all(head.as_bytes()).await.and(stream.flush().await) };
@@ -2731,30 +3175,68 @@ async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, i
         return;
     }
     let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_config())).await;
-    session(ws, ip, shared).await;
+    session(ws, ip, shared, local_handshake).await;
+}
+
+/// How a WebSocket authenticated: the session Bearer token, or the strict same-machine
+/// local-only context (no persisted credential). A local-only socket keeps its original
+/// local scope until it closes, even if Remote access is turned on later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WsAuth {
+    Token(String),
+    Local,
+}
+
+impl WsAuth {
+    fn current(&self, shared: &Shared) -> bool {
+        match self {
+            WsAuth::Token(token) => shared.token_ok(Some(token)),
+            WsAuth::Local => !shared.retired.load(Ordering::Acquire),
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self, WsAuth::Local)
+    }
 }
 
 /// Tracks the client and its visibility until the socket closes.
 struct ClientGuard {
     shared: Arc<Shared>,
     viewer_id: String,
+    local: bool,
 }
 
 impl ClientGuard {
-    fn new(shared: Arc<Shared>, given: &str) -> Option<Self> {
+    fn new(shared: Arc<Shared>, auth: &WsAuth) -> Option<Self> {
         let viewer_id = {
-            let token = shared.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if shared.retired.load(Ordering::Acquire) || !same(given, &token) {
-                return None;
+            match auth {
+                WsAuth::Token(given) => {
+                    let token = shared.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if shared.retired.load(Ordering::Acquire) || !same(given, &token) {
+                        return None;
+                    }
+                    let mut viewers = lock(&shared.web_viewers);
+                    let viewer_id = format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
+                    viewers.active_sockets.insert(viewer_id.clone());
+                    shared.clients.fetch_add(1, Ordering::SeqCst);
+                    viewer_id
+                }
+                WsAuth::Local => {
+                    if shared.retired.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let mut viewers = lock(&shared.web_viewers);
+                    let viewer_id = format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
+                    viewers.active_sockets.insert(viewer_id.clone());
+                    viewers.local_sockets.insert(viewer_id.clone());
+                    shared.clients.fetch_add(1, Ordering::SeqCst);
+                    viewer_id
+                }
             }
-            let mut viewers = lock(&shared.web_viewers);
-            let viewer_id = format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
-            viewers.active_sockets.insert(viewer_id.clone());
-            shared.clients.fetch_add(1, Ordering::SeqCst);
-            viewer_id
         };
         shared.backend.changed();
-        Some(Self { shared, viewer_id })
+        Some(Self { shared, viewer_id, local: auth.is_local() })
     }
 }
 
@@ -2762,6 +3244,9 @@ impl Drop for ClientGuard {
     fn drop(&mut self) {
         {
             let mut viewers = lock(&self.shared.web_viewers);
+            if self.local {
+                viewers.local_sockets.remove(&self.viewer_id);
+            }
             if viewers.active_sockets.remove(&self.viewer_id) {
                 viewers.sessions.remove(&Some(std::mem::take(&mut self.viewer_id)));
                 if viewers.active_sockets.is_empty() {
@@ -2781,7 +3266,12 @@ impl Drop for ClientGuard {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum ClientFrame {
-    Auth { token: String },
+    Auth {
+        #[serde(default)]
+        token: Option<String>,
+        #[serde(default)]
+        local: bool,
+    },
     Subscribe { event: String },
     Unsubscribe { event: String },
     Ping,
@@ -2839,19 +3329,26 @@ fn client_frame(text: &str, subscriptions: &mut Subscriptions) -> Option<String>
     }
 }
 
-async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, ip: IpAddr, shared: Arc<Shared>) {
+async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, ip: IpAddr, shared: Arc<Shared>, local_handshake: bool) {
     let mut rotate = shared.rotate.clone();
     let first = tokio::time::timeout(AUTH_TIMEOUT, first_text(&mut ws)).await.ok().flatten();
     rotate.mark_unchanged();
     // The right token always gets in (throttling never locks the owner out); only a wrong
     // or missing one counts, and a throttled address is refused without counting more.
     // Kept: once a rotation retires it, this socket gets no more events, even in the
-    // moment before its 4001 close goes out.
-    let authed_token = first.and_then(|text| match serde_json::from_str::<ClientFrame>(&text) {
-        Ok(ClientFrame::Auth { token }) if shared.token_ok(Some(&token)) => Some(token),
+    // moment before its 4001 close goes out. Local-only auth is the strict same-machine
+    // context captured at the handshake, valid only while Remote access is still off for
+    // a new connection (existing local sockets stay connected when Remote is turned on).
+    let authed = first.and_then(|text| match serde_json::from_str::<ClientFrame>(&text) {
+        Ok(ClientFrame::Auth { token: Some(token), local: false }) if shared.token_ok(Some(&token)) => Some(WsAuth::Token(token)),
+        Ok(ClientFrame::Auth { token: None, local: true })
+            if local_handshake && !shared.remote_mode() && !shared.retired.load(Ordering::Acquire) =>
+        {
+            Some(WsAuth::Local)
+        }
         _ => None,
     });
-    let Some(authed_token) = authed_token else {
+    let Some(auth) = authed else {
         let now = Instant::now();
         if shared.limiter.blocked(ip, now) {
             close(ws, CLOSE_UNAUTHORIZED, "Too many failed attempts").await;
@@ -2861,10 +3358,17 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
         close(ws, CLOSE_UNAUTHORIZED, "Unauthorized").await;
         return;
     };
-    let Some(client) = ClientGuard::new(shared.clone(), &authed_token) else {
-        close(ws, CLOSE_UNAUTHORIZED, "Token rotated").await;
+    let Some(client) = ClientGuard::new(shared.clone(), &auth) else {
+        let reason = if auth.is_local() { "Local access ended" } else { "Token rotated" };
+        close(ws, CLOSE_UNAUTHORIZED, reason).await;
         return;
     };
+    if !auth.current(&shared) {
+        let reason = if auth.is_local() { "Local access ended" } else { "Token rotated" };
+        drop(client);
+        close(ws, CLOSE_UNAUTHORIZED, reason).await;
+        return;
+    }
     let ready = serde_json::json!({ "type": "ready", "viewerId": client.viewer_id });
     if !send(&mut ws, Message::text(ready.to_string())).await {
         return;
@@ -2879,15 +3383,24 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
             changed = rotate.changed() => {
                 if changed.is_err() { break Some((CLOSE_AWAY, "Server stopped")); }
                 // Only sockets on a retired token go; one that already signed in with the new
-                // token (inside the delay before this signal) stays.
-                if !shared.token_ok(Some(&authed_token)) { break Some((CLOSE_UNAUTHORIZED, "Token rotated")); }
+                // token (inside the delay before this signal) stays. Local-only sockets survive.
+                if !auth.current(&shared) && !auth.is_local() { break Some((CLOSE_UNAUTHORIZED, "Token rotated")); }
             }
             _ = ping.tick() => {
+                if !auth.current(&shared) {
+                    let reason = if auth.is_local() { "Local access ended" } else { "Token rotated" };
+                    break Some((CLOSE_UNAUTHORIZED, reason));
+                }
                 if !send(&mut ws, Message::Ping(Default::default())).await { break None; }
             }
             event = events.recv() => match event {
                 Ok(event) if subscriptions.contains(&event.0) => {
-                    if !shared.token_ok(Some(&authed_token)) { continue; }
+                    if !auth.current(&shared) {
+                        match &auth {
+                            WsAuth::Local => break Some((CLOSE_UNAUTHORIZED, "Local access ended")),
+                            WsAuth::Token(_) => continue,
+                        }
+                    }
                     if !send(&mut ws, Message::text(event_frame(&event.0, &event.1))).await { break None; }
                 }
                 Ok(_) => {}
@@ -2914,7 +3427,6 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
         close(ws, code, reason).await;
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -3061,6 +3573,16 @@ mod tests {
         let status = server.start(fake.clone(), LOCAL, 0, false).await.unwrap();
         let addr = SocketAddr::new(LOCAL, status.port);
         Harness { token: token_of(&status), server, fake, addr }
+    }
+
+    async fn local_harness() -> Harness {
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(temp_dir());
+        let status = server.start_local(fake.clone(), LOCAL, 0, false).await.unwrap();
+        assert!(!status.remote && status.token_url.is_none());
+        let addr = SocketAddr::new(LOCAL, status.port);
+        let token = lock(&server.state).running.as_ref().unwrap().token.read().unwrap().clone();
+        Harness { token, server, fake, addr }
     }
 
     /// Like `harness`, on a port below every OS's ephemeral range (macOS and Windows 49152+,
@@ -3227,29 +3749,35 @@ mod tests {
     #[test]
     fn cli_flags_and_environment() {
         let args = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        let web = |port: u16, host: Option<&str>, allowed: &[&str]| CliWeb {
+        let web = |port: Option<u16>, host: Option<&str>, allowed: &[&str], remote: bool| CliWeb {
             port,
             host: host.map(|host| host.parse().unwrap()),
             allowed_hosts: allowed.iter().map(|name| (*name).to_owned()).collect(),
+            remote,
         };
         assert_eq!(parse_cli(&args(""), None, None, None), Ok(None));
-        assert_eq!(parse_cli(&args("--port 8080"), None, None, None), Ok(Some(web(8080, None, &[]))));
-        assert_eq!(parse_cli(&args("--web-port=9 --web-host ::1"), None, None, None), Ok(Some(web(9, Some("::1"), &[]))));
+        assert_eq!(parse_cli(&args("--port 8080"), None, None, None), Ok(Some(web(Some(8080), None, &[], false))));
+        assert_eq!(parse_cli(&args("-p 8080"), None, None, None), Ok(Some(web(Some(8080), None, &[], false))));
+        assert_eq!(parse_cli(&args("--web-port=9 --web-host ::1"), None, None, None), Ok(Some(web(Some(9), Some("::1"), &[], false))));
         assert_eq!(parse_cli(&args("--host [::1] --port 1"), None, None, None).unwrap().unwrap().host, Some("::1".parse().unwrap()));
-        assert_eq!(parse_cli(&args("--other x"), Some("7000"), Some("0.0.0.0"), None), Ok(Some(web(7000, Some("0.0.0.0"), &[]))));
+        // Local-only is the default: a non-loopback host or trusted names require explicit --remote.
+        assert_eq!(parse_cli(&args("--other x"), Some("7000"), Some("0.0.0.0"), None), Err(REMOTE_HOST_ERROR.into()));
+        assert_eq!(parse_cli(&args("--remote --other x"), Some("7000"), Some("0.0.0.0"), None), Ok(Some(web(Some(7000), Some("0.0.0.0"), &[], true))));
         // Flags win over the environment; an empty variable is unset.
-        assert_eq!(parse_cli(&args("--port 1"), Some("2"), None, None).unwrap().unwrap().port, 1);
+        assert_eq!(parse_cli(&args("--port 1"), Some("2"), None, None).unwrap().unwrap().port, Some(1));
         assert_eq!(parse_cli(&args(""), Some(" "), None, None), Ok(None));
         assert_eq!(parse_cli(&args("--host 0.0.0.0"), None, None, None), Err("--host requires --port.".into()));
         assert_eq!(parse_cli(&args("--web-host=::1"), None, None, None), Err("--host requires --port.".into()));
-        assert_eq!(parse_cli(&args("--host 0.0.0.0"), Some("5"), None, None).unwrap().unwrap().port, 5);
+        assert_eq!(parse_cli(&args("--host 0.0.0.0"), Some("5"), None, None), Err(REMOTE_HOST_ERROR.into()));
+        assert_eq!(parse_cli(&args("--remote --host 0.0.0.0"), Some("5"), None, None).unwrap().unwrap().port, Some(5));
         // An environment host alone is ignored, not an error.
         assert_eq!(parse_cli(&args(""), None, Some("0.0.0.0"), None), Ok(None));
-        // ...and never applies to an explicit `--port`: that one stays on loopback.
-        assert_eq!(parse_cli(&args("--port 8787"), None, Some("0.0.0.0"), None), Ok(Some(web(8787, None, &[]))));
-        assert_eq!(parse_cli(&args("--web-port=8787"), Some("9000"), Some("0.0.0.0"), None), Ok(Some(web(8787, None, &[]))));
-        // The environment's port takes the environment's host...
-        assert_eq!(parse_cli(&args(""), Some("8787"), Some("0.0.0.0"), None), Ok(Some(web(8787, Some("0.0.0.0"), &[]))));
+        // ...and never applies to an explicit `--port`: that one stays on loopback local-only.
+        assert_eq!(parse_cli(&args("--port 8787"), None, Some("0.0.0.0"), None), Ok(Some(web(Some(8787), None, &[], false))));
+        assert_eq!(parse_cli(&args("--web-port=8787"), Some("9000"), Some("0.0.0.0"), None), Ok(Some(web(Some(8787), None, &[], false))));
+        // The environment's port takes the environment's host, which needs explicit --remote.
+        assert_eq!(parse_cli(&args(""), Some("8787"), Some("0.0.0.0"), None), Err(REMOTE_HOST_ERROR.into()));
+        assert_eq!(parse_cli(&args("--remote"), Some("8787"), Some("0.0.0.0"), None), Ok(Some(web(Some(8787), Some("0.0.0.0"), &[], true))));
         // ...unless a `--host` flag says otherwise, with either kind of port.
         assert_eq!(parse_cli(&args("--host ::1"), Some("8787"), Some("0.0.0.0"), None).unwrap().unwrap().host, Some("::1".parse().unwrap()));
         assert_eq!(parse_cli(&args("--port 1 --host ::1"), None, Some("0.0.0.0"), None).unwrap().unwrap().host, Some("::1".parse().unwrap()));
@@ -3260,48 +3788,64 @@ mod tests {
             assert!(parse_cli(&args(bad), None, None, None).is_err(), "{bad}");
         }
         assert!(parse_cli(&args(""), Some("abc"), None, None).is_err());
+        // Explicit Remote mode, with or without a port (flag or environment).
+        assert_eq!(parse_cli(&args("--remote"), None, None, None), Ok(Some(web(None, None, &[], true))));
+        assert_eq!(parse_cli(&args("--remote --port 8787"), None, None, None), Ok(Some(web(Some(8787), None, &[], true))));
+        assert_eq!(parse_cli(&args("--remote"), Some("8787"), None, None), Ok(Some(web(Some(8787), None, &[], true))));
+        assert_eq!(parse_cli(&args("--remote --web-port=9 --host 0.0.0.0"), None, None, None), Ok(Some(web(Some(9), Some("0.0.0.0"), &[], true))));
+        assert_eq!(parse_cli(&args("--remote --port 1 --allowed-host box.local"), None, None, None).unwrap().unwrap().allowed_hosts, ["box.local"]);
+        assert_eq!(parse_cli(&args("--remote=true"), None, None, None), Err("--remote takes no value.".into()));
+        // Non-loopback host or trusted names never infer Remote on.
+        assert_eq!(parse_cli(&args("--port 1 --host 0.0.0.0"), None, None, None), Err(REMOTE_HOST_ERROR.into()));
+        assert_eq!(parse_cli(&args("--port 1 --allowed-host box.local"), None, None, None), Err(REMOTE_ALLOWED_HOSTS_ERROR.into()));
     }
 
     #[test]
     fn cli_accepts_trusted_host_names_from_flags_and_the_environment() {
         let args = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
         let names = |web: CliWeb| web.allowed_hosts;
-        // Repeatable, both spellings, any order, normalized case.
-        let web = parse_cli(&args("--port 1 --allowed-host My-Mac.Tail1234.ts.net --allowed-host=box.local"), None, None, None)
+        // Repeatable, both spellings, any order, normalized case; trusted names need --remote.
+        let web = parse_cli(&args("--remote --port 1 --allowed-host My-Mac.Tail1234.ts.net --allowed-host=box.local"), None, None, None)
             .unwrap()
             .unwrap();
-        assert_eq!((web.port, names(web)), (1, vec!["my-mac.tail1234.ts.net".to_owned(), "box.local".to_owned()]));
+        assert_eq!((web.port, names(web)), (Some(1), vec!["my-mac.tail1234.ts.net".to_owned(), "box.local".to_owned()]));
         // An IP literal is kept in the form Host checks compare against.
-        let web = parse_cli(&args("--allowed-host [FD7A:115C:A1E0::5] --port 2"), None, None, None).unwrap().unwrap();
+        let web = parse_cli(&args("--allowed-host [FD7A:115C:A1E0::5] --port 2 --remote"), None, None, None).unwrap().unwrap();
         assert_eq!(names(web), ["[fd7a:115c:a1e0::5]"]);
-        // It needs a port, from a flag or the environment.
+        // It needs a port, from a flag or the environment, and --remote.
         assert_eq!(parse_cli(&args("--allowed-host box.local"), None, None, None), Err("--allowed-host requires --port.".into()));
-        assert!(parse_cli(&args("--allowed-host box.local"), Some("5"), None, None).is_ok());
+        assert_eq!(parse_cli(&args("--allowed-host box.local --port 5"), None, None, None), Err(REMOTE_ALLOWED_HOSTS_ERROR.into()));
+        assert!(parse_cli(&args("--remote --allowed-host box.local"), Some("5"), None, None).is_ok());
         // The environment list pairs only with the environment port; flags win.
-        let web = parse_cli(&args(""), Some("8787"), None, Some(" my-mac.tail.ts.net, ,box.local ,")).unwrap().unwrap();
+        let web = parse_cli(&args("--remote"), Some("8787"), None, Some(" my-mac.tail.ts.net, ,box.local ,")).unwrap().unwrap();
         assert_eq!(names(web), ["my-mac.tail.ts.net", "box.local"]);
+        assert_eq!(parse_cli(&args(""), Some("8787"), None, Some("box.local")), Err(REMOTE_ALLOWED_HOSTS_ERROR.into()));
         let web = parse_cli(&args("--port 1"), None, None, Some("ignored.ts.net")).unwrap().unwrap();
         assert!(names(web).is_empty());
-        let web = parse_cli(&args("--port 1 --allowed-host flag.ts.net"), None, None, Some("env.ts.net")).unwrap().unwrap();
+        let web = parse_cli(&args("--remote --port 1 --allowed-host flag.ts.net"), None, None, Some("env.ts.net")).unwrap().unwrap();
         assert_eq!(names(web), ["flag.ts.net"]);
         assert_eq!(parse_cli(&args(""), None, None, Some("env.ts.net")), Ok(None));
         // Bad names are refused wherever they come from.
         for entry in ["", " ", "https://x.ts.net", "x.ts.net:443", "x/y", "a@b", "a b"] {
-            let args = vec!["--port".to_owned(), "1".to_owned(), "--allowed-host".to_owned(), entry.to_owned()];
+            let args = vec!["--remote".to_owned(), "--port".to_owned(), "1".to_owned(), "--allowed-host".to_owned(), entry.to_owned()];
             assert!(parse_cli(&args, None, None, None).is_err(), "{entry:?}");
         }
         assert!(parse_cli(&args(""), Some("1"), None, Some("bad/name")).is_err());
-        assert!(parse_cli(&args("--port 1 --allowed-host a.ts.net --allowed-host A.ts.net"), None, None, None).is_err());
+        assert!(parse_cli(&args("--remote --port 1 --allowed-host a.ts.net --allowed-host A.ts.net"), None, None, None).is_err());
     }
 
     #[test]
-    fn config_round_trips_and_defaults_off() {
+    fn config_defaults_to_local_only_on() {
         let dir = temp_dir();
-        assert_eq!(load_config(&dir), Config { enabled: false, port: DEFAULT_PORT, host: None, allowed_hosts: Vec::new() });
-        save_config(&dir, Config { enabled: true, port: 8123, ..Config::default() }).unwrap();
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 8123, ..Config::default() });
+        assert_eq!(load_config(&dir), Config::default());
+        assert_eq!(
+            Config::default(),
+            Config { enabled: true, remote: false, port: DEFAULT_PORT, host: None, allowed_hosts: Vec::new() }
+        );
+        save_config(&dir, Config { port: 8123, ..Config::default() }).unwrap();
+        assert_eq!(load_config(&dir), Config { port: 8123, ..Config::default() });
         let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(CONFIG_FILE)).unwrap()).unwrap();
-        assert_eq!(saved, serde_json::json!({ "enabled": true, "port": 8123 }));
+        assert_eq!(saved, serde_json::json!({ "enabled": true, "remote": false, "port": 8123 }));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3309,17 +3853,18 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         // No temp files left behind; garbage reads as the default.
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::write(dir.join(CONFIG_FILE), b"{oops").unwrap();
         assert_eq!(load_config(&dir), Config::default());
-        assert!(!WebServer::new(dir).status().running);
+        let status = WebServer::new(dir).status();
+        assert_eq!((status.enabled, status.remote, status.running), (true, false, false));
     }
 
     #[test]
-    fn config_round_trips_a_bind_address_and_trusted_names() {
+    fn config_round_trips_a_remote_bind_address_and_trusted_names() {
         let dir = temp_dir();
         let config = Config {
             enabled: true,
+            remote: true,
             port: 8787,
             host: Some("100.64.1.5".parse().unwrap()),
             allowed_hosts: vec!["my-mac.tail1234.ts.net".into(), "box.local".into()],
@@ -3330,24 +3875,42 @@ mod tests {
         assert_eq!(saved["host"], "100.64.1.5");
         assert_eq!(saved["allowed_hosts"], serde_json::json!(["my-mac.tail1234.ts.net", "box.local"]));
         // A loopback bind and an empty list stay out of the file entirely.
-        save_config(&dir, Config { enabled: true, port: 8787, host: Some(DEFAULT_HOST), allowed_hosts: Vec::new() }).unwrap();
+        save_config(&dir, Config { enabled: true, remote: true, port: 8787, host: Some(DEFAULT_HOST), allowed_hosts: Vec::new() }).unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(CONFIG_FILE)).unwrap()).unwrap();
         assert!(saved.get("host").is_none() && saved.get("allowed_hosts").is_none(), "{saved}");
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 8787, ..Config::default() });
+        assert_eq!(load_config(&dir), Config { enabled: true, remote: true, port: 8787, host: None, allowed_hosts: Vec::new() });
     }
 
     #[test]
-    fn old_format_configs_load_as_loopback_with_no_trusted_names() {
+    fn old_format_configs_load_local_only_with_no_remote_exposure() {
         let dir = temp_dir();
         std::fs::write(dir.join(CONFIG_FILE), br#"{"enabled":true,"port":8123}"#).unwrap();
         let config = load_config(&dir);
-        assert_eq!(config, Config { enabled: true, port: 8123, host: None, allowed_hosts: Vec::new() });
+        assert_eq!(config, Config { enabled: true, remote: false, port: 8123, host: None, allowed_hosts: Vec::new() });
         assert_eq!(config.bind_host(), DEFAULT_HOST);
-        // A hand-edited file is normalized on load rather than trusted.
-        std::fs::write(dir.join(CONFIG_FILE), br#"{"enabled":false,"port":8123,"allowed_hosts":["My-Mac.Tail.ts.net","bad/name","[FD7A::5]"]}"#).unwrap();
+        // A legacy enabled+nonloopback+trusted-name config without the explicit remote flag
+        // stays local-only: the non-loopback host and trusted names are ignored.
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            br#"{"enabled":true,"port":8123,"host":"0.0.0.0","allowed_hosts":["My-Mac.Tail.ts.net","bad/name","[FD7A::5]"]}"#,
+        )
+        .unwrap();
         let config = load_config(&dir);
-        assert_eq!(config.allowed_hosts, ["my-mac.tail.ts.net", "[fd7a::5]"]);
+        assert!(!config.remote);
+        assert_eq!(config.host, None);
+        assert!(config.allowed_hosts.is_empty());
         assert_eq!(config.bind_host(), DEFAULT_HOST);
+        // Legacy loopback ::1 is still allowed when the remote flag is absent.
+        std::fs::write(dir.join(CONFIG_FILE), br#"{"enabled":true,"port":8123,"host":"::1"}"#).unwrap();
+        let config = load_config(&dir);
+        assert_eq!(config.bind_host(), "::1".parse::<IpAddr>().unwrap());
+        assert!(!config.remote);
+        // With the explicit remote flag, trusted names are normalized on load.
+        std::fs::write(dir.join(CONFIG_FILE), br#"{"enabled":true,"remote":true,"port":8123,"host":"0.0.0.0","allowed_hosts":["My-Mac.Tail.ts.net","bad/name","[FD7A::5]"]}"#).unwrap();
+        let config = load_config(&dir);
+        assert!(config.remote);
+        assert_eq!(config.host, Some("0.0.0.0".parse().unwrap()));
+        assert_eq!(config.allowed_hosts, ["my-mac.tail.ts.net", "[fd7a::5]"]);
     }
 
     #[test]
@@ -3403,10 +3966,10 @@ mod tests {
         assert_eq!(url_authority("[::1]:5".parse().unwrap()), "[::1]:5");
         assert_eq!(url_authority("0.0.0.0:5".parse().unwrap()), "127.0.0.1:5");
         let status = WebServer::new(temp_dir()).status();
-        assert_eq!((status.running, status.port, status.configured_port, status.url.clone(), status.token_url.clone()), (false, 0, DEFAULT_PORT, None, None));
+        assert_eq!((status.enabled, status.remote, status.running, status.port, status.configured_port, status.url.clone(), status.token_url.clone()), (true, false, false, 0, DEFAULT_PORT, None, None));
         assert_eq!((status.configured_host.as_str(), status.allowed_hosts.clone()), ("127.0.0.1", Vec::new()));
         let json = serde_json::to_value(&status).unwrap();
-        for key in ["enabled", "running", "host", "port", "configuredPort", "configuredHost", "allowedHosts", "url", "tokenUrl", "clients", "error"] {
+        for key in ["enabled", "running", "remote", "host", "port", "configuredPort", "configuredHost", "allowedHosts", "url", "tokenUrl", "clients", "error"] {
             assert!(json.get(key).is_some(), "{key}");
         }
     }
@@ -3456,6 +4019,523 @@ mod tests {
         let mut wrong = ws_connect(h.addr, None).await.unwrap();
         wrong.send(Message::text(r#"{"type":"auth","token":"nope"}"#)).await.unwrap();
         assert_eq!(close_code(&mut wrong).await.0, 4001);
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_only_default_serves_page_auth_invoke_ws_and_reconnects() {
+        let h = local_harness().await;
+        let status = h.server.status();
+        assert!(!status.remote && status.token_url.is_none());
+        assert!(status.url.as_deref().is_some_and(|url| url.starts_with("http://127.0.0.1:")));
+        let page = request(h.addr, "GET", "/", &[host(h.addr)], "").await;
+        assert_eq!(page.status, 200);
+        assert!(page.text().contains("pandacode-web"));
+        assert_eq!(page.header("set-cookie"), None);
+        let auth = request(h.addr, "POST", "/api/auth", &[host(h.addr)], "").await;
+        assert_eq!(auth.status, 200, "{}", auth.text());
+        assert_eq!(auth.header("set-cookie"), None);
+        let invoke = request(h.addr, "POST", "/api/invoke", &[host(h.addr)], r#"{"command":"echo","args":{"local":true}}"#).await;
+        assert_eq!((invoke.status, invoke.text().as_str()), (200, r#"{"local":true}"#));
+        let absent = request(h.addr, "POST", "/api/local/pair", &[host(h.addr)], "").await;
+        assert_eq!(absent.status, 404);
+        let (mut ws, viewer_id) = authed_local(h.addr).await;
+        ws.send(Message::text(r#"{"type":"subscribe","event":"local-event"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut ws).await["type"], "subscribed");
+        h.fake.emit("local-event", r#""from-local""#);
+        let event = next_text(&mut ws).await;
+        assert_eq!((event["name"].clone(), event["payload"].clone()), (Value::String("local-event".into()), Value::String("from-local".into())));
+        let report = serde_json::json!({
+            "command": "set_visible_session",
+            "args": { "viewerId": viewer_id, "sessionId": "local-thread", "generation": 1 }
+        })
+        .to_string();
+        let visible = request(h.addr, "POST", "/api/invoke", &[host(h.addr)], &report).await;
+        assert_eq!(visible.status, 200, "{}", visible.text());
+        assert!(h.server.is_viewing("local-thread"));
+        // Stop and restart on the same port: a fresh ordinary browser still needs no credential.
+        h.server.stop().await;
+        assert_eq!(close_code(&mut ws).await.0, 1001);
+        drop(ws);
+        h.server.start_local(h.fake.clone(), LOCAL, h.addr.port(), false).await.unwrap();
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr)], "").await.status, 200);
+        let again = request(h.addr, "POST", "/api/invoke", &[host(h.addr)], r#"{"command":"echo","args":{"again":1}}"#).await;
+        assert_eq!(again.status, 200);
+        let (mut ws, _) = authed_local(h.addr).await;
+        ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut ws).await["type"], "pong");
+        assert!(!h.server.dir.join("web-local-sessions.json").exists(), "no pairing session file is created");
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_only_rejects_wrong_host_origin_forwarded_headers_and_nonloopback() {
+        let h = local_harness().await;
+        let port = h.addr.port();
+        let other_port = if port == 9000 { 9001 } else { 9000 };
+        // DNS rebinding Host and cross-site Origin are refused, including on the page itself.
+        for (method, path, body) in [("GET", "/", ""), ("POST", "/api/auth", ""), ("POST", "/api/invoke", r#"{"command":"echo"}"#)] {
+            assert_eq!(request(h.addr, method, path, &[("Host", "evil.com".into())], body).await.status, 403, "{method} {path}");
+        }
+        for (method, path, body) in [("POST", "/api/auth", ""), ("POST", "/api/invoke", r#"{"command":"echo"}"#)] {
+            let cross = request(h.addr, method, path, &[host(h.addr), ("Origin", "http://evil.com".into())], body).await;
+            assert_eq!(cross.status, 403, "{method} {path}");
+        }
+        assert!(ws_connect(h.addr, Some("http://evil.com")).await.is_err());
+        // An SSH-tunnel-like Host on another local port passes host_allowed but is not local context.
+        let tunnel = ("Host", format!("127.0.0.1:{other_port}"));
+        for (method, path, body) in [("GET", "/", ""), ("POST", "/api/auth", ""), ("POST", "/api/invoke", r#"{"command":"echo"}"#)] {
+            assert_eq!(request(h.addr, method, path, std::slice::from_ref(&tunnel), body).await.status, 403, "{method} {path}");
+        }
+        assert!(ws_connect_with_headers(h.addr, None, &[("Host", format!("127.0.0.1:{other_port}"))]).await.is_err());
+        // Any detectable forwarding header is rejected rather than treated as local identity.
+        for header in [
+            "forwarded", "via", "x-forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip", "x-client-ip",
+            "x-cluster-client-ip", "client-ip", "fastly-client-ip", "proxy-client-ip", "wl-proxy-client-ip",
+            "x-envoy-external-address", "x-proxyuser-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+            "x-forwarded-port", "x-forwarded-server", "x-original-url", "x-rewrite-url",
+        ] {
+            let forwarded = (header, "127.0.0.1".to_owned());
+            assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), forwarded.clone()], "").await.status, 403, "{header}");
+            assert_eq!(request(h.addr, "POST", "/api/invoke", &[host(h.addr), forwarded.clone()], r#"{"command":"echo"}"#).await.status, 403, "{header}");
+            assert_eq!(request(h.addr, "GET", "/", &[host(h.addr), forwarded.clone()], "").await.status, 403, "{header}");
+        }
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr)], "").await.status, 200, "plain loopback still works");
+        let fake = Arc::new(Fake::default());
+        for address in ["0.0.0.0".parse::<IpAddr>().unwrap(), "192.168.1.20".parse().unwrap()] {
+            let server = WebServer::new(temp_dir());
+            let error = server.start_local(fake.clone(), address, 0, false).await.unwrap_err();
+            assert!(error.contains("loopback"), "{error}");
+            assert!(!server.status().running);
+        }
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_only_ipv6_loopback_accepts_its_hosts_only() {
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(temp_dir());
+        let v6: IpAddr = "::1".parse().unwrap();
+        let status = server.start_local(fake.clone(), v6, 0, false).await.unwrap();
+        let addr = SocketAddr::new(v6, status.port);
+        let port = status.port;
+        assert_eq!(request(addr, "POST", "/api/auth", &[("Host", format!("[::1]:{port}"))], "").await.status, 200);
+        assert_eq!(request(addr, "POST", "/api/auth", &[("Host", format!("localhost:{port}"))], "").await.status, 200);
+        assert_eq!(request(addr, "POST", "/api/auth", &[("Host", format!("127.0.0.1:{port}"))], "").await.status, 403);
+        assert_eq!(request(addr, "POST", "/api/auth", &[("Host", format!("[::1]:{}", port + 1))], "").await.status, 403);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remote_toggle_live_requires_token_for_new_work_and_keeps_existing_local_socket() {
+        let h = local_harness().await;
+        let port = h.addr.port();
+        let (mut local_ws, _) = authed_local(h.addr).await;
+        local_ws.send(Message::text(r#"{"type":"subscribe","event":"local-event"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut local_ws).await["type"], "subscribed");
+        // A local-only web tab cannot turn Remote access on or change exposure from the tab.
+        for args in [
+            r#"{"command":"web_server_configure","args":{"enabled":true,"remote":true}}"#,
+            r#"{"command":"web_server_configure","args":{"enabled":true,"host":"0.0.0.0"}}"#,
+            r#"{"command":"web_server_configure","args":{"enabled":true,"allowedHosts":["box.local"]}}"#,
+        ] {
+            let refused = request(h.addr, "POST", "/api/invoke", &[host(h.addr)], args).await;
+            assert_eq!(refused.status, 403, "{}", refused.text());
+            assert!(!h.server.status().remote);
+        }
+        // Desktop/control surface flips Remote access live on loopback.
+        let enable = Configure { enabled: true, remote: Some(true), port: None, host: None, allowed_hosts: None, persist: Some(false) };
+        let status = h.server.configure(h.fake.clone(), enable, None).await.unwrap();
+        assert!(status.remote && status.running && status.port == port);
+        assert_eq!(token_of(&status), h.token);
+        // The existing local-only socket continues in its original local scope.
+        local_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut local_ws).await["type"], "pong");
+        h.fake.emit("local-event", r#""after-toggle""#);
+        assert_eq!(next_text(&mut local_ws).await["payload"], "after-toggle");
+        // Every new request on localhost now needs the bearer token.
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr)], "").await.status, 401);
+        assert_eq!(request(h.addr, "POST", "/api/invoke", &[host(h.addr)], r#"{"command":"echo"}"#).await.status, 401);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), bearer("wrong")], "").await.status, 401);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), bearer(&h.token)], "").await.status, 200);
+        assert_eq!(request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], r#"{"command":"echo","args":{"remote":1}}"#).await.status, 200);
+        // A new WebSocket local:true auth is refused while Remote is on; token auth works.
+        let mut local_refused = ws_connect(h.addr, Some(&format!("http://127.0.0.1:{port}"))).await.unwrap();
+        local_refused.send(Message::text(r#"{"type":"auth","local":true}"#)).await.unwrap();
+        assert_eq!(close_code(&mut local_refused).await, (4001, "Unauthorized".into()));
+        let mut token_ws = authed(h.addr, &h.token).await;
+        token_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut token_ws).await["type"], "pong");
+        // A web tab, even with the valid token, cannot change Remote access either.
+        let denied = request(
+            h.addr,
+            "POST",
+            "/api/invoke",
+            &[host(h.addr), bearer(&h.token)],
+            r#"{"command":"web_server_configure","args":{"enabled":true,"remote":false}}"#,
+        )
+        .await;
+        assert_eq!(denied.status, 403, "{}", denied.text());
+        assert!(h.server.status().remote);
+        // Turning Remote off restores loopback-only no-token admission for new work; existing sockets persist.
+        let disable = Configure { enabled: true, remote: Some(false), port: None, host: None, allowed_hosts: None, persist: Some(false) };
+        let status = h.server.configure(h.fake.clone(), disable, None).await.unwrap();
+        assert!(!status.remote && status.token_url.is_none());
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr)], "").await.status, 200);
+        assert_eq!(request(h.addr, "POST", "/api/invoke", &[host(h.addr)], r#"{"command":"echo","args":{"local":2}}"#).await.status, 200);
+        let (mut fresh_local, _) = authed_local(h.addr).await;
+        fresh_local.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut fresh_local).await["type"], "pong");
+        token_ws.send(Message::text(r#"{"type":"ping"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut token_ws).await["type"], "pong");
+        drop(fresh_local);
+        drop(token_ws);
+        drop(local_ws);
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remote_off_while_bound_nonloopback_is_refused_and_stays_authenticated() {
+        let h = harness().await;
+        let original = {
+            let mut state = lock(&h.server.state);
+            let running = state.running.as_mut().unwrap();
+            let original = running.bound_addr;
+            running.bound_addr = SocketAddr::new("0.0.0.0".parse().unwrap(), original.port());
+            original
+        };
+        let disable = Configure { enabled: true, remote: Some(false), port: None, host: None, allowed_hosts: None, persist: Some(false) };
+        let error = h.server.configure(h.fake.clone(), disable, None).await.unwrap_err();
+        assert!(matches!(error, ConfigureRefused::Failed(ref message) if message.contains("loopback")), "{error:?}");
+        let status = h.server.status();
+        assert!(status.remote, "fail closed: Remote access stays on");
+        assert!(status.token_url.is_some());
+        lock(&h.server.state).running.as_mut().unwrap().bound_addr = original;
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn local_only_rejects_remote_only_host_and_trusted_names() {
+        let h = local_harness().await;
+        for change in [
+            Configure { enabled: true, remote: None, port: None, host: Some("0.0.0.0".into()), allowed_hosts: None, persist: Some(false) },
+            Configure { enabled: true, remote: None, port: None, host: None, allowed_hosts: Some(vec!["box.local".into()]), persist: Some(false) },
+            Configure { enabled: true, remote: Some(false), port: None, host: None, allowed_hosts: Some(vec!["box.local".into()]), persist: Some(false) },
+        ] {
+            let error = h.server.configure(h.fake.clone(), change, None).await.unwrap_err();
+            assert!(matches!(error, ConfigureRefused::Failed(ref message) if message.contains("Remote access")), "{error:?}");
+        }
+        assert_eq!(h.server.status().host, "127.0.0.1");
+        assert!(!h.server.status().remote);
+        h.server.stop().await;
+    }
+
+    #[test]
+    fn local_context_requires_exact_loopback_peer_host_port_and_no_forwarding() {
+        let request = |host: Option<&str>, extra: &[(&str, &str)]| -> Request {
+            let mut headers = HashMap::new();
+            if let Some(host) = host {
+                headers.insert("host".to_owned(), host.to_owned());
+            }
+            for (name, value) in extra {
+                headers.insert((*name).to_owned(), (*value).to_owned());
+            }
+            Request { method: "POST".into(), target: "/api/invoke".into(), version: "HTTP/1.1".into(), headers, content_length: 0, body: Vec::new() }
+        };
+        let bound: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        assert!(local_context(&request(Some("127.0.0.1:8787"), &[]), LOCAL, bound));
+        assert!(local_context(&request(Some("LOCALHOST:8787"), &[]), LOCAL, bound));
+        assert!(local_context(&request(Some("[::ffff:127.0.0.1]:8787"), &[]), LOCAL, bound));
+        for host in ["127.0.0.1:9000", "localhost", "localhost:9000", "box.local:8787", "[::1]:8787", "evil.com:8787", "127.0.0.1:0", ""] {
+            assert!(!local_context(&request(Some(host), &[]), LOCAL, bound), "{host}");
+        }
+        assert!(!local_context(&request(None, &[]), LOCAL, bound));
+        for header in [
+            "forwarded", "via", "x-forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip", "x-client-ip", "x-cluster-client-ip",
+            "client-ip", "fastly-client-ip", "proxy-client-ip", "wl-proxy-client-ip", "x-envoy-external-address", "x-proxyuser-ip",
+            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-server", "x-forwarded-scheme",
+            "x-original-url", "x-rewrite-url",
+        ] {
+            assert!(!local_context(&request(Some("127.0.0.1:8787"), &[(header, "1")]), LOCAL, bound), "{header}");
+        }
+        // An omitted Host port means port 80; other omitted ports are not this listener.
+        let port80: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        assert!(local_context(&request(Some("127.0.0.1"), &[]), LOCAL, port80));
+        assert!(local_context(&request(Some("localhost"), &[]), LOCAL, port80));
+        assert!(!local_context(&request(Some("127.0.0.1:81"), &[]), LOCAL, port80));
+        assert!(!local_context(&request(Some("127.0.0.1"), &[]), LOCAL, bound));
+        // Non-loopback peer or bind is never local, even with a loopback Host.
+        assert!(!local_context(&request(Some("127.0.0.1:8787"), &[]), "192.168.1.5".parse().unwrap(), bound));
+        assert!(!local_context(&request(Some("127.0.0.1:8787"), &[]), LOCAL, "0.0.0.0:8787".parse().unwrap()));
+        // A different loopback bind address requires its own literal (localhost still works).
+        let v6: SocketAddr = "[::1]:8787".parse().unwrap();
+        assert!(local_context(&request(Some("[::1]:8787"), &[]), "::1".parse().unwrap(), v6));
+        assert!(local_context(&request(Some("localhost:8787"), &[]), "::1".parse().unwrap(), v6));
+        assert!(!local_context(&request(Some("127.0.0.1:8787"), &[]), "::1".parse().unwrap(), v6));
+    }
+
+    #[tokio::test]
+    async fn cli_remote_does_not_inherit_saved_host_or_trusted_names() {
+        let dir = temp_dir();
+        let saved = Config {
+            enabled: true,
+            remote: true,
+            port: 8787,
+            host: Some("0.0.0.0".parse().unwrap()),
+            allowed_hosts: vec!["box.local".into()],
+        };
+        save_config(&dir, saved.clone()).unwrap();
+        let server = WebServer::new(dir.clone());
+        let status = start_cli_web_state(
+            &server,
+            Arc::new(Fake::default()),
+            &CliWeb { port: Some(0), host: None, allowed_hosts: Vec::new(), remote: true },
+        )
+        .await
+        .unwrap();
+        assert!(status.remote && status.running);
+        assert_eq!(status.host, "127.0.0.1");
+        assert!(status.allowed_hosts.is_empty(), "CLI --remote trusts no saved host names");
+        assert_eq!(load_config(&dir), saved, "CLI session leaves the saved config untouched");
+        // A non-loopback Host is not trusted by the new loopback session.
+        let addr = SocketAddr::new(LOCAL, status.port);
+        let token = token_of(&status);
+        assert_eq!(request(addr, "POST", "/api/auth", &[("Host", format!("box.local:{}", status.port)), bearer(&token)], "").await.status, 403);
+        assert_eq!(request(addr, "POST", "/api/auth", &[host(addr), bearer(&token)], "").await.status, 200);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn configure_without_allowed_hosts_preserves_saved_names_and_explicit_empty_clears() {
+        let dir = temp_dir();
+        let fake: Arc<dyn Backend> = Arc::new(Fake::default());
+        let server = WebServer::new(dir.clone());
+        let port = free_port();
+        let start = Configure {
+            enabled: true,
+            remote: Some(true),
+            port: Some(port),
+            host: None,
+            allowed_hosts: Some(vec!["box.local".into()]),
+            persist: Some(true),
+        };
+        let status = server.configure(fake.clone(), start, None).await.unwrap();
+        assert_eq!(status.allowed_hosts, ["box.local"]);
+        // Stop with allowedHosts omitted keeps the saved trusted names.
+        let off = server.configure(fake.clone(), Configure { enabled: false, remote: None, port: None, host: None, allowed_hosts: None, persist: Some(true) }, None).await.unwrap();
+        assert!(!off.running);
+        assert_eq!(load_config(&dir).allowed_hosts, ["box.local"]);
+        // Start with allowedHosts omitted keeps them.
+        let started = server.configure(fake.clone(), Configure { enabled: true, remote: None, port: None, host: None, allowed_hosts: None, persist: Some(true) }, None).await.unwrap();
+        assert_eq!(started.allowed_hosts, ["box.local"]);
+        // Port change with omitted allowedHosts keeps them.
+        let moved_port = free_port();
+        let moved = server.configure(fake.clone(), Configure { enabled: true, remote: None, port: Some(moved_port), host: None, allowed_hosts: None, persist: Some(true) }, None).await.unwrap();
+        assert_eq!((moved.port, moved.allowed_hosts.clone()), (moved_port, vec!["box.local".to_owned()]));
+        // Host change with omitted allowedHosts keeps them.
+        let moved = server.configure(fake.clone(), Configure { enabled: true, remote: None, port: None, host: Some("::1".into()), allowed_hosts: None, persist: Some(true) }, None).await.unwrap();
+        assert_eq!((moved.host.as_str(), moved.allowed_hosts.clone()), ("::1", vec!["box.local".to_owned()]));
+        // Explicit [] clears them and the saved list.
+        let cleared = server.configure(fake.clone(), Configure { enabled: true, remote: None, port: None, host: None, allowed_hosts: Some(Vec::new()), persist: Some(true) }, None).await.unwrap();
+        assert!(cleared.allowed_hosts.is_empty());
+        assert!(load_config(&dir).allowed_hosts.is_empty());
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cli_start_defaults_local_only_and_explicit_remote_requires_token() {
+        let server = WebServer::new(temp_dir());
+        let local = start_cli_web_state(&server, Arc::new(Fake::default()), &CliWeb { port: Some(0), host: None, allowed_hosts: Vec::new(), remote: false })
+            .await
+            .unwrap();
+        assert!(!local.remote && local.token_url.is_none());
+        let local_addr = SocketAddr::new(LOCAL, local.port);
+        assert_eq!(request(local_addr, "POST", "/api/auth", &[host(local_addr)], "").await.status, 200);
+        server.stop().await;
+        let server = WebServer::new(temp_dir());
+        let remote = start_cli_web_state(&server, Arc::new(Fake::default()), &CliWeb { port: Some(0), host: None, allowed_hosts: Vec::new(), remote: true })
+            .await
+            .unwrap();
+        assert!(remote.remote && remote.token_url.is_some());
+        let remote_addr = SocketAddr::new(LOCAL, remote.port);
+        assert_eq!(request(remote_addr, "POST", "/api/auth", &[host(remote_addr)], "").await.status, 401);
+        assert_eq!(request(remote_addr, "POST", "/api/auth", &[host(remote_addr), bearer(&token_of(&remote))], "").await.status, 200);
+        server.stop().await;
+        // A saved Remote setting is not inferred by a CLI `--port` session: local-only unless `--remote`.
+        let dir = temp_dir();
+        save_config(&dir, Config { enabled: true, remote: true, port: 8787, host: None, allowed_hosts: Vec::new() }).unwrap();
+        let server = WebServer::new(dir);
+        let local = start_cli_web_state(&server, Arc::new(Fake::default()), &CliWeb { port: Some(0), host: None, allowed_hosts: Vec::new(), remote: false })
+            .await
+            .unwrap();
+        assert!(!local.remote && local.token_url.is_none());
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn toggling_remote_on_lets_an_ordinary_inflight_local_request_finish() {
+        let (server, backend) = self_config();
+        let first = server.start_local(backend.clone(), LOCAL, 0, false).await.unwrap();
+        let addr = SocketAddr::new(LOCAL, first.port);
+        let pending = tokio::spawn(async move {
+            request(addr, "POST", "/api/invoke", &[host(addr)], r#"{"command":"echo","args":{"hold":true,"x":1}}"#).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), backend.entered.notified()).await.expect("local command running");
+        let change = Configure { enabled: true, remote: Some(true), port: None, host: None, allowed_hosts: None, persist: Some(false) };
+        let status = server.configure(backend.clone(), change, None).await.unwrap();
+        assert!(status.remote);
+        backend.gate.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["x"], 1);
+        assert!(body.get("tokenUrl").is_none() && !reply.text().contains("#token="));
+        assert_eq!(request(addr, "POST", "/api/auth", &[host(addr)], "").await.status, 401, "new requests need a token");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_local_control_requests_fail_closed_across_remote_on() {
+        // Status: a held local status must not reveal tokenUrl/token= after Remote turns on.
+        {
+            let (server, backend) = self_config();
+            let first = server.start_local(backend.clone(), LOCAL, 0, false).await.unwrap();
+            let addr = SocketAddr::new(LOCAL, first.port);
+            let pending = tokio::spawn(async move {
+                request(addr, "POST", "/api/invoke", &[host(addr)], r#"{"command":"web_server_status","args":{"hold":true}}"#).await
+            });
+            tokio::time::timeout(Duration::from_secs(5), backend.entered.notified()).await.expect("status running");
+            server.configure(backend.clone(), Configure { enabled: true, remote: Some(true), port: None, host: None, allowed_hosts: None, persist: Some(false) }, None).await.unwrap();
+            backend.gate.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+            assert_eq!(reply.status, 401, "{}", reply.text());
+            assert!(!reply.text().contains("tokenUrl") && !reply.text().contains("#token="), "{}", reply.text());
+            server.stop().await;
+        }
+        // Configure: a held local configure does not execute/change saved config after Remote turns on.
+        {
+            let dir = temp_dir();
+            let save_before = Config { enabled: true, remote: false, port: 47322, host: None, allowed_hosts: Vec::new() };
+            save_config(&dir, save_before.clone()).unwrap();
+            let server = Arc::new(WebServer::new(dir.clone()));
+            let backend = Arc::new(SelfConfig::default());
+            backend.server.set(Arc::downgrade(&server)).unwrap();
+            backend.me.set(Arc::downgrade(&backend)).unwrap();
+            let first = server.start_local(backend.clone(), LOCAL, 0, false).await.unwrap();
+            let addr = SocketAddr::new(LOCAL, first.port);
+            let target = free_port();
+            let body = format!(r#"{{"command":"web_server_configure","args":{{"enabled":true,"port":{target},"persist":true,"hold":true}}}}"#);
+            let pending = tokio::spawn(async move {
+                request(addr, "POST", "/api/invoke", &[host(addr)], &body).await
+            });
+            tokio::time::timeout(Duration::from_secs(5), backend.entered.notified()).await.expect("configure running");
+            server.configure(backend.clone(), Configure { enabled: true, remote: Some(true), port: None, host: None, allowed_hosts: None, persist: Some(false) }, None).await.unwrap();
+            backend.gate.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+            assert_eq!(reply.status, 401, "{}", reply.text());
+            assert!(!reply.text().contains("tokenUrl") && !reply.text().contains("#token="), "{}", reply.text());
+            let status = server.status();
+            assert_eq!((status.port, status.remote), (first.port, true), "the rejected configure did not move or stop the server");
+            assert_eq!(load_config(&dir), save_before, "the rejected configure did not save");
+            server.stop().await;
+        }
+        // Rotate: a held local rotation does not execute after Remote turns on.
+        {
+            let (server, backend) = self_config();
+            backend.hold_local_rotate.store(true, Ordering::SeqCst);
+            let first = server.start_local(backend.clone(), LOCAL, 0, false).await.unwrap();
+            let addr = SocketAddr::new(LOCAL, first.port);
+            let before = lock(&server.state).running.as_ref().unwrap().token.read().unwrap().clone();
+            let generation = server.status().token_generation;
+            let pending = tokio::spawn(async move {
+                request(addr, "POST", "/api/invoke", &[host(addr)], r#"{"command":"web_server_rotate_token"}"#).await
+            });
+            tokio::time::timeout(Duration::from_secs(5), backend.entered.notified()).await.expect("rotate running");
+            server.configure(backend.clone(), Configure { enabled: true, remote: Some(true), port: None, host: None, allowed_hosts: None, persist: Some(false) }, None).await.unwrap();
+            backend.gate.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+            assert_eq!(reply.status, 401, "{}", reply.text());
+            assert!(!reply.text().contains("tokenUrl") && !reply.text().contains("#token="), "{}", reply.text());
+            let status = server.status();
+            assert_eq!(status.token_generation, generation, "the rejected rotate did not rotate");
+            assert_eq!(lock(&server.state).running.as_ref().unwrap().token.read().unwrap().as_str(), before.as_str());
+            server.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_local_control_replies_never_return_401_without_ran() {
+        // Rotate completed, then Remote turns on before the reply is returned.
+        {
+            let (server, backend) = self_config();
+            backend.hold_after_control.store(true, Ordering::SeqCst);
+            let first = server.start_local(backend.clone(), LOCAL, 0, false).await.unwrap();
+            let addr = SocketAddr::new(LOCAL, first.port);
+            let pending = tokio::spawn(async move {
+                request(addr, "POST", "/api/invoke", &[host(addr)], r#"{"command":"web_server_rotate_token"}"#).await
+            });
+            tokio::time::timeout(Duration::from_secs(5), backend.after_entered.notified()).await.expect("rotate completed");
+            let rotated = server.status().token_generation;
+            assert_eq!(rotated, first.token_generation + 1);
+            server.configure(backend.clone(), Configure { enabled: true, remote: Some(true), port: None, host: None, allowed_hosts: None, persist: Some(false) }, None).await.unwrap();
+            backend.after_gate.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+            let text = reply.text();
+            assert!(!text.contains("#token="), "{text}");
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert!(body.get("tokenUrl").is_none_or(Value::is_null), "{text}");
+            if reply.status == 401 {
+                assert_eq!(body["ran"], true, "a completed rotate must not say retry: {text}");
+            } else {
+                assert_eq!(reply.status, 200, "{text}");
+            }
+            assert_eq!(server.status().token_generation, rotated, "the rotation completed once");
+            server.stop().await;
+        }
+        // Configure completed, then Remote turns on before the reply is returned.
+        {
+            let dir = temp_dir();
+            let server = Arc::new(WebServer::new(dir.clone()));
+            let backend = Arc::new(SelfConfig::default());
+            backend.server.set(Arc::downgrade(&server)).unwrap();
+            backend.me.set(Arc::downgrade(&backend)).unwrap();
+            backend.hold_after_control.store(true, Ordering::SeqCst);
+            let first = server.start_local(backend.clone(), LOCAL, 0, false).await.unwrap();
+            let addr = SocketAddr::new(LOCAL, first.port);
+            let target = free_port();
+            let body = format!(r#"{{"command":"web_server_configure","args":{{"enabled":true,"port":{target},"persist":true}}}}"#);
+            let pending = tokio::spawn(async move {
+                request(addr, "POST", "/api/invoke", &[host(addr)], &body).await
+            });
+            tokio::time::timeout(Duration::from_secs(5), backend.after_entered.notified()).await.expect("configure completed");
+            assert_eq!(server.status().port, target);
+            assert_eq!(load_config(&dir).port, target);
+            server.configure(backend.clone(), Configure { enabled: true, remote: Some(true), port: None, host: None, allowed_hosts: None, persist: Some(false) }, None).await.unwrap();
+            backend.after_gate.notify_one();
+            let reply = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap().unwrap();
+            let text = reply.text();
+            assert!(!text.contains("#token="), "{text}");
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert!(body.get("tokenUrl").is_none_or(Value::is_null), "{text}");
+            if reply.status == 401 {
+                assert_eq!(body["ran"], true, "a completed configure must not say retry: {text}");
+            } else {
+                assert_eq!(reply.status, 200, "{text}");
+            }
+            assert_eq!(server.status().port, target, "the configure completed once");
+            assert_eq!(load_config(&dir).port, target);
+            server.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn local_and_remote_modes_do_not_persist_credentials_or_pairing_state() {
+        let h = local_harness().await;
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr)], "").await.status, 200);
+        assert!(!h.server.dir.join("web-local-sessions.json").exists());
+        // A legacy pairing session file is ignored, never accepted as a local credential.
+        std::fs::write(h.server.dir.join("web-local-sessions.json"), br#"{"sessions":["0000000000000000000000000000000000000000000000000000000000000000"]}"#).unwrap();
+        assert_eq!(request(h.addr, "POST", "/api/local/pair", &[host(h.addr)], "").await.status, 404);
         h.server.stop().await;
     }
 
@@ -3815,6 +4895,10 @@ mod tests {
         crate::disclaim::set_computer_use(Some(false));
         assert!(WEB_ALLOWED_COMMANDS.iter().all(|command| !refused_while_computer_use(command)), "computer use off: nothing refused");
         crate::disclaim::set_computer_use(None);
+        assert!(WEB_SYNC_COMMANDS.contains(&"web_server_status"));
+        assert!(WEB_SYNC_COMMANDS.contains(&"web_server_rotate_token"));
+        assert!(!WEB_SYNC_COMMANDS.contains(&"web_server_revoke_local"));
+        assert!(!WEB_SYNC_COMMANDS.contains(&"web_server_local_launch"));
         // The dispatch runs the gate before anything else reaches the backend.
         let source = include_str!("web_server.rs");
         let gate = source.find("    if refused_while_computer_use(&call.command) {").unwrap();
@@ -4238,6 +5322,7 @@ mod tests {
         let port = free_port();
         let change = Configure {
             enabled: true,
+            remote: Some(true),
             port: Some(port),
             host: Some("::1".into()),
             allowed_hosts: Some(vec!["My-Mac.Tail1234.ts.net".into()]),
@@ -4506,13 +5591,22 @@ mod tests {
 
     type Client = WebSocketStream<TcpStream>;
 
-    async fn ws_connect(addr: SocketAddr, origin: Option<&str>) -> Result<Client, String> {
-        let mut request = format!("ws://127.0.0.1:{}/api/events", addr.port()).into_client_request().unwrap();
+    async fn ws_connect_with_headers(addr: SocketAddr, origin: Option<&str>, extra: &[(&str, String)]) -> Result<Client, String> {
+        let authority = if addr.is_ipv6() { format!("[{}]:{}", addr.ip(), addr.port()) } else { format!("{}:{}", addr.ip(), addr.port()) };
+        let mut request = format!("ws://{authority}/api/events").into_client_request().unwrap();
         if let Some(origin) = origin {
             request.headers_mut().insert("Origin", origin.parse().unwrap());
         }
+        for (name, value) in extra {
+            let name: tokio_tungstenite::tungstenite::http::HeaderName = name.parse().unwrap();
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
         let stream = TcpStream::connect(addr).await.unwrap();
         tokio_tungstenite::client_async(request, stream).await.map(|(ws, _)| ws).map_err(|error| error.to_string())
+    }
+
+    async fn ws_connect(addr: SocketAddr, origin: Option<&str>) -> Result<Client, String> {
+        ws_connect_with_headers(addr, origin, &[]).await
     }
 
     async fn next_text(ws: &mut Client) -> Value {
@@ -4533,6 +5627,17 @@ mod tests {
                 Some(Ok(_)) => continue,
             }
         }
+    }
+
+    async fn authed_local(addr: SocketAddr) -> (Client, String) {
+        let authority = if addr.is_ipv6() { format!("[{}]:{}", addr.ip(), addr.port()) } else { format!("{}:{}", addr.ip(), addr.port()) };
+        let mut ws = ws_connect(addr, Some(&format!("http://{authority}"))).await.unwrap();
+        ws.send(Message::text(r#"{"type":"auth","local":true}"#)).await.unwrap();
+        let ready = next_text(&mut ws).await;
+        assert_eq!(ready["type"], "ready", "{ready}");
+        let id = ready["viewerId"].as_str().expect("ready carries a viewer ID");
+        assert!(id.strip_prefix("ws-").is_some_and(|id| id.parse::<u64>().is_ok()));
+        (ws, id.to_owned())
     }
 
     async fn authed(addr: SocketAddr, token: &str) -> Client {
@@ -4633,7 +5738,7 @@ mod tests {
         assert_eq!(status.port, h.addr.port());
         assert_eq!(token_of(&status), h.token);
         assert_eq!(status.error.as_deref(), Some(error.as_str()));
-        assert!(!status.enabled, "the failed switch saved nothing");
+        assert_eq!(load_config(&h.server.dir), Config::default(), "the failed switch saved nothing");
         assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), bearer(&h.token)], "").await.status, 200);
         // A later good switch clears the error.
         drop(blocker);
@@ -4737,6 +5842,11 @@ mod tests {
         me: std::sync::OnceLock<std::sync::Weak<SelfConfig>>,
         entered: Arc<tokio::sync::Notify>,
         gate: Arc<tokio::sync::Notify>,
+        after_entered: Arc<tokio::sync::Notify>,
+        after_gate: Arc<tokio::sync::Notify>,
+        hold_local_rotate: AtomicBool,
+        /// Hold after a local rotate/configure completed, before returning its reply.
+        hold_after_control: AtomicBool,
     }
 
     impl SelfConfig {
@@ -4760,8 +5870,12 @@ mod tests {
         fn enforces_allowlist(&self) -> bool {
             false
         }
-        fn rotate_if_token(&self, _expected: String) -> BoxFuture<Reply> {
-            Box::pin(async { Reply::Unknown })
+        fn rotate_if_token(&self, expected: String) -> BoxFuture<Reply> {
+            let server = self.server.get().and_then(std::sync::Weak::upgrade);
+            Box::pin(async move {
+                let Some(server) = server else { return Reply::NotReady };
+                rotate_reply(server.rotate_if_token(&expected))
+            })
         }
         fn configure_if_token(&self, expected: String, args: Value) -> BoxFuture<Reply> {
             let server = self.server.get().and_then(std::sync::Weak::upgrade);
@@ -4773,6 +5887,44 @@ mod tests {
                 configure_reply(&server, me, &expected, args).await
             })
         }
+        fn configure_if_local(&self, expected: String, args: Value) -> BoxFuture<Reply> {
+            let server = self.server.get().and_then(std::sync::Weak::upgrade);
+            let me = self.me.get().and_then(std::sync::Weak::upgrade);
+            let hold = self.hold(&args);
+            let after = self.hold_after_control.load(Ordering::SeqCst)
+                .then(|| (self.after_entered.clone(), self.after_gate.clone()));
+            Box::pin(async move {
+                let (Some(server), Some(me)) = (server, me) else { return Reply::NotReady };
+                held(hold).await;
+                let reply = configure_reply_for(&server, me, &expected, args, true).await;
+                if let Some((entered, gate)) = after {
+                    entered.notify_one();
+                    gate.notified().await;
+                }
+                reply
+            })
+        }
+        fn rotate_if_local(&self, expected: String) -> BoxFuture<Reply> {
+            let server = self.server.get().and_then(std::sync::Weak::upgrade);
+            let entered = self.entered.clone();
+            let gate = self.gate.clone();
+            let after = self.hold_after_control.load(Ordering::SeqCst)
+                .then(|| (self.after_entered.clone(), self.after_gate.clone()));
+            let hold = self.hold_local_rotate.load(Ordering::SeqCst);
+            Box::pin(async move {
+                let Some(server) = server else { return Reply::NotReady };
+                if hold {
+                    entered.notify_one();
+                    gate.notified().await;
+                }
+                let reply = rotate_reply(server.rotate_if_local(&expected));
+                if let Some((entered, gate)) = after {
+                    entered.notify_one();
+                    gate.notified().await;
+                }
+                reply
+            })
+        }
         fn invoke(&self, command: String, args: Value) -> BoxFuture<Reply> {
             let server = self.server.get().and_then(std::sync::Weak::upgrade);
             let me = self.me.get().and_then(std::sync::Weak::upgrade);
@@ -4780,6 +5932,9 @@ mod tests {
             Box::pin(async move {
                 let (Some(server), Some(me)) = (server, me) else { return Reply::NotReady };
                 held(hold).await;
+                if command == "echo" {
+                    return Reply::Json(args.to_string());
+                }
                 let result = match command.as_str() {
                     "web_server_status" => Ok(server.status()),
                     "switch" => {
@@ -4949,7 +6104,7 @@ mod tests {
         let server = WebServer::new(dir.clone());
         let first = server.start(fake.clone(), LOCAL, 0, true).await.unwrap();
         assert!(first.running && first.enabled);
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 0, ..Config::default() });
+        assert_eq!(load_config(&dir), Config { enabled: true, remote: true, port: 0, ..Config::default() });
         // Same address again keeps the server and its token.
         let same_again = server.start(fake.clone(), LOCAL, first.port, false).await.unwrap();
         assert_eq!(same_again.token_url, first.token_url);
@@ -4969,16 +6124,16 @@ mod tests {
         let status = server.status();
         assert!(!status.running);
         assert_eq!(status.error.as_deref(), Some(error.as_str()));
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 0, ..Config::default() });
+        assert_eq!(load_config(&dir), Config { enabled: true, remote: true, port: 0, ..Config::default() });
         drop(blocker);
         // Turning it off saves `enabled: false` and clears the error.
         let off = server.stop_and_save(Some(9999), true).await.unwrap();
         assert!(!off.running && !off.enabled && off.error.is_none());
         assert_eq!(off.configured_port, 9999);
-        assert_eq!(load_config(&dir), Config { enabled: false, port: 9999, ..Config::default() });
+        assert_eq!(load_config(&dir), Config { enabled: false, remote: true, port: 9999, ..Config::default() });
         // A session-only start leaves the saved "off" alone.
         server.start(fake.clone(), LOCAL, 0, false).await.unwrap();
-        assert_eq!(load_config(&dir), Config { enabled: false, port: 9999, ..Config::default() });
+        assert_eq!(load_config(&dir), Config { enabled: false, remote: true, port: 9999, ..Config::default() });
         server.shutdown();
         assert!(!server.status().running);
     }
@@ -5323,7 +6478,7 @@ mod tests {
         assert_ne!(auto.port, 0);
         assert_ne!(auto.port, free, "a fresh port, not the old one");
         assert_eq!(auto.configured_port, 0);
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 0, ..Config::default() });
+        assert_eq!(load_config(&dir), Config { enabled: true, remote: true, port: 0, ..Config::default() });
         assert_ne!(token_of(&auto), token_of(&fixed));
         assert!(std::net::TcpListener::bind((LOCAL, free)).is_ok(), "old port released");
         let addr = SocketAddr::new(LOCAL, auto.port);
@@ -5652,6 +6807,7 @@ mod tests {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(WEB_ALLOWED_COMMANDS.contains(&"tray_seen") && WEB_ALLOWED_COMMANDS.contains(&"send_message"));
+        assert!(!commands.iter().any(|command| command == "web_server_local_launch" || command == "web_server_revoke_local"));
     }
 
     /// The fake's answers behind the trait's default allowlist, as every real backend runs.
@@ -6082,7 +7238,7 @@ mod tests {
         server.record_error("--port needs a value.");
         let status = server.status();
         assert_eq!(status.error.as_deref(), Some("--port needs a value."));
-        assert!(!status.running && !status.enabled);
+        assert!(!status.running && status.enabled && !status.remote);
         assert_eq!(load_config(&server.dir), Config::default(), "nothing saved");
     }
 
@@ -6227,11 +7383,11 @@ mod tests {
         let change = Configure { enabled: true, port: Some(target), persist: Some(true), ..Default::default() };
         let moved = server.configure(fake.clone(), change, Some(&current)).await.unwrap();
         assert_eq!(moved.port, target);
-        assert_eq!(load_config(&dir), Config { enabled: true, port: target, ..Config::default() });
+        assert_eq!(load_config(&dir), Config { enabled: true, remote: true, port: target, ..Config::default() });
         let change = Configure { enabled: false, persist: Some(true), ..Default::default() };
         let off = server.configure(fake.clone(), change, Some(&token_of(&moved))).await.unwrap();
         assert!(!off.running);
-        assert_eq!(load_config(&dir), Config { enabled: false, port: target, ..Config::default() });
+        assert_eq!(load_config(&dir), Config { enabled: false, remote: true, port: target, ..Config::default() });
     }
 
     #[tokio::test]

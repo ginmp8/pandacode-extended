@@ -84,8 +84,12 @@ export function responseErrorMessage(body: unknown, status: number): string {
 // ---------------------------------------------------------------------------
 
 const inBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';
-let token: string | null = inBrowser ? initialToken() : null;
+let token: string | null = null;
 let authenticated = false;
+/** This tab was loaded with or adopted a token link: never fall back to local-only auth after it fails. */
+let tokenMode = false;
+/** Local-only same-machine access: no token, no cookie, no Authorization header. */
+let localAuth = false;
 let authPromise: Promise<void> | null = null;
 
 function storage(): Storage | null {
@@ -101,8 +105,17 @@ function initialToken(): string | null {
   return fromHash ?? storage()?.getItem(TOKEN_STORAGE_KEY) ?? null;
 }
 
+function setupBrowserSession(): void {
+  token = initialToken();
+  tokenMode = Boolean(token);
+}
+
+if (inBrowser) setupBrowserSession();
+
 function storeToken(value: string): void {
   token = value;
+  tokenMode = true;
+  localAuth = false;
   authenticated = true;
   storage()?.setItem(TOKEN_STORAGE_KEY, value);
 }
@@ -111,6 +124,9 @@ function storeToken(value: string): void {
 function invalidateToken(failed: string | null): void {
   if (failed !== token) return;
   token = null;
+  // A token is no longer held, so a reconnect/reload may safely probe local-only mode;
+  // Remote servers answer that unauthenticated probe with 401/403 and still show the gate.
+  tokenMode = false;
   authenticated = false;
   storage()?.removeItem(TOKEN_STORAGE_KEY);
 }
@@ -124,15 +140,46 @@ const ROTATE_REFUSED = 'The access token was already replaced elsewhere. Enter t
 /** No call waits longer than this for a rotation to settle, whatever its caller does. */
 export const ROTATION_WAIT_MS = 15_000;
 const RAN_DURING_ROTATION = 'Access token rotated while request was running.';
-type AuthResult = 'ok' | 'unauthorized' | 'forbidden' | 'rate-limited' | 'unreachable' | 'error';
+type AuthResult = 'ok' | 'local' | 'unauthorized' | 'forbidden' | 'rate-limited' | 'unreachable' | 'error';
 const FORBIDDEN_TEXT = 'PandaCode refused this request (Host or Origin check failed). Open the link directly on the host address.';
 
 async function verifyToken(candidate: string): Promise<AuthResult> {
   try {
     const res = await fetch('/api/auth', { method: 'POST', headers: { Authorization: `Bearer ${candidate}` }, cache: 'no-store' });
-    if (res.ok) return 'ok';
+    if (res.ok) {
+      // Local-only mode admits this same-machine browser regardless of a stale token;
+      // the auth reply says which mode answered so we can drop the stored token.
+      let local = false;
+      try {
+        const body = await res.json();
+        local = Boolean(body && typeof body === 'object' && (body as { local?: unknown }).local === true);
+      } catch { /* older/empty reply means token mode */ }
+      return local ? 'local' : 'ok';
+    }
     if (res.status === 401) return 'unauthorized';
     // A Host/Origin refusal says nothing about the token: never forget it for a 403.
+    if (res.status === 403) return 'forbidden';
+    if (res.status === 429) return 'rate-limited';
+    return 'error';
+  } catch (error) {
+    console.warn('PandaCode web: auth request failed', error);
+    return 'unreachable';
+  }
+}
+
+/** Checks whether this browser is in the server's same-machine local-only context (no Authorization header). */
+async function verifyLocalMode(): Promise<AuthResult> {
+  try {
+    const res = await fetch('/api/auth', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+    if (res.ok) {
+      let local = false;
+      try {
+        const body = await res.json();
+        local = Boolean(body && typeof body === 'object' && (body as { local?: unknown }).local === true);
+      } catch { /* no explicit local mode */ }
+      return local ? 'local' : 'unauthorized';
+    }
+    if (res.status === 401) return 'unauthorized';
     if (res.status === 403) return 'forbidden';
     if (res.status === 429) return 'rate-limited';
     return 'error';
@@ -152,28 +199,58 @@ function authErrorText(result: AuthResult): string {
   }
 }
 
-/** Resolves once a verified token is held. Concurrent callers share one check and one gate. */
+/** Resolves once Remote-mode token auth or local-only same-machine access is established. Concurrent callers share one check and one gate. */
 export function ensureAuth(reason?: string): Promise<void> {
-  if (authenticated && token) return Promise.resolve();
+  if (authenticated && (token || localAuth)) return Promise.resolve();
   if (authPromise) return authPromise;
   authPromise = (async () => {
+    if (authenticated && (token || localAuth)) return;
     let notice = reason;
     if (token) {
       const result = await verifyToken(token);
       if (result === 'ok') { authenticated = true; return; }
+      if (result === 'local') {
+        // Local-only server: ignore/clear any stale stored token and use local-only auth.
+        localAuth = true;
+        tokenMode = false;
+        token = null;
+        authenticated = true;
+        storage()?.removeItem(TOKEN_STORAGE_KEY);
+        return;
+      }
       if (result === 'unauthorized') invalidateToken(token);
       else notice = authErrorText(result);
+    } else if (!localAuth) {
+      // Local-only mode admits a direct same-machine browser without a token; when Remote
+      // access is on (or while an explicit token link still needs a token) this returns
+      // 401/403 and the token gate is shown. Probing here also lets an open token-mode tab
+      // reconnect locally after the server restarts in local-only mode.
+      const result = await verifyLocalMode();
+      if (result === 'local') {
+        localAuth = true;
+        tokenMode = false;
+        token = null;
+        authenticated = true;
+        storage()?.removeItem(TOKEN_STORAGE_KEY);
+        return;
+      }
+      if (result === 'forbidden') notice = authErrorText(result);
     }
     await showAuthGate(notice);
   })().finally(() => { authPromise = null; });
   return authPromise;
 }
 
+/** Whether this tab is in the local-only same-machine context (no access token). */
+export function isLocalWebAuth(): boolean {
+  return localAuth;
+}
+
 async function showAuthGate(notice?: string): Promise<void> {
   await openPrompt({
     className: 'web-auth-gate',
     title: 'Connect to PandaCode',
-    description: 'Paste the access token or link from PandaCode Settings → Connections → Remote access → Web access, or from the output of pandacode --port or pandacode serve --port.',
+    description: 'Local-only access works on this computer without a token. When Remote access is on, paste the access token or link from PandaCode Settings → Connections → Remote access → Web access, or from the output of pandacode --port --remote or pandacode serve --port --remote.',
     label: 'Access token or link',
     placeholder: 'Token or http://…/#token=…',
     value: token ?? '',
@@ -186,6 +263,14 @@ async function showAuthGate(notice?: string): Promise<void> {
       const candidate = parseTokenInput(value);
       if (!candidate) return 'Paste the access token, or the full link that contains #token=.';
       const result = await verifyToken(candidate);
+      if (result === 'local') {
+        localAuth = true;
+        tokenMode = false;
+        token = null;
+        authenticated = true;
+        storage()?.removeItem(TOKEN_STORAGE_KEY);
+        return null;
+      }
       if (result !== 'ok') return authErrorText(result);
       storeToken(candidate);
       return null;
@@ -232,12 +317,14 @@ export async function webInvoke<T>(command: string, args: Record<string, unknown
 async function invokeOnce<T>(command: string, args: Record<string, unknown>, retried: boolean): Promise<T> {
   await ensureAuth();
   const used = token;
+  const useLocal = localAuth && !token;
   let res: Response;
   try {
     res = await fetch('/api/invoke', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${used}`, 'Content-Type': 'application/json' },
+      headers: useLocal ? { 'Content-Type': 'application/json' } : { Authorization: `Bearer ${used}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ command, args }),
+      credentials: 'same-origin',
       cache: 'no-store',
     });
   } catch (error) {
@@ -246,6 +333,24 @@ async function invokeOnce<T>(command: string, args: Record<string, unknown>, ret
   }
   if (res.status === 401) {
     const body = await readBody(res);
+    if (useLocal) {
+      // Local-only access ended: never fall back to Bearer auth.
+      const reported = body && typeof body === 'object' ? (body as { error?: unknown }).error : body;
+      const message = typeof reported === 'string' && reported.trim() ? reported : '';
+      const ran = Boolean(body && typeof body === 'object' && (body as { ran?: unknown }).ran === true);
+      localAuth = false;
+      token = null;
+      authenticated = false;
+      storage()?.removeItem(TOKEN_STORAGE_KEY);
+      // The command already took effect before the session ended: never send it again.
+      if (ran) throw new Error(message || 'Access token rotated while request was running.');
+      if (command === ROTATE_COMMAND) {
+        throw new Error(message || 'Local browser access is no longer valid.');
+      }
+      if (retried) throw new Error('PandaCode did not accept the local browser session.');
+      await ensureAuth('Remote access requires a token now. Enter the access token to reconnect.');
+      return invokeOnce<T>(command, args, true);
+    }
     // Our own rotation request refused (another client rotated first): waiting for "our" rotation here would
     // wait on itself. Fail now, so the caller releases beginWebTokenRotation() and the new token is asked for.
     if (command === ROTATE_COMMAND) {
@@ -344,11 +449,12 @@ function ensureSocket(reason?: string): void {
 function openSocket(): void {
   const url = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/events`;
   // The token this socket authenticated with: a 4001 revokes this one, never a newer one.
-  const socketToken = token;
+  const localSocket = localAuth && !token;
+  const socketToken = localSocket ? null : token;
   const ws = new WebSocket(url);
   socket = ws;
   socketReady = false;
-  ws.addEventListener('open', () => ws.send(JSON.stringify({ type: 'auth', token: socketToken })));
+  ws.addEventListener('open', () => ws.send(JSON.stringify(localSocket ? { type: 'auth', local: true } : { type: 'auth', token: socketToken })));
   ws.addEventListener('message', event => { if (socket === ws) handleMessage(ws, event.data); });
   ws.addEventListener('close', event => { if (socket === ws) handleClose(event, socketToken); });
 }
@@ -435,6 +541,16 @@ export function handleClose(event: Pick<CloseEvent, 'code'>, socketToken: string
   socketReady = false;
   // The server was stopped on purpose: its closing socket is expected, and nothing reconnects.
   if (stoppedByUser) return;
+  if (event.code === CLOSE_UNAUTHORIZED && localAuth && socketToken === null) {
+    // Remote access was turned on (or the server restarted in Remote mode): clear local
+    // mode so the next check opens the token gate; local-only reconnect needs no token.
+    localAuth = false;
+    token = null;
+    authenticated = false;
+    storage()?.removeItem(TOKEN_STORAGE_KEY);
+    ensureSocket('Remote access requires a token now. Enter the access token to reconnect.');
+    return;
+  }
   if (event.code === CLOSE_UNAUTHORIZED && rotatingToken > 0) {
     // Our own rotation: the server closed the old socket before the new token's reply arrived.
     // adoptWebToken() reconnects with it; if the rotation fails, endRotation() reconnects instead.

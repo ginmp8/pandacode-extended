@@ -179,3 +179,72 @@ test('parseAllowedHostsInput caps the list after de-duplicating', () => {
 test('parseAllowedHostsInput tolerates non-string input without throwing', () => {
   for (const raw of [undefined, null, 42, {}]) assert.equal(parseAllowedHostsInput(raw).ok, false, String(raw));
 });
+
+test('preview web server defaults to local-only loopback and Remote access is explicit with token auth', async () => {
+  const prior = globalThis.window;
+  globalThis.window = {};
+  try {
+    const { invokeWebServer } = await import(`../src/preview-web-server.ts?preview=${Date.now()}`);
+    const events = [];
+    const call = (command, args = {}) => invokeWebServer(command, args, (name, payload) => events.push({ name, payload }));
+    let status = await call('web_server_status');
+    assert.equal(status.enabled, true);
+    assert.equal(status.running, true);
+    assert.equal(status.remote, false);
+    assert.equal(status.host, '127.0.0.1');
+    assert.equal(status.port, 47322);
+    assert.equal(status.url, 'http://127.0.0.1:47322');
+    assert.equal(status.tokenUrl, null);
+    assert.deepEqual(status.allowedHosts, []);
+    // Remote access must be explicit; non-loopback binds and trusted names are refused while it is off.
+    await assert.rejects(call('web_server_configure', { enabled: true, host: '0.0.0.0' }), /Remote access/);
+    await assert.rejects(call('web_server_configure', { enabled: true, allowedHosts: ['box.local'] }), /Remote access/);
+    events.length = 0;
+    status = await call('web_server_configure', { enabled: true, remote: true, port: 47322 });
+    assert.equal(status.remote, true);
+    assert.match(status.tokenUrl, /^http:\/\/127\.0\.0\.1:47322\/#token=/);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].payload.remote, true);
+    assert.equal(events[0].payload.tokenUrl, null, 'events stay redacted');
+    // Remote ON allows explicit bind/trusted names, but Remote OFF while bound non-loopback fails closed.
+    status = await call('web_server_configure', { enabled: true, remote: true, host: '0.0.0.0', port: 47322 });
+    assert.equal(status.host, '0.0.0.0');
+    await assert.rejects(call('web_server_configure', { enabled: true, remote: false }), /loopback/);
+    assert.equal((await call('web_server_status')).remote, true);
+    await call('web_server_configure', { enabled: true, remote: true, host: '::ffff:127.0.0.1', port: 47322 });
+    status = await call('web_server_status');
+    assert.equal(status.url, 'http://[::ffff:127.0.0.1]:47322');
+    assert.match(status.tokenUrl, /^http:\/\/\[::ffff:127\.0\.0\.1\]:47322\/#token=/);
+    status = await call('web_server_configure', { enabled: false, remote: false });
+    assert.equal(status.remote, false);
+    assert.equal(status.running, false);
+    assert.equal(status.tokenUrl, null);
+    assert.deepEqual(status.allowedHosts, []);
+  } finally {
+    if (prior === undefined) delete globalThis.window;
+    else globalThis.window = prior;
+  }
+});
+
+
+test('preview configure preserves trusted host names when allowedHosts is omitted and clears on explicit empty', async () => {
+  const prior = globalThis.window;
+  globalThis.window = {};
+  try {
+    const { invokeWebServer } = await import(`../src/preview-web-server.ts?preview-names=${Date.now()}`);
+    const call = (command, args = {}) => invokeWebServer(command, args, () => {});
+    let status = await call('web_server_configure', { enabled: true, remote: true, port: 47322, allowedHosts: ['box.local'] });
+    assert.deepEqual(status.allowedHosts, ['box.local']);
+    status = await call('web_server_configure', { enabled: false });
+    assert.equal(status.running, false);
+    assert.deepEqual(status.allowedHosts, ['box.local']);
+    status = await call('web_server_configure', { enabled: true, port: 47323 });
+    assert.equal(status.running, true);
+    assert.deepEqual(status.allowedHosts, ['box.local']);
+    status = await call('web_server_configure', { enabled: true, allowedHosts: [] });
+    assert.deepEqual(status.allowedHosts, []);
+  } finally {
+    if (prior === undefined) delete globalThis.window;
+    else globalThis.window = prior;
+  }
+});

@@ -32,6 +32,7 @@ import { call, subscribe, webMode, nativeDesktop } from './bridge';
 import { settleIn, trackSegment } from './motion';
 import { mount as mountCapabilities } from './capabilities-panel';
 import { mountRemoteSettings } from './remote-settings';
+import { mountWebServerSettings } from './web-server-settings';
 import { mountFeatureControls } from './feature-controls';
 import { mountSchedulesSettings } from './schedules-settings';
 import { appUpdates } from './app-updates';
@@ -243,7 +244,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'rules': return '<div id="skills-library"></div>';
     case 'computer': return '<div id="computer-settings"></div>';
     case 'cloud': return '<div id="cloud-settings"></div>';
-    case 'remote': return '<div id="remote-settings"></div>';
+    case 'remote': return '<div id="remote-settings"></div><h3 class="settings-heading">Web access</h3><div id="web-access-settings"></div>';
     case 'commits': return '<div class="settings-embed" data-embed="commitMessage"></div>';
     case 'github': return '<div id="github-settings"></div>';
     case 'about': return `${aboutSettingsHtml()}${resourceUsageHtml()}
@@ -521,7 +522,16 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       cleanups.push(mountCrashRestartSettings(panel.querySelector<HTMLElement>('#crash-restart-settings')!, options.clearDrafts, options.keepDrafts));
     }
     if (id === 'notifications') cleanups.push(mountNotificationsSettings(panel.querySelector<HTMLElement>('#notifications-settings')!));
-    if (id === 'remote' && options.remote) cleanups.push(mountRemoteSettings(panel.querySelector<HTMLElement>('#remote-settings')!, options.remote));
+    if (id === 'remote') {
+      if (options.remote) cleanups.push(mountRemoteSettings(panel.querySelector<HTMLElement>('#remote-settings')!, options.remote));
+      cleanups.push(mountWebServerSettings(panel.querySelector<HTMLElement>('#web-access-settings')!, {
+        call,
+        listen: (name, callback) => subscribe(name as 'web-server-changed', callback),
+        notify: text => options.remote?.notify(text),
+        notifyError: text => (options.remote?.notifyError ?? options.remote?.notify)?.(text),
+        openUrl: url => options.remote ? options.remote.openUrl(url) : call('open_external_url', { url }),
+      }));
+    }
     if (id === 'general' && options.projects) cleanups.push(mountProjects(panel.querySelector<HTMLElement>('#projects-settings')!, options.projects));
     if (id === 'github' && options.github) cleanups.push(options.github(panel.querySelector<HTMLElement>('#github-settings')!));
     if (id === 'routing' && options.teams) mountRouting();

@@ -773,6 +773,9 @@ fn serve(command: Command, import: Option<PathBuf>) -> ! {
                 let _ = window.hide();
                 let _ = window.close();
             }
+            if matches!(command, Command::Serve) {
+                crate::start_web_ui_at_launch(app.handle());
+            }
             start(app.handle(), &dir, command, import);
             Ok(())
         })
@@ -924,11 +927,22 @@ fn start(app: &tauri::AppHandle, dir: &std::path::Path, command: Command, import
             });
         }
         Command::Serve => {
+            // The local loopback web UI works on its own with no PandaCode Connect sign-in
+            // when the command line/environment asks for it (for example `serve --port 8787`).
+            let web_cli_requested = crate::web_server::cli_from_env().ok().flatten().is_some();
             if !crate::remote::configured() {
+                if web_cli_requested {
+                    start_services(app.clone());
+                    return;
+                }
                 eprintln!("Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).");
                 std::process::exit(1)
             }
             if !crate::remote::signed_in(dir) {
+                if web_cli_requested {
+                    start_services(app.clone());
+                    return;
+                }
                 eprintln!("This server is not signed in to PandaCode Connect. Run: pandacode serve --sign-in");
                 std::process::exit(1)
             }
@@ -2065,6 +2079,15 @@ fn parse(args: &[String]) -> Result<(Command, Option<PathBuf>), String> {
                 name = Some(value.clone());
                 index += 1;
             }
+            "-p" | "--port" | "--web-port" | "--host" | "--web-host" | "--allowed-host" => {
+                args.get(index + 1)
+                    .ok_or_else(|| format!("{} needs a value.\n\n{}", args[index], help()))?;
+                index += 1;
+            }
+            "--remote" => {}
+            arg if ["--port=", "--web-port=", "--host=", "--web-host=", "--allowed-host="]
+                .iter()
+                .any(|prefix| arg.starts_with(prefix)) => {}
             other => return Err(format!("Unknown flag `{other}`.\n\n{}", help())),
         }
         index += 1;
@@ -2192,7 +2215,7 @@ fn parse_confirmation_hash(value: &str) -> Result<String, String> {
 fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
-Usage: pandacode serve [--help | -h] [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--inspect-bot-capabilities <bot-id> | --ask-bot-capability <bot-id> <question>] [--import-bots <file>] [--sync-bots <sources.json>]
+Usage: pandacode serve [--help | -h] [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--inspect-bot-capabilities <bot-id> | --ask-bot-capability <bot-id> <question>] [--import-bots <file>] [--sync-bots <sources.json>] [--port <port> | -p <port>] [--host <addr>] [--allowed-host <name>] [--remote]
 
 Runs this computer as an always-on PandaCode Connect host: your devices see it as a
 computer and can start, watch, steer and approve tasks on it. Linux servers run it
@@ -2454,6 +2477,13 @@ mod tests {
         for invalid in ["--inspect-team-strategy","--inspect-team-strategy ../unsafe",
             "--inspect-team-strategy team_123 --stop-ticket ticket_123"] {
             assert!(parsed(invalid).is_err(),"{invalid}");
+        }
+        // Local web UI flags compose with serve and do not parse as desktop-only ops.
+        for args in [
+            "--port 8787", "-p 8787", "--web-port=8787", "--port 8787 --host ::1",
+            "--port 8787 --remote", "--port 8787 --allowed-host my-mac.tail1234.ts.net --allowed-host box.local",
+        ] {
+            assert_eq!(parse(&argv(args)), Ok((Command::Serve, None)), "{args}");
         }
         assert_eq!(parsed("--list-tickets"), Ok(Command::ListTickets));
         assert_eq!(parsed("--list-ticket-activity ticket_123"),

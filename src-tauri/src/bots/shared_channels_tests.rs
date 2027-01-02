@@ -202,3 +202,217 @@ fn corrupt_delivery_preserves_other_posts_during_recovery() {
         assert_eq!(statuses(), vec![("completed".into(), active.into()), ("failed".into(), "failed".into())]);
     }
 }
+
+#[test]
+fn delete_permanently_rejects_active_and_missing_channels_without_changes() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(
+        "INSERT INTO projects(id,name,path) VALUES('p158a-project','Project','/p158a');
+         INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+         VALUES('p158a-task','p158a-project','Task','claude','default','ask','idle',1,1);
+         INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('p158a-bot','Bot','p158a-project','claude','default','ask',1,1);
+         INSERT INTO bot_shared_channels(id,name,created_at,updated_at)
+         VALUES('p158a-active','active',1,1);
+         INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+         VALUES('p158a-active','p158a-bot',0);
+         INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('p158a-msg','p158a-active','user','hello','completed',1);
+         INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+         VALUES('p158a-del','p158a-active','p158a-msg','p158a-bot','p158a-task','completed',1,1);
+         INSERT INTO extended_bot_channel_history_overrides(bot_id,channel_id,mode)
+         VALUES('p158a-bot','p158a-active','exclude');",
+    ).unwrap();
+
+    assert_eq!(
+        delete_permanently(&store, "p158a-active"),
+        Err("Archive this channel before deleting it permanently.".into()),
+    );
+    assert_eq!(
+        delete_permanently(&store, "p158a-missing"),
+        Err("This channel no longer exists.".into()),
+    );
+    assert!(store.db.is_autocommit());
+    let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158a-active'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_members WHERE channel_id='p158a-active'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id='p158a-active'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE channel_id='p158a-active'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_channel_history_overrides WHERE channel_id='p158a-active'"), 1);
+}
+
+#[test]
+fn delete_permanently_removes_channel_owned_rows_and_preserves_unrelated_data() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158d-project','Project','/p158d');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158d-task','p158d-project','Task','claude','default','ask','idle',1,1),
+              ('p158d-other-task','p158d-project','Other','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158d-bot','Bot','p158d-project','claude','default','ask',1,1),
+              ('p158d-other-bot','Other','p158d-project','claude','default','ask',1,1);
+        INSERT INTO bot_shared_channels(id,name,created_at,updated_at)
+        VALUES('p158d-channel','doomed',1,1),
+              ('p158d-keep','keep',1,1);
+        UPDATE bot_shared_channels SET archived=1 WHERE id IN ('p158d-channel','p158d-keep');
+        INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+        VALUES('p158d-channel','p158d-bot',0),
+              ('p158d-keep','p158d-other-bot',0);
+        INSERT INTO bot_shared_channel_messages(id,channel_id,kind,author_bot_id,text,status,created_at)
+        VALUES('p158d-msg','p158d-channel','user',NULL,'hello','completed',1),
+              ('p158d-reply','p158d-channel','reply','p158d-bot','done','completed',2),
+              ('p158d-keep-msg','p158d-keep','user',NULL,'keep me','completed',1);
+        INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
+        VALUES('p158d-del','p158d-channel','p158d-msg','p158d-bot','p158d-task','completed',0,1,1),
+              ('p158d-keep-del','p158d-keep','p158d-keep-msg','p158d-other-bot','p158d-other-task','completed',0,1,1);
+        INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+        VALUES('p158d-bot','desktop','desktop','p158d-task',1),
+              ('p158d-other-bot','desktop','desktop','p158d-other-task',1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158d-direct-msg','p158d-bot','p158d-other-bot','p158d-task','p158d-other-task',
+               'p158d-channel','desktop','work','completed',1,1,1);
+        INSERT INTO messages(session_id,role,content,created_at)
+        VALUES('p158d-task','user','desktop message',1),
+              ('p158d-other-task','user','other desktop message',1);
+        INSERT INTO extended_bot_channel_history_overrides(bot_id,channel_id,mode)
+        VALUES('p158d-bot','p158d-channel','exclude'),
+              ('p158d-other-bot','p158d-keep','include');
+        INSERT INTO extended_bot_channel_actions(message_id,kind,origin_bot_id,origin_session_id,
+                                                 origin_channel_id,origin_external_id,recipients,
+                                                 parent_request_id,depth,route,idempotency_key,created_at)
+        VALUES('p158d-msg','assignment','p158d-bot','p158d-task','p158d-channel','desktop',
+               '["p158d-bot"]',NULL,0,'["p158d-bot"]','p158d-action-key',1),
+              ('p158d-keep-msg','assignment','p158d-other-bot','p158d-other-task','p158d-keep','desktop',
+               '["p158d-other-bot"]',NULL,0,'["p158d-other-bot"]','p158d-keep-action-key',1);
+        INSERT INTO extended_bot_channel_results(delivery_id,result,state,updated_at)
+        VALUES('p158d-del','ok','sent',1),
+              ('p158d-keep-del','kept','sent',1);
+        INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,parent_request_id,route)
+        VALUES('p158d-route-delivery','p158d-del',NULL,'["p158d-bot","p158d-other-bot"]'),
+              ('p158d-route-parent',NULL,'p158d-msg','["p158d-bot","p158d-other-bot"]'),
+              ('p158d-keep-route-delivery','p158d-keep-del',NULL,'["p158d-other-bot","p158d-bot"]');
+        INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+        VALUES('p158d-msg','{"target":9}','["p158d-bot"]',1),
+              ('p158d-keep-msg','{"target":9}','["p158d-other-bot"]',1);
+        INSERT INTO extended_channel_council_deliveries(delivery_id,channel_id,source_message_id,
+                                                        executor_bot_id,cycle_id,objective,
+                                                        artifact_revision,created_at)
+        VALUES('p158d-del','p158d-channel','p158d-msg','p158d-bot','p158d-cycle','ship','r1',1),
+              ('p158d-keep-del','p158d-keep','p158d-keep-msg','p158d-other-bot','p158d-keep-cycle','keep','r1',1);
+        INSERT INTO extended_channel_council_acceptances(delivery_id,cycle_id,council_since,
+                                                         dispatch_revision,changed_at,actor,reason,accepted_at)
+        VALUES('p158d-del','p158d-cycle',1,1,1,'local_user','Accepted after review',1);
+        INSERT INTO extended_channel_council_followups(delivery_id,authorization_id,repository,
+                                                       revision,title,body,state,updated_at)
+        VALUES('p158d-del','p158d-auth','owner/repo','abc','Fix','Body','pending',1);
+        INSERT INTO extended_channel_council_terminal_receipts(delivery_id,reply_message_id,revision,visible_sha256,followup_sha256)
+        VALUES('p158d-del','p158d-reply','p158d-cycle:1:1','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',NULL);
+    "#).unwrap();
+    let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM extended_channel_council_required_posts WHERE message_id='p158d-msg'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_channel_council_required_deliveries WHERE delivery_id='p158d-del'"), 1);
+
+    delete_permanently(&store, "p158d-channel").unwrap();
+    assert!(store.db.is_autocommit());
+
+    for sql in [
+        "SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158d-channel'",
+        "SELECT COUNT(*) FROM bot_shared_channel_members WHERE channel_id='p158d-channel'",
+        "SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id='p158d-channel'",
+        "SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE channel_id='p158d-channel'",
+        "SELECT COUNT(*) FROM extended_bot_channel_actions WHERE message_id='p158d-msg'",
+        "SELECT COUNT(*) FROM extended_bot_channel_results WHERE delivery_id='p158d-del'",
+        "SELECT COUNT(*) FROM extended_bot_direct_routes WHERE message_id IN ('p158d-route-delivery','p158d-route-parent')",
+        "SELECT COUNT(*) FROM extended_channel_council_terminal_receipts WHERE delivery_id='p158d-del'",
+        "SELECT COUNT(*) FROM extended_channel_council_requests WHERE message_id='p158d-msg'",
+        "SELECT COUNT(*) FROM extended_channel_council_deliveries WHERE delivery_id='p158d-del'",
+        "SELECT COUNT(*) FROM extended_channel_council_acceptances WHERE delivery_id='p158d-del'",
+        "SELECT COUNT(*) FROM extended_channel_council_followups WHERE delivery_id='p158d-del'",
+        "SELECT COUNT(*) FROM extended_channel_council_required_posts WHERE message_id='p158d-msg'",
+        "SELECT COUNT(*) FROM extended_channel_council_required_deliveries WHERE delivery_id='p158d-del'",
+        "SELECT COUNT(*) FROM extended_bot_channel_history_overrides WHERE channel_id='p158d-channel'",
+    ] {
+        assert_eq!(count(sql), 0, "{sql}");
+    }
+
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158d-keep'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_members WHERE channel_id='p158d-keep'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id='p158d-keep'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE channel_id='p158d-keep'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_channel_actions WHERE message_id='p158d-keep-msg'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_channel_results WHERE delivery_id='p158d-keep-del'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_direct_routes WHERE message_id='p158d-keep-route-delivery'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_channel_history_overrides WHERE channel_id='p158d-keep'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bots WHERE id IN ('p158d-bot','p158d-other-bot')"), 2);
+    assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id IN ('p158d-task','p158d-other-task')"), 2);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_threads WHERE bot_id IN ('p158d-bot','p158d-other-bot')"), 2);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_messages WHERE id='p158d-direct-msg'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM messages WHERE session_id IN ('p158d-task','p158d-other-task')"), 2);
+
+    assert_eq!(delete_permanently(&store, "p158d-channel"), Err("This channel no longer exists.".into()));
+    assert_eq!(detail(&store, "p158d-channel", HISTORY_PAGE).unwrap_err(), "This channel no longer exists.");
+    let listed = list(&store).unwrap();
+    assert!(listed.iter().any(|channel| channel.id == "p158d-keep"));
+    assert!(!listed.iter().any(|channel| channel.id == "p158d-channel"));
+}
+
+#[test]
+fn delete_permanently_rejects_pending_deliveries_without_partial_cleanup() {
+    for status in ["queued", "in_progress"] {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch(
+            "INSERT INTO projects(id,name,path) VALUES('p158p-project','Project','/p158p');
+             INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+             VALUES('p158p-task','p158p-project','Task','claude','default','ask','idle',1,1);
+             INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('p158p-bot','Bot','p158p-project','claude','default','ask',1,1);
+             INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
+             VALUES('p158p-channel','pending',1,1);
+             INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+             VALUES('p158p-channel','p158p-bot',0);
+             INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+             VALUES('p158p-msg','p158p-channel','user','hello','in_progress',1);
+             INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+             VALUES('p158p-del','p158p-channel','p158p-msg','p158p-bot','p158p-task','queued',1,1);
+             INSERT INTO extended_bot_channel_history_overrides(bot_id,channel_id,mode)
+             VALUES('p158p-bot','p158p-channel','exclude');
+             INSERT INTO extended_bot_channel_actions(message_id,kind,origin_bot_id,origin_session_id,
+                                                      origin_channel_id,origin_external_id,recipients,
+                                                      depth,route,idempotency_key,created_at)
+             VALUES('p158p-msg','assignment','p158p-bot','p158p-task','p158p-channel','desktop',
+                    '[\"p158p-bot\"]',0,'[\"p158p-bot\"]','p158p-action-key',1);
+             INSERT INTO extended_channel_council_requests(message_id,council_json,executor_ids,created_at)
+             VALUES('p158p-msg','{\"target\":9}','[\"p158p-bot\"]',1);",
+        ).unwrap();
+        store.db.execute(
+            "UPDATE bot_shared_channel_deliveries SET status=?1 WHERE id='p158p-del'",
+            [status],
+        ).unwrap();
+        let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM extended_channel_council_required_posts WHERE message_id='p158p-msg'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM extended_channel_council_required_deliveries WHERE delivery_id='p158p-del'"), 1);
+
+        assert_eq!(
+            delete_permanently(&store, "p158p-channel"),
+            Err("Stop pending channel work before deleting it permanently.".into()),
+            "{status}",
+        );
+        assert!(store.db.is_autocommit());
+        assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158p-channel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_members WHERE channel_id='p158p-channel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id='p158p-channel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE channel_id='p158p-channel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM extended_bot_channel_history_overrides WHERE channel_id='p158p-channel'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM extended_bot_channel_actions WHERE message_id='p158p-msg'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM extended_channel_council_requests WHERE message_id='p158p-msg'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM extended_channel_council_required_posts WHERE message_id='p158p-msg'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM extended_channel_council_required_deliveries WHERE delivery_id='p158p-del'"), 1);
+
+        store.db.execute("UPDATE bot_shared_channel_deliveries SET status='stopped' WHERE id='p158p-del'", []).unwrap();
+        delete_permanently(&store, "p158p-channel").unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158p-channel'"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE channel_id='p158p-channel'"), 0);
+    }
+}

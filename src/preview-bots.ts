@@ -241,6 +241,18 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       }
       channel.archived = Boolean(args.archived); channel.updatedAt = Date.now(); result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
     }
+    case 'bot_shared_channel_delete_permanently': {
+      const channelId = String(args.channelId);
+      const channel = sharedChannels.get(channelId);
+      if (!channel) throw new Error('This channel no longer exists.');
+      if (!channel.archived) throw new Error('Archive this channel before deleting it permanently.');
+      stopChannelWork(channel);
+      for (const overrides of channelHistoryOverrides.values()) overrides.delete(channel.id);
+      sharedChannels.delete(channel.id);
+      result = null;
+      host.emit('bot-shared-channel-changed', { channelId: channel.id });
+      break;
+    }
     case 'bot_shared_channel_post': {
       const channelId = String(args.channelId);
       const pending = waitForSharedChannelPreviewOperation('post', channelId);

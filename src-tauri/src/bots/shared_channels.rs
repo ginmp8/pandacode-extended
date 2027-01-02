@@ -253,6 +253,69 @@ pub(crate) fn set_archived(store: &Store, id: &str, archived: bool) -> Result<()
     Ok(())
 }
 
+/// Permanently deletes an already archived channel and every channel-owned record.
+/// Member bots, their sessions/conversations and other channels are untouched.
+pub(crate) fn delete_permanently(store: &Store, id: &str) -> Result<()> {
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let archived: Option<bool> = tx
+        .query_row("SELECT archived FROM bot_shared_channels WHERE id=?1", [id], |row| row.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match archived {
+        None => return Err("This channel no longer exists.".into()),
+        Some(false) => return Err("Archive this channel before deleting it permanently.".into()),
+        Some(true) => {}
+    }
+    let pending: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries
+             WHERE channel_id=?1 AND status IN ('queued','in_progress'))",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if pending { return Err("Stop pending channel work before deleting it permanently.".into()); }
+    let cleanups = [
+        "DELETE FROM extended_bot_channel_actions
+         WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+        "DELETE FROM extended_bot_channel_results
+         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
+        "DELETE FROM extended_bot_direct_routes
+         WHERE source_delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
+            OR parent_request_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+        "DELETE FROM extended_channel_council_terminal_receipts
+         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
+            OR reply_message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+        "DELETE FROM extended_channel_council_requests
+         WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+        "DELETE FROM extended_channel_council_deliveries
+         WHERE channel_id=?1
+            OR delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
+            OR source_message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+        "DELETE FROM extended_channel_council_acceptances
+         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
+        "DELETE FROM extended_channel_council_followups
+         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
+        "DELETE FROM extended_channel_council_required_posts
+         WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+        "DELETE FROM extended_channel_council_required_deliveries
+         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
+        "DELETE FROM extended_bot_channel_history_overrides WHERE channel_id=?1",
+        "DELETE FROM bot_shared_channel_deliveries WHERE channel_id=?1",
+        "DELETE FROM bot_shared_channel_messages WHERE channel_id=?1",
+        "DELETE FROM bot_shared_channel_members WHERE channel_id=?1",
+    ];
+    for sql in cleanups {
+        tx.execute(sql, [id]).map_err(|e| e.to_string())?;
+    }
+    let changed = tx
+        .execute("DELETE FROM bot_shared_channels WHERE id=?1 AND archived=1", [id])
+        .map_err(|e| e.to_string())?;
+    if changed != 1 { return Err("This channel no longer exists.".into()); }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ChannelCouncilRequest {
     pub(super) council: crate::architect::CouncilConfig,
@@ -1590,6 +1653,24 @@ pub async fn bot_shared_channel_archive(app:tauri::AppHandle,state:State<'_,AppS
     set_archived(&*state.store.lock().map_err(|e|e.to_string())?,&channel_id,archived)?;
     if archived { stop_pending(&app,&channel_id,None).await?; }
     let _=app.emit("bot-shared-channel-changed",serde_json::json!({"channelId":channel_id}));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn bot_shared_channel_delete_permanently(app:tauri::AppHandle,state:State<'_,AppState>,channel_id:String) -> Result<()> {
+    {
+        let store = state.store.lock().map_err(|e|e.to_string())?;
+        let channel = shared_channel(&store, &channel_id)?;
+        if !channel.archived { return Err("Archive this channel before deleting it permanently.".into()); }
+    }
+    stop_pending(&app, &channel_id, None).await?;
+    {
+        let store = state.store.lock().map_err(|e|e.to_string())?;
+        let channel = shared_channel(&store, &channel_id)?;
+        if !channel.archived { return Err("Archive this channel before deleting it permanently.".into()); }
+        delete_permanently(&store, &channel_id)?;
+    }
+    let _ = app.emit("bot-shared-channel-changed", serde_json::json!({"channelId": channel_id}));
     Ok(())
 }
 

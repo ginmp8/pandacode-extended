@@ -2320,7 +2320,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "bot_detail", "bot_create", "bot_update", "bot_set_paused", "bot_reset", "bot_delete", "bot_remember",
     "bot_forget", "bot_activity", "bot_project_ids", "bot_message", "bot_shared_channels",
     "bot_shared_channel_detail", "bot_shared_channel_create", "bot_shared_channel_update",
-    "bot_shared_channel_archive", "bot_shared_channel_post", "bot_shared_channel_stop",
+    "bot_shared_channel_archive", "bot_shared_channel_delete_permanently", "bot_shared_channel_post", "bot_shared_channel_stop",
     "bot_shared_channel_continue", "bot_shared_channel_reassign", "bot_message_markers", "bot_failover_decide",
     "bot_failover_pending", "bot_model_switches", "bot_task_brief", "bot_schedule_create",
     "bot_schedule_set_enabled", "bot_schedule_delete", "bot_run_schedule_now", "schedules_list",

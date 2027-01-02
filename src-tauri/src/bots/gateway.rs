@@ -38,7 +38,31 @@ pub(crate) struct Inbound {
 }
 
 pub(crate) const NOTHING: &str = "NOTHING_TO_REPORT";
-const MAX_INBOUND: usize = 32 * 1024;
+pub(crate) const MAX_INBOUND: usize = 32 * 1024;
+
+/// The native gateway's inbound text boundary: trim, then retain at most
+/// [`MAX_INBOUND`] characters. Ordinary channel and bot messages keep their
+/// existing truncation behavior; internal callers that must not truncate use
+/// [`validate_exact_inbound`] first.
+pub(crate) fn bounded_inbound_text(text: &str) -> String {
+    text.trim().chars().take(MAX_INBOUND).collect()
+}
+
+/// Validate that the complete text fits the native gateway boundary without
+/// truncation and return the exact text the gateway will deliver.
+pub(crate) fn validate_exact_inbound(text: &str) -> Result<String> {
+    let trimmed = text.trim();
+    let chars = trimmed.chars().count();
+    if chars > MAX_INBOUND {
+        return Err(format!(
+            "specialist_over_budget: the complete handoff prompt is {chars} characters; the native gateway accepts at most {MAX_INBOUND} characters. Reduce the assignment, acceptance criteria or frozen patch size."
+        ));
+    }
+    if trimmed.is_empty() {
+        return Err("Send some text.".into());
+    }
+    Ok(trimmed.to_owned())
+}
 
 /// A request offered to a channel. It waits in its conversation's list, which for a team
 /// worker's request is the lead thread's, while `session_id` names the task that asked.
@@ -127,6 +151,21 @@ fn channel_kind(store: &Store, channel_id: &str) -> String {
     }
 }
 
+/// Task-specialist handoffs are a fresh minimal context. They keep the selected
+/// recipient's own role and instructions but never inherit its persistent saved
+/// memories, standing goals, soul, MCP names, skills or generic bot tools.
+pub(crate) fn specialist_scoped_turn(
+    store: &Store,
+    bot: &Bot,
+    session_id: &str,
+    text: &str,
+) -> Result<Option<String>> {
+    if !super::specialist::is_specialist_session(store, session_id)? {
+        return Ok(None);
+    }
+    Ok(Some(format!("{text}{}", brief::superagent(bot))))
+}
+
 /// The text a turn receives: the message, plus the brief when the thread has not seen this version.
 fn compose(
     app: &tauri::AppHandle,
@@ -137,6 +176,12 @@ fn compose(
     sender: &str,
     text: &str,
 ) -> Result<(String, i64)> {
+    {
+        let store = store.lock().map_err(|error| error.to_string())?;
+        if let Some(scoped) = specialist_scoped_turn(&store, bot, session_id, text)? {
+            return Ok((scoped, super::brief_version_of(&store, session_id)?));
+        }
+    }
     let (skills, skipped) = workspace_skills(app, store, bot, session_id);
     let store = store.lock().map_err(|error| error.to_string())?;
     let seen = super::brief_version_of(&store, session_id)?;
@@ -569,7 +614,7 @@ pub(crate) async fn deliver_superagent(
         if crate::feature_controls::get().bots_paused {
             return Err("All bots are paused in Settings > Feature controls.".into());
         }
-        let text = inbound.text.trim().chars().take(MAX_INBOUND).collect::<String>();
+        let text = bounded_inbound_text(&inbound.text);
         if text.is_empty() || !command_allowed_for_channel(&inbound.channel_id,&parse_command(&text,false))
             || inbound.image_ids.as_ref().is_some_and(|items| !items.is_empty())
             || inbound.moodboard_ids.as_ref().is_some_and(|items| !items.is_empty())
@@ -649,7 +694,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     if crate::feature_controls::get().bots_paused {
         return Err("All bots and external channels are paused in Settings > Feature controls.".into());
     }
-    let text = inbound.text.trim().chars().take(MAX_INBOUND).collect::<String>();
+    let text = bounded_inbound_text(&inbound.text);
     if text.is_empty() && inbound.image_ids.as_ref().is_none_or(Vec::is_empty) && inbound.moodboard_ids.as_ref().is_none_or(Vec::is_empty) {
         return Err("Send some text.".into());
     }
@@ -914,6 +959,45 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         }
     };
     let Some((bot, thread, text)) = found else { return true };
+    if super::specialist::is_specialist_thread(&thread.external_id) {
+        // A task-specialist recipient settles only here, by its exact target session ID.
+        // No backup-model failover, queue drain or channel reply belongs to this internal run.
+        let settled = {
+            let Ok(store) = state.store.lock() else { return false };
+            match super::specialist::settle(&store, session_id, successful, &text) {
+                Ok(Some(invocation)) => {
+                    let _ = super::log(
+                        &store,
+                        &bot.id,
+                        if successful { "reply" } else { "error" },
+                        if successful { "Specialist run completed" } else { "Specialist run failed" },
+                        json!({
+                            "sessionId": session_id,
+                            "invocationId": invocation.id,
+                            "sourceSessionId": invocation.source_session_id,
+                        }),
+                    );
+                    Some(invocation)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("Specialist settlement failed: {error}");
+                    None
+                }
+            }
+        };
+        if let Some(invocation) = settled {
+            let _ = app.emit(
+                super::specialist::EVENT,
+                json!({
+                    "sessionId": invocation.source_session_id,
+                    "invocationId": invocation.id,
+                }),
+            );
+        }
+        let _ = app.emit("bots-changed", ());
+        return true;
+    }
     if desktop_epoch.is_some() || !bot_model_failover_allowed(&thread.channel_id) { return true; }
     // A turn that did nothing before a usage limit or provider error moves to a backup model.
     let held = if successful {
@@ -1094,6 +1178,9 @@ pub(crate) fn native_approval_gate(store: &Store, session_id: &str) -> Result<Na
         } else {
             NativeApprovalGate::Pending
         });
+    }
+    if super::specialist::is_specialist_session(store, session_id)? {
+        return Ok(NativeApprovalGate::Deny);
     }
     let internal: bool = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 AND channel_id=?2)",

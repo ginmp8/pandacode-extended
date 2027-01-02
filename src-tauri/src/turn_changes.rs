@@ -61,6 +61,14 @@ pub struct TurnChanges {
     /// Older captures observed the whole checkout and cannot claim task ownership.
     #[serde(default)]
     pub attributed: bool,
+    /// Canonical checkout captured with this attributable snapshot. Older summaries
+    /// omit it and are treated as unattributed by strict consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_worktree_path: Option<String>,
+    /// Exact full HEAD commit captured with this attributable snapshot. Older
+    /// summaries omit it and are rejected by strict consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -435,6 +443,24 @@ pub(crate) fn latest_design_doc_write_at(
         }
     }
     Ok(newest)
+}
+
+fn capture_commit(root: &Path) -> Option<String> {
+    let output = crate::workspace::git_inspect(
+        root,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        128,
+        Duration::from_secs(10),
+        crate::workspace::Trust::Desktop,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let commit = String::from_utf8_lossy(&output.stdout.bytes)
+        .trim()
+        .to_ascii_lowercase();
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit)
 }
 
 fn empty_snapshot() -> Snapshot {
@@ -858,6 +884,11 @@ impl Tracker {
             .is_some_and(|l| l.concurrent.load(Ordering::SeqCst));
         let mut changes = compare(&self.before, &self.after, concurrent);
         changes.summary.attributed = true;
+        if let Some(commit) = capture_commit(&self.root) {
+            changes.summary.captured_worktree_path =
+                Some(self.root.to_string_lossy().to_string());
+            changes.summary.captured_commit = Some(commit);
+        }
         if self.limited || !self.pending.is_empty() || !self.ambiguous.is_empty() {
             changes.summary.truncated = true;
             changes.summary.error.get_or_insert("Only files confirmed by this task's write tools are shown. Unreported or ambiguous edits were omitted.".into());
@@ -1507,6 +1538,8 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
         truncated: before.truncated || after.truncated,
         concurrent,
         attributed: false,
+        captured_worktree_path: None,
+        captured_commit: None,
         error: before.error.clone().or_else(|| after.error.clone()),
     };
     type Candidate<'a> = (

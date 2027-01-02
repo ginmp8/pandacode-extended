@@ -12896,7 +12896,8 @@ async fn native_reviewer_host_records_pinned_skills_and_file_evidence_and_reject
                 additions: Some(1), deletions: Some(0), binary: false, truncated: false,
             }],
             additions: 1, deletions: 0, truncated: false, concurrent: false,
-            attributed: true, error: None,
+            attributed: true, captured_worktree_path: None, captured_commit: None,
+            error: None,
         };
         let detail = crate::turn_changes::TurnChangeDiff {
             path: "src/resolved.rs".into(), old_path: None, patch: "+fixed\n".into(),

@@ -13,6 +13,7 @@ pub(crate) mod gateway;
 pub(crate) mod guard;
 pub(crate) mod schedule;
 pub(crate) mod shared_channels;
+pub(crate) mod specialist;
 mod secrets;
 #[cfg(test)]
 mod tests;
@@ -288,6 +289,7 @@ pub(crate) fn upgrade_schema(db: &rusqlite::Connection) -> Result<()> {
             error TEXT,
             updated_at INTEGER NOT NULL);",
     ).map_err(|e| e.to_string())?;
+    specialist::upgrade(db)?;
     upgrade_council_required(db)
 }
 
@@ -1189,8 +1191,12 @@ pub(crate) fn forget(store: &Store, bot_id: &str, memory_id: &str) -> Result<()>
     })
 }
 
+/// The bot's public Conversations list: channel threads and its desktop conversation.
+/// Internal task-specialist sessions (`specialist:<invocation-id>`) stay owned by the bot
+/// (owner_of, owned_sessions, stop/delete/reset) but are reached only through their
+/// task-specialist invocation, never as an ordinary bot chat.
 pub(crate) fn threads(store: &Store, bot_id: &str) -> Result<Vec<Thread>> {
-    let mut statement = store.db.prepare_cached("SELECT channel_id,external_id,session_id,updated_at FROM bot_threads WHERE bot_id=?1 ORDER BY updated_at DESC").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached("SELECT channel_id,external_id,session_id,updated_at FROM bot_threads WHERE bot_id=?1 AND substr(external_id,1,11)<>'specialist:' ORDER BY updated_at DESC").map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([bot_id], |r| Ok(Thread { channel_id: r.get(0)?, external_id: r.get(1)?, session_id: r.get(2)?, updated_at: r.get(3)? }))
         .map_err(|e| e.to_string())?;
@@ -1376,7 +1382,7 @@ pub struct BotDetail {
     server_port: u16,
 }
 
-fn guard_main(window: &tauri::WebviewWindow) -> Result<()> {
+pub(crate) fn guard_main(window: &tauri::WebviewWindow) -> Result<()> {
     if window.label() != "main" {
         return Err("Bots are managed from the main window.".into());
     }
@@ -1791,6 +1797,7 @@ pub(crate) fn startup_prepare(store: &Store) -> Result<()> {
     if let Err(error) = upgraded {
         eprintln!("Could not upgrade the bots table: {error}");
     }
+    specialist::reconcile_interrupted(store)?;
     shared_channels::reconcile_in_progress(store)?;
     collaboration::reconcile_unsent_requests(store)
 }

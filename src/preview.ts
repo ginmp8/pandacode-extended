@@ -20,7 +20,7 @@ import { createPreviewCloud, createPreviewVm } from './preview-vm';
 import { createPreviewTurnChanges } from './preview-turn-changes';
 import { previewNormalChunkEnd } from './preview-stream-clock';
 // Bundled with the preview, not lazily imported: a late module load during a paused test clock stalled startup.
-import { invokeBots, previewBotBusy } from './preview-bots';
+import { invokeBots, invokeTaskSpecialists, previewBotBusy } from './preview-bots';
 import { invokeRemote, previewRemoteStart } from './preview-remote';
 import { installPreviewComputer, invokeComputer } from './preview-computer';
 import { isPreviewInstallChat } from './preview-pandaos';
@@ -343,6 +343,25 @@ function previewSignInDone(id: string): void {
 /** Bambooed (Settings → Agents → Providers): signed out until a preview sign-in finishes. `?bambooed=connected`
  * starts connected; the sign-in completes after `BAMBOOED_PREVIEW_DONE_MS` unless cancelled. */
 let previewBambooedConnected = new URLSearchParams(location.search).get('bambooed') === 'connected';
+/** Feature controls in the preview share the native defaults (all off) and persist in memory for the page. */
+type PreviewFeatureControls = {
+  agentUpdateChecks: boolean;
+  cloudCredentialTransfer: boolean;
+  agentCloudManagement: boolean;
+  externalMcpServers: boolean;
+  botsPaused: boolean;
+  taskSpecialists: boolean;
+};
+const PREVIEW_FEATURE_KEYS = new Set(['agentUpdateChecks', 'cloudCredentialTransfer', 'agentCloudManagement', 'externalMcpServers', 'botsPaused', 'taskSpecialists']);
+const previewTaskSpecialistsQuery = new URLSearchParams(location.search).get('taskSpecialists');
+let previewFeatureControls: PreviewFeatureControls = {
+  agentUpdateChecks: false,
+  cloudCredentialTransfer: false,
+  agentCloudManagement: false,
+  externalMcpServers: false,
+  botsPaused: false,
+  taskSpecialists: previewTaskSpecialistsQuery === 'sample' || previewTaskSpecialistsQuery === '1' || previewTaskSpecialistsQuery === 'true',
+};
 let previewBambooedSignIn: number | undefined;
 const BAMBOOED_PREVIEW_DONE_MS = 1500;
 const PREVIEW_PANDADIVE_MODELS: ProviderModel[] = [
@@ -2078,6 +2097,28 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       break;
     }
     case 'loom_telemetry': result = loomStats; break;
+    case 'feature_controls_get': result = { ...previewFeatureControls }; break;
+    case 'feature_controls_set': {
+      const key = String(args.key ?? '');
+      if (!PREVIEW_FEATURE_KEYS.has(key)) throw new Error('Unknown feature control.');
+      const next: PreviewFeatureControls = { ...previewFeatureControls };
+      (next as unknown as Record<string, boolean>)[key] = args.enabled === true;
+      previewFeatureControls = next;
+      emit('feature-controls-changed', { ...previewFeatureControls });
+      result = { ...previewFeatureControls };
+      break;
+    }
+    case 'task_specialist_options':
+    case 'task_specialist_invoke':
+    case 'task_specialist_cancel':
+      result = await invokeTaskSpecialists<unknown>(command, args, {
+        invoke, emit,
+        addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); botProjectIds.add(p.id); return p; },
+        featureEnabled: () => previewFeatureControls.taskSpecialists,
+        session: id => sessions.find(task => task.id === id),
+        project: id => projects.find(project => project.id === id),
+      });
+      break;
     case 'check_agent_updates': result = providers.filter(provider => provider.installed && !['glm', 'mimo', 'alibaba'].includes(provider.id)).map(provider => {
       const version = provider.version?.match(/\d+\.\d+\.\d+/)?.[0] ?? null;
       return { provider: provider.id, name: provider.name, providers: provider.id === 'claude' ? ['claude', 'glm', 'mimo', 'alibaba'] : [provider.id], installedVersion: version, latestVersion: version, status: 'current', method: null, canUpdate: false, message: 'Browser preview · installed agents are checked in the desktop app.', checkedAt: Date.now(), docsUrl: null };

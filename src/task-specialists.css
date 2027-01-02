@@ -1,0 +1,64 @@
+/* Task specialists: composer tray control, status strip above the prompt, and the bounded invocation dialog.
+   Always loaded with the composer; uses only PandaCode design-system and glass tokens. */
+
+.composer-specialist-button{display:inline-flex;align-items:center;--press:1}
+.conversation-pane .composer-tray .composer-specialist-button{position:relative;display:inline-flex;flex:none;align-items:center;justify-content:center;min-width:36px;height:36px;padding:0 8px;gap:7px;border-radius:var(--ds-control-radius);background-color:transparent;color:var(--muted);font-size:var(--type-body);font-weight:var(--weight-medium);line-height:var(--type-body-leading);box-shadow:none;transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
+.conversation-pane .composer-tray .composer-specialist-button>.sr-only{display:block}
+.conversation-pane .composer-tray .composer-specialist-button .icon{--icon-size:var(--ds-icon-tray);--icon-stroke:var(--icon-stroke-lg);color:inherit}
+.conversation-pane .composer-tray .composer-specialist-button:not(:disabled):hover,
+.conversation-pane .composer-tray .composer-specialist-button[aria-expanded="true"]{background-color:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
+html[data-theme] .workspace .conversation-pane .composer-tray .composer-specialist-button:is([aria-expanded="true"],:not(:disabled):active){background-color:var(--ds-row-press);color:var(--text);box-shadow:none}
+.conversation-pane .composer-tray .composer-specialist-button:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+
+/* The slot sits in the composer grid above attachments and the prompt. Empty slots take no space. */
+.task-specialists-slot{min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;scroll-padding:3px;scrollbar-width:thin}
+.task-specialists-slot:empty{display:none}
+.task-specialists{display:grid;gap:6px;padding:9px 11px 6px 17px;color:var(--text);font-size:var(--type-meta);line-height:var(--type-meta-leading);overflow-wrap:anywhere}
+.task-specialists-head{display:flex;align-items:center;gap:8px;min-width:0}
+.task-specialists-title{display:inline-flex;align-items:center;gap:6px;color:var(--text);font-size:var(--type-meta);font-weight:var(--weight-medium);line-height:var(--type-meta-leading)}
+.task-specialists-title>.icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
+.task-specialists-count{color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading);font-variant-numeric:tabular-nums}
+.task-specialists-notice,.task-specialists-desktop-note{display:flex;align-items:flex-start;gap:8px;margin:0;color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.task-specialists-notice{color:var(--ds-danger)}
+.task-specialists-list{display:grid;gap:6px;list-style:none;margin:0;padding:0}
+.task-specialist-row{display:grid;gap:5px;min-width:0;padding:8px 10px;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background-color:var(--ds-card-inner)}
+.task-specialist-main{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}
+.task-specialist-mark{display:inline-grid;place-items:center;flex:none;width:16px;height:16px;color:var(--muted)}
+.task-specialist-mark[data-state-tone]{color:var(--state-tone)}
+.task-specialist-mark>.icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
+.task-specialist-status{color:var(--text);font-size:var(--type-caption);font-weight:var(--weight-medium);line-height:var(--type-caption-leading)}
+.task-specialist-name{min-width:0;color:var(--text);font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none)}
+.task-specialist-model{min-width:0;color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.task-specialist-details{display:flex;flex-wrap:wrap;gap:2px 12px;min-width:0;color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading)}
+.task-specialist-details>span{min-width:0}
+.task-specialist-output{margin:0;color:var(--text);font-size:var(--type-meta);line-height:var(--type-meta-leading);white-space:pre-wrap;overflow-wrap:anywhere}
+.task-specialist-output[data-kind="error"]{color:var(--ds-danger)}
+.task-specialist-output[data-kind="muted"],.task-specialist-truncated{color:var(--muted)}
+.task-specialist-actions{display:flex;justify-content:flex-end;gap:6px}
+.task-specialists .task-specialist-cancel{height:auto;min-height:28px;padding:2px 10px;font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.task-specialists :is(button):focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.task-specialists .task-specialist-cancel[aria-busy="true"]{opacity:.6}
+
+/* Invocation dialog and its selected-specialist summary. */
+.task-specialist-form .field-help{margin-block:6px}
+.task-specialist-target{display:grid;gap:2px;min-width:0;margin-bottom:10px;padding:8px 10px;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background-color:var(--ds-card-inner)}
+.task-specialist-target-name{color:var(--text);font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none)}
+.task-specialist-target-meta{color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading);overflow-wrap:anywhere}
+.task-specialist-form .task-specialist-error{color:var(--ds-danger)}
+.task-specialist-dialog{max-width:min(520px,calc(100vw - 32px))}
+
+@media(prefers-reduced-motion:reduce){
+  .conversation-pane .composer-tray .composer-specialist-button{transition:none}
+}
+@media(prefers-reduced-motion:no-preference){
+  .task-specialists .task-specialist-cancel[aria-busy="true"]{animation:state-pulse 1.6s ease-in-out infinite}
+}
+@media(prefers-contrast:more){
+  .task-specialist-row,.task-specialist-target{border-color:var(--text)}
+  .task-specialist-model,.task-specialist-details,.task-specialists-desktop-note,.task-specialists-count{color:var(--text)}
+}
+@media(forced-colors:active){
+  .task-specialist-mark,.task-specialist-mark[data-state-tone]{color:CanvasText}
+  .task-specialist-row,.task-specialist-target{border-color:CanvasText}
+  .task-specialist-output[data-kind="error"],.task-specialists-notice,.task-specialist-form .task-specialist-error{color:CanvasText}
+}

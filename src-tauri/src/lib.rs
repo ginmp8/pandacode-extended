@@ -4259,19 +4259,30 @@ fn base_tool_host_with_design(
     team: Option<&architect::Admission>,
     cloud: bool,
     design_tools: design::DesignTools,
+    origin: turn_origin::Origin,
 ) -> (Option<providers::ToolHost>, bool) {
     let (app, session_id, stopped) = (app.clone(), session_id.to_owned(), stopped.clone());
+    let allow_specialist = team.is_none()
+        && agent_tools::task_specialist_tool_allowed(origin, headless::active(), cloud);
+    let app_host = || {
+        agent_tools::host_with_task_specialist(
+            app.clone(),
+            session_id.clone(),
+            stopped.clone(),
+            allow_specialist,
+        )
+    };
     let host = if let Some(admission) = team {
         architect::host(app.clone(), session_id.clone(), stopped.clone(), admission).map(|host| {
             // Workers keep their scoped team tools; only the lead may manage other tasks.
             if admission.parent == session_id {
-                agent_tools::with_app_host(host, agent_tools::host(app.clone(), session_id.clone(), stopped.clone()))
+                agent_tools::with_app_host(host, app_host())
             } else {
                 host
             }
         })
     } else {
-        Some(agent_tools::host(app.clone(), session_id.clone(), stopped.clone()))
+        Some(app_host())
     };
     let team_tools_missing = team.is_some() && host.is_none();
     let host = agent_tools::with_jev(host, app.clone(), session_id.clone(), stopped.clone());
@@ -7878,7 +7889,10 @@ fn prepare_task_run_locked(
                 return Err(restore("SuperAgent is desktop-only. Open PandaCode to run Demands.".into()));
             }
             Some(policy) => Some(policy),
-            None => architect::reviewer_policy(store, &session_id, admission.team.as_ref()).map_err(restore)?,
+            None => match bots::specialist::read_only_policy(store, &session_id).map_err(restore)? {
+                Some(policy) => Some(policy),
+                None => architect::reviewer_policy(store, &session_id, admission.team.as_ref()).map_err(restore)?,
+            },
         }
     };
     let reviewer_boundary = reviewer_policy.is_some();
@@ -8598,7 +8612,7 @@ async fn start_prepared_run(
         if config.reviewer_boundary || native_desktop.is_some() {
             (None, false)
         } else {
-            base_tool_host_with_design(&app, &session_id, &stopped, team.as_ref(), cloud, design_tools)
+            base_tool_host_with_design(&app, &session_id, &stopped, team.as_ref(), cloud, design_tools, origin)
         };
     // Unattended steers are refused into this run while it holds computer tools.
     // The host-based mark replaces the admission one, whose guard (an older run number) then clears nothing.
@@ -15220,6 +15234,9 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bots::failover::bot_failover_pending,
         bots::failover::bot_model_switches,
         bots::bot_set_capabilities, bots::bot_assign_task, bots::bot_task_links, bots::bot_task_brief,
+        bots::specialist::task_specialist_options,
+        bots::specialist::task_specialist_invoke,
+        bots::specialist::task_specialist_cancel,
         bots::schedule::bot_schedule_create,
         bots::schedule::bot_schedule_set_enabled,
         bots::schedule::bot_schedule_delete,

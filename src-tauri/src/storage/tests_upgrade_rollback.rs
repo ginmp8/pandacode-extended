@@ -909,6 +909,7 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
             assert_released_model_row(&upgraded.db, None);
         }
         assert_stock_v37_added_user_tables(&upgraded.db, &original, model_audit);
+        assert_task_specialist_sidecar(&upgraded.db);
         for (table, mut actual) in historical_matrix_rows(&upgraded.db, &original) {
             if table == "sqlite_sequence" {
                 // An empty recovery INSERT initializes this new counter.
@@ -995,6 +996,7 @@ fn run_existing_install_upgrade_and_rollback_matrix(releases: &[u32]) {
 
         let reopened = Store::open(&fixture.path()).unwrap();
         assert_eq!(snapshot(&reopened.db, false), rolled_back, "re-upgrade from 0.3.{release}");
+        assert_task_specialist_sidecar(&reopened.db);
         if model_audit {
             assert_released_model_row(&reopened.db, Some("gpt-5.1"));
         }
@@ -1076,6 +1078,7 @@ fn assert_stock_v37_added_user_tables(db: &Connection, stock: &Snapshot, model_a
         "sa_worker_write_grants",
         "sa_worker_write_receipts",
         "task_model_runs",
+        "task_specialist_invocations",
     ];
     let added: Vec<_> = table_names(db).into_iter()
         .filter(|table| is_user_table(table) && !stock.contains_key(table))
@@ -1084,6 +1087,60 @@ fn assert_stock_v37_added_user_tables(db: &Connection, stock: &Snapshot, model_a
         .filter(|name| !model_audit || *name != "task_model_runs")
         .collect();
     assert_eq!(added.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+}
+
+// The durable specialist sidecar is added by bots::upgrade_schema on any upgrade.
+fn assert_task_specialist_sidecar(db: &Connection) {
+    assert_eq!(scalar::<i64>(db, "SELECT count(*) FROM task_specialist_invocations"), 0);
+    assert_eq!(
+        columns(db, "task_specialist_invocations").iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "id", "source_session_id", "source_project_id", "source_worktree_path",
+            "source_commit", "source_change_id", "assignment", "acceptance_criteria",
+            "target_bot_id", "target_session_id", "idempotency_key", "status",
+            "context_json", "artifact_sha256", "bot_snapshot_json", "permission_policy",
+            "correlation_id", "result", "result_sha256", "result_truncated", "error",
+            "created_at", "started_at", "finished_at", "updated_at",
+        ],
+    );
+    assert_eq!(
+        strings(
+            db,
+            "SELECT \"from\" || '->' || \"table\" || '(' || \"to\" || ') ON DELETE ' || on_delete
+             FROM pragma_foreign_key_list('task_specialist_invocations') ORDER BY \"from\"",
+            [],
+        ).iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "source_session_id->sessions(id) ON DELETE CASCADE",
+            "target_bot_id->bots(id) ON DELETE CASCADE",
+            "target_session_id->sessions(id) ON DELETE CASCADE",
+        ],
+    );
+    assert_eq!(
+        strings(
+            db,
+            "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='task_specialist_invocations'
+             AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name",
+            [],
+        ).iter().map(String::as_str).collect::<Vec<_>>(),
+        ["task_specialist_invocations_source", "task_specialist_invocations_target"],
+    );
+    let sql: String = scalar(
+        db,
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='task_specialist_invocations'",
+    );
+    for constraint in [
+        "CHECK(status IN ('dispatching','running','completed','failed','cancelled'))",
+        "CHECK(json_valid(context_json))",
+        "CHECK(length(artifact_sha256)=64)",
+        "CHECK(json_valid(bot_snapshot_json))",
+        "CHECK(result_truncated IN (0,1))",
+        "UNIQUE(source_session_id, idempotency_key)",
+        "target_session_id TEXT NOT NULL UNIQUE",
+        "correlation_id TEXT NOT NULL UNIQUE",
+    ] {
+        assert!(sql.contains(constraint), "task_specialist_invocations missing {constraint}");
+    }
 }
 
 // Project exactly the columns and row identities present in the pre-upgrade stock layout.

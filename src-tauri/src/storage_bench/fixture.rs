@@ -126,7 +126,7 @@ pub(super) fn subagent(corpus: &Corpus, rng: &mut Rng, id: &str, status: &str, a
 pub(super) fn captured(corpus: &Corpus, rng: &mut Rng, id: String, files: usize, patch: usize) -> Captured {
     let changed = (0..files).map(|k| ChangedFile { path: format!("src/module_{}/file_{k}.rs", rng.below(40)), old_path: None, status: "modified".into(), additions: Some(rng.range(1, 80)), deletions: Some(rng.range(0, 40)), binary: false, truncated: false }).collect::<Vec<_>>();
     let details = changed.iter().map(|file| TurnChangeDiff { path: file.path.clone(), old_path: None, patch: corpus.take(rng, patch), binary: false, truncated: false, error: None }).collect();
-    let summary = TurnChanges { id, additions: changed.iter().filter_map(|f| f.additions).sum(), deletions: changed.iter().filter_map(|f| f.deletions).sum(), files: changed, truncated: false, concurrent: false, attributed: true, error: None };
+    let summary = TurnChanges { id, additions: changed.iter().filter_map(|f| f.additions).sum(), deletions: changed.iter().filter_map(|f| f.deletions).sum(), files: changed, truncated: false, concurrent: false, attributed: true, captured_worktree_path: None, captured_commit: None, error: None };
     Captured { summary, details }
 }
 

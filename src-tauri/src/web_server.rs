@@ -467,7 +467,7 @@ impl Drop for Subscriptions {
 /// quit and second-launch notices): app-wide listeners would see them too, so no tab may
 /// subscribe.
 fn web_blocked_event(name: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 12] = [
+    const DESKTOP_ONLY: [&str; 13] = [
         "agent-ui-action",
         "overlay-open-task",
         "tray-open-session",
@@ -480,6 +480,7 @@ fn web_blocked_event(name: &str) -> bool {
         "native-composer-change",
         "native-composer-action",
         "native-composer-blur",
+        "task-specialists-changed",
     ];
     // Every `computer-*` event (approval, handoff, activity, busy, changed, stopped): computer
     // use is approved and handed off by the person at this Mac only.
@@ -2173,6 +2174,9 @@ fn web_blocked_command(command: &str) -> bool {
         "skills_sync_source",
         "skills_sync_tracked",
         "skills_sync_trust",
+        "task_specialist_options",
+        "task_specialist_invoke",
+        "task_specialist_cancel",
         "notifications_show",
         "browser_open",
         "browser_inspect",
@@ -5806,6 +5810,7 @@ mod tests {
             "native-composer-change",
             "native-composer-action",
             "native-composer-blur",
+            "task-specialists-changed",
         ] {
             assert!(web_blocked_event(name), "{name}");
         }

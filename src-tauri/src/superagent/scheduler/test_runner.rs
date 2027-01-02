@@ -453,6 +453,7 @@ fn native_content_sha256(checkout:&Path)->Result<String> {
 pub(crate) fn observe_native_tool(
     store:&Store,session_id:&str,tool:&crate::providers::ToolActivity,
 )->Result<()> {
+    let _=super::python_runner_preference::observe_native_tool(store,session_id,tool);
     let Some((command,cwd))=native_test_command(tool) else {return Ok(());};
     if !matches!(tool.status.as_str(),"running"|"completed"|"failed") {
         return Ok(());
@@ -2461,6 +2462,7 @@ mod tests {
             id:"call".into(),name:"Command".into(),status:"completed".into(),
             input:"cargo test".into(),output:"All tests passed".into(),
             write_paths:None,exit_code:None,
+        native_command: None,
         };
         assert!(native_test_command(&original).is_none());
         let runnable=crate::providers::ToolActivity {

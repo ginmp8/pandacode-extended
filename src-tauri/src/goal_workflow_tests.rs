@@ -208,6 +208,7 @@ fn repeated_tool_call_ids_in_automatic_turns_keep_distinct_rows() {
                 output: format!("{turn} {status}"),
                 write_paths: None,
                 exit_code: None,
+            native_command: None,
             });
             save_agent_activity(&store, &assistant, &mut activity, None).unwrap();
         }

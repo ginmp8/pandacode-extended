@@ -13,6 +13,7 @@ use tauri::{Manager,State};
 
 mod dispatch;
 pub(crate) mod test_runner;
+pub(crate) mod python_runner_preference;
 pub(crate) mod evidence;
 pub(crate) use dispatch::{advance,parent_active,revoke_descendants,sessions_for_root};
 

@@ -62,6 +62,7 @@ fn write_tool(tracker: &mut Tracker, id: &str, status: &str, paths: &[&str]) {
             output: String::new(),
             write_paths: Some(paths.iter().map(|p| (*p).into()).collect()),
             exit_code: None,
+        native_command: None,
         },
     );
 }

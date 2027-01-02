@@ -15,6 +15,8 @@ pub struct Settings {
     pub external_mcp_servers: bool,
     /// Global pause. Per-bot and per-channel preferences are preserved.
     pub bots_paused: bool,
+    /// Opt-in local memory of one verified Python test runner per worktree.
+    pub local_test_learning: bool,
 }
 
 static CURRENT: OnceLock<Mutex<Settings>> = OnceLock::new();
@@ -44,6 +46,7 @@ fn update(key: &str, enabled: bool) -> crate::Result<(Settings, bool)> {
         "agentCloudManagement" => next.agent_cloud_management = enabled,
         "externalMcpServers" => next.external_mcp_servers = enabled,
         "botsPaused" => next.bots_paused = enabled,
+        "localTestLearning" => next.local_test_learning = enabled,
         _ => return Err("Unknown feature control.".into()),
     }
     if next == *current {
@@ -99,6 +102,7 @@ mod tests {
         assert!(!settings.agent_cloud_management);
         assert!(!settings.external_mcp_servers);
         assert!(!settings.bots_paused);
+        assert!(!settings.local_test_learning);
     }
 
     #[test]
@@ -109,5 +113,6 @@ mod tests {
         assert!(!settings.agent_cloud_management);
         assert!(!settings.external_mcp_servers);
         assert!(!settings.bots_paused);
+        assert!(!settings.local_test_learning);
     }
 }

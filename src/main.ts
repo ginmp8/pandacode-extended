@@ -49,6 +49,7 @@ import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 import { queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
 import { createQueueOps } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
+import { PYTHON_RUNNER_HINT_INVALIDATED_EVENT, PythonRunnerHintState, type PythonRunnerHintToken, type PythonRunnerHintValue } from './python-runner-hint';
 import { createBootSnapshot } from './boot-snapshot';
 import { createBootReplay, createBootWork, focusPromptOnBoot } from './boot-replay';
 import { TRACE_HEADER } from './schedules-trace';
@@ -1344,6 +1345,7 @@ const { loadWorktrees, worktrees } = createLazyWorktrees(loadGithub, {
   onExtra: (id, task) => github.onMenu(id, task),
 }, report);
 window.addEventListener('pandacode-github-change', () => { renderComposer(); renderHeader(); renderInspector(); });
+window.addEventListener(PYTHON_RUNNER_HINT_INVALIDATED_EVENT, () => invalidatePythonRunnerHints());
 // Computer use turned on or off: the prompt's hint names apps only while `@` offers them.
 window.addEventListener(APPS_AVAILABLE_EVENT, () => document.querySelector('#prompt')?.setAttribute('aria-description', promptDescription()));
 /** Running Mac apps are offered only for tasks that run on this Mac. */
@@ -5740,7 +5742,7 @@ function renderComposer(): void {
   rememberComposerTools(toolbarHtml.tools);
   $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="bot-failover-bar"></div>');
   if (approvalSlot) $('#approval-bar').replaceWith(approvalSlot);
-  $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNotes.has(s.id) ? `<div class="composer-inline-note">${escape(composerNotes.get(s.id))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
+  $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + composerNoteMarkup(s) + pythonRunnerHintMarkup(s) + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
   if (orchestrationSlot) $('#machine-orchestration').replaceWith(orchestrationSlot);
   renderApprovalBar(); renderBotFailover(); syncOrchestration();
   mountComposerInputs(); approvalFocus?.(); questionFocus?.();
@@ -6778,6 +6780,10 @@ function finishPendingDraftOpen(): void {
 async function openThread(id: string, focusComposer: boolean, initialScroll?: InitialScroll, reason: OpenReason = 'choice', draftPaint?: Promise<void>, known?: OpenThreadPayload): Promise<void> {
   if (deletedSessions.has(id)) return;
   const s = taskOf(id); if (!s) return;
+  const openedFrom = session();
+  const sameSession = Boolean(openedFrom && openedFrom.id === id && openedFrom.projectId === s.projectId && (openedFrom.worktreePath ?? '') === (s.worktreePath ?? ''));
+  if (!sameSession) invalidatePythonRunnerHints();
+  const explicitReopen = sameSession && (reason === 'choice' || reason === 'pick');
   if (reason === 'choice') beginOpen();
   // A direct chat/task pick leaves the channel and saves its unsent draft, including when re-opening the same task.
   if (state.sharedChannelId) leaveSharedChannel();
@@ -6895,6 +6901,9 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   const requestedStream = state.streams.get(id), requestedFinishing = finishingStreams.get(id);
   if (!keepShown) resetTranscriptFollow();
   if (bindingDraft && document.activeElement !== promptField()) focusComposer = false;
+  const revalidation = explicitReopen && !placeholder && !s.draft && !s.remoteDevice
+    ? pythonRunnerHints.beginRevalidation(id, generation)
+    : null;
   // The placeholder has already replaced the old scrollable transcript. The resize observer can follow the
   // empty welcome after layout, without measuring the new transcript during the composer handoff.
   if (keepWelcome) {
@@ -6938,6 +6947,7 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   // not yet painted, owns the mark now.
   const superseded = (): void => { if (state.sessionId !== id) finishThreadRestore(localStorage, id); dispatchHeld(heldQueue, id, taskLoad); };
   const failLoad = (error: unknown, shownMessages: Message[]): boolean => {
+    if (revalidation) pythonRunnerHints.cancel(revalidation);
     if (generation !== state.generation) { superseded(); return false; }
     // A failed load did not take the app down; a later thread's mark stays.
     finishThreadRestore(localStorage, id);
@@ -6964,7 +6974,7 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   let page: MessagePage;
   try { page = await latestMessagePage(id, opening?.then(opened => opened.page)); }
   catch (error) { if (failLoad(error, requestedMessages)) throw error; return; }
-  if (generation !== state.generation) { superseded(); return; }
+  if (generation !== state.generation) { if (revalidation) pythonRunnerHints.cancel(revalidation); superseded(); return; }
   const opened = opening ? await opening.catch(() => undefined) : undefined;
   // A send or completed turn can replace the transcript while this earlier
   // history request is in flight. Keep that newer state instead of erasing it.
@@ -6988,7 +6998,7 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   let details: Session;
   try { [details] = await taskLoad; }
   catch (error) { if (failLoad(error, pageMessages)) throw error; return; }
-  if (generation !== state.generation) { superseded(); return; }
+  if (generation !== state.generation) { if (revalidation) pythonRunnerHints.cancel(revalidation); superseded(); return; }
   taskDetailsPending = undefined;
   // Its details say whether it is still a New task draft (the next launch reopens it as one).
   if (!placeholder) rememberOpenThread(localStorage, id, details.draft);
@@ -7007,7 +7017,11 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   // A Local read here only uses the native catalog cache, even on startup.
   if (providersKnown && provider(details.provider)?.installed) void loadModels(details.provider).catch(() => { /* Keep the exact model ID if discovery is unavailable. */ });
   if (focusComposer && (!bindingDraft || document.activeElement === document.body)) focusPrompt();
-  if (generation !== state.generation) return;
+  if (generation !== state.generation) { if (revalidation) pythonRunnerHints.cancel(revalidation); return; }
+  if (revalidation) {
+    if (!details.draft && !details.remoteDevice) revalidatePythonRunnerHint(details, generation, revalidation);
+    else { pythonRunnerHints.cancel(revalidation); syncComposerNote(details); }
+  } else if (!placeholder && !details.draft && !details.remoteDevice) requestPythonRunnerHint(details, generation);
   // The inspector's refresh waits until the thread has painted; nothing waiting on the open (boot, say) waits for a frame.
   run((freshDraft ? afterNextPaint() : nextFrame()).then(async () => {
     if (generation !== state.generation) return;
@@ -7065,6 +7079,7 @@ function applyTaskDetails(id: string, details: Session, asked: Session | undefin
 }
 /** Nothing selected; the next launch opens the newest thread of the current project, not the last one. */
 function clearOpenSession(): void {
+  invalidatePythonRunnerHints();
   finishPendingDraftOpen(); cancelStreamPaint(); cancelPrewarm();
   state.sessionId = ''; reportVisibleSessions(); rememberOpenThread(localStorage, '');
   // No thread: no thread boards, and any in-flight count for the old thread is dropped.
@@ -7848,17 +7863,85 @@ const mirrorLocalSlash = new Set(['console', 'goal', 'usage', 'hooks', 'preferen
 function remoteSlashUnavailable(action: string): boolean { return action.startsWith('console:') || mirrorLocalSlash.has(action); }
 /** One line above the prompt for the task, kept across composer redraws until the next send. */
 const composerNotes = new Map<string, string>();
+const pythonRunnerHints = new PythonRunnerHintState();
+function composerNoteMarkup(s: Session): string {
+  const text = composerNotes.get(s.id);
+  return text ? `<div class="composer-inline-note" data-composer-note="">${escape(text)}</div>` : '';
+}
+function pythonRunnerHintMarkup(s: Session): string {
+  const text = pythonRunnerHints.noteFor(s.id);
+  return text ? `<div class="composer-inline-note" data-python-runner-hint="">${escape(text)}</div>` : '';
+}
 function showComposerNote(s: Session, text: string): void {
   composerNotes.set(s.id, text);
   if (s.id !== state.sessionId) return;
   syncComposerNote(s); announce(text);
 }
-function clearComposerNote(s: Session): void { if (composerNotes.delete(s.id) && s.id === state.sessionId) syncComposerNote(s); }
+function requestPythonRunnerHint(s: Session, generation: number): void {
+  if (s.remoteDevice || state.sessionId !== s.id || state.generation !== generation) return;
+  const claim = pythonRunnerHints.beginClaim(s.id, generation);
+  if (!claim) return;
+  void call<PythonRunnerHintValue | null>('python_test_runner_hint', { sessionId: s.id }).then(hint => {
+    const readback = pythonRunnerHints.acceptClaim(claim, hint);
+    if (!readback) return;
+    void call<PythonRunnerHintValue | null>('python_test_runner_hint_readback', { sessionId: s.id }).then(live => {
+      if (state.sessionId !== s.id || state.generation !== generation) { pythonRunnerHints.cancel(readback); return; }
+      const shown = pythonRunnerHints.acceptReadback(readback, live);
+      if (shown === null) return;
+      syncComposerNote(s); announce(shown);
+    }).catch(() => { if (state.sessionId === s.id && state.generation === generation) pythonRunnerHints.cancel(readback); });
+  }).catch(() => { if (state.sessionId === s.id && state.generation === generation) pythonRunnerHints.cancel(claim); });
+}
+function revalidatePythonRunnerHint(s: Session, generation: number, token: PythonRunnerHintToken): void {
+  if (s.remoteDevice || state.sessionId !== s.id || state.generation !== generation) {
+    pythonRunnerHints.cancel(token);
+    return;
+  }
+  void call<PythonRunnerHintValue | null>('python_test_runner_hint_readback', { sessionId: s.id }).then(live => {
+    if (state.sessionId !== s.id || state.generation !== generation) {
+      pythonRunnerHints.cancel(token);
+      return;
+    }
+    const shown = pythonRunnerHints.acceptReadback(token, live);
+    syncComposerNote(s);
+    if (shown !== null) announce(shown);
+  }).catch(() => {
+    const current = state.sessionId === s.id && state.generation === generation;
+    pythonRunnerHints.cancel(token);
+    if (current) syncComposerNote(s);
+  });
+}
+/** Drop every pending/visible runner hint and reset seen state; old responses can no longer show a note. */
+function invalidatePythonRunnerHints(): void {
+  pythonRunnerHints.invalidate();
+  const s = session();
+  if (s) syncComposerNote(s);
+}
+function clearComposerNote(s: Session): void {
+  const hadGeneric = composerNotes.delete(s.id);
+  const hadHint = pythonRunnerHints.clearNote(s.id);
+  if ((hadGeneric || hadHint) && s.id === state.sessionId) syncComposerNote(s);
+}
 function syncComposerNote(s: Session): void {
-  const composer = document.querySelector('#composer'), old = document.querySelector<HTMLElement>('#composer-area .composer-inline-note:not(.remote-missing-note)');
-  const text = composerNotes.get(s.id), markup = text ? `<div class="composer-inline-note">${escape(text)}</div>` : '';
-  if (old) { if (old.outerHTML !== markup) { if (markup) old.outerHTML = markup; else old.remove(); } }
-  else if (markup && composer) composer.insertAdjacentHTML('beforebegin', markup);
+  const composer = document.querySelector('#composer');
+  const area = composer?.parentElement;
+  if (!composer || !area) return;
+  const sync = (attribute: string, text: string | null | undefined, place: (markup: string) => void): void => {
+    const old = area.querySelector<HTMLElement>(`:scope > [${attribute}]`);
+    const markup = text ? `<div class="composer-inline-note" ${attribute}="">${escape(text)}</div>` : '';
+    if (old) { if (old.outerHTML !== markup) { if (markup) old.outerHTML = markup; else old.remove(); } }
+    else if (markup) place(markup);
+  };
+  sync('data-composer-note', composerNotes.get(s.id), markup => {
+    const hint = area.querySelector<HTMLElement>(':scope > [data-python-runner-hint]');
+    if (hint) hint.insertAdjacentHTML('beforebegin', markup);
+    else composer.insertAdjacentHTML('beforebegin', markup);
+  });
+  sync('data-python-runner-hint', pythonRunnerHints.noteFor(s.id), markup => {
+    const generic = area.querySelector<HTMLElement>(':scope > [data-composer-note]');
+    if (generic) generic.insertAdjacentHTML('afterend', markup);
+    else composer.insertAdjacentHTML('beforebegin', markup);
+  });
 }
 /** The composer's one live region: notes and connection status are drawn silently and read from here. */
 function announce(text: string): void {
@@ -8099,6 +8182,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
   pendingPromptActivity.set(s.id, sentAt); navigationAfterPaint();
   let browserItemsConsumed = false, moodboardItemsConsumed = false, promptItemsConsumed = false, submissionId: number | undefined, sent: Message | undefined;
   const isCurrent = () => state.sessionId === s.id;
+  const hintGeneration = state.generation;
   try {
     const hasReferences = text.includes('#') && github.connected(s.projectId) && referenceNumbers(text).length > 0;
     const hasBotBrief = taskBots.has(s.id);
@@ -8140,6 +8224,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
       stickTranscript();
     } else renderNavigation();
     await sending;
+    if (wasDraft && !listed.remoteDevice && isCurrent() && state.generation === hintGeneration) requestPythonRunnerHint(listed, hintGeneration);
   } catch (error) {
     pendingPromptActivity.delete(s.id); if (sent) dropMirrorPrompt(s.id, sent);
     s.status = 'idle'; setLiveStream(s.id);
@@ -12861,6 +12946,7 @@ function listenAfterBoot(): void {
     if (session()?.provider === 'local') run(loadModels('local'));
   }).then(() => undefined));
   run(subscribe('local-monitor-open-settings', () => run(showSettings('local-models'))).then(() => undefined));
+  run(subscribe('feature-controls-changed', flags => { if (flags?.localTestLearning === false) invalidatePythonRunnerHints(); }).then(() => undefined));
 }
 type OverlayTask = { sessionId: string; workerId?: string; subagentId?: string };
 let overlayReady = false, queuedOverlayTask: OverlayTask | undefined, pendingDeepLink: Promise<string | null> | undefined;

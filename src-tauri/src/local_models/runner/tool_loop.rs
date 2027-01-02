@@ -45,6 +45,7 @@ impl Turn<'_> {
                     input: preview.clone(),
                     output: String::new(),
                     write_paths: None,
+                native_command: None,
                 },
             };
             activity.emit();
@@ -275,6 +276,7 @@ impl Turn<'_> {
                 input: preview,
                 output: String::new(),
                 write_paths,
+            native_command: None,
             },
         };
         activity.emit();

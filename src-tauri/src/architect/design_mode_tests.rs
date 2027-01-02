@@ -2058,6 +2058,7 @@ fn observe_write(tracker: &mut crate::turn_changes::Tracker, sid: &str, path: &s
             input: String::new(),
             output: String::new(),
             write_paths: Some(vec![path.into()]),
+        native_command: None,
         }),
     });
 }

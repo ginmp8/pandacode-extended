@@ -101,6 +101,10 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "bot_task_brief", "bot_task_links", "bot_update", "bot_channel_configure", "bot_channel_remove",
     "bot_channel_test", "bot_pairing_decide", "bot_failover_pending", "bot_model_switches", "bot_rule_add",
     "bot_rule_delete", "bot_schedule_delete", "bot_message_markers", "bot_shared_channel_archive",
+    // Task completion settings/receipts (#250): store rows only; validation never reads tokens and
+    // these commands never send Slack messages (run hooks deliver from the native lifecycle path).
+    "task_completion_setting_get", "task_completion_setting_set", "task_completion_resolved",
+    "task_completion_deliveries",
     "bot_shared_channel_create", "bot_shared_channel_detail", "bot_shared_channel_stop",
     "bot_shared_channel_update", "bot_shared_channels", "schedule_delete", "schedule_runs", "schedule_snooze",
     "scheduler_settings", "schedules_list",

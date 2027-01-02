@@ -139,12 +139,35 @@ pub(crate) async fn verify(bot_token: &str, app_token: &str) -> Result<super::Id
     Ok(super::Identity { name: format!("@{user} in {team}"), link: me["url"].as_str().map(str::to_owned), ..Default::default() })
 }
 
-pub(crate) async fn send(channel: &Channel, thread: &str, text: &str) -> Result<()> {
-    let token = secrets::get(&channel.id, "token").ok_or("The Slack bot token is missing.")?;
+/// The exact `chat.postMessage` payload existing callers send; a stable
+/// `client_msg_id` is added only when a caller supplies one.
+pub(crate) fn chat_post_body(thread: &str, text: &str, client_msg_id: Option<&str>) -> Value {
     let (target, thread_ts) = thread.split_once('|').map_or((thread, None), |(c, ts)| (c, Some(ts)));
     let mut body = json!({"channel": target, "text": text, "unfurl_links": false});
     if let Some(ts) = thread_ts {
         body["thread_ts"] = json!(ts);
     }
-    call(&token, "chat.postMessage", &body).await.map(|_| ()).map_err(|e| e.trim_start_matches("auth:").to_owned())
+    if let Some(id) = client_msg_id {
+        body["client_msg_id"] = json!(id);
+    }
+    body
+}
+
+/// Sends a message through the existing Slack bot token path and returns Slack's `ts`.
+pub(crate) async fn send_with_client_msg_id(
+    channel: &Channel,
+    thread: &str,
+    text: &str,
+    client_msg_id: Option<&str>,
+) -> Result<String> {
+    let token = secrets::get(&channel.id, "token").ok_or("The Slack bot token is missing.")?;
+    let body = chat_post_body(thread, text, client_msg_id);
+    let value = call(&token, "chat.postMessage", &body)
+        .await
+        .map_err(|e| e.trim_start_matches("auth:").to_owned())?;
+    Ok(value["ts"].as_str().unwrap_or_default().to_owned())
+}
+
+pub(crate) async fn send(channel: &Channel, thread: &str, text: &str) -> Result<()> {
+    send_with_client_msg_id(channel, thread, text, None).await.map(|_| ())
 }

@@ -121,6 +121,7 @@ import { contextFill, contextSummary, fallbackModel, parseContextUsage } from '.
 import { chooseThreadPaneClosed, syncThreadPane, THREAD_PANE_SHORTCUT, threadPaneTip } from './thread-pane';
 import type { OpenCodeModels } from './preview-opencode';
 import { SECTIONS } from './settings-sections';
+import { mountTaskCompletionSettings } from './task-completion-settings';
 import { MODE_TONES, approvalMode, approvalModes, toned, type ApprovalMode } from './approval-modes';
 import { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-locks';
 import { syncTrayState } from './tray-motion';
@@ -10328,6 +10329,7 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
   await showChoices(anchor, { title: 'Task actions', actions: true, items: [
     { id: 'pin-task', label: s.pinned ? 'Unpin task' : 'Pin task', icon: 'pin', disabled: orderingBusy },
     { id: 'rename', label: 'Rename task', icon: 'edit' },
+    { id: 'task-completion', label: 'Task completion…', icon: 'chat' },
     { id: 'jev-tests', label: 'Browser tests with Jev', icon: 'spark' },
     ...jevDecisionsEnabled ? [{ id: 'jev-assist', label: 'Jev assistance', icon: 'spark' }] : [],
     taskStage(s) === 'completed' ? { id: 'board-reopen', label: 'Reopen task', icon: 'undo' } : { id: 'board-complete', label: 'Settle task', icon: 'check', disabled: isRunning(s.id) || configuringSessions.has(s.id) },
@@ -10742,6 +10744,25 @@ function closeCustomize(restoreFocus = true): void {
   customizeReturnFocus = null;
 }
 
+function showTaskCompletionDialog(scope: 'project' | 'task', id: string): void {
+  const task = scope === 'task' ? taskOf(id) : undefined;
+  const projectId = scope === 'project' ? id : task?.projectId;
+  const project = projectOf(projectId);
+  if (scope === 'task' && !task) return;
+  if (scope === 'project' && !project) return;
+  const dialog = modal('Task completion Slack notices', '<div id="task-completion-dialog-host"></div>', 'task-completion-dialog');
+  const host = dialog.querySelector<HTMLElement>('#task-completion-dialog-host')!;
+  const cleanup = mountTaskCompletionSettings(host, {
+    scope,
+    scopeId: id,
+    sessionId: scope === 'task' ? id : undefined,
+    projectId: projectId ?? undefined,
+    projectName: projectTitle(project),
+    taskTitle: task?.title,
+  });
+  dialog.addEventListener('close', cleanup, { once: true });
+}
+
 /** Settings is a full page over the workspace; Back or Escape returns to where you were. */
 let settingsView: import('./settings').SettingsView | undefined;
 let settingsOpening: Promise<void> | undefined;
@@ -10768,7 +10789,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       providers: state.providers, defaultProvider: state.defaultProvider, defaultModel: defaultModelLabel(), activityExpanded: activityExpanded(),
       compact: document.body.classList.contains('compact'), wallpapers: wallpapers.preferences.enabled,
       theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending, listPending: providerListPending,
-      projects: { list: userProjects, remove: removeProject, rename: renameProject, relocate: changeProjectFolder },
+      projects: { list: userProjects, remove: removeProject, rename: renameProject, relocate: changeProjectFolder, taskCompletion: id => showTaskCompletionDialog('project', id) },
       turnChecks: turnChecksEnabled(),
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
       teams: { loadModels, call },
@@ -12240,6 +12261,11 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'goal': case 'jobs': case 'usage': { const s = session(); if (s && !isPendingDraft(s.id)) await performSlashAction(name, '', s); break; }
     case 'harness-console': { const s = session(); if (s && !isPendingDraft(s.id)) await openHarnessConsole(s); break; }
     case 'task-menu': await showTaskMenu(element); break;
+    case 'task-completion': {
+      const taskId = element.dataset.session ?? session()?.id;
+      if (taskId) showTaskCompletionDialog('task', taskId);
+      break;
+    }
     case 'pin-task': if (session()) await pinTask(session()!.id); break;
     case 'rename': showRename(); break;
     case 'worktree': if (!isPendingDraft(state.sessionId)) worktrees.openDialog(newTaskView() ? 'attach' : 'new'); break;

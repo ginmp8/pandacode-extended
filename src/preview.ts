@@ -21,6 +21,7 @@ import { createPreviewTurnChanges } from './preview-turn-changes';
 import { previewNormalChunkEnd } from './preview-stream-clock';
 // Bundled with the preview, not lazily imported: a late module load during a paused test clock stalled startup.
 import { invokeBots, previewBotBusy } from './preview-bots';
+import { invokeTaskCompletion } from './preview-task-completion';
 import { invokeRemote, previewRemoteStart } from './preview-remote';
 import { installPreviewComputer, invokeComputer } from './preview-computer';
 import { isPreviewInstallChat } from './preview-pandaos';
@@ -1925,6 +1926,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command === 'bots_list' || command.startsWith('bot_')) return invokeBots<T>(command, args, {
     invoke, emit,
     addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); botProjectIds.add(p.id); return p; },
+  });
+  if (command.startsWith('task_completion_')) return invokeTaskCompletion<T>(command, args, {
+    invoke, emit, sessions: () => sessions, projects: () => projects,
   });
   if (command === 'remote_device_grants' || command === 'remote_set_device_grant' || command.startsWith('remote_pair_')) return (await import('./preview-grants')).previewGrants(command, args) as T;
   if (command === 'remote_diagnostics' || command === 'remote_diagnostics_export') return (await import('./preview-diagnostics')).previewDiagnostics(command, args) as T;

@@ -250,6 +250,7 @@ pub(crate) fn upgrade_schema(db: &rusqlite::Connection) -> Result<()> {
     extended::upgrade(db)?;
     collaboration::upgrade(db)?;
     discovery::upgrade(db)?;
+    crate::task_completion::upgrade(db)?;
     // Council is an immutable opt-in on an individual message. Separate
     // sidecars preserve older channel/bot schemas, threads and import payloads.
     db.execute_batch(

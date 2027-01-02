@@ -1264,4 +1264,225 @@ test.describe('shared bot channels', () => {
     expect(pageErrors).toEqual([]);
   });
 
+
+  test('permanent delete survives a failed channel list refresh without restoring the channel or its draft', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await showBots(page);
+    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
+    const ids = await page.evaluate(async () => {
+      const { invoke } = await import('/src/preview.ts');
+      const launch = await invoke<any>('bot_shared_channel_detail', { channelId: 'sample-launch' });
+      const keep = await invoke<any>('bot_shared_channel_create', { name: 'keep-158-fail', memberIds: launch.memberIds.slice(0, 1) });
+      const doomed = await invoke<any>('bot_shared_channel_create', { name: 'doomed-158-fail', memberIds: launch.memberIds.slice(0, 1) });
+      await invoke('bot_shared_channel_post', { channelId: keep.id, text: 'Keep sibling history' });
+      await invoke('bot_shared_channel_post', { channelId: doomed.id, text: 'Doomed history' });
+      await invoke('bot_shared_channel_archive', { channelId: doomed.id, archived: true });
+      return { keepId: keep.id as string, doomedId: doomed.id as string };
+    });
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-fail' })).toBeVisible();
+    await sidebar(page).getByRole('button', { name: '#keep-158-fail' }).click();
+    const box = page.getByRole('textbox', { name: 'Message channel' });
+    await box.fill('keep draft survives');
+    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toContainText('Keep sibling history');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId), { timeout: 2_000 }).toBe('keep draft survives');
+    const doomedRow = sidebar(page).getByRole('button', { name: '#doomed-158-fail' });
+    await doomedRow.click();
+    await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-fail');
+    await box.fill('doomed draft must go');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId), { timeout: 2_000 }).toBe('doomed draft must go');
+
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__failChannelList = true;
+      w.__channelListFailures = 0;
+      w.__previewSharedChannelGate = (operation: string) => {
+        if (operation === 'list' && w.__failChannelList) {
+          w.__channelListFailures += 1;
+          return Promise.reject(new Error('channel list failed'));
+        }
+      };
+    });
+    await doomedRow.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete permanently', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delete #doomed-158-fail permanently?' });
+    await dialog.getByRole('button', { name: 'Delete permanently' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('#toast')).toContainText('Channel deleted permanently');
+    await expect.poll(() => page.evaluate(() => (window as any).__channelListFailures)).toBeGreaterThan(0);
+    await expect(sidebar(page).getByRole('button', { name: '#doomed-158-fail' })).toHaveCount(0);
+    await expect(page.locator('.conversation-pane.channel-thread')).toHaveCount(0);
+    await expect(sidebar(page).locator('.channel-row[aria-current="page"]')).toHaveCount(0);
+    await expect(page.locator('#breadcrumb')).not.toContainText('#doomed-158-fail');
+    await expect.poll(() => page.evaluate(id => localStorage.getItem(`pandacode.draft:channel:${id}`), ids.doomedId)).toBeNull();
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-fail' })).toBeVisible();
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId)).toBe('keep draft survives');
+    await page.evaluate(() => { (window as any).__failChannelList = false; });
+    await sidebar(page).getByRole('button', { name: '#keep-158-fail' }).click();
+    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toContainText('Keep sibling history');
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveValue('keep draft survives');
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('a held older channel list snapshot cannot restore the deleted channel or hide newer channel changes', async ({ page }) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await showBots(page);
+    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
+    const ids = await page.evaluate(async () => {
+      const { invoke } = await import('/src/preview.ts');
+      const launch = await invoke<any>('bot_shared_channel_detail', { channelId: 'sample-launch' });
+      const keep = await invoke<any>('bot_shared_channel_create', { name: 'keep-158-old', memberIds: launch.memberIds.slice(0, 1) });
+      const doomed = await invoke<any>('bot_shared_channel_create', { name: 'doomed-158-old', memberIds: launch.memberIds.slice(0, 1) });
+      await invoke('bot_shared_channel_archive', { channelId: doomed.id, archived: true });
+      return { keepId: keep.id as string, doomedId: doomed.id as string, memberId: launch.memberIds[0] as string };
+    });
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-old' })).toBeVisible();
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__previewSharedChannelGate = (operation: string) => {
+        if (operation === 'list' && !w.__oldListHeld) {
+          w.__oldListHeld = true;
+          return new Promise<void>(resolve => { w.__releaseOldChannelList = resolve; });
+        }
+      };
+    });
+    await page.evaluate(id => (window as any).__previewEmit('bot-shared-channel-changed', { channelId: id }), ids.keepId);
+    await expect.poll(() => page.evaluate(() => Boolean((window as any).__oldListHeld))).toBe(true);
+
+    await page.evaluate(async ([keepId, memberId]) => {
+      const { invoke } = await import('/src/preview.ts');
+      const keep = await invoke<any>('bot_shared_channel_detail', { channelId: keepId });
+      await invoke('bot_shared_channel_update', { channelId: keepId, name: 'keep-158-new', memberIds: keep.memberIds, leadBotId: keep.leadBotId });
+      await invoke('bot_shared_channel_create', { name: 'fresh-158-new', memberIds: [memberId] });
+    }, [ids.keepId, ids.memberId]);
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-new' })).toBeVisible();
+    await expect(sidebar(page).getByRole('button', { name: '#fresh-158-new' })).toBeVisible();
+
+    const doomedRow = sidebar(page).getByRole('button', { name: '#doomed-158-old' });
+    await doomedRow.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete permanently', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delete #doomed-158-old permanently?' });
+    await dialog.getByRole('button', { name: 'Delete permanently' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('#toast')).toContainText('Channel deleted permanently');
+    await expect(sidebar(page).getByRole('button', { name: '#doomed-158-old' })).toHaveCount(0);
+
+    await page.evaluate(() => (window as any).__releaseOldChannelList());
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-new' })).toBeVisible();
+    await expect(sidebar(page).getByRole('button', { name: '#fresh-158-new' })).toBeVisible();
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-old' })).toHaveCount(0);
+    await expect(sidebar(page).getByRole('button', { name: '#doomed-158-old' })).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('cancelling or failing permanent delete keeps the selected channel, its draft and sibling state', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await showBots(page);
+    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
+    const ids = await page.evaluate(async () => {
+      const { invoke } = await import('/src/preview.ts');
+      const launch = await invoke<any>('bot_shared_channel_detail', { channelId: 'sample-launch' });
+      const keep = await invoke<any>('bot_shared_channel_create', { name: 'keep-158-keep', memberIds: launch.memberIds.slice(0, 1) });
+      const doomed = await invoke<any>('bot_shared_channel_create', { name: 'doomed-158-keep', memberIds: launch.memberIds.slice(0, 1) });
+      await invoke('bot_shared_channel_post', { channelId: keep.id, text: 'Sibling history stays' });
+      await invoke('bot_shared_channel_post', { channelId: doomed.id, text: 'Selected history stays' });
+      await invoke('bot_shared_channel_archive', { channelId: doomed.id, archived: true });
+      return { keepId: keep.id as string, doomedId: doomed.id as string };
+    });
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-keep' })).toBeVisible();
+    const box = page.getByRole('textbox', { name: 'Message channel' });
+    await sidebar(page).getByRole('button', { name: '#keep-158-keep' }).click();
+    await box.fill('sibling draft stays');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId), { timeout: 2_000 }).toBe('sibling draft stays');
+    const doomedRow = sidebar(page).getByRole('button', { name: '#doomed-158-keep' });
+    await doomedRow.click();
+    await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-keep');
+    await box.fill('selected draft stays');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId), { timeout: 2_000 }).toBe('selected draft stays');
+    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toContainText('Selected history stays');
+
+    await doomedRow.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete permanently', exact: true }).click();
+    let dialog = page.getByRole('dialog', { name: 'Delete #doomed-158-keep permanently?' });
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(sidebar(page).locator('.channel-row[aria-current="page"]')).toHaveText('#doomed-158-keep');
+    await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-keep');
+    await expect(box).toHaveValue('selected draft stays');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId)).toBe('selected draft stays');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId)).toBe('sibling draft stays');
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-keep' })).toBeVisible();
+
+    await page.evaluate(id => {
+      const w = window as any;
+      w.__previewSharedChannelGate = (operation: string, channelId: string) => {
+        if (operation === 'delete' && channelId === id) {
+          w.__nativeDeleteFailed = true;
+          return Promise.reject(new Error('native delete failed'));
+        }
+      };
+    }, ids.doomedId);
+    await doomedRow.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete permanently', exact: true }).click();
+    dialog = page.getByRole('dialog', { name: 'Delete #doomed-158-keep permanently?' });
+    const confirm = dialog.getByRole('button', { name: 'Delete permanently' });
+    await confirm.click();
+    await expect(dialog.getByRole('alert')).toHaveText('native delete failed');
+    await expect.poll(() => page.evaluate(() => Boolean((window as any).__nativeDeleteFailed))).toBe(true);
+    await expect(confirm).toBeEnabled();
+    await expect(confirm).not.toHaveAttribute('aria-busy', 'true');
+    await expect(dialog).toBeVisible();
+    await expect(sidebar(page).locator('.channel-row[aria-current="page"]')).toHaveText('#doomed-158-keep');
+    await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-keep');
+    await expect(box).toHaveValue('selected draft stays');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId)).toBe('selected draft stays');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId)).toBe('sibling draft stays');
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-keep' })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(box).toHaveValue('selected draft stays');
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('a sibling channel keeps its row, history and draft across another channel\'s permanent delete', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await showBots(page);
+    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
+    const ids = await page.evaluate(async () => {
+      const { invoke } = await import('/src/preview.ts');
+      const launch = await invoke<any>('bot_shared_channel_detail', { channelId: 'sample-launch' });
+      const keep = await invoke<any>('bot_shared_channel_create', { name: 'keep-158-sibling', memberIds: launch.memberIds.slice(0, 1) });
+      const doomed = await invoke<any>('bot_shared_channel_create', { name: 'doomed-158-sibling', memberIds: launch.memberIds.slice(0, 1) });
+      await invoke('bot_shared_channel_post', { channelId: keep.id, text: 'Sibling history survives delete' });
+      await invoke('bot_shared_channel_post', { channelId: doomed.id, text: 'Deleted channel history' });
+      await invoke('bot_shared_channel_archive', { channelId: doomed.id, archived: true });
+      return { keepId: keep.id as string, doomedId: doomed.id as string };
+    });
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-sibling' })).toBeVisible();
+    const box = page.getByRole('textbox', { name: 'Message channel' });
+    await sidebar(page).getByRole('button', { name: '#keep-158-sibling' }).click();
+    await box.fill('sibling draft survives delete');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId), { timeout: 2_000 }).toBe('sibling draft survives delete');
+    const doomedRow = sidebar(page).getByRole('button', { name: '#doomed-158-sibling' });
+    await doomedRow.click();
+    await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-sibling');
+    await doomedRow.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Delete permanently', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delete #doomed-158-sibling permanently?' });
+    await dialog.getByRole('button', { name: 'Delete permanently' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(sidebar(page).getByRole('button', { name: '#doomed-158-sibling' })).toHaveCount(0);
+    await expect(sidebar(page).getByRole('button', { name: '#keep-158-sibling' })).toBeVisible();
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId)).toBe('sibling draft survives delete');
+    await sidebar(page).getByRole('button', { name: '#keep-158-sibling' }).click();
+    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toContainText('Sibling history survives delete');
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveValue('sibling draft survives delete');
+    expect(pageErrors).toEqual([]);
+  });
+
 });

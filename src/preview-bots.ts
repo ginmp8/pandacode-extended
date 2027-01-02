@@ -181,7 +181,7 @@ function stopChannelWork(channel: SharedChannelDetail, botIds?: string[]): void 
   if (latest && !channel.activeBotIds.length) latest.status = 'Stopped';
 }
 
-type SharedChannelPreviewOperation = 'detail' | 'post';
+type SharedChannelPreviewOperation = 'detail' | 'post' | 'list' | 'delete';
 
 // Browser tests can hold a real preview operation without rewriting Vite modules.
 function waitForSharedChannelPreviewOperation(operation: SharedChannelPreviewOperation, channelId: string): Promise<void> | undefined {
@@ -199,7 +199,15 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     })); break;
     case 'bot_desktop_thread': { const entry = store(args.botId); const known = entry.threads.length; result = (await desktopThread(host, entry)).sessionId; if (entry.threads.length !== known) { host.emit('sessions-changed', null); changed(); } break; }
     case 'bot_project_ids': result = [...bots.values()].map(entry => entry.bot.projectId); break;
-    case 'bot_shared_channels': await seedSamples(host); result = [...sharedChannels.values()].map(({ messages: _messages, activeBotIds: _active, ...channel }) => structuredClone(channel)); break;
+    case 'bot_shared_channels': {
+      await seedSamples(host);
+      // Capture the snapshot before the optional test gate so a held response stays genuinely stale.
+      const snapshot = [...sharedChannels.values()].map(({ messages: _messages, activeBotIds: _active, ...channel }) => structuredClone(channel));
+      const pending = waitForSharedChannelPreviewOperation('list', '');
+      if (pending) await pending;
+      result = snapshot;
+      break;
+    }
     case 'bot_shared_channel_detail': {
       const channelId = String(args.channelId);
       const pending = waitForSharedChannelPreviewOperation('detail', channelId);
@@ -243,6 +251,8 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     }
     case 'bot_shared_channel_delete_permanently': {
       const channelId = String(args.channelId);
+      const pending = waitForSharedChannelPreviewOperation('delete', channelId);
+      if (pending) await pending;
       const channel = sharedChannels.get(channelId);
       if (!channel) throw new Error('This channel no longer exists.');
       if (!channel.archived) throw new Error('Archive this channel before deleting it permanently.');

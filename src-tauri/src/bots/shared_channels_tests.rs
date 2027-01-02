@@ -545,9 +545,13 @@ fn delete_permanently_removes_settled_direct_routes_and_owned_queue_but_preserve
               ('p158r-direct-child',NULL,'p158r-direct-parent','["p158r-source-bot","p158r-target-bot"]'),
               ('p158r-unrelated',NULL,NULL,'["p158r-source-bot","p158r-target-bot"]');
         INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at)
-        VALUES('p158r-owned-queue-delivery','p158r-target',0,'Message from Source:' || char(10) || char(10) || 'owned delivery','[]',1,1),
-              ('p158r-owned-queue-parent','p158r-target',1,'Message from Source:' || char(10) || char(10) || 'owned parent','[]',2,2),
-              ('p158r-unrelated-queue','p158r-target',2,'Message from Source:' || char(10) || char(10) || 'unrelated work','[]',3,3);
+        VALUES('p158r-unrelated-identical','p158r-target',0,'Message from Source:' || char(10) || char(10) || 'owned delivery','[]',1,1),
+              ('p158r-owned-queue-delivery','p158r-target',1,'Message from Source:' || char(10) || char(10) || 'owned delivery','[]',2,2),
+              ('p158r-owned-queue-parent','p158r-target',2,'Message from Source:' || char(10) || char(10) || 'owned parent','[]',3,3),
+              ('p158r-unrelated-queue','p158r-target',3,'Message from Source:' || char(10) || char(10) || 'unrelated work','[]',4,4);
+        INSERT INTO extended_bot_queue_owners(queue_message_id,request_kind,request_id,session_id,created_at)
+        VALUES('p158r-owned-queue-delivery','message','p158r-direct-delivery','p158r-target',1),
+              ('p158r-owned-queue-parent','message','p158r-direct-parent','p158r-target',1);
     "#).unwrap();
     delete_permanently(&store, "p158r-channel").unwrap();
     assert!(store.db.is_autocommit());
@@ -560,6 +564,7 @@ fn delete_permanently_removes_settled_direct_routes_and_owned_queue_but_preserve
     assert_eq!(count("SELECT COUNT(*) FROM bot_messages WHERE id='p158r-unrelated' AND status='queued'"), 1);
     assert_eq!(count("SELECT COUNT(*) FROM bot_messages"), 4);
     assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id LIKE 'p158r-owned-%'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158r-unrelated-identical'"), 1);
     assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158r-unrelated-queue'"), 1);
     assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
     assert_eq!(delete_permanently(&store, "p158r-channel"), Err("This channel no longer exists.".into()));
@@ -604,8 +609,6 @@ fn delete_permanently_removes_only_exact_council_threads_and_sessions() {
               ('p158o-member','desktop','delegation:p158o-direct','p158o-delegation',1),
               ('p158o-other','desktop','channel-council:p158o-other-delivery','p158o-other-council',1),
               ('p158o-other','desktop','channel-council:p158o-delivery','p158o-foreign-council',1);
-        INSERT INTO bot_tasks(session_id,bot_id,brief_version)
-        VALUES('p158o-council-root','p158o-member',0);
         INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
         VALUES('p158o-channel','doomed',1,1,1),
               ('p158o-keep','keep',1,1,1);
@@ -677,7 +680,7 @@ fn delete_permanently_removes_only_exact_council_threads_and_sessions() {
 }
 
 #[test]
-fn delete_permanently_preserves_council_session_shared_with_another_delivery() {
+fn delete_permanently_rejects_council_session_shared_with_another_delivery_without_changes() {
     let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     store.db.execute_batch(r#"
         INSERT INTO projects(id,name,path) VALUES('p158s-project','Project','/p158s');
@@ -696,9 +699,11 @@ fn delete_permanently_preserves_council_session_shared_with_another_delivery() {
         VALUES('p158s-doomed-delivery','p158s-doomed','p158s-doomed-post','p158s-bot','p158s-shared','completed',1,1),
               ('p158s-keep-delivery','p158s-keep','p158s-keep-post','p158s-bot','p158s-shared','completed',1,1);
     "#).unwrap();
-    delete_permanently(&store, "p158s-doomed").unwrap();
+    assert_eq!(delete_permanently(&store, "p158s-doomed"), Err(AMBIGUOUS_COUNCIL_SESSION.into()));
+    assert!(store.db.is_autocommit());
     let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158s-doomed'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158s-doomed'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE id='p158s-doomed-delivery'"), 1);
     assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id='p158s-shared'"), 1);
     assert_eq!(count("SELECT COUNT(*) FROM bot_threads WHERE session_id='p158s-shared'"), 1);
     assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE id='p158s-keep-delivery'"), 1);
@@ -769,4 +774,263 @@ fn delete_permanently_rejects_active_council_only_sessions_without_changes() {
             assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
         }
     }
+}
+
+#[test]
+fn delete_permanently_rejects_ambiguous_council_session_references_without_changes() {
+    for scenario in [
+        "root_tasks", "root_detached", "root_worker", "worker_tasks",
+        "worker_thread", "worker_detached", "worker_delivery",
+    ] {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch(r#"
+            INSERT INTO projects(id,name,path) VALUES('p158n-project','Project','/p158n');
+            INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+            VALUES('p158n-root','p158n-project','Council root','claude','default','ask','idle',1,1),
+                  ('p158n-worker','p158n-project','Council worker','claude','default','ask','idle',1,1),
+                  ('p158n-parent','p158n-project','Other parent','claude','default','ask','idle',1,1);
+            INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+            VALUES('p158n-bot','Member','p158n-project','claude','default','ask',1,1);
+            INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+            VALUES('p158n-bot','desktop','channel-council:p158n-delivery','p158n-root',1);
+            INSERT INTO architect_workers(parent_session_id,worker_id,session_id)
+            VALUES('p158n-root','reviewer','p158n-worker');
+            INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
+            VALUES('p158n-channel','doomed',1,1,1),
+                  ('p158n-keep','keep',1,1,1);
+            INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+            VALUES('p158n-post','p158n-channel','user','council','completed',1),
+                  ('p158n-keep-post','p158n-keep','user','keep','completed',1);
+            INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+            VALUES('p158n-delivery','p158n-channel','p158n-post','p158n-bot','p158n-root','completed',1,1);
+        "#).unwrap();
+        match scenario {
+            "root_tasks" => store.db.execute_batch(
+                "INSERT INTO bot_tasks(session_id,bot_id,brief_version) VALUES('p158n-root','p158n-bot',0);"
+            ).unwrap(),
+            "root_detached" => store.db.execute_batch(
+                "INSERT INTO bot_detached_threads(session_id,bot_id) VALUES('p158n-root','p158n-bot');"
+            ).unwrap(),
+            "root_worker" => store.db.execute_batch(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES('p158n-parent','other','p158n-root');"
+            ).unwrap(),
+            "worker_tasks" => store.db.execute_batch(
+                "INSERT INTO bot_tasks(session_id,bot_id,brief_version) VALUES('p158n-worker','p158n-bot',0);"
+            ).unwrap(),
+            "worker_thread" => store.db.execute_batch(
+                "INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at) VALUES('p158n-bot','web','worker','p158n-worker',1);"
+            ).unwrap(),
+            "worker_detached" => store.db.execute_batch(
+                "INSERT INTO bot_detached_threads(session_id,bot_id) VALUES('p158n-worker','p158n-bot');"
+            ).unwrap(),
+            _ => store.db.execute_batch(
+                "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+                 VALUES('p158n-worker-post','p158n-keep','user','worker delivery','completed',1);
+                 INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+                 VALUES('p158n-worker-delivery','p158n-keep','p158n-worker-post','p158n-bot','p158n-worker','completed',1,1);"
+            ).unwrap(),
+        }
+        let snapshots = || {
+            let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+            [
+                count("SELECT COUNT(*) FROM bot_shared_channels"),
+                count("SELECT COUNT(*) FROM bot_shared_channel_deliveries"),
+                count("SELECT COUNT(*) FROM bot_shared_channel_messages"),
+                count("SELECT COUNT(*) FROM bot_threads"),
+                count("SELECT COUNT(*) FROM bot_tasks"),
+                count("SELECT COUNT(*) FROM bot_detached_threads"),
+                count("SELECT COUNT(*) FROM architect_workers"),
+                count("SELECT COUNT(*) FROM sessions"),
+            ]
+        };
+        let before = snapshots();
+        assert_eq!(
+            delete_permanently(&store, "p158n-channel"),
+            Err(AMBIGUOUS_COUNCIL_SESSION.into()),
+            "{scenario}",
+        );
+        assert!(store.db.is_autocommit(), "{scenario}");
+        assert_eq!(snapshots(), before, "{scenario}");
+    }
+}
+
+#[test]
+fn delete_permanently_ambiguous_queue_ownership_fails_closed_and_retries_after_resolution() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158q-project','Project','/p158q');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158q-source','p158q-project','Source','claude','default','ask','idle',1,1),
+              ('p158q-target','p158q-project','Target','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158q-source-bot','Source','p158q-project','claude','default','ask',1,1),
+              ('p158q-target-bot','Target','p158q-project','claude','default','ask',1,1);
+        INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,updated_at)
+        VALUES('p158q-source-bot','desktop','desktop','p158q-source',1),
+              ('p158q-target-bot','desktop','desktop','p158q-target',1);
+        INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
+        VALUES('p158q-channel','doomed',1,1,1);
+        INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+        VALUES('p158q-channel','p158q-source-bot',0);
+        INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+        VALUES('p158q-post','p158q-channel','user','ship it','completed',1);
+        INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+        VALUES('p158q-delivery','p158q-channel','p158q-post','p158q-source-bot','p158q-source','completed',1,1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158q-owned','p158q-source-bot','p158q-target-bot','p158q-source','p158q-target',
+               'desktop','desktop','same body','completed',1,1,1);
+        INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,parent_request_id,route)
+        VALUES('p158q-owned','p158q-delivery',NULL,'["p158q-source-bot","p158q-target-bot"]');
+        INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at)
+        VALUES('p158q-unrelated-identical','p158q-target',0,'Message from Source:' || char(10) || char(10) || 'same body','[]',1,1);
+    "#).unwrap();
+    let snapshots = || {
+        let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        [
+            count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158q-channel'"),
+            count("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE channel_id='p158q-channel'"),
+            count("SELECT COUNT(*) FROM bot_shared_channel_messages WHERE channel_id='p158q-channel'"),
+            count("SELECT COUNT(*) FROM extended_bot_direct_routes WHERE message_id='p158q-owned'"),
+            count("SELECT COUNT(*) FROM bot_messages WHERE id='p158q-owned'"),
+            count("SELECT COUNT(*) FROM queued_messages WHERE id='p158q-unrelated-identical'"),
+        ]
+    };
+    let before = snapshots();
+    assert_eq!(
+        delete_permanently(&store, "p158q-channel"),
+        Err("Queued bot work has ambiguous ownership and cannot be changed safely.".into()),
+    );
+    assert!(store.db.is_autocommit());
+    assert_eq!(snapshots(), before);
+    store.db.execute("DELETE FROM queued_messages WHERE id='p158q-unrelated-identical'", []).unwrap();
+    delete_permanently(&store, "p158q-channel").unwrap();
+    let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158q-channel'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_direct_routes WHERE message_id='p158q-owned'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_messages WHERE id='p158q-owned'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+}
+
+#[test]
+fn delete_permanently_rolls_back_owned_queue_and_routes_when_cleanup_fails() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158z-project','Project','/p158z');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158z-source','p158z-project','Source','claude','default','ask','idle',1,1),
+              ('p158z-target','p158z-project','Target','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158z-source-bot','Source','p158z-project','claude','default','ask',1,1),
+              ('p158z-target-bot','Target','p158z-project','claude','default','ask',1,1);
+        INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
+        VALUES('p158z-channel','doomed',1,1,1);
+        INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+        VALUES('p158z-channel','p158z-source-bot',0);
+        INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+        VALUES('p158z-post','p158z-channel','user','ship it','completed',1);
+        INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+        VALUES('p158z-delivery','p158z-channel','p158z-post','p158z-source-bot','p158z-source','completed',1,1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158z-owned','p158z-source-bot','p158z-target-bot','p158z-source','p158z-target',
+               'desktop','desktop','owned','completed',1,1,1);
+        INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,parent_request_id,route)
+        VALUES('p158z-owned','p158z-delivery',NULL,'["p158z-source-bot","p158z-target-bot"]');
+        INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at)
+        VALUES('p158z-queue','p158z-target',0,'Message from Source:' || char(10) || char(10) || 'owned','[]',1,1);
+        INSERT INTO extended_bot_queue_owners(queue_message_id,request_kind,request_id,session_id,created_at)
+        VALUES('p158z-queue','message','p158z-owned','p158z-target',1);
+        CREATE TRIGGER p158z_fail_cleanup BEFORE DELETE ON bot_shared_channel_members
+        BEGIN SELECT RAISE(ABORT,'forced rollback'); END;
+    "#).unwrap();
+    let error = delete_permanently(&store, "p158z-channel").unwrap_err();
+    assert!(error.contains("forced rollback"), "{error}");
+    assert!(store.db.is_autocommit());
+    let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channels WHERE id='p158z-channel'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_members WHERE channel_id='p158z-channel'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_direct_routes WHERE message_id='p158z-owned'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM bot_messages WHERE id='p158z-owned'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158z-queue'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id='p158z-queue'"), 1);
+    store.db.execute_batch("DROP TRIGGER p158z_fail_cleanup").unwrap();
+    delete_permanently(&store, "p158z-channel").unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158z-queue'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id='p158z-queue'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+}
+
+#[test]
+fn stop_channel_direct_work_uses_durable_identity_and_fails_closed_without_it() {
+    for with_owner in [true, false] {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch(r#"
+            INSERT INTO projects(id,name,path) VALUES('p158u-project','Project','/p158u');
+            INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+            VALUES('p158u-source','p158u-project','Source','claude','default','ask','idle',1,1),
+                  ('p158u-target','p158u-project','Target','claude','default','ask','idle',1,1);
+            INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+            VALUES('p158u-source-bot','Source','p158u-project','claude','default','ask',1,1),
+                  ('p158u-target-bot','Target','p158u-project','claude','default','ask',1,1);
+            INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
+            VALUES('p158u-channel','doomed',1,1,1);
+            INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+            VALUES('p158u-channel','p158u-source-bot',0);
+            INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+            VALUES('p158u-post','p158u-channel','user','ship it','completed',1);
+            INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+            VALUES('p158u-delivery','p158u-channel','p158u-post','p158u-source-bot','p158u-source','completed',1,1);
+            INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                     source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+            VALUES('p158u-owned','p158u-source-bot','p158u-target-bot','p158u-source','p158u-target',
+                   'desktop','desktop','same body','queued',1,1,1);
+            INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,parent_request_id,route)
+            VALUES('p158u-owned','p158u-delivery',NULL,'["p158u-source-bot","p158u-target-bot"]');
+            INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at)
+            VALUES('p158u-unrelated','p158u-target',0,'Message from Source:' || char(10) || char(10) || 'same body','[]',1,1),
+                  ('p158u-owned-queue','p158u-target',1,'Message from Source:' || char(10) || char(10) || 'same body','[]',2,2);
+        "#).unwrap();
+        if with_owner {
+            store.db.execute(
+                "INSERT INTO extended_bot_queue_owners(queue_message_id,request_kind,request_id,session_id,created_at)
+                 VALUES('p158u-owned-queue','message','p158u-owned','p158u-target',1)",
+                [],
+            ).unwrap();
+        }
+        let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        let result = stop_channel_direct_work_in_store(&store, "p158u-channel", &HashSet::new());
+        if with_owner {
+            result.unwrap();
+            assert_eq!(count("SELECT COUNT(*) FROM bot_messages WHERE id='p158u-owned' AND status='stopped'"), 1);
+            assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158u-owned-queue'"), 0);
+            assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158u-unrelated'"), 1);
+            assert_eq!(count("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id='p158u-owned-queue'"), 0);
+        } else {
+            assert_eq!(
+                result,
+                Err("Queued bot work has ambiguous ownership and cannot be changed safely.".into()),
+            );
+            assert!(store.db.is_autocommit());
+            assert_eq!(count("SELECT COUNT(*) FROM bot_messages WHERE id='p158u-owned' AND status='queued'"), 1);
+            assert_eq!(count("SELECT COUNT(*) FROM queued_messages"), 2);
+            assert_eq!(count("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE id='p158u-delivery' AND status='completed'"), 1);
+        }
+    }
+}
+
+#[test]
+fn gateway_stopped_status_is_never_overwritten_by_failed_callbacks() {
+    let source = include_str!("shared_channels.rs");
+    assert!(source.contains(
+        "UPDATE bot_messages SET status='failed',updated_at=?2 WHERE id=?1 AND status IN ('queued','in_progress')"
+    ));
+    assert!(source.contains(
+        "UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1 AND status IN ('queued','in_progress')"
+    ));
+    assert!(source.contains(
+        "UPDATE bot_messages SET status=?2,result=?3,updated_at=?4 WHERE id=?1 AND status='in_progress'"
+    ));
+    let settlement = source.split("pub(super) fn settle_channel_delivery").nth(1).unwrap();
+    assert!(settlement.contains("WHERE id=?1 AND session_id=?4 AND status='in_progress'"));
 }

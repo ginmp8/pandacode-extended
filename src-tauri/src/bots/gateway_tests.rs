@@ -216,6 +216,7 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
             sender_id: "schedule",
             force_queue: false,
             scheduled: true,
+            owner: None,
         },
         |_| {
             steered += 1;
@@ -248,6 +249,7 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
             sender_id: "desktop",
             force_queue: false,
             scheduled: false,
+            owner: None,
         },
         |_| {
             steered += 1;
@@ -279,6 +281,7 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
             sender_id: "schedule",
             force_queue: false,
             scheduled: true,
+            owner: None,
         },
         |_| {
             steered += 1;
@@ -311,6 +314,7 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
             sender_id: "desktop",
             force_queue: false,
             scheduled: false,
+            owner: None,
         },
         |_| {
             steered += 1;

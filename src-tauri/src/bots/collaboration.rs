@@ -40,7 +40,16 @@ pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
             source_delivery_id TEXT,
             parent_request_id TEXT,
             route TEXT NOT NULL CHECK(json_valid(route))
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS extended_bot_queue_owners(
+            queue_message_id TEXT PRIMARY KEY,
+            request_kind TEXT NOT NULL CHECK(request_kind IN ('message','delivery')),
+            request_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS extended_bot_queue_owners_request
+            ON extended_bot_queue_owners(request_kind,request_id,session_id);",
     ).map_err(|e| e.to_string())?;
     // Some legacy bot-profile upgrade tests construct only the bots table, without
     // a sessions table. Preserve the session FK and defer sidecar cleanup until
@@ -59,7 +68,19 @@ pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
            (SELECT id FROM bot_messages);
          DELETE FROM extended_bot_channel_actions WHERE message_id NOT IN
            (SELECT id FROM bot_shared_channel_messages);",
-    ).map_err(|e| e.to_string())
+    ).map_err(|e| e.to_string())?;
+    let has_queue: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queued_messages')",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if has_queue {
+        db.execute(
+            "DELETE FROM extended_bot_queue_owners WHERE queue_message_id NOT IN
+               (SELECT id FROM queued_messages)",
+            [],
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 type CallbackInfo = (String, String, String, String, String, String);

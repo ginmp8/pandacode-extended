@@ -360,6 +360,7 @@ struct TurnRequest<'a> {
     sender_id: &'a str,
     force_queue: bool,
     scheduled: bool,
+    owner: Option<super::shared_channels::Running>,
 }
 
 async fn start_or_queue(app: &tauri::AppHandle, request: TurnRequest<'_>) -> Result<()> {
@@ -400,7 +401,7 @@ where
     if crate::feature_controls::get().bots_paused {
         return Err("All bots are paused in Settings > Feature controls.".into());
     }
-    let TurnRequest { bot, session_id, text, image_ids, sender_id, force_queue, scheduled } = request;
+    let TurnRequest { bot, session_id, text, image_ids, sender_id, force_queue, scheduled, owner } = request;
     let image_ids = image_ids.unwrap_or_default();
     if image_ids.len() > 4 {
         return Err("Attach up to four images per message.".into());
@@ -428,7 +429,13 @@ where
                 return Err(crate::SHUTDOWN_ERROR.into());
             }
             allow_team_turn(&store, bot, session_id)?;
-            message_queue::add(&store, session_id, &text, &image_attachments(&image_ids))?;
+            let entry = message_queue::add(&store, session_id, &text, &image_attachments(&image_ids))?;
+            if let Some(owner) = &owner {
+                if let Err(error) = super::shared_channels::record_queue_owner(&store, &entry.id, owner, session_id) {
+                    let _ = store.db.execute("DELETE FROM queued_messages WHERE id=?1", [&entry.id]);
+                    return Err(error);
+                }
+            }
         }
         emit_queue_changed();
         return Ok(());
@@ -643,6 +650,19 @@ pub(crate) async fn deliver(app: &tauri::AppHandle, inbound: Inbound) -> Result<
 }
 
 pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound, force_queue: bool) -> Result<String> {
+    deliver_with_queue_owned(app, inbound, force_queue, None).await
+}
+
+pub(crate) async fn deliver_owned(
+    app: &tauri::AppHandle, inbound: Inbound, owner: super::shared_channels::Running,
+) -> Result<String> {
+    deliver_with_queue_owned(app, inbound, false, Some(owner)).await
+}
+
+async fn deliver_with_queue_owned(
+    app: &tauri::AppHandle, inbound: Inbound, force_queue: bool,
+    owner: Option<super::shared_channels::Running>,
+) -> Result<String> {
     if inbound.channel_id == crate::superagent::CHANNEL {
         return Err("A SuperAgent assignment requires native launch ownership.".into());
     }
@@ -757,6 +777,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
             sender_id: &inbound.sender_id,
             force_queue,
             scheduled: false,
+            owner,
         },
     )
     .await
@@ -847,6 +868,7 @@ pub(crate) async fn run_scheduled(app: &tauri::AppHandle, bot_id: &str, label: &
             sender_id: "schedule",
             force_queue: false,
             scheduled: true,
+            owner: None,
         },
     )
     .await;

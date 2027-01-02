@@ -51,7 +51,7 @@ test('an unstarted task converts in place and keeps its draft, title, and select
   const branch = dialog.getByRole('textbox', { name: 'Branch name', exact: true });
   await expect(branch).toHaveValue('fix-the-login-redirect-loop-when-the');
   await expect(dialog.locator('#branch-preview')).toContainText('pandacode/fix-the-login-redirect-loop-when-the');
-  await expect(dialog.locator('#branch-base option')).toHaveCount(3);
+  await expect(dialog.locator('#branch-base option')).toHaveCount(4);
   await branch.fill('login-loop');
   await dialog.locator('#branch-base').selectOption('main');
   await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
@@ -278,4 +278,83 @@ test('a merge that conflicts says so and leaves the worktree alone', async ({ pa
   await expect(page.getByRole('dialog', { name: 'Remove worktree', exact: true })).toHaveCount(0);
   expect(await calls(page, 'remove_worktree')).toHaveLength(0);
   await expect(page.locator('.composer-local')).toHaveText('Worktree');
+});
+
+test('starts a worktree task from an explicit GitHub pull request head and shows its confirmation', async ({ page }) => {
+  await probe(page);
+  const url = 'https://github.com/orbit/pandacode/pull/12';
+  const sha = 'ab'.repeat(20);
+  await page.locator('.new-task-button').click();
+  await expect(page.getByRole('heading', { name: /^What should we build in/ })).toBeVisible();
+  const taskId = await page.locator('#prompt').getAttribute('data-session-id');
+  const modeBefore = await page.locator('#mode-picker-trigger').getAttribute('data-mode');
+  await prompt(page).fill(url);
+  await chip(page).click();
+  await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+  const dialog = page.locator('#dialog');
+  await expect(dialog.locator('#branch-pr')).toBeHidden();
+  expect(await calls(page, 'resolve_worktree_pull_request')).toHaveLength(0);
+  await dialog.locator('#branch-base').selectOption('__pr__');
+  await expect(dialog.locator('#branch-pr')).toBeVisible();
+  await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-review');
+  await dialog.locator('#branch-pr').fill('12');
+  await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
+  const status = dialog.locator('#pr-status');
+  await expect(status).toContainText('Pull request #12');
+  await expect(status).toContainText('orbit/pandacode');
+  await expect(status).toContainText('feat/pr-review');
+  await expect(status).toContainText(sha);
+  expect((await calls(page, 'resolve_worktree_pull_request')).at(-1).args).toMatchObject({ sessionId: taskId, reference: '12', attended: true });
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const attached = (await calls(page, 'attach_worktree')).at(-1);
+  expect(attached.args).toMatchObject({ sessionId: taskId, branch: 'pr-review', pr: { number: 12, sha }, existing: false });
+  expect(attached.args).not.toHaveProperty('base');
+  await expect(prompt(page)).toHaveValue(url);
+  expect(await page.locator('#mode-picker-trigger').getAttribute('data-mode')).toBe(modeBefore);
+  expect((await calls(page, 'update_session')).filter(call => 'mode' in call.args)).toHaveLength(0);
+});
+
+test('a moved pull request head is reported and requires reselection', async ({ page }) => {
+  await probe(page, `
+    if (command === 'attach_worktree') throw new Error('Pull request #12 moved to ' + 'cd'.repeat(20) + '. Refresh the selection before creating the worktree; nothing was created.');
+  `);
+  await page.locator('.new-task-button').click();
+  await expect(page.getByRole('heading', { name: /^What should we build in/ })).toBeVisible();
+  await prompt(page).fill('Review PR 12');
+  await chip(page).click();
+  await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+  const dialog = page.locator('#dialog');
+  await dialog.locator('#branch-base').selectOption('__pr__');
+  await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-moved');
+  await dialog.locator('#branch-pr').fill('12');
+  await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
+  await expect(dialog.locator('#pr-status')).toContainText('ab'.repeat(20));
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('.worktree-error')).toContainText('moved');
+  await expect(page.locator('.composer-local')).toHaveText('Local');
+  await expect(dialog.locator('#pr-status')).toBeEmpty();
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog.locator('.worktree-error')).toContainText('Fetch the pull request head before creating the worktree.');
+  expect(await calls(page, 'attach_worktree')).toHaveLength(1);
+});
+
+test('a failed pull request fetch is reported without creating a worktree', async ({ page }) => {
+  await probe(page, `
+    if (command === 'resolve_worktree_pull_request') throw new Error("Couldn't fetch pull request #12 head from origin: fatal: couldn't find remote ref refs/pull/12/head");
+  `);
+  await page.locator('.new-task-button').click();
+  await expect(page.getByRole('heading', { name: /^What should we build in/ })).toBeVisible();
+  await prompt(page).fill('Review PR 12');
+  await chip(page).click();
+  await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+  const dialog = page.locator('#dialog');
+  await dialog.locator('#branch-base').selectOption('__pr__');
+  await dialog.locator('#branch-pr').fill('12');
+  await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
+  await expect(dialog.locator('.worktree-error')).toContainText("Couldn't fetch pull request #12 head from origin: fatal: couldn't find remote ref refs/pull/12/head");
+  await expect(page.locator('.composer-local')).toHaveText('Local');
+  expect(await calls(page, 'attach_worktree')).toHaveLength(0);
+  expect(await calls(page, 'create_worktree')).toHaveLength(0);
 });

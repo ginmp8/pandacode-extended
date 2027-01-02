@@ -3406,6 +3406,138 @@ pub struct Worktree {
     pub branch: String,
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestHead {
+    pub number: u64,
+    pub sha: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestSource {
+    pub number: u64,
+    pub repo: String,
+    pub branch: String,
+    pub sha: String,
+    pub url: String,
+}
+
+const INVALID_PULL_REQUEST_REFERENCE: &str =
+    "Enter a GitHub pull request number or URL from this repository.";
+
+fn parse_pull_request_number(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok().filter(|number| *number > 0)
+}
+
+/// Parse `#12`, `12`, or a GitHub pull request URL as a pull request number. URLs also
+/// return the `owner/repo` they name; bare numbers return `None`.
+pub fn pull_request_reference(reference: &str) -> Result<(u64, Option<String>), String> {
+    let invalid = || INVALID_PULL_REQUEST_REFERENCE.to_string();
+    let value = reference.trim();
+    if let Some(rest) = value.strip_prefix('#') {
+        return parse_pull_request_number(rest)
+            .map(|number| (number, None))
+            .ok_or_else(invalid);
+    }
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return parse_pull_request_number(value)
+            .map(|number| (number, None))
+            .ok_or_else(invalid);
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return Err(invalid());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(invalid());
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or(rest).trim_end_matches('/');
+    let mut parts = path.split('/');
+    let host = parts.next().unwrap_or_default();
+    let owner = parts.next().unwrap_or_default();
+    let repo = parts.next().unwrap_or_default();
+    let kind = parts.next().unwrap_or_default();
+    let number = parts.next().unwrap_or_default();
+    if !host.eq_ignore_ascii_case("github.com")
+        || owner.is_empty()
+        || repo.is_empty()
+        || kind != "pull"
+        || parts.next().is_some()
+    {
+        return Err(invalid());
+    }
+    let number = parse_pull_request_number(number).ok_or_else(invalid)?;
+    Ok((number, Some(format!("{owner}/{repo}"))))
+}
+
+/// Fetch only origin's `refs/pull/{number}/head` into a PandaCode cache ref, leaving the main
+/// checkout, HEAD, index, branches and working tree untouched.
+///
+/// The fetched commit is resolved and must match the pinned `expected_sha` before it is
+/// returned, so a pull request that moved must be selected again before anything is created.
+pub fn fetch_pull_request_head(
+    root: &Path,
+    number: u64,
+    expected_sha: &str,
+) -> Result<String, String> {
+    if number == 0 {
+        return Err("Enter a GitHub pull request number greater than zero.".into());
+    }
+    let expected = expected_sha.to_ascii_lowercase();
+    if expected.len() != 40 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(
+            "The pull request head must be a 40-character commit SHA. Refresh the selection and try again."
+                .into(),
+        );
+    }
+    require_repository(root)?;
+    let refspec = format!("+refs/pull/{number}/head:refs/pandacode/pull/{number}/head");
+    let output = match run_git_with(
+        root,
+        &["fetch", "--no-tags", "origin", &refspec],
+        64 * 1024,
+        true,
+        Untrusted::Network,
+        Duration::from_secs(90),
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            return Err(format!(
+                "Couldn't fetch pull request #{number} head from origin: {error}"
+            ))
+        }
+    };
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr.bytes)
+            .trim()
+            .to_string();
+        return Err(if detail.is_empty() {
+            format!("Couldn't fetch pull request #{number} head from origin")
+        } else {
+            format!("Couldn't fetch pull request #{number} head from origin: {detail}")
+        });
+    }
+    let reference = format!("refs/pandacode/pull/{number}/head^{{commit}}");
+    let resolved = checked(run_git(
+        root,
+        &["rev-parse", "--verify", &reference],
+        8192,
+        false,
+    )?)?;
+    let actual = String::from_utf8_lossy(&resolved.bytes)
+        .trim()
+        .to_ascii_lowercase();
+    if actual != expected {
+        return Err(format!(
+            "Pull request #{number} moved to {actual}. Refresh the selection before creating the worktree; nothing was created."
+        ));
+    }
+    Ok(actual)
+}
+
 #[cfg(test)]
 pub fn create_worktree(root: &Path, branch: String) -> Result<PathBuf, String> {
     create_worktree_with(root, &branch, None, false).map(|worktree| worktree.path)
@@ -7272,6 +7404,68 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn pull_request_head_fetch_pins_sha_rejects_movement_and_preserves_main_checkout() {
+        let f = Fixture::new(true);
+        let bare = f.base.join("origin.git");
+        bare_git(&f.base, &["init", "--bare", "-b", "main", "origin.git"]);
+        f.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+
+        let initial = f.git_output(&["rev-parse", "HEAD"]).trim().to_string();
+        fs::write(f.root.join("pr.txt"), "pr head").unwrap();
+        f.git(&["add", "pr.txt"]);
+        f.git(&["commit", "-m", "PR head"]);
+        let sha = f.git_output(&["rev-parse", "HEAD"]).trim().to_string();
+        f.git(&["reset", "--hard", &initial]);
+        f.git(&["push", "origin", &format!("{sha}:refs/pull/7/head")]);
+
+        fs::write(f.root.join("staged.txt"), "staged").unwrap();
+        f.git(&["add", "staged.txt"]);
+        fs::write(f.root.join("dirty.txt"), "uncommitted").unwrap();
+        let main_head = f.git_output(&["rev-parse", "HEAD"]).trim().to_string();
+        let staged_before = f.git_output(&["diff", "--cached", "--name-only"]);
+        let status_before = f.git_output(&["status", "--porcelain"]);
+        let branch_before = f.git_output(&["symbolic-ref", "--short", "HEAD"]).trim().to_string();
+
+        let verified = fetch_pull_request_head(&f.root, 7, &sha).unwrap();
+        assert_eq!(verified, sha);
+        assert_eq!(f.git_output(&["rev-parse", "refs/pandacode/pull/7/head"]).trim(), sha.as_str());
+        let worktree = create_worktree_with(&f.root, "pr-review", Some(&verified), false).unwrap();
+        assert_eq!(fs::read_to_string(worktree.path.join("pr.txt")).unwrap(), "pr head");
+        assert_eq!(f.git_output(&["rev-parse", "HEAD"]).trim(), main_head.as_str());
+        assert_eq!(f.git_output(&["diff", "--cached", "--name-only"]), staged_before);
+        assert_eq!(f.git_output(&["status", "--porcelain"]), status_before);
+        assert_eq!(f.git_output(&["symbolic-ref", "--short", "HEAD"]).trim(), branch_before.as_str());
+        assert_eq!(fs::read_to_string(f.root.join("dirty.txt")).unwrap(), "uncommitted");
+        assert_eq!(fs::read_to_string(f.root.join("staged.txt")).unwrap(), "staged");
+        assert!(!f.root.join("pr.txt").exists(), "main working tree stays untouched");
+
+        let scratch = f.base.join("pr-move-scratch");
+        f.git(&["worktree", "add", "-b", "pr-move-scratch", scratch.to_str().unwrap(), &sha]);
+        fs::write(scratch.join("pr2.txt"), "moved").unwrap();
+        bare_git(&scratch, &["add", "pr2.txt"]);
+        bare_git(&scratch, &["commit", "-m", "PR moved"]);
+        let moved = f.git_output(&["rev-parse", "refs/heads/pr-move-scratch"]).trim().to_string();
+        assert_ne!(moved, sha);
+        f.git(&["push", "origin", &format!("{moved}:refs/pull/7/head")]);
+
+        let worktrees = || fs::read_dir(f.base.join("project-worktrees")).unwrap().count();
+        assert_eq!(worktrees(), 1);
+        let moved_error = fetch_pull_request_head(&f.root, 7, &sha).unwrap_err();
+        assert!(moved_error.contains("moved"), "{moved_error}");
+        assert_eq!(f.git_output(&["rev-parse", "refs/pandacode/pull/7/head"]).trim(), moved.as_str());
+        assert_eq!(worktrees(), 1, "a moved head creates no worktree");
+        assert_eq!(f.git_output(&["rev-parse", "HEAD"]).trim(), main_head.as_str());
+        assert_eq!(f.git_output(&["status", "--porcelain"]), status_before);
+
+        let missing_error = fetch_pull_request_head(&f.root, 8, &sha).unwrap_err();
+        assert!(
+            missing_error.contains("Couldn't fetch pull request #8"),
+            "{missing_error}"
+        );
+        assert_eq!(worktrees(), 1, "a failed fetch creates no worktree");
+    }
+
     #[test]
     fn worktree_creates_an_isolated_task_in_the_same_project_and_survives_restart() {
         use crate::storage::Store;

@@ -578,16 +578,27 @@ function checkoutGit(sessionId: unknown): GitStatus {
   if (!checkout) throw new Error('Worktree folder is unavailable.');
   return checkout;
 }
+function previewPullRequestNumber(reference: unknown): number {
+  const value = String(reference ?? '').trim();
+  const bare = /^#?(\d+)$/.exec(value);
+  const url = /^https?:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)(?:[/?#].*)?$/i.exec(value);
+  const number = Number(bare?.[1] ?? url?.[1] ?? 0);
+  if (!Number.isSafeInteger(number) || number <= 0) throw new Error('Enter a GitHub pull request number or URL from this repository.');
+  return number;
+}
 /** Mirrors the native naming rules so the browser preview exercises the same paths. */
 function previewWorktree(source: Session, args: Record<string, any>): { path: string; branch: string } {
   const parent = projects.find(p => p.id === source.projectId)!;
   const name = String(args.branch ?? '').trim();
   if (!name || name.length > 120 || name.includes('..') || !/^[A-Za-z0-9_/-]+$/.test(name)) throw new Error('Use a branch name with letters, numbers, hyphens, underscores, and slashes');
   const branch = /^(codex|pandacode|kingcode)\//.test(name) ? name : 'pandacode/' + name;
+  const hasPr = args.pr != null;
+  const pr = args.pr;
+  if (hasPr && (typeof pr.number !== 'number' || !Number.isSafeInteger(pr.number) || pr.number <= 0 || typeof pr.sha !== 'string' || !/^[0-9a-f]{40}$/i.test(pr.sha))) throw new Error('Fetch the pull request head before creating the worktree.');
   const exists = previewBranches.has(branch);
   if (args.existing && !exists) throw new Error(`Branch ${branch} does not exist yet. Create it instead.`);
   if (!args.existing && exists) throw new Error(`Branch ${branch} already exists. Use the existing branch or choose another name.`);
-  if (args.base && !args.existing && !['main', 'release/1.4', git.branch, ...previewBranches].includes(String(args.base))) throw new Error(`Start point ${args.base} was not found.`);
+  if (!hasPr && args.base && !args.existing && !['main', 'release/1.4', git.branch, ...previewBranches].includes(String(args.base))) throw new Error(`Start point ${args.base} was not found.`);
   const path = parent.path + '-worktrees/' + branch.replaceAll('/', '-');
   if (sessions.some(s => s.worktreePath === path && worktreeGit.has(path))) throw new Error('Worktree destination already exists; choose a different branch');
   previewBranches.add(branch);
@@ -2885,6 +2896,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const checkout = checkoutGit(args.sessionId);
       if (!checkout.files.some(file => file.index !== ' ' && file.index !== '?')) throw new Error('Stage changes before committing.');
       checkout.files = checkout.files.filter(file => file.index === ' ' || file.index === '?'); result = 'Preview commit created'; break;
+    }
+    case 'resolve_worktree_pull_request': {
+      const number = previewPullRequestNumber(args.reference);
+      result = { number, repo: 'orbit/pandacode', branch: 'feat/pr-review', sha: 'ab'.repeat(20), url: 'https://github.com/orbit/pandacode/pull/' + number };
+      break;
     }
     case 'create_worktree': {
       const source = session(args.sessionId);

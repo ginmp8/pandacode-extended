@@ -10126,7 +10126,7 @@ fn create_worktree_task(
     session_id: &str,
     branch: String,
 ) -> Result<Session> {
-    create_worktree_task_with_defaults(store, session_id, branch, None, false, false)
+    create_worktree_task_with_defaults(store, session_id, branch, None, false, false, None)
 }
 fn create_worktree_task_with_defaults(
     store: &Arc<Mutex<Store>>,
@@ -10135,6 +10135,7 @@ fn create_worktree_task_with_defaults(
     base: Option<String>,
     existing: bool,
     inherit_defaults: bool,
+    pr: Option<workspace::PullRequestHead>,
 ) -> Result<Session> {
     create_worktree_task_with_hook(
         store,
@@ -10143,9 +10144,11 @@ fn create_worktree_task_with_defaults(
         base,
         existing,
         inherit_defaults,
+        pr,
         || {},
     )
 }
+#[allow(clippy::too_many_arguments)]
 fn create_worktree_task_with_hook(
     store: &Arc<Mutex<Store>>,
     session_id: &str,
@@ -10153,6 +10156,7 @@ fn create_worktree_task_with_hook(
     base: Option<String>,
     existing: bool,
     inherit_defaults: bool,
+    pr: Option<workspace::PullRequestHead>,
     before_commit: impl FnOnce(),
 ) -> Result<Session> {
     let _worktree_op = reserve_worktree_id(session_id)?;
@@ -10165,6 +10169,15 @@ fn create_worktree_task_with_hook(
         (source, stored, workspace_paths)
     };
     let root = Store::resolve_workspace_paths(workspace_paths)?;
+    let base = match pr {
+        Some(pr) => {
+            if base.is_some() || existing {
+                return Err("Choose either a start branch or a pull request head.".into());
+            }
+            Some(workspace::fetch_pull_request_head(&root, pr.number, &pr.sha)?)
+        }
+        None => base,
+    };
     let worktree = workspace::create_worktree_with(&root, &branch, base.as_deref(), existing)?;
     before_commit();
     let committed: Result<Session> = (|| {
@@ -10244,11 +10257,12 @@ async fn create_worktree(
     branch: String,
     base: Option<String>,
     existing: Option<bool>,
+    pr: Option<workspace::PullRequestHead>,
     attended: Option<bool>,
 ) -> Result<Session> {
     let store = state.store.clone();
     blocking_as(unattended(attended), move || {
-        create_worktree_task_with_defaults(&store, &session_id, branch, base, existing.unwrap_or(false), true)
+        create_worktree_task_with_defaults(&store, &session_id, branch, base, existing.unwrap_or(false), true, pr)
     })
     .await
 }
@@ -10264,9 +10278,11 @@ fn attach_worktree_task(
     branch: &str,
     base: Option<&str>,
     existing: bool,
+    pr: Option<&workspace::PullRequestHead>,
 ) -> Result<Session> {
-    attach_worktree_task_with_hook(store, agents, session_id, branch, base, existing, || {})
+    attach_worktree_task_with_hook(store, agents, session_id, branch, base, existing, pr, || {})
 }
+#[allow(clippy::too_many_arguments)]
 fn attach_worktree_task_with_hook(
     store: &Arc<Mutex<Store>>,
     agents: &Agents,
@@ -10274,6 +10290,7 @@ fn attach_worktree_task_with_hook(
     branch: &str,
     base: Option<&str>,
     existing: bool,
+    pr: Option<&workspace::PullRequestHead>,
     before_commit: impl FnOnce(),
 ) -> Result<Session> {
     let _worktree_op = reserve_worktree_session(
@@ -10296,7 +10313,16 @@ fn attach_worktree_task_with_hook(
         (source, stored, workspace_paths)
     };
     let root = Store::resolve_workspace_paths(workspace_paths)?;
-    let worktree = workspace::create_worktree_with(&root, branch, base, existing)?;
+    let base = match pr {
+        Some(pr) => {
+            if base.is_some() || existing {
+                return Err("Choose either a start branch or a pull request head.".into());
+            }
+            Some(workspace::fetch_pull_request_head(&root, pr.number, &pr.sha)?)
+        }
+        None => base.map(str::to_string),
+    };
+    let worktree = workspace::create_worktree_with(&root, branch, base.as_deref(), existing)?;
     before_commit();
 
     // Commit in the exact global lock hierarchy (`agents` -> `task_mode_gate::write` -> `store`
@@ -10378,6 +10404,7 @@ async fn attach_worktree(
     branch: String,
     base: Option<String>,
     existing: Option<bool>,
+    pr: Option<workspace::PullRequestHead>,
     attended: Option<bool>,
 ) -> Result<Session> {
     let agents = state.agents.clone();
@@ -10390,7 +10417,56 @@ async fn attach_worktree(
             &branch,
             base.as_deref(),
             existing.unwrap_or(false),
+            pr.as_ref(),
         )
+    })
+    .await
+}
+
+/// Resolve a pull request number or URL against this project's origin to its exact head commit.
+#[tauri::command]
+async fn resolve_worktree_pull_request(
+    state: State<'_, AppState>,
+    session_id: String,
+    reference: String,
+    attended: Option<bool>,
+) -> Result<workspace::PullRequestSource> {
+    let root = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let task = store.session(&session_id)?;
+        store.workspace_root(&task.project_id, Some(&session_id))?
+    };
+    tab_scoped(attended, async move {
+        blocking(move || {
+            let (number, repo) = workspace::worktree_pull_request_target(&root, &reference)?;
+            let number_i64 = i64::try_from(number)
+                .map_err(|_| "Pull request number is too large.".to_string())?;
+            let value = github::view_in_as(
+                &root,
+                Some(&repo),
+                "pull",
+                number_i64,
+                "number,url,headRefName,headRefOid",
+                workspace::Trust::Desktop,
+            )?;
+            let sha = github::text(&value, "headRefOid").trim().to_ascii_lowercase();
+            if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("GitHub did not return the pull request head commit.".into());
+            }
+            let branch = github::text(&value, "headRefName").trim().to_string();
+            if branch.is_empty() {
+                return Err("The pull request has no head branch.".into());
+            }
+            let url = github::text(&value, "url");
+            Ok(workspace::PullRequestSource {
+                number,
+                repo,
+                branch,
+                sha,
+                url,
+            })
+        })
+        .await
     })
     .await
 }
@@ -10952,7 +11028,7 @@ mod worktree_lock_tests {
         {
             let _held = reserve_worktree_session(&agents, &task_id, "busy").unwrap();
             let err =
-                attach_worktree_task(&store, &agents, &task_id, "feat/in-flight", None, false)
+                attach_worktree_task(&store, &agents, &task_id, "feat/in-flight", None, false, None)
                     .unwrap_err();
             assert!(err.contains("Wait for the worktree change"), "{err}");
             assert!(!git_branch_exists(&root, "feat/in-flight"));
@@ -10966,7 +11042,7 @@ mod worktree_lock_tests {
                 RunningAgent::new(tx, Arc::new(std::sync::atomic::AtomicBool::new(false))),
             );
             let err =
-                attach_worktree_task(&store, &agents, &task_id, "feat/agent-busy", None, false)
+                attach_worktree_task(&store, &agents, &task_id, "feat/agent-busy", None, false, None)
                     .unwrap_err();
             assert!(err.contains("Stop the agent"), "{err}");
             assert!(!git_branch_exists(&root, "pandacode/feat/agent-busy"));
@@ -10977,7 +11053,7 @@ mod worktree_lock_tests {
         {
             let _lease = terminal::register_test_harness(&task_id, "ask", &root);
             let err =
-                attach_worktree_task(&store, &agents, &task_id, "feat/harness-busy", None, false)
+                attach_worktree_task(&store, &agents, &task_id, "feat/harness-busy", None, false, None)
                     .unwrap_err();
             assert!(err.contains("Close the harness console"), "{err}");
             assert!(!git_branch_exists(&root, "pandacode/feat/harness-busy"));
@@ -10993,7 +11069,7 @@ mod worktree_lock_tests {
                  BEGIN SELECT RAISE(ABORT, 'simulated attach failure'); END;",
             )
             .unwrap();
-        let err = attach_worktree_task(&store, &agents, &task_id, "feat/rollback-new", None, false)
+        let err = attach_worktree_task(&store, &agents, &task_id, "feat/rollback-new", None, false, None)
             .unwrap_err();
         assert!(err.contains("simulated attach failure"), "{err}");
         assert!(
@@ -11016,7 +11092,7 @@ mod worktree_lock_tests {
             .status()
             .unwrap()
             .success());
-        let err = attach_worktree_task(&store, &agents, &task_id, "feat/preexisting", None, true)
+        let err = attach_worktree_task(&store, &agents, &task_id, "feat/preexisting", None, true, None)
             .unwrap_err();
         assert!(err.contains("simulated attach failure"), "{err}");
         assert!(
@@ -11060,6 +11136,7 @@ mod worktree_lock_tests {
             None,
             false,
             false,
+            None,
         )
         .unwrap_err();
         assert!(err.contains("simulated create failure"), "{err}");
@@ -11253,6 +11330,7 @@ mod worktree_lock_tests {
             None,
             false,
             false,
+            None,
             || {
                 store
                     .lock()
@@ -11292,6 +11370,7 @@ mod worktree_lock_tests {
             None,
             false,
             false,
+            None,
             || {
                 store
                     .lock()
@@ -11330,6 +11409,7 @@ mod worktree_lock_tests {
             "feat/attach-existing",
             None,
             true,
+            None,
             || {
                 store
                     .lock()
@@ -11371,6 +11451,7 @@ mod worktree_lock_tests {
             "feat/attach-deleted",
             None,
             false,
+            None,
             || {
                 store
                     .lock()
@@ -15380,6 +15461,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         git_push,
         create_worktree,
         attach_worktree,
+        resolve_worktree_pull_request,
         worktree_status,
         remove_worktree,
         merge_worktree,

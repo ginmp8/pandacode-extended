@@ -293,6 +293,7 @@ fn user_worktrees_inherit_defaults_and_agent_worktrees_preserve_source_selection
         None,
         false,
         true,
+        None,
     )
     .unwrap();
     assert_eq!(ModelSelection::from_session(&user), setup.architect);

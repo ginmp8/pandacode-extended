@@ -50,7 +50,12 @@ html[data-theme="dark"] .branch-chip:not(:disabled):active{background:color-mix(
 .worktree-dialog select{padding-block:9px;padding-inline-start:12px;border-radius:var(--ds-control-radius);background-color:var(--fill-hover);font-size:var(--type-body)}
 .worktree-dialog select:where([multiple],[size]:not([size="1"])){padding-inline-end:12px}
 .worktree-preview{font-family:var(--mono);font-size:var(--mono-size);overflow-wrap:anywhere}
-.worktree-preview code,.worktree-cleanup-option code,.worktree-dialog .dialog-description code{font-family:var(--mono);font-size:var(--code-inline-size);background:var(--raised);border-radius:var(--radius-chip);padding:1px 4px}
+.worktree-pr-row{margin:12px 0 0}
+.worktree-pr-fetch{display:flex;align-items:center;gap:8px}
+.worktree-pr-fetch input{flex:1;min-width:0}
+.worktree-pr-status{margin:8px 0 0;overflow-wrap:anywhere}
+.worktree-pr-status:empty{display:none}
+.worktree-preview code:not(pre *),.worktree-pr-status code:not(pre *),.worktree-cleanup-option code:not(pre *),.worktree-dialog .dialog-description code:not(pre *){font-family:var(--mono);font-size:var(--code-inline-size);background:var(--raised);border-radius:var(--radius-chip);padding:1px 4px}
 .worktree-preview-invalid{color:var(--danger)}
 .worktree-existing{display:flex;align-items:center;gap:9px;margin:12px 0 0;font-size:var(--type-meta);color:var(--text)}
 .worktree-existing input,.worktree-cleanup-option input{width:15px;height:15px;accent-color:var(--accent);flex-shrink:0;margin:0}

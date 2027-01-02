@@ -767,7 +767,8 @@ test('main.ts keeps shared channel text in the persisted drafts, drops it only a
   assert.match(source, /const channels = await call<SharedChannelSummary\[\]>\('bot_shared_channels'\);[^]*?if \(!channelDraftsChecked\) \{[^]*?dropRemovedChannelDrafts\(state\.drafts, live\.map/);
   assert.match(source, /if \(request !== sharedChannelsListRequest \|\| !Array\.isArray\(channels\)\) return undefined;/);
   assert.match(source, /function forgetSharedChannel\(channelId: string\): void \{[^]*?deletedChannelIds\.add\(channelId\)[^]*?sidebarChannels = sidebarChannels\.filter\(channel => channel\.id !== channelId\)[^]*?state\.drafts\.delete\(channelDraftKey\(channelId\)\)[^]*?closeSharedChannel\(true\)/);
-  assert.match(source, /await call\('bot_shared_channel_delete_permanently', \{ channelId: channel\.id \}\);\s*forgetSharedChannel\(channel\.id\);/);
+  assert.match(source, /await call\('bot_shared_channel_delete_permanently', \{ channelId: channel\.id \}\);\s*forgetSharedChannel\(channel\.id\);[\s\S]*?if \(ownsDialog\(\)\) closeModal\(\);\s*focusAfterChannelDelete\(neighbors\);/);
+  assert.match(source, /function focusAfterChannelDelete\(neighborIds: readonly string\[\]\): void \{[^]*?active !== document\.body[^]*?document\.querySelectorAll<HTMLElement>\('#sidebar-bots-panel \.channel-row\[data-channel\]'\)[^]*?target\?\.focus\(\{ preventScroll: true \}\);/);
 });
 
 test('clearing saved drafts removes every stored one, keeps only the shown composer text in memory, unstored until its next change', () => {

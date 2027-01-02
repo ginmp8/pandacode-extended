@@ -1515,4 +1515,79 @@ test.describe('shared bot channels', () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test('keyboard permanent delete lands focus on a mounted control and a stale list cannot reclaim the channel', async ({ page }) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await showBots(page);
+    await expect(sidebar(page).getByRole('button', { name: '#launch' })).toBeVisible();
+    const ids = await page.evaluate(async () => {
+      const { invoke } = await import('/src/preview.ts');
+      const launch = await invoke<any>('bot_shared_channel_detail', { channelId: 'sample-launch' });
+      const keep = await invoke<any>('bot_shared_channel_create', { name: 'keep-158-ux', memberIds: launch.memberIds.slice(0, 1) });
+      const doomed = await invoke<any>('bot_shared_channel_create', { name: 'doomed-158-ux', memberIds: launch.memberIds.slice(0, 1) });
+      await invoke('bot_shared_channel_post', { channelId: keep.id, text: 'Kept channel history' });
+      await invoke('bot_shared_channel_post', { channelId: doomed.id, text: 'Deleted channel history' });
+      await invoke('bot_shared_channel_archive', { channelId: doomed.id, archived: true });
+      return { keepId: keep.id as string, doomedId: doomed.id as string };
+    });
+    await expect(sidebar(page).getByRole('group', { name: 'Deleted channels' })).toContainText('#doomed-158-ux');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__previewSharedChannelGate = (operation: string) => {
+        if (operation === 'list' && !w.__oldListHeld) {
+          w.__oldListHeld = true;
+          return new Promise<void>(resolve => { w.__releaseOldChannelList = resolve; });
+        }
+      };
+    });
+    await page.evaluate(id => (window as any).__previewEmit('bot-shared-channel-changed', { channelId: id }), ids.keepId);
+    await expect.poll(() => page.evaluate(() => Boolean((window as any).__oldListHeld))).toBe(true);
+
+    const doomedRow = sidebar(page).getByRole('button', { name: '#doomed-158-ux' });
+    await doomedRow.focus();
+    await page.keyboard.press('Shift+F10');
+    const deleteItem = page.getByRole('menuitem', { name: 'Delete permanently', exact: true });
+    await expect(deleteItem).toBeVisible();
+    await page.keyboard.press('ArrowDown');
+    await expect(deleteItem).toBeFocused();
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Delete #doomed-158-ux permanently?' });
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Tab');
+    const confirm = dialog.getByRole('button', { name: 'Delete permanently' });
+    await expect(confirm).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+
+    const status = page.locator('#toast .toast-text[role="status"]');
+    await expect(status).toBeVisible();
+    await expect(status).toContainText('Channel deleted permanently');
+    const keepRow = sidebar(page).getByRole('button', { name: '#keep-158-ux' });
+    await expect(sidebar(page).getByRole('button', { name: '#doomed-158-ux' })).toHaveCount(0);
+    await expect(keepRow).toBeFocused();
+    await expect(keepRow).toBeVisible();
+    const focused = await page.evaluate(() => {
+      const active = document.activeElement as HTMLElement | null;
+      return Boolean(active && active !== document.body && active.isConnected && active.getClientRects().length);
+    });
+    expect(focused, 'focus lands on a mounted control, not body or the removed row').toBe(true);
+
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__focusAfterDelete = document.activeElement;
+      w.__releaseOldChannelList();
+    });
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
+    await expect(sidebar(page).getByRole('button', { name: '#doomed-158-ux' })).toHaveCount(0);
+    await expect(keepRow).toBeVisible();
+    const result = await page.evaluate(() => {
+      const active = document.activeElement as HTMLElement | null;
+      const prior = (window as any).__focusAfterDelete as HTMLElement | null;
+      return { same: active === prior, mounted: Boolean(active && active !== document.body && active.isConnected && active.getClientRects().length), channel: active?.dataset?.channel ?? null };
+    });
+    expect(result).toEqual({ same: true, mounted: true, channel: ids.keepId });
+    expect(pageErrors).toEqual([]);
+  });
+
 });

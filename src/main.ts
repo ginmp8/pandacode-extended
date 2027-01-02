@@ -11834,6 +11834,19 @@ function forgetSharedChannel(channelId: string): void {
   if (state.sharedChannelId === channelId) closeSharedChannel(true);
   else renderBots();
 }
+/** A permanent delete removes the row that opened the confirmation dialog, so closing the
+ * dialog can leave focus on <body> or a detached row. Land it on a still-mounted control:
+ * the deleted row's neighbour, another channel row, the bots search field, or its toggle. */
+function focusAfterChannelDelete(neighborIds: readonly string[]): void {
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active !== document.body && active.isConnected && active.getClientRects().length) return;
+  const rows = [...document.querySelectorAll<HTMLElement>('#sidebar-bots-panel .channel-row[data-channel]')];
+  const target = neighborIds.map(id => rows.find(row => row.dataset.channel === id)).find(Boolean)
+    ?? rows[0]
+    ?? document.querySelector<HTMLElement>('#sidebar-bots-panel [data-bots-search]')
+    ?? document.querySelector<HTMLElement>('.sidebar-bots-bar');
+  target?.focus({ preventScroll: true });
+}
 function sharedChannelUi(): SharedChannelUiOptions {
   return {
     call, bots: sidebarBots, modal, closeModal, changed: () => reloadBotProjects(false), openChannel: activateSharedChannel, notify,
@@ -11891,9 +11904,12 @@ function showDeleteSharedChannelPermanently(channel: SharedChannelSummary): void
     confirm.textContent = 'Deleting…';
     void (async () => {
       try {
+        const index = sidebarChannels.findIndex(item => item.id === channel.id);
+        const neighbors = [sidebarChannels[index + 1]?.id, sidebarChannels[index - 1]?.id].filter((id): id is string => Boolean(id));
         await call('bot_shared_channel_delete_permanently', { channelId: channel.id });
         forgetSharedChannel(channel.id);
         if (ownsDialog()) closeModal();
+        focusAfterChannelDelete(neighbors);
         await reloadBotProjects(false);
         notify('Channel deleted permanently');
       } catch (failure) {

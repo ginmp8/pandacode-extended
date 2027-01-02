@@ -105,7 +105,7 @@ No audit gate is disabled or weakened. `relay` uses `always()` only to ensure it
 
 Inventory covers declared build and delivery inputs in `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `.github/workflows/mobile-release.yml`. Disposition meanings:
 
-- **Verified-clear:** declared version, SHA, checksum, or runner label confirmed in the checkout with cited file/line evidence.
+- **declaration verified:** declared version, SHA, checksum, or runner label confirmed in the checkout with cited file/line evidence.
 - **Out-of-scope / excluded:** not part of the repository npm/Cargo lockfile vulnerability verdict, with the reason stated.
 - **Unqualified / not verified (open risk, not resolved):** an input that remains unresolved and is not cleared by this audit.
 
@@ -115,27 +115,27 @@ This is a static inventory of workflow declarations and lockfile evidence; it do
 
 | Workflow | Action pin (full 40-character SHA) | Evidence | Disposition |
 | --- | --- | --- | --- |
-| `ci.yml`, `release.yml` | `actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09` | `ci.yml:20,43,57,81,129,181,210,230,246,284,301,318,341,363,404,437,512,576,599,637,725`; `release.yml:118,174,251,301,350` | Verified-clear (full SHA pinned; v5.1.0 comments on representative uses) |
-| `ci.yml`, `release.yml` | `actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444` | `ci.yml:21,58,82,130,182,211,231,247,285,302,319,342,364,407,438,513,577,600,638,726`; `release.yml:175` | Verified-clear (full SHA pinned; v5.0.0) |
-| `ci.yml`, `release.yml` | `dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87` | `ci.yml:44,461,516,579,602,641,681,729`; `release.yml:178` | Verified-clear (full SHA pinned) |
-| `ci.yml` | `Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6` | `ci.yml:464,520,582,605,644,684,733` | Verified-clear (full SHA pinned; v2.9.2) |
-| `ci.yml`, `release.yml`, `mobile-release.yml` | `actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02` | `ci.yml:390,422`; `release.yml:227,283`; `mobile-release.yml:127` | Verified-clear (full SHA pinned; v4.6.2) |
-| `ci.yml` | `actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9` | `ci.yml:651` | Verified-clear (full SHA pinned; v6.1.0) |
-| `ci.yml`, `mobile-release.yml` | `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` | `ci.yml:457,678`; `mobile-release.yml:40,150` | Verified-clear (full SHA pinned) |
-| `ci.yml`, `mobile-release.yml` | `actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020` | `ci.yml:458,679`; `mobile-release.yml:43` | Verified-clear (full SHA pinned) |
-| `release.yml`, `mobile-release.yml` | `actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093` | `release.yml:252,302,309,351,358`; `mobile-release.yml:153` | Verified-clear (full SHA pinned) |
+| `ci.yml`, `release.yml` | `actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09` | `ci.yml:20,43,57,81,129,181,210,230,246,284,301,318,341,363,404,437,512,576,599,637,725`; `release.yml:118,174,251,301,350` | declaration verified (full SHA pinned; v5.1.0 comments on representative uses) |
+| `ci.yml`, `release.yml` | `actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444` | `ci.yml:21,58,82,130,182,211,231,247,285,302,319,342,364,407,438,513,577,600,638,726`; `release.yml:175` | declaration verified (full SHA pinned; v5.0.0) |
+| `ci.yml`, `release.yml` | `dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87` | `ci.yml:44,461,516,579,602,641,681,729`; `release.yml:178` | declaration verified (full SHA pinned) |
+| `ci.yml` | `Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6` | `ci.yml:464,520,582,605,644,684,733` | declaration verified (full SHA pinned; v2.9.2) |
+| `ci.yml`, `release.yml`, `mobile-release.yml` | `actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02` | `ci.yml:390,422`; `release.yml:227,283`; `mobile-release.yml:127` | declaration verified (full SHA pinned; v4.6.2) |
+| `ci.yml` | `actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9` | `ci.yml:651` | declaration verified (full SHA pinned; v6.1.0) |
+| `ci.yml`, `mobile-release.yml` | `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` | `ci.yml:457,678`; `mobile-release.yml:40,150` | declaration verified (full SHA pinned) |
+| `ci.yml`, `mobile-release.yml` | `actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020` | `ci.yml:458,679`; `mobile-release.yml:43` | declaration verified (full SHA pinned) |
+| `release.yml`, `mobile-release.yml` | `actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093` | `release.yml:252,302,309,351,358`; `mobile-release.yml:153` | declaration verified (full SHA pinned) |
 
 ### Toolchains, SDKs and delivery tools
 
 | Workflow | Input | Evidence | Disposition |
 | --- | --- | --- | --- |
-| `ci.yml`, `release.yml`, `mobile-release.yml` | Node.js major `22` | `ci.yml:23,60,84,132,183,212,232,249,287,304,321,344,366,409,440,459,514,578,601,639,680,727`; `release.yml:176`; `mobile-release.yml:45` | Verified-clear (declared major confirmed) |
+| `ci.yml`, `release.yml`, `mobile-release.yml` | Node.js major `22` | `ci.yml:23,60,84,132,183,212,232,249,287,304,321,344,366,409,440,459,514,578,601,639,680,727`; `release.yml:176`; `mobile-release.yml:45` | declaration verified (declared major confirmed) |
 | All three workflows | Node.js `22.x` patch level and bundled npm version | `setup-node` only specifies `node-version: '22'`; no `packageManager` pin in `package.json` | Out-of-scope / excluded: `setup-node` resolves the latest `22.x` and npm is bundled with it; platform-managed tool version, not a lockfile-pinned dependency |
-| `ci.yml`, `release.yml` | Rust toolchain `1.100.1` | `ci.yml:46,463,518,581,604,643,683,731`; `release.yml:180` | Verified-clear (exact toolchain pinned) |
-| `release.yml` | Release Rust target triples (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) | `release.yml:181` with matrix rows `release.yml:146-152` | Verified-clear (target list declared) |
-| `ci.yml` | `cargo-audit` `0.22.2` | `ci.yml:48` (`cargo install cargo-audit --version 0.22.2 --locked`) | Verified-clear (exact version and locked install) |
-| `release.yml` | `syft` `1.55.0` and `grype` `0.121.0` with pinned SHA-256 checksums | `release.yml:246-249`; checksum verification at `release.yml:266`; job `continue-on-error: true` at `release.yml:243` | Verified-clear (tool versions and checksums pinned); supplemental scan is non-blocking, not an audit gate (see residual risks) |
-| `mobile-release.yml` | Expo SDK 58 / React Native `0.88.0`: `expo` `58.0.26`, `@expo/cli` `58.1.27`, `expo-router` `58.0.26`, `react-native` `0.88.0` | `mobile/package.json:10,27,38`; resolved in `mobile/package-lock.json:6718-6719,1340-1341,7089-7090,10455-10456`; `npx expo prebuild` at `mobile-release.yml:69` uses the project-local CLI | Verified-clear (locked versions present) |
+| `ci.yml`, `release.yml` | Rust toolchain `1.100.1` | `ci.yml:46,463,518,581,604,643,683,731`; `release.yml:180` | declaration verified (exact toolchain pinned) |
+| `release.yml` | Release Rust target triples (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) | `release.yml:181` with matrix rows `release.yml:146-152` | declaration verified (target list declared) |
+| `ci.yml` | `cargo-audit` `0.22.2` | `ci.yml:48` (`cargo install cargo-audit --version 0.22.2 --locked`) | declaration verified (exact version and locked install) |
+| `release.yml` | `syft` `1.55.0` and `grype` `0.121.0` with pinned SHA-256 checksums | `release.yml:246-249`; checksum verification at `release.yml:266`; job `continue-on-error: true` at `release.yml:243` | declaration verified (tool versions and checksums pinned); supplemental scan is non-blocking, not an audit gate (see residual risks) |
+| `mobile-release.yml` | Expo SDK 58 / React Native `0.88.0`: `expo` `58.0.26`, `@expo/cli` `58.1.27`, `expo-router` `58.0.26`, `react-native` `0.88.0` | `mobile/package.json:10,27,38`; resolved in `mobile/package-lock.json:6718-6719,1340-1341,7089-7090,10455-10456`; `npx expo prebuild` at `mobile-release.yml:69` uses the project-local CLI | declaration verified (locked versions present) |
 | `mobile-release.yml` | Xcode / iOS SDK (`-sdk iphoneos`) and CocoaPods (`pod install`) | `mobile-release.yml:91` and `mobile-release.yml:94-103` | Out-of-scope / excluded: runner-provided macOS Xcode/iOS SDK and CocoaPods are not version-pinned in the repository; platform toolchain outside the npm/Cargo lockfile audit |
 | `ci.yml`, `release.yml` | Linux native build dependencies installed with `apt-get` | `ci.yml:529-530,743-744`; `release.yml:185-186` | Out-of-scope / excluded: Ubuntu repository packages installed at job runtime, not pinned or checksummed by this repository and not represented in npm/Cargo lockfiles |
 | `release.yml` | Runner-provided `gh`, `jq`, `git`, and shell tools | Used in `release.yml:36-116` and release verification/publish steps | Out-of-scope / excluded: GitHub-hosted runner tooling, not repository dependency inputs |
@@ -145,12 +145,12 @@ This is a static inventory of workflow declarations and lockfile evidence; it do
 
 | Workflow | Runner label / input | Evidence | Disposition |
 | --- | --- | --- | --- |
-| `ci.yml` | `ubuntu-latest`, `ubuntu-22.04`, `ubuntu-24.04`, `ubuntu-24.04-arm` | `ci.yml:17,40,54,78,126,172,202,222,431` (`ubuntu-latest`); `243,281,298,315,334,356,401,506` (`ubuntu-22.04`); `454` (`ubuntu-24.04`); `716` (`ubuntu-24.04-arm`) | Verified-clear (declared runner labels present) |
-| `ci.yml` | `windows-latest`, `windows-2022`, `windows-11-arm` | `ci.yml:573,596` (`windows-latest`); `711` (`windows-2022`); `714` (`windows-11-arm`) | Verified-clear (declared runner labels present) |
-| `ci.yml` | `macos-latest`, `macos-15-intel` | `ci.yml:633,675,707` (`macos-latest`); `709` (`macos-15-intel`) | Verified-clear (declared runner labels present) |
-| `release.yml` | `ubuntu-latest`, `ubuntu-22.04`, `ubuntu-24.04-arm` | `release.yml:23,241,294,338` (`ubuntu-latest`); `151` (`ubuntu-22.04`); `152` (`ubuntu-24.04-arm`) | Verified-clear (declared runner labels present) |
-| `release.yml` | `macos-latest`, `macos-15-intel`, `windows-2022`, `windows-11-arm` | `release.yml:146,148,149,150` | Verified-clear (declared runner labels present) |
-| `mobile-release.yml` | `macos-latest`, `ubuntu-latest` | `mobile-release.yml:29,139` | Verified-clear (declared runner labels present) |
+| `ci.yml` | `ubuntu-latest`, `ubuntu-22.04`, `ubuntu-24.04`, `ubuntu-24.04-arm` | `ci.yml:17,40,54,78,126,172,202,222,431` (`ubuntu-latest`); `243,281,298,315,334,356,401,506` (`ubuntu-22.04`); `454` (`ubuntu-24.04`); `716` (`ubuntu-24.04-arm`) | declaration verified (declared runner labels present) |
+| `ci.yml` | `windows-latest`, `windows-2022`, `windows-11-arm` | `ci.yml:573,596` (`windows-latest`); `711` (`windows-2022`); `714` (`windows-11-arm`) | declaration verified (declared runner labels present) |
+| `ci.yml` | `macos-latest`, `macos-15-intel` | `ci.yml:633,675,707` (`macos-latest`); `709` (`macos-15-intel`) | declaration verified (declared runner labels present) |
+| `release.yml` | `ubuntu-latest`, `ubuntu-22.04`, `ubuntu-24.04-arm` | `release.yml:23,241,294,338` (`ubuntu-latest`); `151` (`ubuntu-22.04`); `152` (`ubuntu-24.04-arm`) | declaration verified (declared runner labels present) |
+| `release.yml` | `macos-latest`, `macos-15-intel`, `windows-2022`, `windows-11-arm` | `release.yml:146,148,149,150` | declaration verified (declared runner labels present) |
+| `mobile-release.yml` | `macos-latest`, `ubuntu-latest` | `mobile-release.yml:29,139` | declaration verified (declared runner labels present) |
 | All three workflows | Exact runner OS image build/digest (including floating `*-latest` labels) | No runner image digest or image build ID is pinned in any workflow | Out-of-scope / excluded: GitHub-hosted runner images are platform-managed and `*-latest` floats to new image builds; not a repository lockfile dependency |
 | All three workflows | Container images (`container:` / `services:`) | No `container:` or `services:` keys exist in `ci.yml`, `release.yml`, or `mobile-release.yml` | Out-of-scope / excluded: no container image inputs are used; jobs run directly on GitHub-hosted runner VMs |
 

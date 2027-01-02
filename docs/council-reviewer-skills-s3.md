@@ -1,6 +1,6 @@
 # S3: Task-scoped reviewer skills
 
-S3 code and automated verification are recorded in issue #126 at `cfad39aeb26cc6bf1fbe0c0f81e566772b1db59f` (CI #42881606678). Live provider-credential and interactive Desktop checks remain unexecuted and are not implied by the automated result.
+S3 code and automated verification are recorded in issue #126 at `cfad39aeb26cc6bf1fbe0c0f81e566772b1db59f` (CI #42881606678). The historical issue #126 live provider-credential and interactive Desktop checks remain unexecuted and are not implied by the automated result; that historical deferral does not waive PR #268's separate live Council gate below.
 
 ## Ownership and scope
 
@@ -90,7 +90,12 @@ and saved `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `OPENCODE_CONFIG_DIR`,
 not re-read and the scan and launch cannot disagree. Relative, empty or
 unavailable effective paths fail closed. The agent scan covers enabled global
 config sources and fails closed when a present source cannot be fully
-inspected. Preflight fails closed when the Skills Library cannot be opened and
+inspected. OpenCode 2.7.0 resolves one global config directory as
+`OPENCODE_CONFIG_DIR`, else `XDG_CONFIG_HOME/opencode`, else the effective
+home's `.config/opencode`: explicit `XDG_CONFIG_HOME` excludes the default home
+`.config/opencode`, `OPENCODE_CONFIG_DIR` replaces the selected global
+directory, and the effective home's `.opencode` is also scanned separately.
+Preflight fails closed when the Skills Library cannot be opened and
 for both legacy and composed selected rosters with exact optional skill IDs;
 there is no silent fallback to an unchecked skill or inline prompt. Child
 reviewer validation mirrors leaf reviewer validation, including executable and
@@ -148,9 +153,36 @@ additional checks require their own independent evidence.
 
 Automated test cases in the candidate cover native OpenCode staging,
 permissions, config isolation, agent-scan completeness and stale pending
-cleanup; this document-only correction did not execute those suites. Live
-authenticated Desktop validation of staged skill discovery and provider
-behavior remains `not_run — user-deferred` under issue #126's owner-approved
-stage gate; it is not evidence for AC-11, AC-15, AC-16, AC-17 or AC-22. No
-arbitrary skill scripts are executed, and the automated cases do not prove
-methodology-dependent behavior.
+cleanup. Local Rust evidence for the Phase 2 patch (`a22d3101`) at PR #268
+HEAD `43256e2a80343d26fd019d4ec8de778b9ca0c349` recorded:
+
+- patch compilation exited 0 in 2m52;
+- the compiled test binary at SHA-256
+  `177df14fe1d307fd326714b5d785a934f3aab0f2f9b85cfe084974c7b74dab4c`
+  observed 218 passing tests: 25 reviewer, 164 council, 6 reviewer-security,
+  3 bot-reviewer, 4 native-authority, 8 native-provider, 6 scanner and 2
+  neighboring tests;
+- one separate real test failed before this ordinary-reviewer permission
+  correction:
+  `providers::tests::opencode_reviewer_without_native_skills_uses_frozen_inline_environment`
+  at `providers.rs:9902` (`permission.bash` was `Null`, expected `deny`; its
+  saved inline content explicitly allowed `bash`).
+
+The corrected ordinary-reviewer permission tests are not claimed to pass
+here. Root must rerun the exact focused tests, including
+`cargo test --offline --locked --lib providers::tests::opencode_reviewer_without_native_skills_uses_frozen_inline_environment`
+and the affected ACP, enforcement and ordering tests, before sign-off; any
+unrun suites remain unclaimed. Ordinary bot/chat native skill loading remains
+a separate acceptance gate and is not established by this Council correction.
+
+Live validation remains a separate mandatory status. The historical issue #126
+owner-approved `not_run — user-deferred` stage gate covers that earlier S3
+delivery and does not waive PR #268. For PR #268, actual installed Linux
+Council execution with the real Code Review package and two distinct
+authorized reviewer sessions, verified native skill receipt,
+feedback/corrections and a recorded result is a mandatory remaining live gate
+now and remains `HOLD / not_run`; it is not evidence for AC-11, AC-15, AC-16,
+AC-17 or AC-22. Config, preview or static test results are not live Council
+receipt evidence, and this document does not claim unrun Rust suites or live
+Council validation passed. No arbitrary skill scripts are executed, and the
+automated cases do not prove methodology-dependent behavior.

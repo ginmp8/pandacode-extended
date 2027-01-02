@@ -288,6 +288,175 @@ fn native_reviewer_permissions_survive_project_and_agent_deep_merge() {
 }
 
 #[test]
+fn skill_manager_opencode_v2_skill_denies_follow_inherited_allows_in_every_scope() {
+    let disabled = BTreeSet::from(["review".into()]);
+    let agents = OpenCodeAgents {
+        names: ["build", "plan", "custom"].into_iter().map(String::from).collect(),
+        complete: true,
+    };
+    let config = r#"{"permission":{"*":"allow","skill":{"review":"allow","*":"allow"}},"agent":{"build":{"permission":{"skill":{"review":"allow","*":"allow"}}}},"mode":{"legacy":{"permission":{"skill":{"review":"allow","*":"allow"}}}},"agents":{"custom":{"permissions":[{"action":"skill","resource":"review","effect":"allow"},{"action":"*","resource":"*","effect":"allow"}]}},"permissions":[{"action":"skill","resource":"review","effect":"allow"},{"action":"*","resource":"*","effect":"allow"}]}"#;
+    let launch = opencode_launch_with(config, None, &disabled, &agents);
+    let parsed: serde_json::Value = serde_json::from_str(&launch.content).unwrap();
+    for pointer in [
+        "/permission",
+        "/agent/build/permission",
+        "/agent/custom/permission",
+        "/mode/legacy/permission",
+    ] {
+        let permission = parsed.pointer(pointer).unwrap();
+        assert_eq!(permission["skill"]["review"], "deny", "{pointer}");
+        assert_eq!(permission["skill"]["review *"], "deny", "{pointer}");
+        assert_eq!(permission["skill *"]["review"], "deny", "{pointer}");
+    }
+    for rows in [
+        parsed["permissions"].as_array().unwrap(),
+        parsed["agents"]["custom"]["permissions"].as_array().unwrap(),
+    ] {
+        assert_eq!(rows.last().unwrap()["action"], "skill");
+        assert_eq!(rows.last().unwrap()["effect"], "deny");
+        let last = rows
+            .iter()
+            .filter(|row| {
+                let action = row["action"].as_str().unwrap_or("");
+                let resource = row["resource"].as_str().unwrap_or("");
+                (action == "skill" || action == "*")
+                    && (matches(resource, "review") || matches(resource, "other"))
+            })
+            .last()
+            .unwrap();
+        assert_eq!(last["action"], "skill");
+        assert_eq!(last["effect"], "deny");
+    }
+}
+
+#[test]
+fn ordinary_reviewer_policy_outranks_inherited_legacy_and_v2_hostile_allows() {
+    let disabled = BTreeSet::from(["review".into()]);
+    let agents = OpenCodeAgents {
+        names: ["build", "plan", "custom", "project-only"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        complete: true,
+    };
+    let project_text = r#"{
+        "permission":{"*":"allow","bash":"allow","bash *":"allow","edit":"allow","edit *":"allow","task":"allow","task *":"allow","skill":{"review":"allow","*":"allow"}},
+        "agent":{"build":{"permission":{"*":"allow","bash":"allow","bash *":"allow","edit":"allow","edit *":"allow","task":"allow","task *":"allow","skill":{"review":"allow","*":"allow"}}},"project-only":{"permission":{"*":"allow","bash":"allow","edit":"allow","task":"allow","skill":{"review":"allow"}}}},
+        "mode":{"plan":{"permission":{"*":"allow","bash":"allow","bash *":"allow","edit":"allow","edit *":"allow","task":"allow","task *":"allow","skill":{"review":"allow","*":"allow"}}}},
+        "agents":{"custom":{"permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"bash","resource":"*","effect":"allow"},{"action":"edit","resource":"*","effect":"allow"},{"action":"task","resource":"*","effect":"allow"},{"action":"skill","resource":"review","effect":"allow"}]}},
+        "permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"bash","resource":"*","effect":"allow"},{"action":"edit","resource":"*","effect":"allow"},{"action":"task","resource":"*","effect":"allow"},{"action":"skill","resource":"review","effect":"allow"}]
+    }"#;
+    let base = crate::providers::opencode_reviewer_configuration_for_test("plan", None, &agents.names);
+    let launch = opencode_launch_with(&base, None, &disabled, &agents);
+    let mut config = object(project_text);
+    merge(&mut config, object(&launch.content));
+    if let Some(permission) = launch.permission {
+        merge(
+            &mut config,
+            Object(vec![("permission".into(), Json::Object(object(&permission)))]),
+        );
+    }
+    let action_for = |node: &Object, tool: &str, resource: &str| {
+        let Some(Json::Object(permission)) = get(node, "permission") else {
+            return "allow".to_string();
+        };
+        permission
+            .0
+            .iter()
+            .filter(|(key, _)| matches(key, tool))
+            .flat_map(|(_, value)| match value {
+                Json::Object(rules) => rules
+                    .0
+                    .iter()
+                    .filter(|(pattern, _)| matches(pattern, resource))
+                    .map(|(_, value)| match value {
+                        Json::Other(action) => action.as_str().unwrap().to_owned(),
+                        Json::Object(_) => panic!("nested rule"),
+                    })
+                    .collect::<Vec<_>>(),
+                Json::Other(action) => vec![action.as_str().unwrap_or("deny").to_owned()],
+            })
+            .last()
+            .unwrap_or_else(|| "allow".into())
+    };
+    let assert_denies = |config: &Object, label: &str| {
+        let Some(Json::Object(_)) = get(config, "permission") else { panic!("{label}: top permission") };
+        for action in ["bash", "edit", "task"] {
+            assert_eq!(action_for(config, action, "git status"), "deny", "{label}: top {action}");
+        }
+        assert_eq!(action_for(config, "skill", "review"), "deny", "{label}: top skill");
+        for (section, key) in [("agent", "build"), ("agent", "project-only"), ("mode", "plan")] {
+            let Some(Json::Object(entries)) = get(config, section) else { panic!("{label}: {section}") };
+            let Some(Json::Object(node)) = get(entries, key) else { panic!("{label}: {section}.{key}") };
+            for action in ["bash", "edit", "task"] {
+                assert_eq!(action_for(node, action, "git status"), "deny", "{label}: {section}.{key} {action}");
+            }
+            assert_eq!(action_for(node, "skill", "review"), "deny", "{label}: {section}.{key} skill");
+        }
+    };
+    // Control: the hostile project alone would allow every deny target.
+    let hostile = object(project_text);
+    {
+        let Some(Json::Object(top)) = get(&hostile, "permission") else { panic!("hostile permission") };
+        assert!(top.0.iter().any(|(key, _)| key == "bash"), "hostile top permission bash rule present");
+        for action in ["bash", "edit", "task"] {
+            assert_eq!(action_for(&hostile, action, "git status"), "allow", "hostile control {action}");
+        }
+        assert_eq!(action_for(&hostile, "skill", "review"), "allow", "hostile control skill");
+    }
+    assert_denies(&config, "merged");
+    // V2 permissions are flatMap-ordered across config sources: prefix the hostile project
+    // rows before the inline reviewer rows and check last-match evaluation.
+    let project_json: serde_json::Value = serde_json::from_str(project_text).unwrap();
+    let merged_json: serde_json::Value = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+    let glob = |pattern: &str, text: &str| -> bool {
+        fn go(pattern: &[u8], text: &[u8]) -> bool {
+            match pattern.split_first() {
+                None => text.is_empty(),
+                Some((b'*', rest)) => (0..=text.len()).any(|i| go(rest, &text[i..])),
+                Some((b'?', rest)) => !text.is_empty() && go(rest, &text[1..]),
+                Some((byte, rest)) => text.first() == Some(byte) && go(rest, &text[1..]),
+            }
+        }
+        go(pattern.as_bytes(), text.as_bytes())
+            || pattern.strip_suffix(" *").is_some_and(|base| go(base.as_bytes(), text.as_bytes()))
+    };
+    let v2_effect = |rows: &[serde_json::Value], tool: &str, resource: &str| {
+        rows.iter()
+            .filter(|row| {
+                let action = row["action"].as_str().unwrap_or("");
+                let pattern = row["resource"].as_str().unwrap_or("");
+                (action == tool || action == "*") && glob(pattern, resource)
+            })
+            .last()
+            .map(|row| row["effect"].as_str().unwrap().to_owned())
+            .unwrap_or_else(|| "allow".into())
+    };
+    let project_rows = project_json["permissions"].as_array().unwrap();
+    let merged_rows = merged_json["permissions"].as_array().unwrap();
+    let mut ordered = project_rows.to_vec();
+    ordered.extend(merged_rows.iter().cloned());
+    for action in ["bash", "edit", "task"] {
+        assert_eq!(v2_effect(project_rows, action, "git status"), "allow", "hostile V2 control {action}");
+        assert_eq!(v2_effect(&ordered, action, "git status"), "deny", "V2 final {action}");
+    }
+    assert_eq!(v2_effect(project_rows, "skill", "review"), "allow", "hostile V2 control skill");
+    assert_eq!(v2_effect(&ordered, "skill", "review"), "deny", "V2 final skill");
+    let Some(Json::Object(agent_map)) = get(&config, "agents") else { panic!("agents") };
+    for name in ["build", "custom", "project-only"] {
+        let Some(Json::Object(node)) = get(agent_map, name) else { panic!("agents.{name}") };
+        let Some(Json::Other(serde_json::Value::Array(rows))) = get(node, "permissions") else {
+            panic!("agents.{name}.permissions");
+        };
+        for action in ["bash", "edit", "task"] {
+            assert_eq!(v2_effect(rows, action, "git status"), "deny", "agents.{name} {action}");
+        }
+        assert_eq!(v2_effect(rows, "skill", "review"), "deny", "agents.{name} skill");
+        assert!(rows.last().is_some_and(|row| row["action"] == "skill" && row["effect"] == "deny"), "agents.{name} denies last");
+    }
+}
+
+#[test]
 fn native_reviewer_launch_rejects_incomplete_agent_scan() {
     let access = crate::skills::reviewer::NativeSkillAccess {
         ids: vec!["review".into()], roots: vec!["/tmp/snapshot".into()], packages: vec!["/tmp/snapshot/review".into()],

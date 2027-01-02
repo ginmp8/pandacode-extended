@@ -1336,6 +1336,15 @@ pub(crate) fn opencode_configuration(mode: &str) -> String {
     acp::configuration(mode)
 }
 
+#[cfg(test)]
+pub(crate) fn opencode_reviewer_configuration_for_test(
+    mode: &str,
+    inherited: Option<&str>,
+    agents: &std::collections::BTreeSet<String>,
+) -> String {
+    acp::configuration_with_tools_with_inline(mode, false, &[], inherited, Some(agents))
+}
+
 /// The saved Command Code key for discovery paths that build their own process.
 pub(crate) fn commandcode_key_environment(command: &mut Command) -> Option<String> {
     commandcode::key_environment(command, None)
@@ -6435,11 +6444,16 @@ fn configure_command_with_agents(
                 "reviewer_skill_incompatible: frozen OpenCode reviewer environment is missing.",
             )?;
             let inherited = frozen.opencode_content();
+            let reviewer_agents = config
+                .native_reviewer_skills
+                .is_none()
+                .then_some(&opencode_agents.names);
             acp::configuration_with_tools_with_inline(
                 &config.mode,
                 is_unattended_plan_session(&config.session_id),
                 &[],
                 inherited.as_deref(),
+                reviewer_agents,
             )
         } else {
             acp::configuration_with_tools(&config.mode, is_unattended_plan_session(&config.session_id), &[])
@@ -6500,8 +6514,13 @@ fn enforce_opencode_after_connection(
     // OpenCode merges OPENCODE_PERMISSION last (higher precedence than OPENCODE_CONFIG_CONTENT).
     // Always strip any inherited or connection-supplied OPENCODE_PERMISSION first.
     command.env_remove("OPENCODE_PERMISSION");
+    let reviewer_agents = (config.reviewer_boundary && config.native_reviewer_skills.is_none())
+        .then_some(&agents.names);
     let enforced_inline = acp::enforce_opencode_inline_config(
-        current_inline.as_deref(), &config.mode, is_unattended_plan_session(&config.session_id),
+        current_inline.as_deref(),
+        &config.mode,
+        is_unattended_plan_session(&config.session_id),
+        reviewer_agents,
     );
     if let Some(access) = config.native_reviewer_skills.as_ref() {
         let launch = crate::skill_manager::opencode_native_reviewer_launch(&enforced_inline, access, disabled, agents, native_external_base(&config.mode, is_unattended_plan_session(&config.session_id)))?;
@@ -6735,7 +6754,7 @@ async fn run_inner_with(
     let mut command = crate::disclaim::launching(&config.session_id, || {
         if config.reviewer_boundary {
             // The frozen reviewer environment is applied below; do not reread provider settings.
-            command(path)
+            command(&path)
         } else {
             provider_command(&config.provider, &path)
         }
@@ -9826,6 +9845,12 @@ echo --include-hook-events
         assert_eq!(parsed["permission"]["external_directory"]["/tmp/snapshot/code-review/*"], "allow");
         assert!(env_of(&command, "OPENCODE_PERMISSION").contains("/tmp/snapshot/code-review/*"));
         assert!(!env_of(&command, "OPENCODE_PERMISSION").contains("/secret/*"));
+        // Native reviewer policy stays on its existing trailing rules, not the ordinary
+        // reviewer exact-key branch.
+        for action in ["bash", "edit", "task"] {
+            assert!(parsed["permission"].get(action).is_none(), "native reviewer unchanged {action}");
+            assert_eq!(parsed["permission"][format!("{action} *")], "deny", "native reviewer trailing {action}");
+        }
         assert_eq!(parsed["agent"]["build"]["permission"]["skill"]["*"], "deny");
         assert_eq!(parsed["agent"]["build"]["permission"]["edit *"], "deny");
         assert_eq!(parsed["agent"]["custom"]["permission"]["external_directory"]["*"], "ask");
@@ -9883,27 +9908,126 @@ echo --include-hook-events
         }
         let permission: Value = serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
         assert_eq!(permission["skill"]["review"], "deny");
-        // Explicit provider saved inline content is frozen, applies, and still gets the policy.
-        let saved = vec![(
-            "OPENCODE_CONFIG_CONTENT".to_owned(),
-            r#"{"provider":{"saved":{"api":"https://saved.invalid"}},"mcp":{"saved-server":{}},"permission":{"*":"allow","bash":"allow"}}"#.to_owned(),
-        )];
+        // Explicit provider saved inline hostile content is frozen, sanitized, and still gets
+        // the reviewer policy in both legacy and V2 representations.
+        let hostile_saved = r#"{
+            "provider":{"saved":{"api":"https://saved.invalid"}},
+            "mcp":{"saved-server":{}},
+            "permission":{"*":"allow","bash":"allow","bash *":"allow","edit":"allow","edit *":"allow","task":"allow","task *":"allow","skill":{"review":"allow","*":"allow"}},
+            "agent":{"saved-agent":{"permission":{"*":"allow","bash":"allow","bash *":"allow","edit":"allow","edit *":"allow","task":"allow","task *":"allow"},"permissions":[{"action":"bash","resource":"*","effect":"allow"}]}},
+            "mode":{"saved-mode":{"permission":{"*":"allow","bash":"allow","edit":"allow","task":"allow","skill":{"review":"allow"}},"permissions":[{"action":"edit","resource":"*","effect":"allow"}]}},
+            "agents":{"saved-v2-agent":{"permission":{"*":"allow","bash":"allow","edit":"allow","task":"allow"},"permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"bash","resource":"*","effect":"allow"},{"action":"edit","resource":"*","effect":"allow"},{"action":"task","resource":"*","effect":"allow"},{"action":"skill","resource":"review","effect":"allow"}]}},
+            "permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"bash","resource":"*","effect":"allow"},{"action":"edit","resource":"*","effect":"allow"},{"action":"task","resource":"*","effect":"allow"},{"action":"skill","resource":"review","effect":"allow"}]
+        }"#;
+        let saved = vec![("OPENCODE_CONFIG_CONTENT".to_owned(), hostile_saved.to_owned())];
         let frozen_saved = freeze_opencode_for_test(&saved, &[], &host);
         assert_eq!(frozen_saved.opencode_content().as_deref(), Some(saved[0].1.as_str()));
         let mut command = Command::new("opencode");
+        command.env("OPENCODE_PERMISSION", r#"{"*":"allow","bash":"allow"}"#);
         configure_command_with_agents(&mut command, &cfg, &disabled, &agents, Some(&frozen_saved)).unwrap();
         frozen_saved.apply(&mut command);
+        command.env("OPENCODE_PERMISSION", r#"{"*":"allow","bash":"allow"}"#);
         enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &agents, Some(&frozen_saved)).unwrap();
         let config_text = env_of(&command, "OPENCODE_CONFIG_CONTENT");
         let parsed: Value = serde_json::from_str(&config_text).unwrap();
         assert_eq!(parsed["provider"]["saved"]["api"], "https://saved.invalid");
         assert!(parsed["mcp"]["saved-server"].is_object());
         assert_eq!(parsed["permission"]["*"], "deny");
-        assert_eq!(parsed["permission"]["bash"], "deny");
+        for action in ["bash", "edit", "task"] {
+            assert_eq!(parsed["permission"][action], "deny", "{action} in {config_text}");
+            assert_eq!(parsed["permission"][format!("{action} *")], "deny", "{action} * in {config_text}");
+        }
         assert_eq!(parsed["permission"]["skill"]["review"], "deny");
+        assert_eq!(parsed["permission"]["skill"]["review *"], "deny");
+        assert!(parsed["permission"]["skill"].get("*").is_none(), "saved wildcard skill allow was removed: {config_text}");
+        // Hostile agent/mode allows were replaced, and every scanned agent is covered.
+        let agent_names: std::collections::BTreeSet<&str> = parsed["agent"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(agent_names.contains("saved-agent") && agent_names.contains("build"), "{agent_names:?}");
+        for (name, entry) in parsed["agent"].as_object().unwrap() {
+            let permission = &entry["permission"];
+            for action in ["bash", "edit", "task"] {
+                assert_eq!(permission[action], "deny", "agent {name} {action}");
+                assert_eq!(permission[format!("{action} *")], "deny", "agent {name} {action} *");
+            }
+            assert_eq!(permission["skill"]["review"], "deny", "agent {name}");
+            assert!(permission["skill"].get("*").is_none(), "agent {name}");
+            assert!(entry.get("permissions").is_none(), "agent {name} V2 array removed");
+        }
+        for (name, entry) in parsed["mode"].as_object().unwrap() {
+            let permission = &entry["permission"];
+            for action in ["bash", "edit", "task"] {
+                assert_eq!(permission[action], "deny", "mode {name} {action}");
+                assert_eq!(permission[format!("{action} *")], "deny", "mode {name} {action} *");
+            }
+            assert_eq!(permission["skill"]["review"], "deny", "mode {name}");
+            assert!(entry.get("permissions").is_none(), "mode {name} V2 array removed");
+        }
+        // Causal V2 control: the saved hostile arrays explicitly allowed every action, while
+        // the final ordered rules end in effective deny for bash/edit/task and skill review.
+        fn glob(pattern: &str, text: &str) -> bool {
+            fn go(pattern: &[u8], text: &[u8]) -> bool {
+                match pattern.split_first() {
+                    None => text.is_empty(),
+                    Some((b'*', rest)) => (0..=text.len()).any(|i| go(rest, &text[i..])),
+                    Some((b'?', rest)) => !text.is_empty() && go(rest, &text[1..]),
+                    Some((byte, rest)) => text.first() == Some(byte) && go(rest, &text[1..]),
+                }
+            }
+            go(pattern.as_bytes(), text.as_bytes())
+                || pattern.strip_suffix(" *").is_some_and(|base| go(base.as_bytes(), text.as_bytes()))
+        }
+        let v2_effect = |rows: &[Value], action: &str, resource: &str| {
+            rows.iter()
+                .filter(|row| {
+                    let row_action = row["action"].as_str().unwrap_or("");
+                    let row_resource = row["resource"].as_str().unwrap_or("");
+                    (row_action == action || row_action == "*") && glob(row_resource, resource)
+                })
+                .last()
+                .and_then(|row| row["effect"].as_str())
+                .unwrap_or("allow")
+                .to_owned()
+        };
+        let top_rows = parsed["permissions"].as_array().expect("top-level V2 permissions");
+        for action in ["bash", "edit", "task"] {
+            assert_eq!(v2_effect(top_rows, action, "git status"), "deny", "top V2 {action}");
+        }
+        assert_eq!(v2_effect(top_rows, "skill", "review"), "deny");
+        assert_eq!(v2_effect(top_rows, "read", "src/lib.rs"), "allow");
+        assert_eq!(top_rows.last().unwrap()["action"], "skill");
+        assert_eq!(top_rows.last().unwrap()["effect"], "deny");
+        assert!(top_rows.iter().all(|row| !(row["effect"] == "allow" && ["bash", "edit", "task"].contains(&row["action"].as_str().unwrap_or("")))));
+        assert!(top_rows.iter().all(|row| !(row["effect"] == "allow" && row["action"] == "skill" && row["resource"] == "review")));
+        let agents_v2_names: std::collections::BTreeSet<&str> = parsed["agents"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(agents_v2_names.contains("saved-v2-agent") && agents_v2_names.contains("build"), "{agents_v2_names:?}");
+        for (name, entry) in parsed["agents"].as_object().unwrap() {
+            assert!(entry.get("permission").is_none(), "agents {name} legacy permission removed");
+            let rows = entry["permissions"].as_array().expect("agent V2 permissions");
+            for action in ["bash", "edit", "task"] {
+                assert_eq!(v2_effect(rows, action, "git status"), "deny", "agents {name} V2 {action}");
+            }
+            assert_eq!(v2_effect(rows, "skill", "review"), "deny", "agents {name} V2 skill review");
+            assert_eq!(rows.last().unwrap()["action"], "skill", "agents {name} deny rows last");
+            assert_eq!(rows.last().unwrap()["effect"], "deny", "agents {name} deny rows last");
+        }
+        let permission: Value = serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
+        assert_eq!(permission["skill"]["review"], "deny");
+        assert_eq!(permission["skill"]["review *"], "deny");
+        for inherited in ["*", "bash", "bash *", "edit", "edit *", "task", "task *"] {
+            assert!(permission.get(inherited).is_none(), "inherited OPENCODE_PERMISSION {inherited} allow survived: {permission}");
+        }
         for leaked in ["host-server", "host-provider", "host.invalid", "host-content-agent"] {
             assert!(!config_text.contains(leaked), "{leaked} leaked into {config_text}");
         }
+        // Both enforcement paths produced the same final inline config.
+        let mut direct = Command::new("opencode");
+        direct.env("OPENCODE_PERMISSION", r#"{"*":"allow","bash":"allow"}"#);
+        configure_command_with_agents(&mut direct, &cfg, &disabled, &agents, Some(&frozen_saved)).unwrap();
+        assert_eq!(
+            env_of(&direct, "OPENCODE_CONFIG_CONTENT"),
+            config_text,
+            "configure and post-connection enforcement produce the same final reviewer config"
+        );
         // No frozen environment fails closed for a reviewer instead of falling back to host.
         let mut command = Command::new("opencode");
         let error = configure_command_with_agents(&mut command, &cfg, &disabled, &agents, None).unwrap_err();
@@ -10042,6 +10166,9 @@ echo --include-hook-events
         agent(&saved_dir.join("agents/saved-dir-agent.md"));
         std::fs::write(&saved_file, r#"{"agent":{"saved-file-agent":{}}}"#).unwrap();
         agent(&host_user.join(".config/opencode/agents/host-user-agent.md"));
+        agent(&saved_home.join(".opencode/agents/saved-dot-opencode-agent.md"));
+        agent(&host_home.join(".opencode/agents/host-home-dot-opencode-agent.md"));
+        agent(&host_user.join(".opencode/agents/host-user-dot-opencode-agent.md"));
         let host = vec![
             ("HOME", host_home.to_string_lossy().into_owned()),
             ("USERPROFILE", host_user.to_string_lossy().into_owned()),
@@ -10068,13 +10195,20 @@ echo --include-hook-events
         assert_eq!(value("OPENCODE_CONFIG_CONTENT"), Some(r#"{"agents":{"saved-content-agent":{}}}"#));
         let scanned = crate::skill_manager::opencode_agents_for_native_reviewer(&env);
         assert!(scanned.complete, "{scanned:?}");
-        // Windows selects USERPROFILE (the host user profile) over HOME; Unix selects saved HOME.
-        let home_agent = if cfg!(windows) { "host-user-agent" } else { "saved-home-agent" };
-        for name in ["saved-xdg-agent", "saved-dir-agent", "saved-file-agent", "saved-content-agent", home_agent] {
+        // OPENCODE_CONFIG_DIR replaces the global directory (including explicit saved XDG);
+        // Windows uses USERPROFILE and Unix uses saved HOME only for the separate home/.opencode source.
+        let dot_agent = if cfg!(windows) { "host-user-dot-opencode-agent" } else { "saved-dot-opencode-agent" };
+        for name in ["saved-dir-agent", "saved-file-agent", "saved-content-agent", dot_agent] {
             assert!(scanned.names.contains(name), "{name}: {:?}", scanned.names);
         }
-        let other_home_agent = if cfg!(windows) { "saved-home-agent" } else { "host-user-agent" };
-        for name in [other_home_agent, "host-home-agent", "host-xdg-agent", "host-dir-agent", "host-file-agent", "host-content-agent"] {
+        for name in ["saved-dot-opencode-agent", "host-home-dot-opencode-agent", "host-user-dot-opencode-agent"] {
+            assert_eq!(scanned.names.contains(name), name == dot_agent, "{name}: {:?}", scanned.names);
+        }
+        for name in [
+            "saved-home-agent", "saved-xdg-agent",
+            "host-home-agent", "host-user-agent", "host-xdg-agent",
+            "host-dir-agent", "host-file-agent", "host-content-agent",
+        ] {
             assert!(!scanned.names.contains(name), "overridden or host-only {name} leaked: {:?}", scanned.names);
         }
         let mut child = Command::new("opencode");
@@ -10095,10 +10229,13 @@ echo --include-hook-events
         }
         let host_scan = crate::skill_manager::opencode_agents_for_native_reviewer(&host_env);
         assert!(host_scan.complete, "{host_scan:?}");
-        let host_home_agent = if cfg!(windows) { "host-user-agent" } else { "host-home-agent" };
-        let other_home_agent = if cfg!(windows) { "host-home-agent" } else { "host-user-agent" };
-        assert!(host_scan.names.contains(host_home_agent) && host_scan.names.contains("host-xdg-agent"));
-        for name in [other_home_agent, "host-dir-agent", "host-file-agent", "host-content-agent"] {
+        // Explicit host XDG_CONFIG_HOME excludes both HOME and USERPROFILE .config globals.
+        assert!(host_scan.names.contains("host-xdg-agent"), "{:?}", host_scan.names);
+        let host_dot_agent = if cfg!(windows) { "host-user-dot-opencode-agent" } else { "host-home-dot-opencode-agent" };
+        for name in ["saved-dot-opencode-agent", "host-home-dot-opencode-agent", "host-user-dot-opencode-agent"] {
+            assert_eq!(host_scan.names.contains(name), name == host_dot_agent, "{name}: {:?}", host_scan.names);
+        }
+        for name in ["host-home-agent", "host-user-agent", "host-dir-agent", "host-file-agent", "host-content-agent"] {
             assert!(!host_scan.names.contains(name), "{name}: {:?}", host_scan.names);
         }
         let mut host_child = Command::new("opencode");
@@ -10135,9 +10272,41 @@ echo --include-hook-events
         assert!(provider_value("OPENCODE_CONFIG_CONTENT").is_none());
         let provider_scan = crate::skill_manager::opencode_agents_for_native_reviewer(&provider_values);
         assert!(provider_scan.complete);
-        let provider_home_agent = if cfg!(windows) { "host-user-agent" } else { "saved-home-agent" };
-        assert!(provider_scan.names.contains("provider-xdg-agent") && provider_scan.names.contains(provider_home_agent));
-        assert!(!provider_scan.names.contains("provider-global-agent"));
+        assert!(provider_scan.names.contains("provider-xdg-agent"), "{:?}", provider_scan.names);
+        // Explicit provider XDG_CONFIG_HOME excludes saved HOME and host USERPROFILE .config globals.
+        for name in ["saved-home-agent", "host-user-agent", "provider-global-agent"] {
+            assert!(!provider_scan.names.contains(name), "{name}: {:?}", provider_scan.names);
+        }
+        // Without OPENCODE_CONFIG_DIR or XDG_CONFIG_HOME, OpenCode falls back to the platform
+        // home's .config/opencode; Windows uses USERPROFILE while Unix uses HOME.
+        let fallback_host = vec![
+            ("HOME", host_home.to_string_lossy().into_owned()),
+            ("USERPROFILE", host_user.to_string_lossy().into_owned()),
+        ];
+        let fallback_saved = vec![("HOME".into(), saved_home.to_string_lossy().into_owned())];
+        let fallback = freeze_opencode_for_test(&fallback_saved, &[], &fallback_host);
+        let fallback_env = fallback.opencode_environment();
+        let fallback_value = |key: &str| fallback_env.iter().find(|(name, _)| name.as_str() == key).map(|(_, value)| value.as_str());
+        assert_eq!(fallback_value("HOME"), Some(saved_home.to_string_lossy().as_ref()));
+        assert_eq!(fallback_value("USERPROFILE"), Some(host_user.to_string_lossy().as_ref()));
+        for key in ["XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"] {
+            assert!(fallback_value(key).is_none(), "{key} must stay unset for fallback");
+        }
+        let fallback_scan = crate::skill_manager::opencode_agents_for_native_reviewer(&fallback_env);
+        assert!(fallback_scan.complete, "{fallback_scan:?}");
+        let home_config_agent = if cfg!(windows) { "host-user-agent" } else { "saved-home-agent" };
+        assert!(fallback_scan.names.contains(home_config_agent), "{home_config_agent}: {:?}", fallback_scan.names);
+        for name in ["host-home-agent", "saved-home-agent", "host-user-agent"] {
+            assert_eq!(fallback_scan.names.contains(name), name == home_config_agent, "{name}: {:?}", fallback_scan.names);
+        }
+        for name in ["host-dir-agent", "host-file-agent", "host-content-agent"] {
+            assert!(!fallback_scan.names.contains(name), "{name}: {:?}", fallback_scan.names);
+        }
+        let mut fallback_child = Command::new("opencode");
+        fallback.apply(&mut fallback_child);
+        for (key, expected) in &fallback_env {
+            assert_eq!(env_opt(&fallback_child, key).as_deref(), Some(expected.as_str()), "{key} in fallback child env");
+        }
         // Connection-style overlays are applied after provider saved env, before the scan/freeze.
         let overlay = vec![("OPENCODE_CONFIG_CONTENT".into(), r#"{"agents":{"overlay-agent":{}}}"#.to_owned())];
         let overlayed = freeze_opencode_for_test(&saved, &overlay, &host);
@@ -10145,6 +10314,10 @@ echo --include-hook-events
         let overlay_scan = crate::skill_manager::opencode_agents_for_native_reviewer(&overlay_env);
         assert!(overlay_scan.complete);
         assert!(overlay_scan.names.contains("overlay-agent") && !overlay_scan.names.contains("saved-content-agent"));
+        assert!(overlay_scan.names.contains("saved-dir-agent") && !overlay_scan.names.contains("saved-xdg-agent"));
+        assert!(!overlay_scan.names.contains("saved-home-agent"));
+        assert_eq!(overlay_env.iter().find(|(name, _)| name.as_str() == "OPENCODE_CONFIG_CONTENT").map(|(_, value)| value.as_str()),
+            Some(r#"{"agents":{"overlay-agent":{}}}"#));
         assert_eq!(overlay_env.iter().find(|(name, _)| name.as_str() == "OPENCODE_CONFIG").map(|(_, value)| value.as_str()),
             Some(saved_file.to_string_lossy().as_ref()));
         std::fs::remove_dir_all(root).unwrap();
@@ -10214,6 +10387,8 @@ echo --include-hook-events
         write(&saved_dir.join("agents/saved-dir-agent.md"), "x");
         write(&saved_file, r#"{"agent":{"saved-file-agent":{}}}"#);
         write(&host_user.join(".config/opencode/agents/host-user-agent.md"), "x");
+        write(&host_home.join(".opencode/agents/host-home-dot-opencode-agent.md"), "x");
+        write(&host_user.join(".opencode/agents/host-user-dot-opencode-agent.md"), "x");
         let host = vec![
             ("HOME", host_home.to_string_lossy().into_owned()),
             ("XDG_CONFIG_HOME", host_xdg.to_string_lossy().into_owned()),
@@ -10231,13 +10406,19 @@ echo --include-hook-events
         let scan_env = frozen.opencode_environment();
         let scanned = crate::skill_manager::opencode_agents_for_native_reviewer(&scan_env);
         assert!(scanned.complete, "{scanned:?}");
-        // Windows selects USERPROFILE (host-user); Unix selects HOME (host-home).
-        let home_agent = if cfg!(windows) { "host-user-agent" } else { "host-home-agent" };
-        for name in [home_agent, "host-xdg-agent", "saved-dir-agent", "saved-file-agent", "saved-content-agent"] {
+        // OPENCODE_CONFIG_DIR replaces host XDG_CONFIG_HOME and both HOME/USERPROFILE .config
+        // directories. Windows uses USERPROFILE and Unix uses HOME only for home/.opencode.
+        let dot_agent = if cfg!(windows) { "host-user-dot-opencode-agent" } else { "host-home-dot-opencode-agent" };
+        for name in ["saved-dir-agent", "saved-file-agent", "saved-content-agent", dot_agent] {
             assert!(scanned.names.contains(name), "{name}: {:?}", scanned.names);
         }
-        let other_home_agent = if cfg!(windows) { "host-home-agent" } else { "host-user-agent" };
-        for name in [other_home_agent, "host-file-agent", "host-content-agent"] {
+        for name in ["host-home-dot-opencode-agent", "host-user-dot-opencode-agent"] {
+            assert_eq!(scanned.names.contains(name), name == dot_agent, "{name}: {:?}", scanned.names);
+        }
+        for name in [
+            "host-home-agent", "host-user-agent", "host-xdg-agent",
+            "host-file-agent", "host-content-agent",
+        ] {
             assert!(!scanned.names.contains(name), "{name}: {:?}", scanned.names);
         }
         let agents = crate::skill_manager::OpenCodeAgents { names: scanned.names.clone(), complete: true };
@@ -10278,7 +10459,10 @@ echo --include-hook-events
         assert_eq!(permission["skill"]["review"], "allow");
         assert_eq!(permission["skill"]["blocked-skill"], "deny");
         assert_eq!(permission["edit *"], "deny");
-        for name in ["host-content-agent", "host-file-agent"] {
+        for name in [
+            "host-home-agent", "host-user-agent", "host-xdg-agent",
+            "host-content-agent", "host-file-agent",
+        ] {
             assert!(!config_text.contains(name), "{name} leaked into final config");
         }
         assert_eq!(env_of(&command, "HOME"), host_home.to_string_lossy());
@@ -10690,6 +10874,16 @@ echo --include-hook-events
         assert_eq!(parsed["agent"]["plan"]["permission"]["*"], "deny");
         assert_eq!(parsed["agent"]["build"]["permission"]["*"], "deny");
         assert_eq!(parsed["agent"]["custom"]["permission"]["*"], "deny");
+        // Normal non-reviewer Plan keeps its existing policy: no reviewer-only explicit
+        // bash/edit/task denies or V2 permission array are added.
+        for pointer in ["/permission", "/agent/plan/permission", "/agent/build/permission", "/agent/custom/permission"] {
+            let permission = parsed.pointer(pointer).unwrap();
+            for key in ["bash", "bash *", "edit", "edit *", "task", "task *"] {
+                assert!(permission.get(key).is_none(), "{pointer} must not add reviewer-only {key}: {parsed}");
+            }
+        }
+        assert!(parsed.get("permissions").is_none(), "non-reviewer Plan V2 array unchanged: {parsed}");
+        assert!(parsed.get("mode").is_none(), "non-reviewer Plan mode entries unchanged: {parsed}");
 
         // (c) Plan-delegated host tools are still allowed on the final post-connection config.
         let server_name = "pandacode_architect_0123456789abcdef";

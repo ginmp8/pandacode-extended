@@ -141,19 +141,29 @@ fn scan_agents(cwd: &Path, home: &Path, homes: &Homes, include_project: bool, en
     };
     let xdg = env.and_then(|env| env.iter().find(|(key, _)| key == "XDG_CONFIG_HOME").map(|(_, value)| PathBuf::from(value)))
         .or_else(|| homes.xdg_config.clone()).filter(|path| path.is_absolute());
-    let mut config_dirs = vec![xdg.unwrap_or_else(|| home.join(".config")).join("opencode")];
-    config_dirs.extend(
-        homes
-            .configured
-            .get("opencode")
-            .into_iter()
-            .flatten()
-            .cloned(),
-    );
-    config_dirs.push(home.join(".opencode"));
     let configured_dir = env.and_then(|env| env.iter().find(|(key, _)| key == "OPENCODE_CONFIG_DIR").map(|(_, value)| PathBuf::from(value)))
         .or_else(|| env.is_none().then(|| std::env::var_os("OPENCODE_CONFIG_DIR").map(PathBuf::from)).flatten());
-    if let Some(dir) = configured_dir.filter(|p| p.is_absolute()) { config_dirs.push(dir); }
+    let mut config_dirs = Vec::new();
+    if let Some(dir) = configured_dir.filter(|p| p.is_absolute()) {
+        // OpenCode 2.7.0 resolves one global config directory: OPENCODE_CONFIG_DIR replaces the
+        // XDG/HOME default rather than adding to it.
+        config_dirs.push(dir);
+    } else {
+        // Explicit XDG_CONFIG_HOME replaces the default HOME/.config/opencode directory.
+        config_dirs.push(xdg.unwrap_or_else(|| home.join(".config")).join("opencode"));
+    }
+    if env.is_none() {
+        config_dirs.extend(
+            homes
+                .configured
+                .get("opencode")
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+    }
+    // The home .opencode source is scanned separately from the resolved global config directory.
+    config_dirs.push(home.join(".opencode"));
     for dir in &config_dirs {
         read_dir_agents(dir, &mut add);
     }
@@ -369,12 +379,15 @@ mod tests {
         let repo = f.0.join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::create_dir_all(home.join(".config/opencode/agents")).unwrap();
+        fs::create_dir_all(home.join(".opencode/agents")).unwrap();
+        fs::write(home.join(".opencode/agents/home-dot-opencode-agent.md"), "x").unwrap();
         fs::write(repo.join("opencode.json"), "invalid project config").unwrap();
         fs::write(home.join(".config/opencode/opencode.json"), r#"{"agents":{"global-map":{}},"mode":{"global-plan":{}}}"#).unwrap();
         let native = native_agents(&home, &Homes::default());
         assert!(native.complete);
         assert!(native.names.contains("global-map"));
         assert!(native.names.contains("global-plan"));
+        assert!(native.names.contains("home-dot-opencode-agent"));
         assert!(!native.names.contains("project-only"));
         let saved_config = home.join("saved-opencode.json");
         fs::write(&saved_config, r#"{"agent":{"saved-file-agent":{}}}"#).unwrap();
@@ -388,9 +401,12 @@ mod tests {
         let saved_home = f.0.join("saved-home");
         fs::create_dir_all(saved_home.join(".config/opencode")).unwrap();
         fs::write(saved_home.join(".config/opencode/opencode.json"), r#"{"agent":{"saved-home-agent":{}}}"#).unwrap();
+        fs::create_dir_all(saved_home.join(".opencode/agents")).unwrap();
+        fs::write(saved_home.join(".opencode/agents/saved-dot-opencode-agent.md"), "x").unwrap();
         let home_env = vec![("HOME".to_owned(), saved_home.to_string_lossy().into_owned())];
         let home_scan = native_agents_with_env(&home, &Homes::default(), &home_env);
         assert!(home_scan.complete && home_scan.names.contains("saved-home-agent"));
+        assert!(home_scan.names.contains("saved-dot-opencode-agent"));
         let saved_xdg = f.0.join("saved-xdg");
         fs::create_dir_all(saved_xdg.join("opencode/agents")).unwrap();
         fs::write(saved_xdg.join("opencode/agents/saved-xdg-agent.md"), "x").unwrap();
@@ -400,6 +416,22 @@ mod tests {
         ];
         let xdg_scan = native_agents_with_env(&home, &Homes::default(), &xdg_env);
         assert!(xdg_scan.complete && xdg_scan.names.contains("saved-xdg-agent"));
+        assert!(xdg_scan.names.contains("home-dot-opencode-agent"), "home .opencode is scanned separately");
+        assert!(!xdg_scan.names.contains("global-map") && !xdg_scan.names.contains("global-plan"),
+            "explicit XDG_CONFIG_HOME excludes default HOME/.config/opencode");
+        let saved_dir = f.0.join("saved-dir");
+        fs::create_dir_all(saved_dir.join("agents")).unwrap();
+        fs::write(saved_dir.join("agents/saved-dir-agent.md"), "x").unwrap();
+        let dir_env = vec![
+            ("HOME".to_owned(), home_value.clone()),
+            ("XDG_CONFIG_HOME".to_owned(), saved_xdg.to_string_lossy().into_owned()),
+            ("OPENCODE_CONFIG_DIR".to_owned(), saved_dir.to_string_lossy().into_owned()),
+        ];
+        let dir_scan = native_agents_with_env(&home, &Homes::default(), &dir_env);
+        assert!(dir_scan.complete && dir_scan.names.contains("saved-dir-agent"));
+        assert!(dir_scan.names.contains("home-dot-opencode-agent"));
+        assert!(!dir_scan.names.contains("saved-xdg-agent"), "OPENCODE_CONFIG_DIR replaces XDG global directory");
+        assert!(!dir_scan.names.contains("global-map"), "OPENCODE_CONFIG_DIR replaces HOME/.config too");
         let saved_content_env = vec![
             ("HOME".to_owned(), home_value.clone()),
             ("OPENCODE_CONFIG_CONTENT".to_owned(), r#"{"agents":{"saved-content-agent":{}}}"#.into()),

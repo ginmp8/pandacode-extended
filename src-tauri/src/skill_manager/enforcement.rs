@@ -494,13 +494,41 @@ fn deny_everywhere(
     fn deny(object: &mut Object, names: &[&String]) {
         deny_rules(object.child("permission").object(true), names);
     }
+    fn deny_v2(object: &mut Object, names: &[&String]) {
+        let Some((_, Json::Other(serde_json::Value::Array(rows)))) =
+            object.0.iter_mut().find(|(key, _)| key == "permissions")
+        else {
+            return;
+        };
+        // V2 permission rows are ordered across config sources and the last matching rule
+        // wins. Append the skill denies after every inherited allow row.
+        for name in names {
+            rows.push(serde_json::json!({"action":"skill","resource":(*name).clone(),"effect":"deny"}));
+        }
+        for name in names {
+            rows.push(serde_json::json!({"action":"skill","resource":trailing_key(name),"effect":"deny"}));
+        }
+    }
     deny(&mut config, names);
+    deny_v2(&mut config, names);
     let agents = config.child("agent").object(false);
     for name in known_agents {
         agents.child(name).object(false);
     }
     for (_, agent) in &mut agents.0 {
         deny(agent.object(false), names);
+    }
+    if let Some((_, Json::Object(modes))) = config.0.iter_mut().find(|(key, _)| key == "mode") {
+        for (_, entry) in &mut modes.0 {
+            deny(entry.object(false), names);
+        }
+    }
+    if let Some((_, Json::Object(agents))) = config.0.iter_mut().find(|(key, _)| key == "agents") {
+        for (_, entry) in &mut agents.0 {
+            if let Json::Object(entry) = entry {
+                deny_v2(entry, names);
+            }
+        }
     }
     serde_json::to_string(&config).expect("OpenCode configuration")
 }

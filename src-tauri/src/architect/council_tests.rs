@@ -42,7 +42,7 @@ fn optional_reviewer_skills_only_apply_to_explicit_unique_bot_assignments() {
 fn selected_roster_skill_preflight_fails_closed_for_legacy_and_composed_rosters() {
     let (store, team) = fixture();
     let project = store.session(&team.session_id).unwrap().project_id;
-    for (id, skills) in [("bot-a", vec!["review-me"]), ("bot-b", Vec::<String>::new())] {
+    for (id, skills) in [("bot-a", vec!["review-me"]), ("bot-b", Vec::<&str>::new())] {
         store.db.execute(
             "INSERT INTO bots(id,name,role,instructions,goals,soul,project_id,provider,model,mode,created_at,updated_at,skills) VALUES(?1,?1,'Reviewer','Review','','',?2,'opencode','test-model','full',1,1,?3)",
             params![id, project, serde_json::json!(skills).to_string()],

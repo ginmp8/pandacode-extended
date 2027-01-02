@@ -591,7 +591,7 @@ async fn start(mut config: RunConfig, tools: Vec<Value>, approval_tools: HashSet
             return Ok(ControlFlow::Break(0));
         }
         let mut command = provider_command(&config.provider, &path)?;
-        configure_command_with_skills(&mut command, &config, &disabled);
+        configure_command_with_skills(&mut command, &config, &disabled)?;
         if let Some(connection) = &connection {
             connection.apply(&mut command);
         }

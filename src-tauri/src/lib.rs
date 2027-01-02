@@ -7492,7 +7492,7 @@ fn task_run_config(session: Session, cwd: PathBuf, team_worker: bool) -> RunConf
         mode: session.mode,
         reviewer_boundary: false,
         reviewer_policy: None,
-        native_reviewer_host: None,
+        native_reviewer_host: None, native_reviewer_skills: None,
         cwd,
         resume_id: session.resume_id,
         prompt: String::new(),
@@ -7882,6 +7882,9 @@ fn prepare_task_run_locked(
         }
     };
     let reviewer_boundary = reviewer_policy.is_some();
+    let native_reviewer_skills = if reviewer_boundary {
+        architect::reviewer_native_skills(store, &session_id, admission.team.as_ref()).map_err(restore)?
+    } else { None };
     let restore_stage = maintenance.then(|| session.task_stage.clone());
     let previous_auto_title = previous_auto_title.filter(|_| restore_stage.is_none());
     let cloud = session.cloud.is_some();
@@ -7902,7 +7905,7 @@ fn prepare_task_run_locked(
         mode: effective_mode,
         reviewer_boundary,
         reviewer_policy,
-        native_reviewer_host: None,
+        native_reviewer_host: None, native_reviewer_skills,
         prompt,
         images,
         skill: if reviewer_boundary { None } else { skill },
@@ -8026,7 +8029,7 @@ fn prepare_cloud_attach(
         mode: session.mode,
         reviewer_boundary: false,
         reviewer_policy: None,
-        native_reviewer_host: None,
+        native_reviewer_host: None, native_reviewer_skills: None,
         no_fresh_resume_fallback: false,
         install_lock,
         auto_retry: false,

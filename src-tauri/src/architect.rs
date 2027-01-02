@@ -5223,6 +5223,58 @@ pub(crate) fn native_child_coordinator_admitted(store: &Store, child_session_id:
     }))
 }
 
+pub(crate) fn reviewer_native_skills(
+    store: &Store, sid: &str, admission: Option<&Admission>,
+) -> Result<Option<crate::skills::reviewer::NativeSkillAccess>> {
+    let Some(admission) = admission else { return Ok(None) };
+    if reviewer_policy_with_executable(store, sid, Some(admission), true)?.is_none() { return Ok(None); }
+    let binding = if admission.parent == sid {
+        let link = validate_council_child_link(store, sid)?;
+        if let Some(link) = &link {
+            let root = load(store, &link.root_session_id)?
+                .ok_or("reviewer_session_mismatch: nested Council root task is missing.")?;
+            bot_reviewers::validate_frozen_seat_for_task(store, &root.session_id, &link.binding, true)?;
+        }
+        link.map(|link| link.binding)
+    } else {
+        let team = load(store, &admission.parent)?.ok_or("Reviewer team unavailable.")?;
+        let worker = team.workers.iter().find(|worker| worker.session_id == sid).ok_or("Reviewer worker unavailable.")?;
+        if worker.council.is_none() || !worker.read_only { return Ok(None); }
+        if let Some(binding) = worker.reviewer_binding.as_ref() {
+            binding.validate(&team, worker)?;
+            validate_current_reviewer_authority(store, &team, binding)?;
+            bot_reviewers::validate_frozen_seat_for_task(store, &team.session_id, binding, true)?;
+        }
+        worker.reviewer_binding.clone()
+    };
+    match binding.and_then(|b| b.snapshot.skills) {
+        Some(skills) => native_skill_access(&skills),
+        None => Ok(None),
+    }
+}
+
+/// Native skill access is confined to the trusted library staging root whenever
+/// any frozen native pin exists; receipts without native pins require no app data.
+fn native_skill_access(
+    skills: &crate::skills::reviewer::ReviewerSkills,
+) -> Result<Option<crate::skills::reviewer::NativeSkillAccess>> {
+    if !skills.pins.iter().any(|pin| pin.delivery_mode == "native_skills") {
+        return skills.native_access();
+    }
+    let stage_root = crate::skills::reviewer::trusted_stage_root()?;
+    native_skill_access_with_stage_root(skills, &stage_root)
+}
+
+fn native_skill_access_with_stage_root(
+    skills: &crate::skills::reviewer::ReviewerSkills,
+    stage_root: &std::path::Path,
+) -> Result<Option<crate::skills::reviewer::NativeSkillAccess>> {
+    if !skills.pins.iter().any(|pin| pin.delivery_mode == "native_skills") {
+        return skills.native_access();
+    }
+    skills.native_access_confined(stage_root)
+}
+
 pub(crate) fn reviewer_policy(
     store: &Store,
     sid: &str,
@@ -5271,6 +5323,15 @@ fn reviewer_policy_with_executable(
         {
             return Err(
                 "read_only_policy_violation: nested Council parent is no longer active.".into(),
+            );
+        }
+        bot_reviewers::validate_frozen_seat_for_task(store, &root.session_id, &link.binding, check_executable)?;
+        if link.binding.snapshot.bot_context.as_ref().is_some_and(|ctx| !ctx.skill_ids.is_empty())
+            && link.binding.snapshot.skills.is_none()
+        {
+            return Err(
+                "reviewer_skill_unavailable: selected bot skills have no frozen native receipt."
+                    .into(),
             );
         }
         let policy = link.binding.snapshot.tool_policy.clone();
@@ -6087,12 +6148,14 @@ pub async fn architect_configure(
 ) -> Result<Option<ArchitectReadSnapshot>> {
     // Its wake may lift a held lead: a tab's or a phone's (`attended: false`) goes on unattended.
     crate::turn_origin::resume_team(&session_id, attended);
-    let changed = configure_state(
+    let library = crate::skills::library(&app).ok();
+    let changed = configure_state_with_library(
         &state,
         &session_id,
         config,
         architect,
         profile_id.as_deref(),
+        library.as_ref(),
     )?;
     if let Some(team) = &changed {
         emit(&app, team);
@@ -6110,12 +6173,13 @@ pub async fn architect_configure(
 /// Native source of truth for Council bot eligibility. No changes to bot state.
 #[tauri::command]
 pub async fn architect_council_reviewer_options(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<Value>> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_mirror(&store, &session_id)?;
-    bot_reviewers::options(&store, &session_id)
+    bot_reviewers::options(&app, &store, &session_id)
 }
 /// Turns Council on or off, or changes it, at once, including during a run.
 #[tauri::command]
@@ -6131,6 +6195,13 @@ pub async fn architect_set_council(
     if council.is_some() {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         refuse_install_team(&store, &session_id)?;
+        if let Some(config) = council.as_ref() {
+            config.validate()?;
+            let library = if bot_reviewers::selected_roster_has_skills(&store, config)? {
+                crate::skills::library(&app).ok()
+            } else { None };
+            bot_reviewers::preflight_selected_roster(&store, config, library.as_ref())?;
+        }
     }
     let team = council::set(&state, &session_id, council)?;
     emit(&app, &team);
@@ -6317,12 +6388,48 @@ pub(crate) fn refuse_mirror(store: &Store, session_id: &str) -> Result<()> {
         None => Ok(()),
     }
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn configure_state(
     state: &AppState,
     session_id: &str,
     config: Option<TeamConfig>,
     architect: Option<profiles::ModelSelection>,
     profile_id: Option<&str>,
+) -> Result<Option<TeamSnapshot>> {
+    configure_state_inner(state, session_id, config, architect, profile_id, None, true)
+}
+
+fn configure_state_with_library(
+    state: &AppState,
+    session_id: &str,
+    config: Option<TeamConfig>,
+    architect: Option<profiles::ModelSelection>,
+    profile_id: Option<&str>,
+    library: Option<&crate::skills::Library>,
+) -> Result<Option<TeamSnapshot>> {
+    configure_state_inner(state, session_id, config, architect, profile_id, library, true)
+}
+
+#[cfg(test)]
+fn configure_state_for_test(
+    state: &AppState,
+    session_id: &str,
+    config: Option<TeamConfig>,
+    architect: Option<profiles::ModelSelection>,
+    profile_id: Option<&str>,
+    library: Option<&crate::skills::Library>,
+) -> Result<Option<TeamSnapshot>> {
+    configure_state_inner(state, session_id, config, architect, profile_id, library, false)
+}
+
+fn configure_state_inner(
+    state: &AppState,
+    session_id: &str,
+    config: Option<TeamConfig>,
+    architect: Option<profiles::ModelSelection>,
+    profile_id: Option<&str>,
+    library: Option<&crate::skills::Library>,
+    check_executable: bool,
 ) -> Result<Option<TeamSnapshot>> {
     if let Some(c) = &config {
         c.validate()?;
@@ -6422,7 +6529,8 @@ pub(super) fn configure_state(
     let incoming = with_per_task_modes(config.clone(), &team.config);
     bot_reviewers::allow_roster_change(&team, &incoming.council)?;
     if let Some(council) = &incoming.council {
-        bot_reviewers::validate_roster(&store, session_id, council)?;
+        validate_roster_for_setup(&store, session_id, council, check_executable)?;
+        bot_reviewers::preflight_selected_roster(&store, council, library)?;
     }
     let used: bool = store
         .db
@@ -6445,7 +6553,7 @@ pub(super) fn configure_state(
             || with_per_task_modes(setup.config.clone(), &team.config) != team.config)
             .then_some(setup.clone());
     } else {
-        apply_setup(&store, &mut team, &setup)?;
+        apply_setup_inner(&store, &mut team, &setup, library, check_executable)?;
         if team.config.design_mode.is_some()
             && (fresh || had_no_design_mode || team.design_since == 0)
         {
@@ -6509,15 +6617,57 @@ fn with_per_task_modes(mut config: TeamConfig, current: &TeamConfig) -> TeamConf
     }
     config
 }
+fn validate_roster_for_setup(
+    store: &Store,
+    session_id: &str,
+    council: &CouncilConfig,
+    check_executable: bool,
+) -> Result<()> {
+    if check_executable {
+        return bot_reviewers::validate_roster(store, session_id, council);
+    }
+    #[cfg(test)]
+    {
+        bot_reviewers::validate_roster_for_test(store, session_id, council)
+    }
+    #[cfg(not(test))]
+    {
+        bot_reviewers::validate_roster(store, session_id, council)
+    }
+}
+
 /// Caller holds the agent registry and a database transaction. Assignment sessions
 /// carry their own immutable selection, including queued workers and follow-ups.
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_setup(store: &Store, team: &mut TeamSnapshot, setup: &profiles::TeamSetup) -> Result<()> {
+    apply_setup_inner(store, team, setup, None, true)
+}
+
+#[cfg(test)]
+fn apply_setup_for_test(
+    store: &Store,
+    team: &mut TeamSnapshot,
+    setup: &profiles::TeamSetup,
+    library: Option<&crate::skills::Library>,
+    check_executable: bool,
+) -> Result<()> {
+    apply_setup_inner(store, team, setup, library, check_executable)
+}
+
+fn apply_setup_inner(
+    store: &Store,
+    team: &mut TeamSnapshot,
+    setup: &profiles::TeamSetup,
+    library: Option<&crate::skills::Library>,
+    check_executable: bool,
+) -> Result<()> {
     refuse_install_team(store, &team.session_id)?;
     setup.validate()?;
     let incoming = with_per_task_modes(setup.config.clone(), &team.config);
     bot_reviewers::allow_roster_change(team, &incoming.council)?;
     if let Some(council) = &incoming.council {
-        bot_reviewers::validate_roster(store, &team.session_id, council)?;
+        validate_roster_for_setup(store, &team.session_id, council, check_executable)?;
+        bot_reviewers::preflight_selected_roster(store, council, library)?;
     }
     bot_reviewers::recover_roster_change(team, &incoming.council);
     let session = store.session(&team.session_id)?;
@@ -6537,11 +6687,45 @@ fn apply_setup(store: &Store, team: &mut TeamSnapshot, setup: &profiles::TeamSet
 
 /// Only call while holding the agent registry and after the parent process exits.
 /// Does not schedule a turn or change reservations, generations, or review cursors.
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_pending_setup(
     store: &Store,
     agents: &std::collections::HashMap<String, crate::RunningAgent>,
     team: &mut TeamSnapshot,
     design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+) -> Result<bool> {
+    apply_pending_setup_inner(store, agents, team, design_summary, None, true)
+}
+
+fn apply_pending_setup_with_library(
+    store: &Store,
+    agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    team: &mut TeamSnapshot,
+    design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+    library: Option<&crate::skills::Library>,
+) -> Result<bool> {
+    apply_pending_setup_inner(store, agents, team, design_summary, library, true)
+}
+
+#[cfg(test)]
+fn apply_pending_setup_for_test(
+    store: &Store,
+    agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    team: &mut TeamSnapshot,
+    design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+    library: Option<&crate::skills::Library>,
+    check_executable: bool,
+) -> Result<bool> {
+    apply_pending_setup_inner(store, agents, team, design_summary, library, check_executable)
+}
+
+fn apply_pending_setup_inner(
+    store: &Store,
+    agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    team: &mut TeamSnapshot,
+    design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+    library: Option<&crate::skills::Library>,
+    check_executable: bool,
 ) -> Result<bool> {
     let Some(setup) = team.pending_setup.clone() else {
         return Ok(false);
@@ -6551,7 +6735,7 @@ fn apply_pending_setup(
         .db
         .unchecked_transaction()
         .map_err(|e| e.to_string())?;
-    apply_setup(store, team, &setup)?;
+    apply_setup_inner(store, team, &setup, library, check_executable)?;
     if team.config.design_mode.is_some() && (had_no_design_mode || team.design_since == 0) {
         design_mode::init_cycle(team, design_summary);
     }
@@ -6637,12 +6821,14 @@ pub(crate) async fn architect_start_from(
     origin: Origin,
 ) -> Result<()> {
     text_check(&text)?;
-    let (team, admission) = match admit_lead_send(
+    let library = crate::skills::library(&app).ok();
+    let (team, admission) = match admit_lead_send_with_library(
         &state,
         &session_id,
         &text,
         image_ids.clone(),
         expected_project.as_deref(),
+        library.as_ref(),
     )
     .await?
     {
@@ -6677,6 +6863,7 @@ pub(crate) enum LeadSend {
     Team(Box<TeamSnapshot>, Admission),
 }
 /// Decides what a message to the lead is. This comes first: `start_state` ends the old objective.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn admit_lead_send(
     state: &AppState,
     session_id: &str,
@@ -6684,19 +6871,42 @@ pub(crate) async fn admit_lead_send(
     image_ids: Option<Vec<String>>,
     expected_project: Option<&str>,
 ) -> Result<LeadSend> {
+    admit_lead_send_with_library(state, session_id, text, image_ids, expected_project, None).await
+}
+
+async fn admit_lead_send_with_library(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+    image_ids: Option<Vec<String>>,
+    expected_project: Option<&str>,
+    library: Option<&crate::skills::Library>,
+) -> Result<LeadSend> {
     if let Some(command) = crate::team_maintenance_command(state, session_id, text).await? {
         return Ok(LeadSend::Maintenance(command));
     }
-    let (team, admission) = start_state(state, session_id, text, image_ids, expected_project)?;
+    let (team, admission) = start_state_with_library(state, session_id, text, image_ids, expected_project, library)?;
     Ok(LeadSend::Team(Box::new(team), admission))
 }
 /// Begin a new objective for an idle team and reserve the architect's first turn.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn start_state(
     state: &AppState,
     session_id: &str,
     text: &str,
     image_ids: Option<Vec<String>>,
     expected_project: Option<&str>,
+) -> Result<(TeamSnapshot, Admission)> {
+    start_state_with_library(state, session_id, text, image_ids, expected_project, None)
+}
+
+fn start_state_with_library(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+    image_ids: Option<Vec<String>>,
+    expected_project: Option<&str>,
+    library: Option<&crate::skills::Library>,
 ) -> Result<(TeamSnapshot, Admission)> {
     // Before any state changes: an objective no run could take leaves the old one untouched.
     text_check(text)?;
@@ -6745,7 +6955,7 @@ pub(crate) fn start_state(
         worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
     }
     let was_completed = team.status == "completed";
-    apply_pending_setup(&store, &agents, &mut team, design_summary)?;
+    apply_pending_setup_with_library(&store, &agents, &mut team, design_summary, library)?;
     team.status = "running".into();
     team.round = 1;
     team.generation += 1;
@@ -6862,9 +7072,10 @@ pub async fn architect_control(
     }
     // Right after Pause or Stop the old agents can still be exiting; give them a moment
     // instead of refusing the Resume the user just clicked.
+    let library = crate::skills::library(&app).ok();
     let mut attempts = 0;
     let team = loop {
-        match control_state(&state, &session_id, &action) {
+        match control_state_with_library(&state, &session_id, &action, library.as_ref()) {
             Err(error) if error == AGENTS_STOPPING && attempts < 50 => {
                 attempts += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -7034,7 +7245,17 @@ fn cancel_nested_child_team(
     save(store, &mut child)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) -> Result<TeamSnapshot> {
+    control_state_with_library(state, session_id, action, None)
+}
+
+fn control_state_with_library(
+    state: &AppState,
+    session_id: &str,
+    action: &str,
+    library: Option<&crate::skills::Library>,
+) -> Result<TeamSnapshot> {
     let captured_design = design_mode::read_checkout_summary(state, session_id, false);
     let team = {
         let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
@@ -7145,7 +7366,7 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
                         return Err("child_council_revoked: persisted child ownership cannot be authenticated; start a fresh Council cycle.".into());
                     }
                 }
-                apply_pending_setup(&store, &agents, &mut team, design_summary)?;
+                apply_pending_setup_with_library(&store, &agents, &mut team, design_summary, library)?;
                 team.generation += 1;
                 team.status = "running".into();
                 team.error = None;
@@ -11159,13 +11380,14 @@ fn fail_blocked(team: &mut TeamSnapshot, readiness: &mut WaveReadiness, direct: 
 }
 fn reserve_native_wave(app: &tauri::AppHandle, limit: usize) -> Result<Vec<ScheduledLaunch>> {
     let epoch = crate::tray::open_epoch();
+    let library = crate::skills::library(app).ok();
     let mut native_roots = HashSet::new();
-    let action = reserve_runnable_wave(&app.state::<AppState>(), limit, read_scheduler_workspace_roots, &mut |team| {
+    let action = reserve_runnable_wave_with_library(&app.state::<AppState>(), limit, read_scheduler_workspace_roots, &mut |team| {
         emit(app, team);
         if team.superagent_review.is_some() && !active(&team.status) {
             native_roots.insert(team.session_id.clone());
         }
-    });
+    }, library.as_ref());
     // The scheduler can settle a composed root without a new provider callback.
     // Only inspect a persisted root, after Agents and Store have been released.
     if let Some(epoch) = epoch {
@@ -11335,6 +11557,7 @@ fn next_action_state_with_checkout(
     Ok(reserve_runnable_wave_with_checkout(state, 1, read_scheduler_workspace_roots, notify, Some(&checkout))?.pop().map(|scheduled| scheduled.launch))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn reserve_runnable_wave(
     state: &AppState,
     limit: usize,
@@ -11344,14 +11567,36 @@ fn reserve_runnable_wave(
     reserve_runnable_wave_with_checkout(state, limit, read_roots, notify, None)
 }
 
+fn reserve_runnable_wave_with_library(
+    state: &AppState,
+    limit: usize,
+    read_roots: impl FnMut(&AppState) -> ResolvedRoots,
+    notify: &mut impl FnMut(&TeamSnapshot),
+    library: Option<&crate::skills::Library>,
+) -> Result<Vec<ScheduledLaunch>> {
+    reserve_runnable_wave_with_checkout_and_library(state, limit, read_roots, notify, None, library)
+}
+
 type CheckoutOverride<'a> = dyn Fn(&Store, &str) -> Result<std::path::PathBuf> + 'a;
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn reserve_runnable_wave_with_checkout(
+    state: &AppState,
+    limit: usize,
+    read_roots: impl FnMut(&AppState) -> ResolvedRoots,
+    notify: &mut impl FnMut(&TeamSnapshot),
+    checkout_override: Option<&CheckoutOverride<'_>>,
+) -> Result<Vec<ScheduledLaunch>> {
+    reserve_runnable_wave_with_checkout_and_library(state, limit, read_roots, notify, checkout_override, None)
+}
+
+fn reserve_runnable_wave_with_checkout_and_library(
     state: &AppState,
     limit: usize,
     mut read_roots: impl FnMut(&AppState) -> ResolvedRoots,
     notify: &mut impl FnMut(&TeamSnapshot),
     checkout_override: Option<&CheckoutOverride<'_>>,
+    library: Option<&crate::skills::Library>,
 ) -> Result<Vec<ScheduledLaunch>> {
     // Resting teams are never scanned, so a lead turn that ends — or a restart — with workers
     // still queued would strand them: rejoin ready teams to the scan below and settle
@@ -11414,7 +11659,7 @@ fn reserve_runnable_wave_with_checkout(
                 continue;
             }
             // One team's bad state or failed save must not stop scheduling for every other team.
-            match team_action(
+            match team_action_with_library(
                 &store,
                 &agents,
                 &teams,
@@ -11429,6 +11674,7 @@ fn reserve_runnable_wave_with_checkout(
                 design_summary,
                 notify,
                 checkout_override,
+                library,
             ) {
                 Ok(wave) if !wave.is_empty() => return Ok(wave),
                 Ok(_) => {}
@@ -11573,6 +11819,7 @@ fn read_team_workspace_paths<'a>(
 }
 /// One worker wave or a single lead turn for the oldest runnable team.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn team_action<'a>(
     store: &Store,
     agents: &std::collections::HashMap<String, crate::RunningAgent>,
@@ -11588,6 +11835,30 @@ fn team_action<'a>(
     design_summary: Option<&crate::design::DesignWorkspaceSummary>,
     notify: &mut impl FnMut(&TeamSnapshot),
     checkout_override: Option<&CheckoutOverride<'_>>,
+) -> Result<Vec<ScheduledLaunch>> {
+    team_action_with_library(
+        store, agents, teams, resolved_roots, team_paths, team_scopes, limit, original,
+        captured_design, checkout_probed, needs_reprobe, design_summary, notify, checkout_override, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn team_action_with_library<'a>(
+    store: &Store,
+    agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    teams: &'a [TeamSnapshot],
+    resolved_roots: &ResolvedRoots,
+    team_paths: &std::cell::OnceCell<std::collections::HashMap<&'a str, WorkspacePaths>>,
+    team_scopes: &[std::cell::OnceCell<Option<TeamReservations>>],
+    limit: usize,
+    original: &TeamSnapshot,
+    captured_design: Option<&design_mode::CapturedSummary>,
+    checkout_probed: bool,
+    needs_reprobe: &mut bool,
+    design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+    notify: &mut impl FnMut(&TeamSnapshot),
+    checkout_override: Option<&CheckoutOverride<'_>>,
+    library: Option<&crate::skills::Library>,
 ) -> Result<Vec<ScheduledLaunch>> {
     let mut team = original.clone();
     refuse_install_team(store, &team.session_id)?;
@@ -11623,7 +11894,7 @@ fn team_action<'a>(
     }
     // One team's missing folder or bad setup must not stop scheduling for every other team.
     if !agents.contains_key(&team.session_id) {
-        match apply_pending_setup(store, agents, &mut team, design_summary) {
+        match apply_pending_setup_with_library(store, agents, &mut team, design_summary, library) {
             Ok(true) => notify(&team),
             Ok(false) => {}
             Err(error) => {
@@ -12907,7 +13178,8 @@ pub(crate) fn completed<'a>(
     agents: &std::collections::HashMap<String, crate::RunningAgent>,
     mode_gate: Option<&crate::task_mode_gate::WriteGuard>,
 ) {
-    completed_with_agents(
+    let library = crate::skills::library(app).ok();
+    completed_with_agents_inner(
         &app.state::<AppState>(),
         agents,
         mode_gate,
@@ -12917,6 +13189,7 @@ pub(crate) fn completed<'a>(
         stopped,
         end,
         &mut |team| emit(app, team),
+        library.as_ref(),
     );
     wake(app.clone());
 }
@@ -13066,6 +13339,24 @@ fn completed_with_agents<'a>(
     stopped: bool,
     end: impl Into<RunEnd<'a>>,
     notify: &mut impl FnMut(&TeamSnapshot),
+) {
+    completed_with_agents_inner(
+        state, agents, mode_gate, sid, admission, successful, stopped, end, notify, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn completed_with_agents_inner<'a>(
+    state: &AppState,
+    agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    mode_gate: Option<&crate::task_mode_gate::WriteGuard>,
+    sid: &str,
+    admission: Option<&Admission>,
+    successful: bool,
+    stopped: bool,
+    end: impl Into<RunEnd<'a>>,
+    notify: &mut impl FnMut(&TeamSnapshot),
+    library: Option<&crate::skills::Library>,
 ) {
     // The launch's prompt record is needed only by an effort relaunch here; it goes when this run
     // settles, however that is (completed, failed, abandoned, or a team torn down meanwhile).
@@ -13354,7 +13645,7 @@ fn completed_with_agents<'a>(
                 // Pause/stop invalidates admissions before the process exits. Its
                 // selected setup still belongs to this task and must survive it.
                 if !agents.contains_key(&team.session_id) {
-                    match apply_pending_setup(&store, agents, &mut team, None) {
+                    match apply_pending_setup_with_library(&store, agents, &mut team, None, library) {
                         Ok(true) => notify(&team),
                         Ok(false) => {}
                         Err(error) => eprintln!("Applying pending team setup: {error}"),

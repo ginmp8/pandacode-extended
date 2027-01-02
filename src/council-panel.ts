@@ -30,7 +30,8 @@ export type CouncilHost = {
 };
 
 type Field = 'target' | 'maxRounds' | 'reviewers';
-type ReviewerBot = { id: string; name: string; role: string; provider: ProviderId; model: string; paused: boolean; skills?: string[]; available?: boolean; reason?: string | null };
+type ReviewerSkillIssue = { id: string; reason: string };
+type ReviewerBot = { id: string; name: string; role: string; provider: ProviderId; model: string; paused: boolean; skills?: string[]; available?: boolean; reason?: string | null; skillIssues?: ReviewerSkillIssue[]; skillPreflightError?: string | null; skillPreflightFatal?: boolean };
 type ReviewerSelection = { selected: boolean; ids: string[]; idsEdited?: boolean; optionalSkills?: string[]; checkSkills?: string[]; scoped?: boolean; fileScope?: string; authorizationId?: string };
 type CompositionPanelDraft = { value: CouncilComposition; enabled: boolean; botsEnabled: boolean; reviewers: Map<string, SelectedCouncilReviewer> };
 const FIELDS: readonly { key: Field; label: string; options: readonly number[]; name(value: number): string }[] = [
@@ -53,6 +54,75 @@ const NOTE_NO_TEAM = 'Starts a team; these become your defaults.';
 const AUTO = 'Auto: the lead picks reviewers for the work';
 /** Every refusal reads the same in the panel, the strip and announcements. */
 const notChanged = (reason: string): string => `Council was not changed: ${reason}`;
+const skillSentence = (value: string): string => { const text = value.trim(); return /[.!?]$/.test(text) ? text : `${text}.`; };
+/** Mandatory native skill preflight failures for the selected bots; optional skills are skipped unless the failure is fatal. */
+function reviewerSkillBlockers(bots: readonly ReviewerBot[], ids: readonly string[], optionalSkillIds: readonly string[] = []): string[] {
+  const optional = new Set(optionalSkillIds), blockers: string[] = [];
+  for (const id of ids) {
+    const bot = bots.find(item => item.id === id);
+    if (!bot) continue;
+    const name = bot.name || bot.id;
+    const fatal = bot.skillPreflightFatal === true;
+    const issues = Array.isArray(bot.skillIssues) ? bot.skillIssues : [];
+    for (const issue of issues) {
+      const skillId = String(issue.id ?? '');
+      if (!fatal && optional.has(skillId)) continue;
+      const reason = skillSentence(String(issue.reason ?? ''));
+      blockers.push(fatal
+        ? `${name}: ${skillId} — ${reason} Skills Library unavailable · cannot be skipped.`
+        : `${name}: ${skillId} — ${reason} Mark it optional to skip it, or fix/replace the skill before starting Council.`);
+    }
+    const assigned = Array.isArray(bot.skills) ? bot.skills : [];
+    const error = typeof bot.skillPreflightError === 'string' ? bot.skillPreflightError.trim() : '';
+    // Combined-only errors block until an assigned skill is marked optional; dispatch then re-preflights the exact mandatory set.
+    // A fatal Skills Library failure can never be skipped by marking a skill optional.
+    if (issues.length === 0 && error && assigned.length > 0 && (fatal || !assigned.some(skill => optional.has(skill)))) {
+      blockers.push(fatal
+        ? `${name}: ${skillSentence(error)} Skills Library unavailable · cannot be skipped.`
+        : `${name}: ${skillSentence(error)} Mark a blocked skill optional to skip it, or fix/replace the skills before starting Council.`);
+    }
+    if (fatal && issues.length === 0 && !error && assigned.length > 0) {
+      blockers.push(`${name}: Skills Library unavailable · cannot be skipped.`);
+    }
+  }
+  return blockers;
+}
+/** Inert text warnings for selected-bot skill preflight failures; every native value is escaped. */
+function reviewerSkillWarningsHtml(bots: readonly ReviewerBot[], ids: readonly string[], optionalSkillIds: readonly string[] = []): string {
+  const optional = new Set(optionalSkillIds);
+  return bots.filter(bot => ids.includes(bot.id)).map(bot => {
+    const fatal = bot.skillPreflightFatal === true;
+    const issues = Array.isArray(bot.skillIssues) ? bot.skillIssues : [];
+    const assigned = Array.isArray(bot.skills) ? bot.skills : [];
+    const error = typeof bot.skillPreflightError === 'string' ? bot.skillPreflightError.trim() : '';
+    if (!issues.length && !error && !(fatal && assigned.length > 0)) return '';
+    const issueBlocking = issues.some(issue => !optional.has(String(issue.id ?? '')));
+    // Per-skill issues own blocking; a combined preflight error is independently blocking only when no per-skill issue exists
+    // and no assigned skill is marked optional. A fatal library failure is never skipped. Dispatch re-preflights the exact mandatory set.
+    const combinedOnly = issues.length === 0;
+    const preflightBlocking = combinedOnly && Boolean(error) && assigned.length > 0 && (fatal || !assigned.some(skill => optional.has(skill)));
+    const issueMarkup = issues.map(issue => {
+      const id = String(issue.id ?? ''), reason = String(issue.reason ?? ''), skipped = !fatal && optional.has(id);
+      const note = fatal ? 'Skills Library unavailable · cannot be skipped.' : skipped ? 'Marked optional · this skill will be skipped.' : 'Required · blocks starting Council until marked optional.';
+      return `<li data-council-skill-issue="${escape(id)}" data-skipped="${skipped}"><strong>${escape(id)}</strong><span>${escape(reason)}</span><small>${note}</small></li>`;
+    }).join('');
+    const preflightGuidance = !error ? '' : fatal
+      ? ' Skills Library unavailable · cannot be skipped.'
+      : !combinedOnly
+        ? ' Informational only · per-skill issues above control whether Council can start.'
+        : preflightBlocking
+          ? ' Mark a blocked skill optional to skip it, or fix/replace the skills before starting Council.'
+          : assigned.length > 0
+            ? ' Dispatch will re-preflight the exact mandatory set; if it is still over the limit, native fails closed with actionable reviewer_skill_truncated.'
+            : '';
+    const preflightMarkup = error
+      ? `<p class="council-skill-preflight-error" data-council-preflight-error data-blocking="${preflightBlocking}" data-skipped="${!preflightBlocking && !fatal && assigned.length > 0 && combinedOnly}">${escape(error)}${preflightGuidance}</p>`
+      : fatal && !issues.length && assigned.length > 0
+        ? '<p class="council-skill-preflight-error" data-council-preflight-error data-blocking="true" data-skipped="false">Skills Library unavailable · cannot be skipped.</p>'
+        : '';
+    return `<div class="council-skill-warnings" data-council-skill-warnings="${escape(bot.id)}" data-blocking="${fatal || issueBlocking || preflightBlocking}"><strong>${escape(bot.name || bot.id)} · reviewer skill preflight</strong>${issueMarkup ? `<ul>${issueMarkup}</ul>` : ''}${preflightMarkup}</div>`;
+  }).join('');
+}
 
 type CouncilLedgerView = CouncilLedgerProjection & {
   unavailableMessage?: string;
@@ -490,32 +560,51 @@ export function createCouncil(host: CouncilHost) {
   const scopedFile = (path: string): boolean => path.length > 0 && path.length <= 240
     && !path.startsWith('/') && !path.startsWith('\\') && !path.includes(':')
     && path.split(/[\\/]/).every(part => Boolean(part) && part !== '..');
+  /** The roster a Council change actually sends: the active composition's selected bots, else the legacy selected list. */
+  function effectiveRoster(sessionId: string): { ids: string[]; composed: boolean; applies: boolean } {
+    const composition = compositionState(sessionId);
+    if (composition.enabled) return { ids: activeComposition(sessionId).selected.map(reviewer => reviewer.botId), composed: true, applies: true };
+    const draft = selection(sessionId);
+    return { ids: [...draft.ids], composed: false, applies: draft.selected };
+  }
+  function rosterAutoApply(sessionId: string): boolean {
+    const roster = effectiveRoster(sessionId);
+    if (!roster.applies) return false;
+    if (roster.composed) return roster.ids.length > 0 && compositionErrors(sessionId).length === 0;
+    return roster.ids.length >= 2;
+  }
   function selectionConfig(sessionId: string): CouncilConfig {
     const draft = selection(sessionId), council = shownConfig(sessionId) ?? councilDefaults();
-    if (!draft.selected) {
+    const composition = compositionState(sessionId), roster = effectiveRoster(sessionId);
+    if (!roster.applies) {
       const next = { ...council, reviewerBotIds: undefined, optionalSkillIds: undefined, requiredCheckSkillIds: undefined, reviewPermissions: undefined };
-      const composition = compositionState(sessionId);
       return composition.enabled ? withCouncilComposition(next, activeComposition(sessionId)) : next;
     }
-    if (draft.ids.length < 2 || draft.ids.length > 8 || new Set(draft.ids).size !== draft.ids.length) throw new Error('Select 2 to 8 distinct reviewer bots.');
+    if (roster.composed) {
+      if (roster.ids.length > 8 || new Set(roster.ids).size !== roster.ids.length) throw new Error('Council allows at most 8 distinct reviewer bots.');
+    } else if (roster.ids.length < 2 || roster.ids.length > 8 || new Set(roster.ids).size !== roster.ids.length) {
+      throw new Error('Select 2 to 8 distinct reviewer bots.');
+    }
     const available = reviewerBots.get(sessionId) ?? [];
     const executor = host.executorBotId?.(sessionId);
-    for (const id of draft.ids) {
+    for (const id of roster.ids) {
       const bot = available.find(bot => bot.id === id);
       if (!bot || bot.paused || bot.available === false || bot.id === executor || host.harnessAvailable?.(bot.provider) === false) throw new Error(bot?.reason || 'A selected reviewer bot is unavailable or is the executor. Choose another bot.');
     }
-    const reviewPermissions = draft.scoped ? {
+    const skillBlockers = new Set(reviewerSkillBlockers(available, roster.ids, draft.optionalSkills ?? []));
+    if (skillBlockers.size) throw new Error([...skillBlockers].join(' '));
+    const scopedAction = (draft.selected || roster.composed) && draft.scoped && roster.ids.length > 0;
+    const reviewPermissions = scopedAction ? {
       authorizationId: draft.authorizationId || '',
       grants: [{ tool: 'pandacode_open_file', action: 'call', resourceArgument: 'path', resource: draft.fileScope?.trim() || '' }],
     } : undefined;
-    if (draft.scoped && (!reviewPermissions?.authorizationId || !scopedFile(reviewPermissions.grants[0].resource))) {
+    if (scopedAction && (!reviewPermissions?.authorizationId || !scopedFile(reviewPermissions.grants[0].resource))) {
       throw new Error('Choose a relative file path to authorize one exact native host action.');
     }
-    const allAssigned = new Set(available.filter(bot => draft.ids.includes(bot.id)).flatMap(bot => bot.skills ?? []));
+    const allAssigned = new Set(available.filter(bot => roster.ids.includes(bot.id)).flatMap(bot => bot.skills ?? []));
     const optionalSkillIds = (draft.optionalSkills ?? []).filter(id => allAssigned.has(id));
     const requiredCheckSkillIds = (draft.checkSkills ?? []).filter(id => allAssigned.has(id) && !optionalSkillIds.includes(id));
-    const next = { ...council, reviewerBotIds: [...draft.ids], optionalSkillIds: optionalSkillIds.length ? optionalSkillIds : undefined, requiredCheckSkillIds: requiredCheckSkillIds.length ? requiredCheckSkillIds : undefined, reviewPermissions };
-    const composition = compositionState(sessionId);
+    const next = { ...council, reviewerBotIds: roster.composed ? undefined : [...roster.ids], optionalSkillIds: optionalSkillIds.length ? optionalSkillIds : undefined, requiredCheckSkillIds: requiredCheckSkillIds.length ? requiredCheckSkillIds : undefined, reviewPermissions };
     return composition.enabled ? withCouncilComposition(next, activeComposition(sessionId)) : next;
   }
   function selectedError(sessionId: string, error: string): void {
@@ -557,6 +646,54 @@ export function createCouncil(host: CouncilHost) {
   }
   function defaultNested(): NestedCouncilConfig {
     return { template: 'explicit_task', childCriteriaSource: 'architect', childReviewerCount: 3, target: 9, maxRounds: 3, escalation: 'on_trigger' };
+  }
+  function rosterSkillControls(assignedSkills: readonly string[], draft: ReviewerSelection): { optional: string; required: string } {
+    const optional = `<div class="council-review-permissions" role="group" aria-label="Optional reviewer skills"><small>Optional skills (unavailable items are reported; required skills always block)</small>${assignedSkills.length ? assignedSkills.map(id => `<label><input type="checkbox" data-council-optional-skill="${escape(id)}" ${draft.optionalSkills?.includes(id) ? 'checked' : ''}><span>${escape(id)}</span></label>`).join('') : '<small>No assigned skills in selected bots.</small>'}</div>`;
+    const required = `<div class="council-review-permissions" role="group" aria-label="Required native skill checks"><small>Require a native pinned-input integrity check before Council can pass. This is not a project test.</small>${assignedSkills.length ? assignedSkills.map(id => `<label><input type="checkbox" data-council-required-check="${escape(id)}" ${draft.checkSkills?.includes(id) ? 'checked' : ''}><span>${escape(id)}</span></label>`).join('') : '<small>No assigned skills.</small>'}</div>`;
+    return { optional, required };
+  }
+  function scopedPermissionControl(draft: ReviewerSelection): string {
+    return `<div class="council-review-permissions"><label><input type="checkbox" data-council-scoped ${draft.scoped ? 'checked' : ''}> Allow one exact native host action (file inspector)</label>${draft.scoped ? `<label>Relative file path<input type="text" data-council-path maxlength="240" autocomplete="off" placeholder="src/example.ts" value="${escape(draft.fileScope ?? '')}" aria-label="Allowed reviewer file path"></label>` : ''}<small>Read-only by default; this per-task action never grants shell or checkout writes.</small></div>`;
+  }
+  function paintReviewerRoster(sessionId: string): void {
+    if (!panel || panelSession !== sessionId) return;
+    const draft = selection(sessionId), bots = reviewerBots.get(sessionId) ?? [], executor = host.executorBotId?.(sessionId);
+    const list = panel.querySelector<HTMLElement>('.council-bots');
+    if (!list) return;
+    const roster = effectiveRoster(sessionId);
+    const assignedSkills = [...new Set(bots.filter(bot => roster.ids.includes(bot.id)).flatMap(bot => bot.skills ?? []))].sort();
+    const skillWarnings = reviewerSkillWarningsHtml(bots, roster.ids, draft.optionalSkills ?? []);
+    const controls = rosterSkillControls(assignedSkills, draft);
+    const scopedPermission = scopedPermissionControl(draft);
+    // Legacy bot rows, missing entries, counts and hints use the effective roster only.
+    const selectedIds = roster.ids;
+    const missing = selectedIds.filter(id => !bots.some(bot => bot.id === id)).map(id => `<label class="council-bot-choice is-unavailable"><input type="checkbox" data-reviewer-bot="${escape(id)}" checked><span class="council-bot-info"><strong>${escape(id)}</strong><small>Selected reviewer · remove to choose another bot</small></span><span class="council-bot-state">${reviewerLoads.has(sessionId) ? 'Unavailable' : 'Missing bot'}</span></label>`).join('');
+    const legacyMarkup = `<p class="council-bot-heading">Task reviewers · 2–8 distinct bots</p>${reviewerLoads.has(sessionId) ? `<p role="status">${escape(reviewerLoads.get(sessionId)!)}</p>` : ''}${bots.length ? bots.map(bot => {
+      const unavailable = bot.paused || bot.available === false || bot.id === executor || host.harnessAvailable?.(bot.provider) === false;
+      // An unavailable reviewer cannot be added, but an existing selection must remain removable.
+      const checked = selectedIds.includes(bot.id), disabled = unavailable && !checked;
+      const reason = bot.id === executor ? 'Executor' : bot.paused ? 'Paused' : bot.available === false ? (bot.reason || 'Unavailable') : host.harnessAvailable?.(bot.provider) === false ? 'Harness unavailable' : 'Available';
+      return `<label class="council-bot-choice${unavailable ? ' is-unavailable' : ''}"><input type="checkbox" data-reviewer-bot="${escape(bot.id)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span class="council-bot-info"><strong>${escape(bot.name)}</strong><small>${escape(bot.role || 'Reviewer')} · ${escape(bot.provider)} / ${escape(bot.model)}</small></span><span class="council-bot-state">${escape(reason)}</span></label>`;
+    }).join('') : !reviewerLoads.has(sessionId) ? '<p role="status">No configured bots available.</p>' : ''}${missing}<p class="council-bot-hint">${selectedIds.length} of 2–8 reviewers selected${selectedIds.length < 2 ? ' · select at least two to apply' : ''}</p>${selectedIds.length >= 2 && new Set(selectedIds.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is ReviewerBot => Boolean(bot)).map(bot => `${bot.provider}:${bot.model}`)).size < selectedIds.filter(id => bots.some(bot => bot.id === id)).length ? '<p class="council-bot-hint">These bots share a provider/model; model diversity is reduced.</p>' : ''}${skillWarnings}${controls.optional}${controls.required}${scopedPermission}`;
+    const composedMarkup = roster.ids.length > 0 ? `<p class="council-bot-heading">Composition reviewers · skill controls</p>${skillWarnings}${controls.optional}${controls.required}${scopedPermission}` : '';
+    // A composed roster never shows legacy Selected bots controls, even when a stale legacy draft is selected.
+    const markup = roster.composed ? composedMarkup : draft.selected ? legacyMarkup : '';
+    const focusedBot = (document.activeElement as HTMLElement | null)?.closest<HTMLInputElement>('[data-reviewer-bot]')?.dataset.reviewerBot;
+    if (list.innerHTML !== markup) {
+      // A checked input's property is not always reconciled by a DOM attribute morph.
+      // Recreate only the bot rows; preserve keyboard focus and scroll position.
+      const scroll = list.scrollTop;
+      list.innerHTML = markup;
+      list.scrollTop = scroll;
+    }
+    if (focusedBot && !list.contains(document.activeElement)) {
+      const next = list.querySelector<HTMLInputElement>(`[data-reviewer-bot="${CSS.escape(focusedBot)}"]:not(:disabled)`) ?? list.querySelector<HTMLInputElement>('input:not(:disabled)');
+      next?.focus({ preventScroll: true });
+    }
+    const groupLabel = roster.composed ? 'Composition reviewer skill controls' : 'Selected reviewer bots';
+    if (list.getAttribute('role') !== 'group') list.setAttribute('role', 'group');
+    if (list.getAttribute('aria-label') !== groupLabel) list.setAttribute('aria-label', groupLabel);
+    list.hidden = !markup;
   }
   function compositionNodeSelector(node: HTMLElement): string | null {
     if (node.matches('.council-composition-body')) return '.council-composition-body';
@@ -784,30 +921,7 @@ export function createCouncil(host: CouncilHost) {
     const failure = failures.get(sessionId) ?? '';
     panel.querySelector<HTMLInputElement>('.council-switch')!.checked = Boolean(shown);
     if (!panel.dataset.compact) {
-      const draft = selection(sessionId), bots = reviewerBots.get(sessionId) ?? [], executor = host.executorBotId?.(sessionId);
-      const list = panel.querySelector<HTMLElement>('.council-bots')!;
-      const assignedSkills = [...new Set(bots.filter(bot => draft.ids.includes(bot.id)).flatMap(bot => bot.skills ?? []))].sort();
-      const missing = draft.ids.filter(id => !bots.some(bot => bot.id === id)).map(id => `<label class="council-bot-choice is-unavailable"><input type="checkbox" data-reviewer-bot="${escape(id)}" checked><span class="council-bot-info"><strong>${escape(id)}</strong><small>Selected reviewer · remove to choose another bot</small></span><span class="council-bot-state">${reviewerLoads.has(sessionId) ? 'Unavailable' : 'Missing bot'}</span></label>`).join('');
-      const markup = draft.selected ? `<p class="council-bot-heading">Task reviewers · 2–8 distinct bots</p>${reviewerLoads.has(sessionId) ? `<p role="status">${escape(reviewerLoads.get(sessionId)!)}</p>` : ''}${bots.length ? bots.map(bot => {
-        const unavailable = bot.paused || bot.available === false || bot.id === executor || host.harnessAvailable?.(bot.provider) === false;
-        // An unavailable reviewer cannot be added, but an existing selection must remain removable.
-        const checked = draft.ids.includes(bot.id), disabled = unavailable && !checked;
-        const reason = bot.id === executor ? 'Executor' : bot.paused ? 'Paused' : bot.available === false ? (bot.reason || 'Unavailable') : host.harnessAvailable?.(bot.provider) === false ? 'Harness unavailable' : 'Available';
-        return `<label class="council-bot-choice${unavailable ? ' is-unavailable' : ''}"><input type="checkbox" data-reviewer-bot="${escape(bot.id)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span class="council-bot-info"><strong>${escape(bot.name)}</strong><small>${escape(bot.role || 'Reviewer')} · ${escape(bot.provider)} / ${escape(bot.model)}</small></span><span class="council-bot-state">${escape(reason)}</span></label>`;
-      }).join('') : !reviewerLoads.has(sessionId) ? '<p role="status">No configured bots available.</p>' : ''}${missing}<p class="council-bot-hint">${draft.ids.length} of 2–8 reviewers selected${draft.ids.length < 2 ? ' · select at least two to apply' : ''}</p>${draft.ids.length >= 2 && new Set(draft.ids.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is ReviewerBot => Boolean(bot)).map(bot => `${bot.provider}:${bot.model}`)).size < draft.ids.filter(id => bots.some(bot => bot.id === id)).length ? '<p class="council-bot-hint">These bots share a provider/model; model diversity is reduced.</p>' : ''}<div class="council-review-permissions" role="group" aria-label="Optional reviewer skills"><small>Optional skills (unavailable items are reported; required skills always block)</small>${assignedSkills.length ? assignedSkills.map(id => `<label><input type="checkbox" data-council-optional-skill="${escape(id)}" ${draft.optionalSkills?.includes(id) ? 'checked' : ''}><span>${escape(id)}</span></label>`).join('') : '<small>No assigned skills in selected bots.</small>'}</div><div class="council-review-permissions" role="group" aria-label="Required native skill checks"><small>Require a native pinned-input integrity check before Council can pass. This is not a project test.</small>${assignedSkills.length ? assignedSkills.map(id => `<label><input type="checkbox" data-council-required-check="${escape(id)}" ${draft.checkSkills?.includes(id) ? 'checked' : ''}><span>${escape(id)}</span></label>`).join('') : '<small>No assigned skills.</small>'}</div><div class="council-review-permissions"><label><input type="checkbox" data-council-scoped ${draft.scoped ? 'checked' : ''}> Allow one exact native host action (file inspector)</label>${draft.scoped ? `<label>Relative file path<input type="text" data-council-path maxlength="240" autocomplete="off" placeholder="src/example.ts" value="${escape(draft.fileScope ?? '')}" aria-label="Allowed reviewer file path"></label>` : ''}<small>Read-only by default; this per-task action never grants shell or checkout writes.</small></div>` : '';
-      const focusedBot = (document.activeElement as HTMLElement | null)?.closest<HTMLInputElement>('[data-reviewer-bot]')?.dataset.reviewerBot;
-      if (list.innerHTML !== markup) {
-        // A checked input's property is not always reconciled by a DOM attribute morph.
-        // Recreate only the bot rows; preserve keyboard focus and scroll position.
-        const scroll = list.scrollTop;
-        list.innerHTML = markup;
-        list.scrollTop = scroll;
-      }
-      if (focusedBot && !list.contains(document.activeElement)) {
-        const next = list.querySelector<HTMLInputElement>(`[data-reviewer-bot="${CSS.escape(focusedBot)}"]:not(:disabled)`) ?? list.querySelector<HTMLInputElement>('input:not(:disabled)');
-        next?.focus({ preventScroll: true });
-      }
-      list.hidden = !draft.selected;
+      paintReviewerRoster(sessionId);
       const compositionSlot = panel.querySelector<HTMLElement>('.council-composition-slot')!;
       const compositionHtml = compositionMarkup(sessionId);
       if (compositionSlot.innerHTML !== compositionHtml) compositionSlot.innerHTML = compositionHtml;
@@ -1045,6 +1159,7 @@ export function createCouncil(host: CouncilHost) {
         const rebuild = compositionControl.matches('[data-composition-enabled], [data-composition-automatic], [data-composition-bots-enabled], [data-composition-bot], [data-composition-reviewer-mode], [data-composition-criteria-source]');
         if (slot && rebuild) replaceCompositionSlot(slot, sessionId);
         else compositionStatus(sessionId);
+        paintReviewerRoster(sessionId);
         return;
       }
       if (input.hasAttribute('data-council-scoped') || input.hasAttribute('data-council-path')) {
@@ -1056,7 +1171,7 @@ export function createCouncil(host: CouncilHost) {
           authorizationId: input.hasAttribute('data-council-scoped') && input.checked
             ? (draft.authorizationId || crypto.randomUUID()) : draft.authorizationId,
         });
-        if (shownConfig(sessionId) && draft.ids.length >= 2) {
+        if (shownConfig(sessionId) && rosterAutoApply(sessionId)) {
           try { void apply(sessionId, selectionConfig(sessionId), remember); }
           catch (cause) { selectedError(sessionId, String(cause)); }
         } else paint(sessionId);
@@ -1066,7 +1181,7 @@ export function createCouncil(host: CouncilHost) {
         const id = input.dataset.councilOptionalSkill!, draft = selection(sessionId);
         const optionalSkills = input.checked ? [...new Set([...(draft.optionalSkills ?? []), id])] : (draft.optionalSkills ?? []).filter(value => value !== id);
         reviewerDraft.set(sessionId, { ...draft, optionalSkills, checkSkills: input.checked ? (draft.checkSkills ?? []).filter(value => value !== id) : draft.checkSkills });
-        if (shownConfig(sessionId) && draft.ids.length >= 2) {
+        if (shownConfig(sessionId) && rosterAutoApply(sessionId)) {
           try { void apply(sessionId, selectionConfig(sessionId), remember); }
           catch (cause) { selectedError(sessionId, String(cause)); }
         } else paint(sessionId);
@@ -1076,7 +1191,7 @@ export function createCouncil(host: CouncilHost) {
         const id = input.dataset.councilRequiredCheck!, draft = selection(sessionId);
         const checkSkills = input.checked ? [...new Set([...(draft.checkSkills ?? []), id])] : (draft.checkSkills ?? []).filter(value => value !== id);
         reviewerDraft.set(sessionId, { ...draft, checkSkills, optionalSkills: input.checked ? (draft.optionalSkills ?? []).filter(value => value !== id) : draft.optionalSkills });
-        if (shownConfig(sessionId) && draft.ids.length >= 2) {
+        if (shownConfig(sessionId) && rosterAutoApply(sessionId)) {
           try { void apply(sessionId, selectionConfig(sessionId), remember); }
           catch (cause) { selectedError(sessionId, String(cause)); }
         } else paint(sessionId);
@@ -1107,7 +1222,13 @@ export function createCouncil(host: CouncilHost) {
       const applyComposition = target.closest<HTMLElement>('[data-composition-apply]');
       if (applyComposition) {
         const state = compositionState(sessionId), errors = compositionErrors(sessionId);
-        if (state.enabled && errors.length === 0) apply(sessionId, withCouncilComposition(shownConfig(sessionId) ?? councilDefaults(), activeComposition(sessionId)), remember);
+        if (state.enabled && errors.length === 0) {
+          try {
+            void apply(sessionId, selectionConfig(sessionId), remember);
+          } catch (cause) {
+            selectedError(sessionId, cause instanceof Error ? cause.message : String(cause));
+          }
+        }
         return;
       }
       const add = target.closest<HTMLButtonElement>('[data-add-criterion]');

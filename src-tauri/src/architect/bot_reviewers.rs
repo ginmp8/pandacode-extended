@@ -77,21 +77,72 @@ pub(super) fn validate_frozen_seat_for_task(
 
 /// Return the same server-side eligibility rules used for actual dispatch, including
 /// executable installation and model health. A UI can never authorize a bot itself.
-pub(super) fn options(store: &Store, session_id: &str) -> Result<Vec<serde_json::Value>> {
+pub(super) fn options(app: &tauri::AppHandle, store: &Store, session_id: &str) -> Result<Vec<serde_json::Value>> {
     let executor = executor(store, session_id)?;
+    let library = crate::skills::library(app).ok();
+    options_with_library(store, executor.as_deref(), library.as_ref())
+}
+
+fn options_with_library(store: &Store, executor: Option<&str>, library: Option<&crate::skills::Library>) -> Result<Vec<serde_json::Value>> {
     let mut result = Vec::new();
     for bot in bots::list(store)? {
-        let reason = valid_bot(&bot, executor.as_deref(), true).err()
+        let reason = valid_bot(&bot, executor, true).err()
             .map(|e| e.trim_start_matches("reviewer_unavailable: ").to_string());
+        let (skill_issues, skill_preflight_error) = skill_preflight_fields(&bot.skills, &bot.provider, library);
+        let skill_preflight_fatal = library.is_none() && !bot.skills.is_empty();
         result.push(serde_json::json!({
             "id": bot.id, "name": bot.name, "role": bot.role,
             "provider": bot.provider, "model": bot.model, "paused": bot.paused,
-            "skills": bot.skills,
+            "skills": bot.skills, "skillIssues": skill_issues, "skillPreflightError": skill_preflight_error,
+            "skillPreflightFatal": skill_preflight_fatal,
             "available": reason.is_none(), "reason": reason
         }));
     }
     Ok(result)
 }
+
+const SKILL_LIBRARY_UNAVAILABLE: &str = "reviewer_skill_unavailable: central Skills Library could not be opened.";
+
+/// Whether any selected roster bot has assigned skills that require the library.
+pub(super) fn selected_roster_has_skills(store: &Store, council: &CouncilConfig) -> Result<bool> {
+    for (bot_id, _, _) in selected_roster(council) {
+        let bot = bots::get(store, &bot_id).map_err(|_| format!("reviewer_unavailable: selected bot {bot_id} was removed."))?;
+        if !bot.skills.is_empty() { return Ok(true); }
+    }
+    Ok(false)
+}
+
+/// Fail-closed skill preflight for every selected roster, legacy or composed.
+/// Bots without assigned skills never require the library; chosen optional
+/// skill IDs are skipped only when exact, while mandatory failures block.
+pub(super) fn preflight_selected_roster(
+    store: &Store, council: &CouncilConfig, library: Option<&crate::skills::Library>,
+) -> Result<()> {
+    council.validate()?;
+    for (bot_id, _, _) in selected_roster(council) {
+        let bot = bots::get(store, &bot_id).map_err(|_| format!("reviewer_unavailable: selected bot {bot_id} was removed."))?;
+        if bot.skills.is_empty() { continue; }
+        let Some(library) = library else { return Err(SKILL_LIBRARY_UNAVAILABLE.into()); };
+        let optional = council.optional_skill_ids.iter().filter(|id| bot.skills.contains(id)).cloned().collect::<Vec<_>>();
+        crate::skills::reviewer::preflight(library, &bot.skills, &bot.provider, &optional)?;
+    }
+    Ok(())
+}
+
+fn skill_preflight_fields(
+    skills: &[String], provider: &str, library: Option<&crate::skills::Library>,
+) -> (Vec<serde_json::Value>, Option<String>) {
+    if skills.is_empty() { return (Vec::new(), None); }
+    let Some(library) = library else {
+        let reason = "reviewer_skill_unavailable: skills library cannot be opened.".to_string();
+        return (skills.iter().map(|id| serde_json::json!({"id": id, "reason": reason})).collect(), None);
+    };
+    let issues = skills.iter().filter_map(|id| crate::skills::reviewer::preflight(library, std::slice::from_ref(id), provider, &[])
+        .err().map(|reason| serde_json::json!({"id": id, "reason": reason}))).collect::<Vec<_>>();
+    let full_error = if issues.is_empty() { crate::skills::reviewer::preflight(library, skills, provider, &[]).err() } else { None };
+    (issues, full_error)
+}
+
 
 /// S2 admits only host actions whose scope is provable at the native boundary.
 /// A requested action cannot self-authorize a tool or inherit an external MCP server.
@@ -299,7 +350,7 @@ fn round_reviewers(store: &Store, team: &TeamSnapshot, round: usize, check_execu
                 library, &bot.skills, &bot.provider, &optional, &checks, &scope,
             )?)
         } else if check_executable {
-            return Err("reviewer_skill_unavailable: central Skills Library could not be opened.".into());
+            return Err(SKILL_LIBRARY_UNAVAILABLE.into());
         } else { None };
         reviewers.push(SelectedReviewer {
             id: id.to_string(), roster_bot_ids: roster.iter().map(|(id, _, _)| id.to_string()).collect(),
@@ -566,5 +617,98 @@ mod tests {
             ..user
         };
         assert!(review_policy(&bot, &unsupported).unwrap_err().contains("policy_unsupported"));
+    }
+}
+
+#[cfg(test)]
+mod options_preflight_tests {
+    use super::*;
+    use crate::skills::{Kind, Source};
+    use std::{fs, path::PathBuf};
+
+    fn library() -> (crate::skills::Library, PathBuf) {
+        let root = std::env::temp_dir().join(format!("reviewer-options-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        (crate::skills::Library::new(root.join("library"), root.join("home")), root)
+    }
+
+    fn add(lib: &crate::skills::Library, id: &str, primary: String, support: Option<Vec<u8>>) {
+        let mut files = vec![("SKILL.md".to_owned(), primary.into_bytes())];
+        if let Some(bytes) = support { files.push(("support.md".into(), bytes)); }
+        lib.import(Kind::Skill, files, id, Source { kind: "folder".into(), location: id.into(), git_ref: None, commit: None }).unwrap();
+    }
+
+    #[test]
+    fn reviewer_options_preflight_is_harness_specific_and_never_stages() {
+        let (lib, root) = library();
+        let snapshots = root.join("library/.council-reviewer-snapshots");
+        let body = format!("PRIMARY {}", "p".repeat(6220));
+        assert_eq!(body.len(), 6228);
+        add(&lib, "large-support", body, Some(format!("SUPPORT {}", "s".repeat(11_000)).into_bytes()));
+        let (issues, error) = skill_preflight_fields(&["large-support".into()], "opencode", Some(&lib));
+        assert!(issues.is_empty() && error.is_none());
+        assert!(!snapshots.exists());
+        let (issues, error) = skill_preflight_fields(&["large-support".into()], "kimi", Some(&lib));
+        assert!(issues[0]["reason"].as_str().unwrap().contains("reviewer_skill_truncated"));
+        assert!(error.is_none());
+        add(&lib, "too-large", "x".repeat(16_385), None);
+        let (issues, error) = skill_preflight_fields(&["too-large".into()], "opencode", Some(&lib));
+        assert!(issues.is_empty() && error.is_none(),
+            "opencode native preflight accepts a valid primary above the legacy character cap");
+        assert!(!snapshots.exists(), "preflight must never stage native packages");
+        let (issues, error) = skill_preflight_fields(&["too-large".into()], "kimi", Some(&lib));
+        assert!(issues[0]["reason"].as_str().unwrap().contains("reviewer_skill_truncated"));
+        assert!(error.is_none());
+        add(&lib, "valid", "Small primary body.".into(), None);
+        let (issues, error) = skill_preflight_fields(&["too-large".into(), "valid".into()], "opencode", Some(&lib));
+        assert!(issues.is_empty() && error.is_none());
+        let (issues, error) = skill_preflight_fields(&["too-large".into(), "valid".into()], "kimi", Some(&lib));
+        assert_eq!(issues.len(), 1); assert!(error.is_none(), "optional per-skill failures should not leave a blocking aggregate error");
+        let ids = (0..5).map(|i| format!("aggregate-{i}")).collect::<Vec<_>>();
+        for id in &ids { add(&lib, id, "x".repeat(15_000), None); }
+        let (issues, error) = skill_preflight_fields(&ids, "opencode", Some(&lib));
+        assert!(issues.is_empty() && error.is_none(),
+            "opencode native preflight accepts multiple bounded primary packages");
+        assert!(!snapshots.exists(), "preflight must never stage native packages");
+        let (issues, error) = skill_preflight_fields(&ids, "kimi", Some(&lib));
+        assert!(issues.is_empty()); assert!(error.unwrap().contains("reviewer_skill_truncated"));
+        assert!(crate::skills::reviewer::preflight(&lib, &["too-large".into()], "opencode", &[]).is_ok());
+        assert!(crate::skills::reviewer::preflight(&lib, &["too-large".into()], "kimi", &[]).unwrap_err().contains("reviewer_skill_truncated"));
+        assert!(crate::skills::reviewer::preflight(&lib, &["too-large".into()], "kimi", &["too-large".into()]).is_ok());
+        let (issues, error) = skill_preflight_fields(&["missing".into()], "opencode", None);
+        assert!(issues[0]["reason"].as_str().unwrap().contains("reviewer_skill_unavailable"));
+        assert!(error.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reviewer_options_mark_unavailable_library_preflight_fatal_only_for_skill_bots() {
+        let (lib, root) = library();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        for (id, skills) in [("fatal-bot", vec!["missing-skill"]), ("plain-bot", Vec::<&str>::new())] {
+            store.db.execute(
+                "INSERT INTO bots(id,name,role,instructions,goals,soul,project_id,provider,model,mode,created_at,updated_at,skills) VALUES(?1,?1,'Reviewer','Review','','',?2,'opencode','test-model','full',1,1,?3)",
+                rusqlite::params![id, project.id, serde_json::json!(skills).to_string()],
+            ).unwrap();
+        }
+        let unavailable = options_with_library(&store, None, None).unwrap();
+        let bot = |options: &[serde_json::Value], id: &str| {
+            options.iter().find(|option| option["id"] == id).unwrap().clone()
+        };
+        let fatal = bot(&unavailable, "fatal-bot");
+        let plain = bot(&unavailable, "plain-bot");
+        assert_eq!(fatal["skillPreflightFatal"], true);
+        assert_eq!(plain["skillPreflightFatal"], false);
+        assert!(fatal["skillIssues"].as_array().is_some_and(|issues| !issues.is_empty()));
+        assert!(fatal["skillPreflightError"].is_null());
+        assert_eq!(plain["skillIssues"], serde_json::json!([]));
+        assert!(plain["skillPreflightError"].is_null());
+
+        let opened = options_with_library(&store, None, Some(&lib)).unwrap();
+        assert_eq!(bot(&opened, "fatal-bot")["skillPreflightFatal"], false);
+        assert_eq!(bot(&opened, "plain-bot")["skillPreflightFatal"], false);
+        assert!(bot(&opened, "fatal-bot")["skillIssues"].as_array().is_some_and(|issues| !issues.is_empty()));
+        fs::remove_dir_all(root).unwrap();
     }
 }

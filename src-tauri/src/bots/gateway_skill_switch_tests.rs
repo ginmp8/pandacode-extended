@@ -47,5 +47,10 @@ fn bots_workspace_sync_skips_and_removes_skills_switched_off_for_the_session() {
         brief.contains("Do keep.") && !brief.contains("Do review."),
         "{brief}"
     );
+    let (opencode_brief, opencode_skipped) = workspace_skills_with(&library, "opencode", &workspace, &skills, &off);
+    assert!(opencode_brief.contains("Do keep.") && !opencode_brief.contains("Do review."), "{opencode_brief}");
+    assert_eq!(opencode_skipped, ["review is off in Skills."]);
+    assert!(!root.join("library/.council-reviewer-snapshots").exists());
+    assert!(library.list().unwrap().iter().flat_map(|item| &item.meta.activations).all(|activation| activation.scope != crate::skills::Scope::User));
     std::fs::remove_dir_all(&root).unwrap();
 }

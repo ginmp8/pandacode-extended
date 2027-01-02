@@ -282,7 +282,7 @@ fn slug(name: &str) -> String {
     }
     out.trim_end_matches('-').chars().take(64).collect()
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id == slug(id)
 }
 /// `name:` and `description:` from leading `---` frontmatter, and the text after it.

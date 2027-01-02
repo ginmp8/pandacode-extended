@@ -32,7 +32,7 @@ fn skill_manager_warm_spare_applies_the_same_skill_instructions_as_a_cold_launch
         spare.instructions
     );
     let mut command = Command::new("claude");
-    configure_command_with_skills(&mut command, &spare, &disabled);
+    configure_command_with_skills(&mut command, &spare, &disabled).unwrap();
     let args: Vec<_> = command
         .as_std()
         .get_args()

@@ -39,6 +39,285 @@ fn optional_reviewer_skills_only_apply_to_explicit_unique_bot_assignments() {
 
 
 #[test]
+fn selected_roster_skill_preflight_fails_closed_for_legacy_and_composed_rosters() {
+    let (store, team) = fixture();
+    let project = store.session(&team.session_id).unwrap().project_id;
+    for (id, skills) in [("bot-a", vec!["review-me"]), ("bot-b", Vec::<&str>::new())] {
+        store.db.execute(
+            "INSERT INTO bots(id,name,role,instructions,goals,soul,project_id,provider,model,mode,created_at,updated_at,skills) VALUES(?1,?1,'Reviewer','Review','','',?2,'opencode','test-model','full',1,1,?3)",
+            params![id, project, serde_json::json!(skills).to_string()],
+        ).unwrap();
+    }
+    let mut legacy = on(9.0, 10, 0);
+    legacy.reviewer_bot_ids = vec!["bot-a".into(), "bot-b".into()];
+    legacy.validate().unwrap();
+    let expected = "reviewer_skill_unavailable: central Skills Library could not be opened.";
+    assert!(bot_reviewers::selected_roster_has_skills(&store, &legacy).unwrap());
+    let error = bot_reviewers::preflight_selected_roster(&store, &legacy, None).unwrap_err();
+    assert!(error.contains(expected), "{error}");
+    let composed = config_for_composition(composition(
+        false,
+        council::AutomaticReviewerCount::Fixed(0),
+        vec![direct_reviewer("bot-a"), direct_reviewer("bot-b")],
+    ));
+    composed.validate().unwrap();
+    let error = bot_reviewers::preflight_selected_roster(&store, &composed, None).unwrap_err();
+    assert!(error.contains(expected), "{error}");
+
+    store.db.execute("UPDATE bots SET skills='[]' WHERE id='bot-a'", []).unwrap();
+    assert!(!bot_reviewers::selected_roster_has_skills(&store, &legacy).unwrap());
+    assert!(bot_reviewers::preflight_selected_roster(&store, &legacy, None).is_ok(),
+        "selected bots without skills never require the Skills Library");
+    assert!(bot_reviewers::preflight_selected_roster(&store, &composed, None).is_ok());
+}
+
+#[test]
+fn selected_roster_skill_preflight_skips_exact_optional_but_blocks_mandatory_failures() {
+    use crate::skills::{Kind, Library, Source};
+    let (store, team) = fixture();
+    let project = store.session(&team.session_id).unwrap().project_id;
+    let root = std::env::temp_dir().join(format!("council-roster-preflight-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("skills")).unwrap();
+    let library = Library::new(root.join("skills"), root.clone());
+    let add = |id: &str, body: String| {
+        library.import(
+            Kind::Skill,
+            vec![("SKILL.md".into(), body.into_bytes())],
+            id,
+            Source { kind: "folder".into(), location: id.into(), git_ref: None, commit: None },
+        ).unwrap();
+    };
+    add("mandatory-ok", "Small mandatory review procedure.".into());
+    add("optional-invalid", "x".repeat(16_385));
+    add("mandatory-invalid", "y".repeat(16_385));
+    let set_skills = |id: &str, skills: &[&str]| {
+        store.db.execute(
+            "UPDATE bots SET skills=?2 WHERE id=?1",
+            params![id, serde_json::json!(skills).to_string()],
+        ).unwrap();
+    };
+    for id in ["bot-a", "bot-b"] {
+        store.db.execute(
+            "INSERT INTO bots(id,name,role,instructions,goals,soul,project_id,provider,model,mode,created_at,updated_at,skills) VALUES(?1,?1,'Reviewer','Review','','',?2,'kimi','test-model','full',1,1,'[]')",
+            params![id, project],
+        ).unwrap();
+    }
+    set_skills("bot-a", &["mandatory-ok", "optional-invalid"]);
+    set_skills("bot-b", &["mandatory-ok"]);
+    let mut legacy = on(9.0, 10, 0);
+    legacy.reviewer_bot_ids = vec!["bot-a".into(), "bot-b".into()];
+    legacy.optional_skill_ids = vec!["optional-invalid".into()];
+    bot_reviewers::preflight_selected_roster(&store, &legacy, Some(&library)).unwrap();
+    let mut mandatory = legacy.clone();
+    mandatory.optional_skill_ids.clear();
+    let error = bot_reviewers::preflight_selected_roster(&store, &mandatory, Some(&library)).unwrap_err();
+    assert!(error.contains("reviewer_skill_truncated"), "{error}");
+
+    set_skills("bot-a", &["mandatory-invalid", "optional-invalid"]);
+    let error = bot_reviewers::preflight_selected_roster(&store, &legacy, Some(&library)).unwrap_err();
+    assert!(error.contains("reviewer_skill_truncated"),
+        "an unrelated optional skill cannot skip a mandatory failure: {error}");
+    set_skills("bot-b", &["mandatory-invalid"]);
+    set_skills("bot-a", &["mandatory-ok", "optional-invalid"]);
+    let error = bot_reviewers::preflight_selected_roster(&store, &legacy, Some(&library)).unwrap_err();
+    assert!(error.contains("reviewer_skill_truncated"),
+        "a mandatory failure on another selected bot still blocks: {error}");
+
+    // The same >16KiB primaries are valid native OpenCode packages and preflight never stages them.
+    set_skills("bot-a", &["mandatory-invalid", "optional-invalid"]);
+    set_skills("bot-b", &["mandatory-ok"]);
+    store.db.execute("UPDATE bots SET provider='opencode' WHERE id IN ('bot-a','bot-b')", []).unwrap();
+    bot_reviewers::preflight_selected_roster(&store, &legacy, Some(&library)).unwrap();
+    let mut native_mandatory = legacy.clone();
+    native_mandatory.optional_skill_ids.clear();
+    bot_reviewers::preflight_selected_roster(&store, &native_mandatory, Some(&library)).unwrap();
+    assert!(!root.join("skills/.council-reviewer-snapshots").exists(),
+        "preflight must not stage native packages");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn insert_setup_preflight_bots(
+    state: &AppState,
+    sid: &str,
+    bots: &[(&str, &[&str])],
+    provider: &str,
+) {
+    let store = state.store.lock().unwrap();
+    let project = store.session(sid).unwrap().project_id;
+    for &(id, skills) in bots {
+        store.db.execute(
+            "INSERT INTO bots(id,name,role,instructions,goals,soul,project_id,provider,model,mode,created_at,updated_at,skills) VALUES(?1,?1,'Reviewer','Review','','',?2,?3,'test-model','full',1,1,?4)",
+            params![id, project, provider, serde_json::json!(skills).to_string()],
+        ).unwrap();
+    }
+}
+
+fn selected_roster_setup(composed: bool) -> CouncilConfig {
+    if composed {
+        config_for_composition(composition(
+            false,
+            council::AutomaticReviewerCount::Fixed(0),
+            vec![direct_reviewer("bot-a"), direct_reviewer("bot-b")],
+        ))
+    } else {
+        let mut council = on(9.0, 10, 0);
+        council.reviewer_bot_ids = vec!["bot-a".into(), "bot-b".into()];
+        council
+    }
+}
+
+#[test]
+fn setup_paths_fail_closed_when_selected_roster_skill_preflight_is_unavailable() {
+    let expected = "reviewer_skill_unavailable: central Skills Library could not be opened.";
+    for composed in [false, true] {
+        let (state, sid) = state_fixture();
+        insert_setup_preflight_bots(
+            &state,
+            &sid,
+            &[("bot-a", &["review-me"]), ("bot-b", &[] as &[&str])],
+            "opencode",
+        );
+        let council = selected_roster_setup(composed);
+        let mut cfg = config();
+        cfg.council = Some(council);
+        let error = configure_state_for_test(&state, &sid, Some(cfg.clone()), None, None, None)
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        assert!(team.config.council.is_none(), "failed configure must not mutate the team");
+        let setup = profiles::TeamSetup {
+            architect: profiles::ModelSelection::from_session(&store.session(&sid).unwrap()),
+            config: cfg,
+        };
+        let error = apply_setup_for_test(&store, &mut team, &setup, None, false).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(team.config.council.is_none(), "failed setup must not mutate the team");
+    }
+    for composed in [false, true] {
+        let (state, sid) = state_fixture();
+        insert_setup_preflight_bots(
+            &state,
+            &sid,
+            &[("bot-a", &[] as &[&str]), ("bot-b", &[] as &[&str])],
+            "opencode",
+        );
+        let mut cfg = config();
+        cfg.council = Some(selected_roster_setup(composed));
+        let team = configure_state_for_test(&state, &sid, Some(cfg), None, None, None)
+            .unwrap()
+            .unwrap();
+        assert!(team.config.council.is_some(),
+            "selected bots without skills never require the Skills Library");
+    }
+}
+
+#[test]
+fn setup_path_skill_preflight_skips_exact_optional_and_blocks_mandatory_failures() {
+    use crate::skills::{Kind, Library, Source};
+    let (state, sid) = state_fixture();
+    let root = std::env::temp_dir().join(format!("setup-preflight-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("skills")).unwrap();
+    let library = Library::new(root.join("skills"), root.clone());
+    let add = |id: &str, body: String| {
+        library.import(
+            Kind::Skill,
+            vec![("SKILL.md".into(), body.into_bytes())],
+            id,
+            Source { kind: "folder".into(), location: id.into(), git_ref: None, commit: None },
+        ).unwrap();
+    };
+    add("mandatory-ok", "Small mandatory review procedure.".into());
+    add("optional-invalid", "x".repeat(16_385));
+    add("mandatory-invalid", "y".repeat(16_385));
+    insert_setup_preflight_bots(
+        &state,
+        &sid,
+        &[("bot-a", &["mandatory-ok", "optional-invalid"]), ("bot-b", &["mandatory-ok"])],
+        "kimi",
+    );
+    let mut legacy = on(9.0, 10, 0);
+    legacy.reviewer_bot_ids = vec!["bot-a".into(), "bot-b".into()];
+    legacy.optional_skill_ids = vec!["optional-invalid".into()];
+    let mut cfg = config();
+    cfg.council = Some(legacy);
+    let team = configure_state_for_test(&state, &sid, Some(cfg.clone()), None, None, Some(&library))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        team.config.council.as_ref().unwrap().optional_skill_ids,
+        vec!["optional-invalid".to_string()],
+    );
+
+    let store = state.store.lock().unwrap();
+    store.db.execute(
+        "UPDATE bots SET skills=?1 WHERE id='bot-b'",
+        params![serde_json::json!(["mandatory-invalid"]).to_string()],
+    ).unwrap();
+    let mut team = load(&store, &sid).unwrap().unwrap();
+    let setup = profiles::TeamSetup {
+        architect: profiles::ModelSelection::from_session(&store.session(&sid).unwrap()),
+        config: cfg,
+    };
+    let error = apply_setup_for_test(&store, &mut team, &setup, Some(&library), false)
+        .unwrap_err();
+    assert!(error.contains("reviewer_skill_truncated"), "{error}");
+    assert_eq!(
+        team.config.council.as_ref().unwrap().optional_skill_ids,
+        vec!["optional-invalid".to_string()],
+        "failed setup keeps the prior Council configuration",
+    );
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pending_setup_path_rechecks_selected_roster_skill_preflight_fail_closed() {
+    use crate::skills::{Kind, Library, Source};
+    let (state, sid) = state_fixture();
+    let root = std::env::temp_dir().join(format!("pending-setup-preflight-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("skills")).unwrap();
+    let library = Library::new(root.join("skills"), root.clone());
+    library.import(
+        Kind::Skill,
+        vec![("SKILL.md".into(), b"Small pending review procedure.".to_vec())],
+        "review",
+        Source { kind: "folder".into(), location: "review".into(), git_ref: None, commit: None },
+    ).unwrap();
+    insert_setup_preflight_bots(
+        &state,
+        &sid,
+        &[("bot-a", &["review"]), ("bot-b", &["review"])],
+        "opencode",
+    );
+    let mut cfg = config();
+    cfg.council = Some(selected_roster_setup(false));
+    let store = state.store.lock().unwrap();
+    let mut team = load(&store, &sid).unwrap().unwrap();
+    team.pending_setup = Some(profiles::TeamSetup {
+        architect: profiles::ModelSelection::from_session(&store.session(&sid).unwrap()),
+        config: cfg.clone(),
+    });
+    save(&store, &mut team).unwrap();
+    let agents: std::collections::HashMap<String, crate::RunningAgent> =
+        std::collections::HashMap::new();
+    let error = apply_pending_setup_for_test(&store, &agents, &mut team, None, None, false)
+        .unwrap_err();
+    assert!(
+        error.contains("reviewer_skill_unavailable: central Skills Library could not be opened."),
+        "{error}",
+    );
+    assert!(team.config.council.is_none(), "failed pending setup leaves the team unchanged");
+    assert!(team.pending_setup.is_some(), "pending setup remains for a later attempt");
+    assert!(apply_pending_setup_for_test(&store, &agents, &mut team, None, Some(&library), false)
+        .unwrap());
+    assert_eq!(team.config.council, cfg.council);
+    assert!(team.pending_setup.is_none());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn mandatory_skill_check_without_native_evidence_cannot_pass_on_scores_alone() {
     let config = on(9.0, 10, 2);
     let mut team = team_with(config, vec![

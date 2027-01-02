@@ -6,7 +6,7 @@ const toggle = (page: Page) => panel(page).getByRole('switch', { name: 'Council'
 /** Eligible reviewer identities, excluding the current task executor and unavailable bots. */
 const eligibleReviewers = (page: Page) => panel(page).locator('.council-bots input[data-reviewer-bot]:not(:disabled)');
 const option = (page: Page, field: string, name: string) => panel(page).locator(`[data-field="${field}"]`).getByRole('button', { name, exact: true });
-type ReviewerFixture = { ids: string[]; bots: { id: string; name: string; role: string; provider: string; model: string; paused: boolean; skills?: string[]; available?: boolean; reason?: string }[] };
+type ReviewerFixture = { ids: string[]; bots: { id: string; name: string; role: string; provider: string; model: string; paused: boolean; skills?: string[]; available?: boolean; reason?: string; skillIssues?: { id: string; reason: string }[]; skillPreflightError?: string | null; skillPreflightFatal?: boolean }[] };
 
 // The first paint can be slow on a busy machine; what is under test is what happens after it.
 test.setTimeout(60_000);
@@ -682,6 +682,10 @@ test('selected configured bots are task-scoped, attributed by ID, and automatic 
   await button(page).click();
   await expect(option(page, 'reviewers', 'Auto: the lead picks reviewers for the work')).toHaveAttribute('aria-pressed', 'true');
   await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  const roster = panel(page).locator('.council-bots');
+  await expect(roster).toHaveAttribute('role', 'group');
+  await expect(roster).toHaveAttribute('aria-label', 'Selected reviewer bots');
+  await expect(roster.getByText('Task reviewers · 2–8 distinct bots')).toBeVisible();
   // An unavailable bot may be below the scrollable panel's fold; scrolling must expose it.
   const pausedBot = panel(page).getByRole('checkbox', { name: /Dozy/ });
   await expect(pausedBot).toBeDisabled();
@@ -703,6 +707,8 @@ test('selected configured bots are task-scoped, attributed by ID, and automatic 
   await option(page, 'reviewers', 'Auto: the lead picks reviewers for the work').click();
   await expect.poll(async () => (await calls(page)).length).toBe(2);
   expect((await calls(page))[1].reviewerBotIds).toBeUndefined();
+  await expect(roster).toBeHidden();
+  await expect(roster).toHaveAttribute('aria-label', 'Selected reviewer bots');
 });
 
 test('optional selected-bot skill remains optional after Council configuration is reloaded', async ({ page }) => {
@@ -738,6 +744,379 @@ test('optional selected-bot skill remains optional after Council configuration i
   await panel(page).getByRole('button', { name: 'Selected bots' }).click();
   await expect(panel(page).getByRole('group', { name: 'Optional reviewer skills' }).getByRole('checkbox', { name: 'risk-scan' })).toBeChecked();
   await expect(panel(page).getByRole('group', { name: 'Required native skill checks' }).getByRole('checkbox', { name: 'risk-scan' })).not.toBeChecked();
+});
+
+test('selected reviewer skill preflight warns inertly, blocks mandatory failures, and allows marking them optional', async ({ page }) => {
+  const reason = 'reviewer_skill_truncated: code-review needs more than 16384 characters. <img src=x onerror=alert(1)>';
+  const preflightError = 'Combined reviewer skills exceed the 65536 character budget. <script>alert(1)</script>';
+  const bots = [
+    { id: 'reviewer-alpha', name: 'Alpha', role: 'QA', provider: 'codex', model: 'gpt-5', paused: false, skills: ['code-review'], skillIssues: [{ id: 'code-review', reason }] },
+    { id: 'reviewer-beta', name: 'Beta', role: 'QA', provider: 'claude', model: 'sonnet', paused: false, skills: ['deep-check'], skillPreflightError: preflightError },
+  ];
+  await open(page, '/', {}, 0, '', {}, { ids: bots.map(bot => bot.id), bots });
+  await button(page).click();
+  await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  await expect.poll(async () => eligibleReviewers(page).count()).toBe(2);
+  const first = eligibleReviewers(page).nth(0), second = eligibleReviewers(page).nth(1);
+  // Skill preflight issues never mark a bot unavailable: the user can still select it and mark the skill optional.
+  await expect(first).toBeEnabled();
+  await expect(second).toBeEnabled();
+  await first.check();
+  await second.check();
+
+  const alphaWarning = panel(page).locator('[data-council-skill-warnings="reviewer-alpha"]');
+  const alphaIssue = alphaWarning.locator('[data-council-skill-issue="code-review"]');
+  await expect(alphaWarning).toContainText('Alpha · reviewer skill preflight');
+  await expect(alphaIssue).toContainText(reason);
+  await expect(alphaIssue).toContainText('Required · blocks starting Council until marked optional.');
+  await expect(alphaIssue).toHaveAttribute('data-skipped', 'false');
+  await expect(alphaIssue.locator('img')).toHaveCount(0);
+  const betaWarning = panel(page).locator('[data-council-skill-warnings="reviewer-beta"]');
+  const betaError = betaWarning.locator('[data-council-preflight-error]');
+  await expect(betaWarning).toContainText('Beta · reviewer skill preflight');
+  await expect(betaError).toContainText(preflightError);
+  await expect(betaError).toContainText('Mark a blocked skill optional to skip it, or fix/replace the skills before starting Council.');
+  await expect(betaError.locator('script')).toHaveCount(0);
+
+  // Selecting bots with mandatory invalid skills blocks architect_set_council with an actionable reason.
+  await toggle(page).click();
+  const error = panel(page).locator('.council-error');
+  await expect(error).toBeVisible();
+  await expect(error).toContainText('Council was not changed: Alpha: code-review — reviewer_skill_truncated: code-review needs more than 16384 characters.');
+  await expect(error).toContainText('Mark it optional to skip it, or fix/replace the skill before starting Council.');
+  await expect(error).toContainText('Beta: Combined reviewer skills exceed the 65536 character budget.');
+  await expect(error).toContainText('<img src=x onerror=alert(1)>');
+  await expect(error.locator('img')).toHaveCount(0);
+  await expect(toggle(page)).not.toBeChecked();
+  expect(await calls(page)).toEqual([]);
+
+  // A required native check is cleared when its skill is marked optional, as before.
+  const requiredChecks = panel(page).getByRole('group', { name: 'Required native skill checks' });
+  await requiredChecks.getByRole('checkbox', { name: 'code-review' }).check();
+  const optionalSkills = panel(page).getByRole('group', { name: 'Optional reviewer skills' });
+  await optionalSkills.getByRole('checkbox', { name: 'code-review' }).click();
+  await expect(alphaIssue).toHaveAttribute('data-skipped', 'true');
+  await expect(alphaIssue).toContainText('Marked optional · this skill will be skipped.');
+  await expect(requiredChecks.getByRole('checkbox', { name: 'code-review' })).not.toBeChecked();
+  await optionalSkills.getByRole('checkbox', { name: 'deep-check' }).click();
+  await expect(betaError).toHaveAttribute('data-skipped', 'true');
+  await expect(betaError).toHaveAttribute('data-blocking', 'false');
+  await expect(betaError).toContainText('Dispatch will re-preflight the exact mandatory set; if it is still over the limit, native fails closed with actionable reviewer_skill_truncated.');
+
+  await toggle(page).click();
+  await expect.poll(async () => (await calls(page)).length).toBe(1);
+  const applied = (await calls(page)).at(-1);
+  expect(applied.optionalSkillIds).toEqual(expect.arrayContaining(['code-review', 'deep-check']));
+  expect(applied.requiredCheckSkillIds ?? []).not.toContain('code-review');
+  expect(applied.reviewerBotIds).toEqual(['reviewer-alpha', 'reviewer-beta']);
+});
+
+test('selected reviewer skill preflight keeps a valid sibling skill mandatory and ignores combined errors when per-skill issues exist', async ({ page }) => {
+  const reason = 'reviewer_skill_truncated: code-review needs more than 16384 characters.';
+  const combined = 'Combined reviewer skills exceed the 65536 character budget.';
+  const bots = [
+    { id: 'reviewer-gamma', name: 'Gamma', role: 'QA', provider: 'codex', model: 'gpt-5', paused: false, skills: ['code-review', 'valid-scan'], skillIssues: [{ id: 'code-review', reason }], skillPreflightError: combined },
+    { id: 'reviewer-delta', name: 'Delta', role: 'QA', provider: 'claude', model: 'sonnet', paused: false, skills: [] },
+  ];
+  await open(page, '/', {}, 0, '', {}, { ids: bots.map(bot => bot.id), bots });
+  await button(page).click();
+  await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  await expect.poll(async () => eligibleReviewers(page).count()).toBe(2);
+  await eligibleReviewers(page).nth(0).check();
+  await eligibleReviewers(page).nth(1).check();
+
+  const gammaWarning = panel(page).locator('[data-council-skill-warnings="reviewer-gamma"]');
+  const gammaIssue = gammaWarning.locator('[data-council-skill-issue="code-review"]');
+  const gammaCombined = gammaWarning.locator('[data-council-preflight-error]');
+  await expect(gammaIssue).toContainText(reason);
+  await expect(gammaIssue).toHaveAttribute('data-skipped', 'false');
+  // A combined error is kept as a warning but does not independently block while per-skill issues exist.
+  await expect(gammaCombined).toContainText(combined);
+  await expect(gammaCombined).toHaveAttribute('data-blocking', 'false');
+  await expect(gammaCombined).toContainText('Informational only · per-skill issues above control whether Council can start.');
+  await expect(gammaWarning).toHaveAttribute('data-blocking', 'true');
+
+  await toggle(page).click();
+  const error = panel(page).locator('.council-error');
+  await expect(error).toBeVisible();
+  await expect(error).toContainText('Council was not changed: Gamma: code-review — reviewer_skill_truncated: code-review needs more than 16384 characters.');
+  await expect(error).not.toContainText(combined);
+  await expect(toggle(page)).not.toBeChecked();
+  expect(await calls(page)).toEqual([]);
+
+  const optionalSkills = panel(page).getByRole('group', { name: 'Optional reviewer skills' });
+  await optionalSkills.getByRole('checkbox', { name: 'code-review' }).click();
+  await expect(optionalSkills.getByRole('checkbox', { name: 'code-review' })).toBeChecked();
+  await expect(optionalSkills.getByRole('checkbox', { name: 'valid-scan' })).not.toBeChecked();
+  await expect(gammaIssue).toHaveAttribute('data-skipped', 'true');
+  await expect(gammaWarning).toHaveAttribute('data-blocking', 'false');
+  await expect(gammaCombined).toHaveAttribute('data-blocking', 'false');
+
+  await toggle(page).click();
+  await expect.poll(async () => (await calls(page)).length).toBe(1);
+  const applied = (await calls(page)).at(-1);
+  expect(applied.optionalSkillIds).toEqual(['code-review']);
+  expect(applied.optionalSkillIds).not.toContain('valid-scan');
+  expect(applied.reviewerBotIds).toEqual(['reviewer-gamma', 'reviewer-delta']);
+});
+
+test('selected reviewer skill preflight combined error clears when one assigned skill is marked optional', async ({ page }) => {
+  const combined = 'Combined reviewer skills exceed the 65536 character budget.';
+  const bots = [
+    { id: 'reviewer-epsilon', name: 'Epsilon', role: 'QA', provider: 'codex', model: 'gpt-5', paused: false, skills: ['alpha-scan', 'beta-scan'], skillPreflightError: combined },
+    { id: 'reviewer-zeta', name: 'Zeta', role: 'QA', provider: 'claude', model: 'sonnet', paused: false, skills: [] },
+  ];
+  await open(page, '/', {}, 0, '', {}, { ids: bots.map(bot => bot.id), bots });
+  await button(page).click();
+  await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  await expect.poll(async () => eligibleReviewers(page).count()).toBe(2);
+  await eligibleReviewers(page).nth(0).check();
+  await eligibleReviewers(page).nth(1).check();
+
+  const epsilonWarning = panel(page).locator('[data-council-skill-warnings="reviewer-epsilon"]');
+  const epsilonError = epsilonWarning.locator('[data-council-preflight-error]');
+  await expect(epsilonError).toContainText(combined);
+  await expect(epsilonError).toHaveAttribute('data-blocking', 'true');
+  await expect(epsilonError).toContainText('Mark a blocked skill optional to skip it, or fix/replace the skills before starting Council.');
+  await expect(epsilonWarning).toHaveAttribute('data-blocking', 'true');
+
+  await toggle(page).click();
+  const error = panel(page).locator('.council-error');
+  await expect(error).toBeVisible();
+  await expect(error).toContainText('Council was not changed: Epsilon: Combined reviewer skills exceed the 65536 character budget.');
+  await expect(toggle(page)).not.toBeChecked();
+  expect(await calls(page)).toEqual([]);
+
+  const optionalSkills = panel(page).getByRole('group', { name: 'Optional reviewer skills' });
+  await optionalSkills.getByRole('checkbox', { name: 'alpha-scan' }).click();
+  await expect(optionalSkills.getByRole('checkbox', { name: 'alpha-scan' })).toBeChecked();
+  await expect(optionalSkills.getByRole('checkbox', { name: 'beta-scan' })).not.toBeChecked();
+  await expect(epsilonWarning).toBeVisible();
+  await expect(epsilonWarning).toHaveAttribute('data-blocking', 'false');
+  await expect(epsilonError).toHaveAttribute('data-blocking', 'false');
+  await expect(epsilonError).toContainText('Dispatch will re-preflight the exact mandatory set; if it is still over the limit, native fails closed with actionable reviewer_skill_truncated.');
+
+  await toggle(page).click();
+  await expect.poll(async () => (await calls(page)).length).toBe(1);
+  const applied = (await calls(page)).at(-1);
+  expect(applied.optionalSkillIds).toEqual(['alpha-scan']);
+  expect(applied.optionalSkillIds).not.toContain('beta-scan');
+  expect(applied.reviewerBotIds).toEqual(['reviewer-epsilon', 'reviewer-zeta']);
+  await expect(epsilonWarning).toBeVisible();
+  await expect(epsilonError).toHaveAttribute('data-blocking', 'false');
+});
+
+test('composed roster uses its selected bots for skill preflight, warnings and optional skill filtering', async ({ page }) => {
+  const reason = 'reviewer_skill_truncated: code-review needs more than 16384 characters.';
+  const combined = 'Combined reviewer skills exceed the 65536 character budget.';
+  const bots = [
+    { id: 'reviewer-alpha', name: 'Alpha', role: 'QA', provider: 'codex', model: 'gpt-5', paused: false, skills: ['code-review'], skillIssues: [{ id: 'code-review', reason }] },
+    { id: 'reviewer-beta', name: 'Beta', role: 'QA', provider: 'claude', model: 'sonnet', paused: false, skills: ['deep-check'], skillPreflightError: combined },
+  ];
+  await open(page, '/?council=composition', {}, 0, '', {}, { ids: [], bots });
+  await button(page).click();
+  await panel(page).getByRole('checkbox', { name: 'Include selected bot reviewers' }).check();
+  await panel(page).locator('[data-composition-bot="reviewer-alpha"]').check();
+  await panel(page).locator('[data-composition-bot="reviewer-beta"]').check();
+  // Legacy Selected bots mode stays off, but composed reviewers still expose warnings and skill controls.
+  const roster = panel(page).locator('.council-bots');
+  await expect(roster).toBeVisible();
+  await expect(roster).toHaveAttribute('role', 'group');
+  await expect(roster).toHaveAttribute('aria-label', 'Composition reviewer skill controls');
+  await expect(roster.getByText('Composition reviewers · skill controls')).toBeVisible();
+  await expect(roster.locator('[data-reviewer-bot]')).toHaveCount(0);
+  await expect(roster.getByText(/reviewers selected/)).toHaveCount(0);
+  const alphaWarning = roster.locator('[data-council-skill-warnings="reviewer-alpha"]');
+  const betaWarning = roster.locator('[data-council-skill-warnings="reviewer-beta"]');
+  await expect(alphaWarning).toContainText('Alpha · reviewer skill preflight');
+  await expect(alphaWarning).toContainText(reason);
+  await expect(betaWarning).toContainText('Beta · reviewer skill preflight');
+  await expect(betaWarning).toContainText(combined);
+  const optionalSkills = roster.getByRole('group', { name: 'Optional reviewer skills' });
+  const requiredChecks = roster.getByRole('group', { name: 'Required native skill checks' });
+  await expect(optionalSkills.getByRole('checkbox', { name: 'code-review' })).toBeVisible();
+  await expect(optionalSkills.getByRole('checkbox', { name: 'deep-check' })).toBeVisible();
+
+  await panel(page).getByRole('button', { name: 'Apply composition' }).click();
+  const error = panel(page).locator('.council-error');
+  await expect(error).toBeVisible();
+  await expect(error).toContainText('Alpha: code-review — reviewer_skill_truncated: code-review needs more than 16384 characters.');
+  await expect(error).toContainText('Beta: Combined reviewer skills exceed the 65536 character budget.');
+  expect(await calls(page)).toEqual([]);
+
+  await requiredChecks.getByRole('checkbox', { name: 'code-review' }).check();
+  await optionalSkills.getByRole('checkbox', { name: 'code-review' }).click();
+  await expect(requiredChecks.getByRole('checkbox', { name: 'code-review' })).not.toBeChecked();
+  await expect(alphaWarning.locator('[data-council-skill-issue="code-review"]')).toHaveAttribute('data-skipped', 'true');
+  await expect(error).toContainText('Beta: Combined reviewer skills exceed the 65536 character budget.');
+  expect(await calls(page)).toEqual([]);
+
+  await optionalSkills.getByRole('checkbox', { name: 'deep-check' }).click();
+  await expect(betaWarning.locator('[data-council-preflight-error]')).toHaveAttribute('data-skipped', 'true');
+  await expect.poll(async () => (await calls(page)).length).toBeGreaterThanOrEqual(1);
+  const autoApplied = (await calls(page)).at(-1);
+  expect(autoApplied.optionalSkillIds).toEqual(['code-review', 'deep-check']);
+  expect(autoApplied.requiredCheckSkillIds ?? []).not.toContain('code-review');
+  expect(autoApplied.reviewerBotIds).toEqual(['reviewer-alpha', 'reviewer-beta']);
+  await expect(panel(page).locator('.council-error')).toBeHidden();
+
+  await panel(page).getByRole('button', { name: 'Apply composition' }).click();
+  await expect.poll(async () => (await calls(page)).length).toBeGreaterThanOrEqual(2);
+  const applied = (await calls(page)).at(-1);
+  expect(applied.optionalSkillIds).toEqual(['code-review', 'deep-check']);
+  expect(applied.requiredCheckSkillIds ?? []).not.toContain('code-review');
+  expect(applied.reviewerBotIds).toEqual(['reviewer-alpha', 'reviewer-beta']);
+  expect(applied.composition.selected.map((reviewer: { botId: string }) => reviewer.botId)).toEqual(['reviewer-alpha', 'reviewer-beta']);
+});
+
+test('composed roster ignores stale legacy draft ids and validates only the composed bots', async ({ page }) => {
+  const bots = [
+    { id: 'reviewer-alpha', name: 'Alpha', role: 'QA', provider: 'codex', model: 'gpt-5', paused: false, skills: ['alpha-scan'] },
+    { id: 'reviewer-beta', name: 'Beta', role: 'QA', provider: 'claude', model: 'sonnet', paused: false, skills: ['beta-scan'] },
+  ];
+  await open(page, '/?council=composition', {}, 0, '', {}, { ids: ['stale-legacy-bot'], bots });
+  await button(page).click();
+  await panel(page).getByRole('checkbox', { name: 'Include selected bot reviewers' }).check();
+  await panel(page).locator('[data-composition-bot="reviewer-alpha"]').check();
+  await panel(page).locator('[data-composition-bot="reviewer-beta"]').check();
+  // Legacy Selected bots stays selected from the persisted reviewerBotIds, but the composed roster owns the panel.
+  const roster = panel(page).locator('.council-bots');
+  await expect(roster).toBeVisible();
+  await expect(roster).toHaveAttribute('role', 'group');
+  await expect(roster).toHaveAttribute('aria-label', 'Composition reviewer skill controls');
+  await expect(roster.getByText('Composition reviewers · skill controls')).toBeVisible();
+  await expect(roster.getByText('Task reviewers · 2–8 distinct bots')).toHaveCount(0);
+  await expect(roster).not.toContainText('stale-legacy-bot');
+  await expect(roster.locator('[data-reviewer-bot]')).toHaveCount(0);
+  await expect(roster.locator('[data-reviewer-bot="stale-legacy-bot"]')).toHaveCount(0);
+  await expect(roster.getByText('Missing bot', { exact: true })).toHaveCount(0);
+  await expect(roster.getByText(/reviewers selected/)).toHaveCount(0);
+  await expect(roster.getByText(/model diversity is reduced/)).toHaveCount(0);
+  const optionalSkills = roster.getByRole('group', { name: 'Optional reviewer skills' });
+  await expect(optionalSkills.getByRole('checkbox', { name: 'alpha-scan' })).toBeVisible();
+  await expect(optionalSkills.getByRole('checkbox', { name: 'beta-scan' })).toBeVisible();
+  await expect(optionalSkills.getByRole('checkbox', { name: 'stale-legacy-bot' })).toHaveCount(0);
+  await panel(page).getByRole('button', { name: 'Apply composition' }).click();
+  await expect.poll(async () => (await calls(page)).length).toBeGreaterThanOrEqual(1);
+  const applied = (await calls(page)).at(-1);
+  expect(applied.reviewerBotIds).toEqual(['reviewer-alpha', 'reviewer-beta']);
+  expect(applied.composition.selected.map((reviewer: { botId: string }) => reviewer.botId)).toEqual(['reviewer-alpha', 'reviewer-beta']);
+  await expect(panel(page).locator('.council-error')).toBeHidden();
+});
+
+test('composed roster exposes, applies and revokes scoped reviewer permissions', async ({ page }) => {
+  const bots = [
+    { id: 'reviewer-alpha', name: 'Alpha', role: 'QA', provider: 'codex', model: 'gpt-5', paused: false },
+    { id: 'reviewer-beta', name: 'Beta', role: 'QA', provider: 'claude', model: 'sonnet', paused: false },
+  ];
+  await open(page, '/?council=composition', {}, 0, '', {}, { ids: [], bots });
+  await button(page).click();
+  await panel(page).getByRole('checkbox', { name: 'Include selected bot reviewers' }).check();
+  await panel(page).locator('[data-composition-bot="reviewer-alpha"]').check();
+  await panel(page).locator('[data-composition-bot="reviewer-beta"]').check();
+  const roster = panel(page).locator('.council-bots');
+  await expect(roster).toBeVisible();
+  await expect(roster).toHaveAttribute('aria-label', 'Composition reviewer skill controls');
+  const scoped = roster.getByRole('checkbox', { name: /Allow one exact native host action/ });
+  await expect(scoped).toBeVisible();
+  await expect(scoped).not.toBeChecked();
+  await scoped.check();
+  const path = roster.getByRole('textbox', { name: 'Allowed reviewer file path' });
+  await expect(path).toBeVisible();
+  // An enabled scoped permission requires one valid relative path before it can be applied.
+  await expect(panel(page).locator('.council-error')).toContainText('Choose a relative file path to authorize one exact native host action.');
+  expect(await calls(page)).toEqual([]);
+  await path.fill('src/example.ts');
+  await path.press('Tab');
+  await expect.poll(async () => (await calls(page)).length).toBeGreaterThanOrEqual(1);
+  const applied = (await calls(page)).at(-1);
+  expect(applied.reviewPermissions?.authorizationId).toMatch(/^[a-f0-9-]{36}$/);
+  expect(applied.reviewPermissions.grants).toEqual([{ tool: 'pandacode_open_file', action: 'call', resourceArgument: 'path', resource: 'src/example.ts' }]);
+  expect(applied.composition.selected.map((reviewer: { botId: string }) => reviewer.botId)).toEqual(['reviewer-alpha', 'reviewer-beta']);
+  await expect(scoped).toBeChecked();
+  await expect(roster.getByRole('textbox', { name: 'Allowed reviewer file path' })).toHaveValue('src/example.ts');
+  // Revoking the permission clears the outgoing grant and hides the path control.
+  const beforeRevoke = (await calls(page)).length;
+  await scoped.uncheck();
+  await expect.poll(async () => (await calls(page)).length).toBeGreaterThan(beforeRevoke);
+  expect((await calls(page)).at(-1).reviewPermissions).toBeUndefined();
+  await expect(roster.getByRole('textbox', { name: 'Allowed reviewer file path' })).toHaveCount(0);
+});
+
+test('fatal Skills Library preflight is never skipped by optional skill checkboxes', async ({ page }) => {
+  const reason = 'reviewer_skill_unavailable: skills library cannot be opened. <img src=x onerror=alert(1)>';
+  const combined = 'reviewer_skill_unavailable: central Skills Library could not be opened. <script>alert(1)</script>';
+  const bots = [
+    { id: 'reviewer-fatal', name: 'Fatal', role: 'QA', provider: 'opencode', model: 'gpt-5', paused: false, skills: ['secure-check'], skillIssues: [{ id: 'secure-check', reason }], skillPreflightFatal: true },
+    { id: 'reviewer-fatal-combined', name: 'Fatal Combined', role: 'Security', provider: 'codex', model: 'gpt-5', paused: false, skills: ['bundle-a', 'bundle-b'], skillPreflightError: combined, skillPreflightFatal: true },
+  ];
+  await open(page, '/', {}, 0, '', {}, { ids: bots.map(bot => bot.id), bots });
+  await button(page).click();
+  await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  await expect.poll(async () => eligibleReviewers(page).count()).toBe(2);
+  await eligibleReviewers(page).nth(0).check();
+  await eligibleReviewers(page).nth(1).check();
+
+  const fatalWarning = panel(page).locator('[data-council-skill-warnings="reviewer-fatal"]');
+  const fatalIssue = fatalWarning.locator('[data-council-skill-issue="secure-check"]');
+  await expect(fatalIssue).toContainText(reason);
+  await expect(fatalIssue).toContainText('Skills Library unavailable · cannot be skipped.');
+  await expect(fatalIssue).toHaveAttribute('data-skipped', 'false');
+  await expect(fatalIssue.locator('img')).toHaveCount(0);
+  const combinedWarning = panel(page).locator('[data-council-skill-warnings="reviewer-fatal-combined"]');
+  const combinedError = combinedWarning.locator('[data-council-preflight-error]');
+  await expect(combinedError).toContainText(combined);
+  await expect(combinedError).toHaveAttribute('data-blocking', 'true');
+  await expect(combinedError).toContainText('Skills Library unavailable · cannot be skipped.');
+  await expect(combinedError.locator('script')).toHaveCount(0);
+
+  const optionalSkills = panel(page).getByRole('group', { name: 'Optional reviewer skills' });
+  await optionalSkills.getByRole('checkbox', { name: 'secure-check' }).click();
+  await optionalSkills.getByRole('checkbox', { name: 'bundle-a' }).click();
+  await expect(fatalIssue).toHaveAttribute('data-skipped', 'false');
+  await expect(fatalIssue).toContainText('Skills Library unavailable · cannot be skipped.');
+  await expect(fatalIssue).not.toContainText('Marked optional · this skill will be skipped.');
+  await expect(combinedError).toHaveAttribute('data-blocking', 'true');
+  await expect(combinedError).toHaveAttribute('data-skipped', 'false');
+
+  await toggle(page).click();
+  const error = panel(page).locator('.council-error');
+  await expect(error).toBeVisible();
+  await expect(error).toContainText('Fatal: secure-check — reviewer_skill_unavailable: skills library cannot be opened.');
+  await expect(error).toContainText('Skills Library unavailable · cannot be skipped.');
+  await expect(error).toContainText('Fatal Combined: reviewer_skill_unavailable: central Skills Library could not be opened.');
+  await expect(error).not.toContainText('Mark it optional to skip it');
+  await expect(error).not.toContainText('Mark a blocked skill optional');
+  await expect(error.locator('script')).toHaveCount(0);
+  await expect(toggle(page)).not.toBeChecked();
+  expect(await calls(page)).toEqual([]);
+});
+
+test('OpenCode valid primary skill over 16KiB with no skillIssues stays selectable and unwarned', async ({ page }) => {
+  // The fixture models a valid OpenCode primary skill larger than 16KiB: no per-skill issue or combined error.
+  const bots = [
+    { id: 'reviewer-opencode-large', name: 'OpenCode Large', role: 'Security', provider: 'opencode', model: 'gpt-5', paused: false, skills: ['large-primary'], available: true, skillIssues: [] },
+    { id: 'reviewer-plain', name: 'Plain', role: 'QA', provider: 'claude', model: 'sonnet', paused: false, skills: [], available: true },
+  ];
+  await open(page, '/', {}, 0, '', {}, { ids: [], bots });
+  await button(page).click();
+  await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  await expect.poll(async () => eligibleReviewers(page).count()).toBe(2);
+  const large = eligibleReviewers(page).nth(0), plain = eligibleReviewers(page).nth(1);
+  await expect(large).toBeEnabled();
+  await expect(large).not.toBeChecked();
+  await large.check();
+  await plain.check();
+  await expect(panel(page).locator('[data-council-skill-warnings="reviewer-opencode-large"]')).toHaveCount(0);
+  const optionalSkills = panel(page).getByRole('group', { name: 'Optional reviewer skills' });
+  await expect(optionalSkills.getByRole('checkbox', { name: 'large-primary' })).toBeVisible();
+  await toggle(page).click();
+  await expect.poll(async () => (await calls(page)).length).toBeGreaterThanOrEqual(1);
+  const applied = (await calls(page)).at(-1);
+  expect(applied.reviewerBotIds).toEqual(['reviewer-opencode-large', 'reviewer-plain']);
+  expect(applied.optionalSkillIds).toBeUndefined();
+  await expect(toggle(page)).toBeChecked();
+  await expect(panel(page).locator('.council-error')).toBeHidden();
 });
 
 test('selected reviewer skill receipts show native supply and optional failures without claiming execution', async ({ page }) => {

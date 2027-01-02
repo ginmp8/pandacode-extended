@@ -831,7 +831,7 @@ mod tests {
             mode: "full".into(),
             reviewer_boundary: false,
             reviewer_policy: None,
-            native_reviewer_host: None,
+            native_reviewer_host: None, native_reviewer_skills: None,
             cwd: dir.clone(),
             resume_id: None,
             prompt: "hello".into(),

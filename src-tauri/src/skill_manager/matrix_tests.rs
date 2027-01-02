@@ -10,7 +10,7 @@ fn config(provider: &str, prompt: &str) -> crate::providers::RunConfig {
         mode: "ask".into(),
         reviewer_boundary: false,
         reviewer_policy: None,
-        native_reviewer_host: None,
+        native_reviewer_host: None, native_reviewer_skills: None,
         cwd: std::env::temp_dir(),
         resume_id: None,
         prompt: prompt.into(),

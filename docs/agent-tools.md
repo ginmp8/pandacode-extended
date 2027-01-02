@@ -89,6 +89,16 @@ history. Unsupported form constraints return an explicit protocol error instead
 of silently accepting incomplete answers. URL authorization always requires a
 separate explicit open and confirmation action.
 
+In Standard mode, an optional Codex `pandacode_title` suggestion does not
+pause a finished team turn for permission. PandaCode declines only the
+host-generated MCP tool approval for the exact title tool on its registered,
+authenticated local bridge in the current thread and turn. This matches the
+[approval metadata in Codex 0.180.0](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/mcp_tool_call.rs).
+Other servers, actual approval requests for other tools, and ambiguous forms
+keep the normal input flow. No permission is granted or saved; if the turn
+succeeds without a suggestion, the usual
+[conversation title rules](conversation-presentation.md) still apply.
+
 Callbacks run asynchronously (up to 64 executing at once per run, with no cap on
 MCP connections), with bounded arguments/results, timeouts and cancellation. A slow callback
 cannot block provider stdout. Integration discovery is a short-lived process,

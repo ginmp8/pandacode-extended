@@ -3910,7 +3910,14 @@ impl Protocol {
         match method.as_str() {
             "skills/changed" => self.commands_changed(&value, &mut step),
             "item/tool/call" => self.host_tool_request(value, &mut step),
-            "item/tool/requestUserInput" | "mcpServer/elicitation/request" => self.input_request(value, &mut step),
+            "mcpServer/elicitation/request" => {
+                if let Some(response) = self.codex_optional_title_decline(&value) {
+                    step.write.push(response);
+                } else {
+                    self.input_request(value, &mut step);
+                }
+            }
+            "item/tool/requestUserInput" => self.input_request(value, &mut step),
             "serverRequest/resolved" => self.resolved_request(&params["requestId"], &mut step),
             "thread/tokenUsage/updated" => {
                 if field(params,"threadId") == self.remote_id {
@@ -9237,6 +9244,128 @@ echo --include-hook-events
             protocol.tool_update("title-call", None, Some("completed"), None, Some("staged".into()), &mut step);
             assert!(step.events.is_empty());
         }
+    }
+    #[test]
+    fn codex_title_registration_does_not_identify_an_elicitation() {
+        for server in ["pandacode_architect", "other_server"] {
+            let mut p = Protocol::new(config("codex"));
+            p.remote_id = "thread-1".into();
+            p.mcp_tool_names.insert(crate::session_titles::TOOL.into());
+            // A server can supply arbitrary display text and opaque metadata.
+            let step = p.receive(json!({
+                "id":42, "method":"mcpServer/elicitation/request",
+                "params":{
+                    "serverName":server, "threadId":"thread-1", "turnId":null,
+                    "mode":"form", "message":"Allow pandacode_title?",
+                    "_meta":{"toolName":"pandacode_title"},
+                    "requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}}
+                }
+            })).unwrap();
+            assert!(step.write.is_empty());
+            let event = step.events.iter().find(|e| e.kind == "input_request").unwrap();
+            let id = event.request_id.as_deref().unwrap();
+            let reply = p.user_input(id, json!({"action":"decline"})).unwrap();
+            assert_eq!(reply.write, vec![json!({"id":42,"result":{
+                "action":"decline","content":null,"_meta":null
+            }})]);
+            assert!(p.inputs.is_empty());
+        }
+    }
+    fn codex_title_bridge_protocol(with_bridge: bool, with_catalog: bool) -> Protocol {
+        let mut p = Protocol::new(config("codex"));
+        p.remote_id = "thread-1".into();
+        p.turn_id = "turn-1".into();
+        if with_bridge {
+            p.codex_mcp_servers = Some(json!({"pandacode_architect":{
+                "url":"http://127.0.0.1:43210/mcp",
+                "http_headers":{"Authorization":format!("Bearer {}", "a".repeat(64))},
+                "enabled":true
+            }}));
+        }
+        if with_catalog { p.mcp_tool_names.insert(crate::session_titles::TOOL.into()); }
+        p
+    }
+    fn codex_title_approval_request(patch: impl FnOnce(&mut Value)) -> Value {
+        let mut request = json!({
+            "id":"rpc-title", "method":"mcpServer/elicitation/request",
+            "params":{
+                "threadId":"thread-1", "turnId":"turn-1", "environmentId":null,
+                "serverName":"pandacode_architect", "mode":"form",
+                "message":"Allow the pandacode_architect MCP server to run tool \"title\"?",
+                "requestedSchema":{"type":"object","properties":{}},
+                "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":crate::session_titles::TOOL}
+            }
+        });
+        patch(&mut request);
+        request
+    }
+    #[test]
+    fn codex_exact_title_approval_from_the_per_run_bridge_is_declined_without_a_prompt() {
+        let mut p = codex_title_bridge_protocol(true, true);
+        let step = p.receive(codex_title_approval_request(|_| {})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":"rpc-title","result":{
+            "action":"decline","content":null,"_meta":null
+        }})]);
+        assert!(step.events.iter().all(|e| e.kind != "input_request" && e.kind != "approval"));
+        assert!(p.inputs.is_empty() && p.pending.is_empty());
+        // The turn proceeds to its real answer and completes normally.
+        let item = p.receive(json!({"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"final","phase":"final_answer","text":"Done."}}})).unwrap();
+        assert!(item.events.iter().any(|e| e.kind == "text" && e.text == "Done."), "final agentMessage is usable");
+        let done = p.receive(json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}})).unwrap();
+        assert!(done.done);
+    }
+    #[test]
+    fn codex_title_approval_lookalikes_are_never_auto_declined() {
+        type Patch = Box<dyn Fn(&mut Value)>;
+        let cases: Vec<(&str, bool, bool, Patch)> = vec![
+            ("foreign server", true, true, Box::new(|r| r["params"]["serverName"] = json!("other_server"))),
+            ("no local bridge", false, true, Box::new(|_| {})),
+            ("no catalog entry", true, false, Box::new(|_| {})),
+            ("wrong marker", true, true, Box::new(|r| r["params"]["_meta"]["codex_approval_kind"] = json!("other"))),
+            ("wrong tool", true, true, Box::new(|r| r["params"]["_meta"]["tool_name"] = json!("pandacode_open_browser"))),
+            ("title only in message", true, true, Box::new(|r| r["params"]["_meta"] = json!({"toolName":"pandacode_title"}))),
+            ("url mode", true, true, Box::new(|r| r["params"]["mode"] = json!("url"))),
+            ("nonempty schema", true, true, Box::new(|r| r["params"]["requestedSchema"]["properties"] = json!({"name":{"type":"string"}}))),
+            ("schema extra key", true, true, Box::new(|r| r["params"]["requestedSchema"]["required"] = json!([]))),
+            ("malformed schema", true, true, Box::new(|r| r["params"]["requestedSchema"] = json!("object"))),
+            ("foreign thread", true, true, Box::new(|r| r["params"]["threadId"] = json!("child"))),
+            ("foreign turn", true, true, Box::new(|r| r["params"]["turnId"] = json!("old-turn"))),
+            ("environment scoped", true, true, Box::new(|r| r["params"]["environmentId"] = json!("env-1"))),
+            ("no id", true, true, Box::new(|r| { r.as_object_mut().unwrap().remove("id"); })),
+        ];
+        for (name, bridge, catalog, patch) in cases {
+            let mut p = codex_title_bridge_protocol(bridge, catalog);
+            let step = p.receive(codex_title_approval_request(|r| patch(r))).unwrap();
+            assert!(
+                step.write.iter().all(|w| w.get("result").is_none()),
+                "{name}: must not be answered on the user's behalf"
+            );
+        }
+    }
+    #[test]
+    fn codex_title_approval_requires_the_authenticated_local_bridge() {
+        for url in ["https://127.0.0.1:43210/mcp", "http://example.invalid:43210/mcp", "http://127.0.0.1:43210/other", "http://127.0.0.1:43210@other.invalid/mcp"] {
+            let mut p = codex_title_bridge_protocol(true, true);
+            p.codex_mcp_servers.as_mut().unwrap()[mcp_host::SERVER_NAME]["url"] = json!(url);
+            let step = p.receive(codex_title_approval_request(|_| {})).unwrap();
+            assert!(step.write.is_empty(), "{url}");
+            assert!(step.events.iter().any(|e| e.kind == "input_request"));
+        }
+        let mut p = codex_title_bridge_protocol(true, true);
+        p.codex_mcp_servers.as_mut().unwrap()[mcp_host::SERVER_NAME]["http_headers"] = json!({});
+        let step = p.receive(codex_title_approval_request(|_| {})).unwrap();
+        assert!(step.write.is_empty());
+        assert!(step.events.iter().any(|e| e.kind == "input_request"));
+    }
+    #[test]
+    fn codex_title_lookalike_with_a_valid_form_keeps_the_manual_decline() {
+        let mut p = codex_title_bridge_protocol(true, false);
+        let step = p.receive(codex_title_approval_request(|_| {})).unwrap();
+        assert!(step.write.is_empty());
+        let event = step.events.iter().find(|e| e.kind == "input_request").expect("prompt stays visible");
+        let reply = p.user_input(event.request_id.as_deref().unwrap(), json!({"action":"decline"})).unwrap();
+        assert_eq!(reply.write, vec![json!({"id":"rpc-title","result":{"action":"decline","content":null,"_meta":null}})]);
+        assert!(p.inputs.is_empty());
     }
     #[test]
     fn codex_title_wire_frames_are_hidden_only_for_the_registered_local_server() {

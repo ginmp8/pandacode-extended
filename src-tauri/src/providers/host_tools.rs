@@ -780,6 +780,61 @@ impl Protocol {
         }
         step
     }
+    /// An optional sidebar title must not block an otherwise finished Standard
+    /// Codex turn. Only decline the exact host-generated approval frame for our
+    /// registered per-run bridge, never a display name or an arbitrary MCP form.
+    /// Codex rust-v0.180.0 builds this metadata from the MCP invocation in
+    /// core/src/mcp_tool_call.rs and binds the thread, turn and server key in
+    /// core/src/session/mcp.rs. Missing or incompatible identity stays interactive.
+    pub(super) fn codex_optional_title_decline(&self, request: &Value) -> Option<Value> {
+        let params = &request["params"];
+        let meta = &params["_meta"];
+        if self.config.provider != "codex"
+            || self.config.mode != "ask"
+            || self.remote_id.is_empty()
+            || self.turn_id.is_empty()
+            || params["threadId"].as_str() != Some(self.remote_id.as_str())
+            || params["turnId"].as_str() != Some(self.turn_id.as_str())
+            || !params["environmentId"].is_null()
+            || params["serverName"] != mcp_host::SERVER_NAME
+            || params["mode"] != "form"
+            || params["requestedSchema"] != json!({"type":"object","properties":{}})
+            || meta["codex_approval_kind"] != "mcp_tool_call"
+            || meta["tool_name"] != crate::session_titles::TOOL
+            || !self.mcp_tool_names.contains(crate::session_titles::TOOL)
+            || rpc_key(&request["id"]).is_err()
+            || self.inputs.values().any(|old| old["id"] == request["id"])
+            || self.pending.values().any(|old| old["id"] == request["id"])
+        {
+            return None;
+        }
+        // This map is constructed from the app's authenticated loopback bridge
+        // at launch, not from the user's MCP configuration. Do not silence the
+        // same tool on an unregistered or non-local server.
+        let bridge = self.codex_mcp_servers.as_ref()?.get(mcp_host::SERVER_NAME)?;
+        let url = tauri::Url::parse(bridge["url"].as_str()?).ok()?;
+        let token = bridge["http_headers"]["Authorization"].as_str()?.strip_prefix("Bearer ")?;
+        if bridge["enabled"] != true
+            || url.scheme() != "http"
+            || url.host_str() != Some("127.0.0.1")
+            || url.port().is_none_or(|port| port == 0)
+            || url.path() != "/mcp"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || token.len() != 64
+            || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || host_inputs::normalize(request).is_err()
+        {
+            return None;
+        }
+        // Do not invoke the tool, accept, persist a grant, or publish a user
+        // input event. The usual title fallback and explicit naming rules stay
+        // untouched, and an independently allowed tool call can still run.
+        Some(json!({"id":request["id"],"result":{"action":"decline","content":null,"_meta":null}}))
+    }
+
     pub(super) fn input_request(&mut self, request: Value, step: &mut Step) {
         if let Err(message) = self.try_input_request(request.clone(), step) {
             step.write.push(json!({"id":request["id"],"error":{"code":-32602,"message":message}}));

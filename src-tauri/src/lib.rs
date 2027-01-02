@@ -77,6 +77,7 @@ mod token_saver;
 mod tool_images;
 mod tool_images_auth;
 mod task_usage;
+mod task_completion;
 mod skill_manager;
 mod skills;
 mod goal_state;
@@ -7432,6 +7433,8 @@ struct PreparedRun {
     cloud_attach: bool,
     kind: Option<architect::internal_turns::CoordinationKind>,
     design_bot_mode: Result<Option<String>>,
+    /// Maintenance, command and goal-control runs never emit task completion notices.
+    skip_task_completion: bool,
     /// The admission-time computer-run mark; held for the run, it clears when the run ends.
     computer_run: turn_origin::ComputerRun,
 }
@@ -7760,6 +7763,7 @@ fn prepare_task_run_locked(
     };
     // Discovery awaits outside the locks. Recheck the exact command and checkout
     // when claiming the task so changing its harness/project cannot run stale metadata.
+    let command_run = admission.command.is_some();
     let (prompt, skill, maintenance) = if let Some(retry) = admission.retry.as_ref().filter(|_| admission.command.is_none()) {
         if slash_commands::split_command(&retry.text).is_some() { return Err("The task command changed. Try again to load its commands.".into()); }
         (retry.prompt.clone(), None, false)
@@ -7855,6 +7859,7 @@ fn prepare_task_run_locked(
                     | goal_state::GoalRequest::Clear
             )
         );
+    let skip_task_completion = maintenance || team_maintenance || command_run || goal_control;
     // A wake turn that cannot start after it was saved gives its claim back.
     let restore = |error: String| {
         if matches!(admission.kind, Some(architect::internal_turns::CoordinationKind::MachineThreads | architect::internal_turns::CoordinationKind::MachineLink)) {
@@ -7993,6 +7998,7 @@ fn prepare_task_run_locked(
         cloud_attach: false,
         kind: admission.kind,
         design_bot_mode,
+        skip_task_completion,
     })
 }
 
@@ -8082,6 +8088,7 @@ fn prepare_cloud_attach(
         cloud_attach: true,
         kind: None,
         design_bot_mode: Ok(None),
+        skip_task_completion: false,
     };
     agents.insert(session_id, agent);
     Ok(prepared)
@@ -8536,6 +8543,7 @@ async fn start_prepared_run(
         cloud_attach,
         kind,
         design_bot_mode,
+        skip_task_completion,
         computer_run: admitted_computer_run,
     } = prepared;
     let RunIo { rx, own_input, stopped } = io;
@@ -9515,6 +9523,18 @@ async fn start_prepared_run(
             }
         }
         architect::refresh_design_after_completion(&app, team.as_ref());
+        task_completion::run_finished(
+            &app,
+            &session_id,
+            &settle_id,
+            task_completion::RunFinishedOptions {
+                successful,
+                stopped: was_stopped,
+                unresolved: unresolved.is_some(),
+                skip_native_seat: native_desktop.is_some(),
+                skip_run: skip_task_completion,
+            },
+        );
         Some((idle, agents, store))
     });
     tauri::async_runtime::spawn(async move {
@@ -14574,7 +14594,8 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
         skills::begin_startup_sync(app.clone());
         // Machine threads that settled while PandaCode was closed wake their idle tasks.
         remote::orchestrate::reconcile(&app);
-        schedules::start(app);
+        schedules::start(app.clone());
+        task_completion::startup_recovery(&app);
     });
     Ok(dir)
 }
@@ -15132,6 +15153,10 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bots::bot_forget,
         bots::bot_activity,
         bots::bot_project_ids,
+        task_completion::task_completion_setting_get,
+        task_completion::task_completion_setting_set,
+        task_completion::task_completion_resolved,
+        task_completion::task_completion_deliveries,
         bots::bot_message,
         superagent::superagent_create,
         superagent::superagent_duplicate,

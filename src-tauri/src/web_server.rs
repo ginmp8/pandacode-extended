@@ -2328,6 +2328,9 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "schedule_snooze", "schedule_runs", "scheduler_settings", "scheduler_set_settings", "bot_channel_add",
     "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove", "bot_tunnel_candidates",
     "bot_pairing_decide", "bot_web_link", "bot_web_new_link", "bot_rule_add", "bot_rule_delete",
+    // Task completion Slack notices (#250): DB-only settings and receipt reads. Saving is bounded by
+    // the existing enabled Slack channel, saved thread and approved pairing checks; no send or token read.
+    "task_completion_setting_get", "task_completion_setting_set", "task_completion_resolved", "task_completion_deliveries",
     "list_importable_conversations", "import_conversations", "provider_set_claude_connection_mode",
     "provider_set_claude_cli_refresh", "provider_set_claude_code_mode", "harness_privacy", "harness_privacy_set", "provider_claude_status",
     "list_opencode_models", "save_opencode_models", "provider_save_glm_key", "provider_remove_glm_key",
@@ -5150,6 +5153,65 @@ mod tests {
         let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer("nope")], r#"{"command":"browser_open"}"#).await;
         assert_eq!(reply.status, 401);
         h.server.stop().await;
+    }
+
+    #[test]
+    fn task_completion_web_commands_are_narrow_reads_and_db_writes() {
+        let expected = [
+            "task_completion_deliveries",
+            "task_completion_resolved",
+            "task_completion_setting_get",
+            "task_completion_setting_set",
+        ];
+        let mut actual: Vec<&str> = WEB_ALLOWED_COMMANDS
+            .iter()
+            .copied()
+            .filter(|command| command.starts_with("task_completion_"))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "only the four reviewed task completion commands are web-allowed");
+        for command in expected {
+            assert!(web_allowed_command(command), "{command}");
+            assert!(!web_blocked_command(command), "{command}");
+            assert!(WEB_ASYNC_NO_SPAWN.contains(&command), "{command} must be a reviewed no-spawn async command");
+            assert!(!forced_unattended(command), "{command}");
+        }
+        assert!(!WEB_ASYNC_NO_SPAWN.contains(&"task_completion_send"), "no send command is exposed");
+    }
+
+    #[tokio::test]
+    async fn task_completion_web_commands_keep_token_host_and_origin_gates() {
+        let backend = Arc::new(Strict(Fake::default()));
+        let server = WebServer::new(temp_dir());
+        let status = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
+        let addr = SocketAddr::new(LOCAL, status.port);
+        let token = token_of(&status);
+        let same_origin = ("Origin", format!("http://127.0.0.1:{}", addr.port()));
+        for command in [
+            "task_completion_setting_get",
+            "task_completion_setting_set",
+            "task_completion_resolved",
+            "task_completion_deliveries",
+        ] {
+            let body = serde_json::json!({
+                "command": command,
+                "args": { "scope": "global", "enabled": true, "channelId": "c", "thread": "t", "mention": "" }
+            })
+            .to_string();
+            let no_token = request(addr, "POST", "/api/invoke", &[host(addr), same_origin.clone()], &body).await;
+            assert_eq!(no_token.status, 401, "{command}");
+            let wrong_token = request(addr, "POST", "/api/invoke", &[host(addr), bearer("wrong"), same_origin.clone()], &body).await;
+            assert_eq!(wrong_token.status, 401, "{command}");
+            let bad_host = request(addr, "POST", "/api/invoke", &[("Host", "evil.com".into()), bearer(&token), same_origin.clone()], &body).await;
+            assert_eq!(bad_host.status, 403, "{command}");
+            let cross = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token), ("Origin", "http://evil.com".into())], &body).await;
+            assert_eq!(cross.status, 403, "{command}");
+            assert!(!lock(&backend.0.invoked).contains(&command.to_owned()), "{command} reached the backend before authorization");
+            let allowed = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token), same_origin.clone()], &body).await;
+            assert_eq!(allowed.status, 404, "{command}: {}", allowed.text());
+            assert!(lock(&backend.0.invoked).contains(&command.to_owned()), "{command} was refused by the allowlist");
+        }
+        server.stop().await;
     }
 
     #[tokio::test]

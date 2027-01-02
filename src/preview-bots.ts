@@ -56,6 +56,26 @@ function historyPreferences(entry: Store): SharedChannelHistoryPreference[] {
 function detail(entry: Store): BotDetail {
   return structuredClone({ bot: entry.bot, memories: entry.memories, schedules: entry.schedules, channels: entry.channels, pairings: entry.pairings, threads: entry.threads, rules: entry.rules, freshContextEachMessage: entry.freshContextEachMessage, includeSharedChannelHistory: entry.includeSharedChannelHistory, sharedChannelHistory: historyPreferences(entry), serverPort: 47321 });
 }
+
+/** Slack channel/pairing/thread records for the #250 task completion preview mock. Never exposes token values. */
+export interface PreviewSlackSource { bot: { id: string; name: string }; channels: Channel[]; pairings: Pairing[]; threads: Thread[] }
+export function previewSlackSources(): PreviewSlackSource[] {
+  return [...bots.values()].map(entry => structuredClone({
+    bot: { id: entry.bot.id, name: entry.bot.name },
+    channels: entry.channels,
+    pairings: entry.pairings,
+    threads: entry.threads.filter(thread => thread.channelId !== 'desktop'),
+  }));
+}
+/** Browser tests can make task-completion destination discovery unavailable without rewriting
+ *  Vite modules: `window.__taskCompletionDestinationsError` fails `bots_list` until cleared. */
+function failTaskCompletionDestinations(): void {
+  const w = window as Window & { __taskCompletionDestinationsError?: string | boolean };
+  if (!w.__taskCompletionDestinationsError) return;
+  throw new Error(typeof w.__taskCompletionDestinationsError === 'string'
+    ? w.__taskCompletionDestinationsError
+    : 'Paired Slack destinations are unavailable.');
+}
 function channelOf(id: string): [Store, Channel] {
   for (const entry of bots.values()) { const channel = entry.channels.find(item => item.id === id); if (channel) return [entry, channel]; }
   throw new Error('This channel no longer exists.');
@@ -163,6 +183,15 @@ async function seedSampleData(host: PreviewBotsHost): Promise<void> {
   }
   await invokeBots('bot_set_paused', { botId: paused.id, paused: true }, host);
   const [ask, busy, capped] = await Promise.all([waiting, working, limited].map(bot => invokeBots<string>('bot_desktop_thread', { botId: bot.id }, host)));
+  // A paired Slack destination for #250 task completion previews; stable IDs keep a saved preview setting valid after reload.
+  const scout = store(waiting.id);
+  if (!scout.channels.some(channel => channel.id === 'preview-slack-ops')) {
+    const at = Date.now();
+    scout.channels.push({ id: 'preview-slack-ops', botId: waiting.id, kind: 'slack', label: 'Ops', config: { identity: { name: '@scout in Preview Workspace' } }, enabled: true, status: 'Preview · not connected', secrets: ['token', 'app_token'] });
+    scout.pairings.push({ channelId: 'preview-slack-ops', senderId: 'UOWNER123', senderName: 'Owner', status: 'approved', code: '0000', createdAt: at });
+    scout.threads.push({ channelId: 'preview-slack-ops', externalId: 'C123|1700.1', sessionId: ask, updatedAt: at });
+    scout.threads.push({ channelId: 'preview-slack-ops', externalId: 'C123|1700.2', sessionId: busy, updatedAt: at - 60_000 });
+  }
   sampleBusy.add(ask); sampleBusy.add(busy);
   // Once the window has the new threads, they report live work like real runs do.
   window.setTimeout(() => {
@@ -193,7 +222,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
   const changed = () => host.emit('bots-changed', null);
   let result: unknown = null;
   switch (command) {
-    case 'bots_list': await seedSamples(host); if (params.has('botsDelay')) await new Promise(done => window.setTimeout(done, Number(params.get('botsDelay')) || 0)); result = await Promise.all([...bots.values()].map(async entry => {
+    case 'bots_list': await seedSamples(host); failTaskCompletionDestinations(); if (params.has('botsDelay')) await new Promise(done => window.setTimeout(done, Number(params.get('botsDelay')) || 0)); result = await Promise.all([...bots.values()].map(async entry => {
       const desktopSession = entry.threads.find(thread => thread.channelId === 'desktop')?.sessionId ?? null;
       return { ...structuredClone(entry.bot), desktopSession, lastMessage: desktopSession ? await lastMessage(host, desktopSession) : null };
     })); break;

@@ -6860,6 +6860,19 @@ pub async fn architect_control(
             }
         }
     }
+    // Remember whether this Stop interrupted an active team so the idle-lead
+    // completion hook runs once, only for the Stop that made the team terminal.
+    let was_active = if action == "stop" {
+        match state.store.lock() {
+            Ok(store) => match load(&store, &session_id) {
+                Ok(Some(saved)) => matches!(saved.status.as_str(), "running" | "waiting"),
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     // Right after Pause or Stop the old agents can still be exiting; give them a moment
     // instead of refusing the Resume the user just clicked.
     let mut attempts = 0;
@@ -6873,7 +6886,16 @@ pub async fn architect_control(
         }
     };
     emit(&app, &team);
-    wake(app);
+    wake(app.clone());
+    if was_active && matches!(team.status.as_str(), "paused" | "stopped") {
+        let lead_idle = match crate::run_requests::lock_agents(&state.agents) {
+            Ok(agents) => !agents.contains_key(&session_id),
+            Err(_) => false,
+        };
+        if lead_idle {
+            crate::task_completion::team_control_finished(&app, &team.session_id, team.generation);
+        }
+    }
     let store = state.store.lock().map_err(|e| e.to_string())?;
     serde_json::to_value(council_ledger_projection(&store, &team)).map_err(|e| e.to_string())
 }

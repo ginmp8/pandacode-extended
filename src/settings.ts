@@ -68,7 +68,7 @@ interface SettingsOptions {
   github?(host: HTMLElement): () => void;
   /** Projects listed under General; remove() rejects with the native refusal text, rename() changes only the in-app label.
    *  relocate() repoints a project at a folder picked on disk; null when the picker was cancelled. */
-  projects?: { list(): Project[]; remove(id: string): Promise<void>; rename?(id: string, name: string): Promise<Project>; relocate?(id: string): Promise<Project | null> };
+  projects?: { list(): Project[]; remove(id: string): Promise<void>; rename?(id: string, name: string): Promise<Project>; relocate?(id: string): Promise<Project | null>; taskCompletion?(id: string): void };
   /** Named agent teams and the classic Team setup switch. */
   teams?: Omit<AgentTeamsOptions, 'providers'>;
   /** Settings → Schedules: an optional editor intent, and how a row opens its thread. */
@@ -199,7 +199,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'voice': return '<div id="voice-settings"></div>';
     case 'general': return `<div class="settings-group">${uiSizeControls()}${switchRow('compact-mode', 'Compact conversation', '', options.compact)}${switchRow('expand-tool-activity', 'Expand tool activity', '', options.activityExpanded)}</div>
       <h3 class="settings-heading">Quick launcher</h3><div id="launcher-settings"></div><h3 class="settings-heading">Running agents widget</h3><div id="agents-dock-settings"></div><h3 class="settings-heading">Crash recovery</h3>${crashRestartSettingsHtml()}${options.projects ? '<h3 class="settings-heading">Projects</h3><div id="projects-settings" class="settings-group"></div>' : ''}`;
-    case 'notifications': return notificationsSettingsHtml();
+    case 'notifications': return `${notificationsSettingsHtml()}<h3 class="settings-heading">Task completion Slack notices</h3><div id="task-completion-global"></div>`;
     case 'appearance': return `<div class="settings-group">
         ${settingRow('Theme', `<button type="button" class="secondary-button" data-action="toggle-theme">${icon(options.theme === 'dark' ? 'sun' : 'moon')}Use ${options.theme === 'dark' ? 'light' : 'dark'}</button>`, 'Imported VS Code themes keep their own.')}
         ${switchRow('solid-surfaces', 'Solid surfaces', 'Hide the live sky and wallpapers and use opaque menus and panels. Faster on slower computers and basic graphics.', solidSurfacesEnabled())}
@@ -336,7 +336,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
         if (confirming === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Remove ${escape(projectTitle(project))}?</strong><small>Its tasks are removed from PandaCode. The folder stays on disk.</small>${error ? `<small class="settings-embed-error" role="alert">${escape(error)}</small>` : ''}</div><div class="project-row-actions"><button type="button" class="secondary-button" data-project-cancel>Cancel</button><button type="button" class="secondary-button" data-project-confirm>Remove project</button></div></div>`;
         if (editing === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Display name for ${escape(projectTitle(project))}</strong><small>The folder stays ${escape(project.name)}; only this label changes.</small>${renameError ? `<small class="settings-embed-error" role="alert">${escape(renameError)}</small>` : ''}</div><div class="project-row-actions"><input type="text" name="displayName" aria-label="Display name" placeholder="${escape(project.name)}" value="${escape(project.displayName ?? '')}" spellcheck="false"><button type="button" class="primary-button" data-project-rename-save>Save</button><button type="button" class="secondary-button" data-project-cancel>Cancel</button>${project.displayName ? '<button type="button" class="secondary-button" data-project-use-folder>Use folder name</button>' : ''}</div></div>`;
         const rowError = folderError?.id === project.id ? folderError.message : '';
-        return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(projectTitle(project))}</strong><small class="project-path">${escape(project.path)}</small>${rowError ? `<small class="settings-embed-error" role="alert">${escape(rowError)}</small>` : ''}</div><div class="project-row-actions">${projects.rename ? `<button type="button" class="secondary-button" data-project-rename aria-label="Rename ${escape(projectTitle(project))}">Rename</button>` : ''}${projects.relocate ? `<button type="button" class="secondary-button" data-project-change-folder aria-label="Change folder for ${escape(projectTitle(project))}">Change folder…</button>` : ''}<button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(projectTitle(project))}">Remove</button></div></div>`;
+        return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(projectTitle(project))}</strong><small class="project-path">${escape(project.path)}</small>${rowError ? `<small class="settings-embed-error" role="alert">${escape(rowError)}</small>` : ''}</div><div class="project-row-actions">${projects.taskCompletion ? `<button type="button" class="secondary-button" data-project-task-completion aria-label="Task completion for ${escape(projectTitle(project))}">Task completion…</button>` : ''}${projects.rename ? `<button type="button" class="secondary-button" data-project-rename aria-label="Rename ${escape(projectTitle(project))}">Rename</button>` : ''}${projects.relocate ? `<button type="button" class="secondary-button" data-project-change-folder aria-label="Change folder for ${escape(projectTitle(project))}">Change folder…</button>` : ''}<button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(projectTitle(project))}">Remove</button></div></div>`;
       }).join('') : '<div class="setting-row"><div><small>No projects yet.</small></div></div>';
     };
     const onClick = async (event: MouseEvent) => {
@@ -345,6 +345,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       const id = row?.dataset.project;
       if (!target || !id) return;
       if (target.closest('[data-project-remove]')) { confirming = id; editing = ''; error = ''; renameError = ''; folderError = null; draw(); }
+      else if (target.closest('[data-project-task-completion]')) { projects.taskCompletion?.(id); }
       else if (target.closest('[data-project-rename]')) {
         editing = id; confirming = ''; error = ''; renameError = ''; folderError = null; draw();
         Array.from(slot.querySelectorAll<HTMLElement>('[data-project]')).find(r => r.dataset.project === id)?.querySelector<HTMLInputElement>('input[name="displayName"]')?.focus();
@@ -520,7 +521,23 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       cleanups.push(mountAgentsDockSettings(panel.querySelector<HTMLElement>('#agents-dock-settings')!));
       cleanups.push(mountCrashRestartSettings(panel.querySelector<HTMLElement>('#crash-restart-settings')!, options.clearDrafts, options.keepDrafts));
     }
-    if (id === 'notifications') cleanups.push(mountNotificationsSettings(panel.querySelector<HTMLElement>('#notifications-settings')!));
+    if (id === 'notifications') {
+      cleanups.push(mountNotificationsSettings(panel.querySelector<HTMLElement>('#notifications-settings')!));
+      const slot = panel.querySelector<HTMLElement>('#task-completion-global')!;
+      let taskCompletionCleanup: (() => void) | undefined, taskCompletionClosed = false;
+      slot.innerHTML = '<p class="dialog-loading" role="status">Loading…</p>';
+      void import('./task-completion-settings').then(({ mountTaskCompletionSettings }) => {
+        if (taskCompletionClosed || disposed) return;
+        taskCompletionCleanup = mountTaskCompletionSettings(slot, { scope: 'global' });
+      }).catch(() => {
+        if (!taskCompletionClosed && !disposed) slot.innerHTML = '<p class="settings-embed-error" role="alert">This section couldn’t load. Close Settings and try again.</p>';
+      });
+      cleanups.push(() => {
+        taskCompletionClosed = true;
+        taskCompletionCleanup?.();
+        taskCompletionCleanup = undefined;
+      });
+    }
     if (id === 'remote' && options.remote) cleanups.push(mountRemoteSettings(panel.querySelector<HTMLElement>('#remote-settings')!, options.remote));
     if (id === 'general' && options.projects) cleanups.push(mountProjects(panel.querySelector<HTMLElement>('#projects-settings')!, options.projects));
     if (id === 'github' && options.github) cleanups.push(options.github(panel.querySelector<HTMLElement>('#github-settings')!));

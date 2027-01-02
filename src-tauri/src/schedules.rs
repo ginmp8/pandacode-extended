@@ -14,6 +14,8 @@ use crate::bots::schedule::{local_offset_ms, next_run_zoned};
 use crate::{storage::Store, AppState, Result};
 #[cfg(test)]
 pub(crate) use firing::GLOBAL_CLAIM_CLEANUP_TEST_LOCK;
+#[cfg(test)]
+pub(crate) use firing::{tick_core_for_test, DeliverStatus};
 pub(crate) use firing::{claim_cleanup, run_finished, wait_for_claim_cleanup, ClaimCleanup};
 pub(crate) use wording::{cadence, message};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -689,7 +691,43 @@ fn note_outcome(store: &Store, schedule: &TaskSchedule, error: Option<&str>) -> 
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_NOTIFY_OVERRIDE: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Notify>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestNotifyGuard {
+    previous: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+
+#[cfg(test)]
+pub(crate) fn override_notify_for_test(
+    changed: std::sync::Arc<tokio::sync::Notify>,
+) -> TestNotifyGuard {
+    let previous = TEST_NOTIFY_OVERRIDE.with(|slot| slot.replace(Some(changed)));
+    TestNotifyGuard { previous }
+}
+
+#[cfg(test)]
+impl Drop for TestNotifyGuard {
+    fn drop(&mut self) {
+        TEST_NOTIFY_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
 pub(crate) fn notify_changed() {
+    #[cfg(test)]
+    {
+        let override_notify = TEST_NOTIFY_OVERRIDE.with(|slot| slot.borrow().clone());
+        if let Some(changed) = override_notify {
+            changed.notify_one();
+            return;
+        }
+    }
     // A stored permit: a loop between its query and its wait still sees the change.
     SCHEDULES_CHANGED.notify_one();
 }
@@ -700,8 +738,9 @@ pub(crate) fn changed(app: &tauri::AppHandle, session_id: Option<&str>) {
 }
 
 /// The only tick dispatcher: a tick at startup (overdue runs fire once), then a tick when the next
-/// armed schedule comes due (capped at `MAX_FUTURE_WAIT_SECONDS`) or something changes.
-/// With no armed schedule, or a paused scheduler, it sleeps until a change.
+/// armed schedule comes due (capped at `MAX_FUTURE_WAIT_SECONDS`) or something changes. Durable
+/// pending task-completion receipts sustain a bounded tick cadence even with no armed schedule or
+/// while the scheduler is paused; with neither, it sleeps until a change.
 pub(crate) fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = tauri::Manager::state::<AppState>(&app);
@@ -728,10 +767,11 @@ async fn run_loop<F: Future<Output = ()>>(
                 eprintln!("Task scheduler stopped: store mutex is poisoned.");
                 break;
             };
-            match next_armed(&store) {
-                Ok(next) => tick_wait(next, crate::storage::now()),
-                // A failed read may have hidden an armed schedule. Retry it on the normal cadence.
-                Err(_) => Some(Duration::from_secs(TICK_SECONDS)),
+            match (next_armed(&store), crate::task_completion::has_pending_receipts(&store)) {
+                (Ok(next), Ok(pending)) => tick_wait(next, pending, crate::storage::now()),
+                // A failed read may have hidden an armed schedule or a pending receipt. Retry it on
+                // the normal cadence.
+                _ => Some(Duration::from_secs(TICK_SECONDS)),
             }
         };
         if shutdown.load(Ordering::SeqCst) != 0 {
@@ -748,7 +788,18 @@ async fn run_loop<F: Future<Output = ()>>(
     }
 }
 
-/// When the earliest armed schedule is due; None with none armed or the scheduler paused.
+#[cfg(test)]
+pub(crate) async fn run_loop_for_test<F: Future<Output = ()>>(
+    store: &Mutex<Store>,
+    shutdown: &AtomicU8,
+    changed: &tokio::sync::Notify,
+    tick: impl FnMut() -> F,
+) {
+    run_loop(store, shutdown, changed, tick).await;
+}
+
+/// When the earliest armed schedule is due; None with none armed or the scheduler paused. Pending
+/// task-completion receipts are handled separately by `tick_wait` and survive pause.
 fn next_armed(store: &Store) -> Result<Option<i64>> {
     if settings(store)?.paused {
         return Ok(None);
@@ -765,15 +816,25 @@ fn next_armed(store: &Store) -> Result<Option<i64>> {
 
 /// How long the loop may sleep after a tick. A due run that could not fire is retried on the
 /// old cadence rather than in a spin; a future one wakes the loop when it comes due (capped at
-/// `MAX_FUTURE_WAIT_SECONDS` to absorb wall-clock, DST or suspend shifts).
-fn tick_wait(next: Option<i64>, now: i64) -> Option<Duration> {
-    let at = next?;
-    let millis = if at <= now {
-        TICK_SECONDS * 1000
-    } else {
-        at.abs_diff(now).min(MAX_FUTURE_WAIT_SECONDS * 1000)
-    };
-    Some(Duration::from_millis(millis))
+/// `MAX_FUTURE_WAIT_SECONDS` to absorb wall-clock, DST or suspend shifts). Durable pending
+/// task-completion receipts cap the wait at `TICK_SECONDS` and wake the loop on that cadence even
+/// with no armed schedule or while the scheduler is paused.
+fn tick_wait(next: Option<i64>, pending_receipts: bool, now: i64) -> Option<Duration> {
+    let armed = next.map(|at| {
+        let millis = if at <= now {
+            TICK_SECONDS * 1000
+        } else {
+            at.abs_diff(now).min(MAX_FUTURE_WAIT_SECONDS * 1000)
+        };
+        Duration::from_millis(millis)
+    });
+    let pending = pending_receipts.then(|| Duration::from_secs(TICK_SECONDS));
+    match (armed, pending) {
+        (Some(armed), Some(pending)) => Some(armed.min(pending)),
+        (Some(armed), None) => Some(armed),
+        (None, Some(pending)) => Some(pending),
+        (None, None) => None,
+    }
 }
 
 fn lock(state: &AppState) -> Result<std::sync::MutexGuard<'_, Store>> {

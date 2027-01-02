@@ -128,6 +128,12 @@ Types: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `ci`.
 - No telemetry, analytics or calls home. Network requests must go only to
   services the user chose, or be public, anonymous checks documented in the
   README's privacy section.
+- User-configured network notifications must be off by default and documented
+  in the README privacy section and table and on the website privacy page:
+  destination, bounded fields sent, failure and uncertain behavior, retry and
+  recovery, and how to revoke. Automated tests must not send real external
+  messages. Task completion
+  Slack notices (#250) are the concrete example.
 - Never commit secrets, API keys or personal paths. Provider keys go through
   `secret_store.rs`, which keeps them in a 0600 `secrets.json` in app data on
   macOS (legacy Keychain entries are migrated on access) and in the OS store

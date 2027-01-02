@@ -667,6 +667,7 @@ impl Store {
             pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
             queued_unattended::ensure_column(&mut db)?;
             crate::schedules::ensure_agent_columns(&mut db)?;
+            crate::task_completion::upgrade(&db)?;
         }
         before_recovery();
         // Native recovery and effect dispatch use the same cross-process fence.

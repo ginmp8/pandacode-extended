@@ -151,7 +151,7 @@ pub(super) fn note_enabled_edit(id: &str, enabled: bool) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeliverStatus {
+pub(crate) enum DeliverStatus {
     /// Started, durably queued, skipped, or failed for a real non-deferral error.
     Settled,
     /// Refused before starting/queueing due to shutdown or console ownership; restore claim.
@@ -406,7 +406,7 @@ pub(super) async fn tick(app: &tauri::AppHandle) {
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return;
     }
-    tick_with(
+    tick_core(
         &state,
         &CLAIM_CLEANUP,
         crate::storage::now(),
@@ -421,30 +421,49 @@ pub(super) async fn tick(app: &tauri::AppHandle) {
                 }
             }
         },
+        async {
+            if state.shutdown.load(Ordering::SeqCst) == 0 {
+                crate::task_completion::reconcile_after_tick(app);
+            }
+        },
     )
     .await;
 }
 
+#[cfg(test)]
 async fn tick_with<F: Future<Output = DeliverStatus>>(
     state: &AppState,
     claim_cleanup: &ClaimCleanup,
     now: i64,
     console_held: impl Fn(&str) -> bool,
-    mut deliver: impl FnMut(TaskSchedule) -> F,
+    deliver: impl FnMut(TaskSchedule) -> F,
 ) {
+    let _ = tick_schedules(state, claim_cleanup, now, console_held, deliver).await;
+}
+
+/// Schedule delivery core shared by production tick and the task-completion tick
+/// seam. Returns whether any claimed schedule was handed to delivery.
+async fn tick_schedules<F: Future<Output = DeliverStatus>>(
+    state: &AppState,
+    claim_cleanup: &ClaimCleanup,
+    now: i64,
+    console_held: impl Fn(&str) -> bool,
+    mut deliver: impl FnMut(TaskSchedule) -> F,
+) -> bool {
     if state.shutdown.load(Ordering::SeqCst) != 0 {
-        return;
+        return false;
     }
     // Read the due threads first: the agents map is never locked while the store is.
     let candidates: Vec<_> = match state.store.lock() {
         Ok(store) => due(&store, now).unwrap_or_default().into_iter()
             .map(|schedule| (schedule.id, schedule.session_id))
             .collect(),
-        Err(_) => return,
+        Err(_) => return false,
     };
+    let mut delivered = false;
     for (id, session_id) in candidates {
         if state.shutdown.load(Ordering::SeqCst) != 0 {
-            return;
+            return delivered;
         }
         let _schedule = lock_schedule(&id).await;
         // Re-check console ownership right before claiming this item, not once for the whole batch.
@@ -453,14 +472,15 @@ async fn tick_with<F: Future<Output = DeliverStatus>>(
         }
         let _claim_cleanup = claim_cleanup.enter().await;
         let claimed = {
-            let Ok(store) = state.store.lock() else { return };
+            let Ok(store) = state.store.lock() else { return delivered };
             if state.shutdown.load(Ordering::SeqCst) != 0 {
-                return;
+                return delivered;
             }
             let single = (id.as_str(), session_id.as_str());
             claim_checked_due(&store, now, &single).ok().flatten()
         };
         if let Some(claimed) = claimed {
+            delivered = true;
             if deliver(claimed.after.clone()).await == DeliverStatus::Deferred {
                 if let Ok(store) = state.store.lock() {
                     let _ = restore_unstarted(&store, &claimed);
@@ -468,6 +488,55 @@ async fn tick_with<F: Future<Output = DeliverStatus>>(
             }
         }
     }
+    delivered
+}
+
+/// Runs schedule processing then starts the injected reconciliation future only
+/// when shutdown has not begun. Production passes a future that only spawns the
+/// pending-only reconciliation and returns immediately, so the schedule loop
+/// never awaits network or backoff.
+async fn tick_core<F, R, P>(
+    state: &AppState,
+    claim_cleanup: &ClaimCleanup,
+    now: i64,
+    console_held: impl Fn(&str) -> bool,
+    deliver: impl FnMut(TaskSchedule) -> F,
+    reconcile: R,
+) -> bool
+where
+    F: Future<Output = DeliverStatus>,
+    R: Future<Output = P>,
+{
+    let delivered = tick_schedules(state, claim_cleanup, now, console_held, deliver).await;
+    if state.shutdown.load(Ordering::SeqCst) != 0 {
+        return delivered;
+    }
+    reconcile.await;
+    delivered
+}
+
+/// Test seam for task-completion tests: exercises the same tick core/reconcile
+/// ordering with an injected deterministic reconcile future and no AppHandle.
+#[cfg(test)]
+pub(crate) async fn tick_core_for_test<F, R, P>(
+    state: &crate::AppState,
+    now: i64,
+    deliver: impl FnMut(TaskSchedule) -> F,
+    reconcile: R,
+) -> bool
+where
+    F: Future<Output = DeliverStatus>,
+    R: Future<Output = P>,
+{
+    tick_core(
+        state,
+        &ClaimCleanup::new(),
+        now,
+        |_| false,
+        deliver,
+        reconcile,
+    )
+    .await
 }
 
 /// Called when any thread's run ends (local or mirror): marks the `after` schedules watching it due.

@@ -1033,6 +1033,8 @@ fn assert_stock_v37_added_user_tables(db: &Connection, stock: &Snapshot, model_a
         "extended_channel_council_required_deliveries",
         "extended_channel_council_required_posts",
         "extended_channel_council_terminal_receipts",
+        "extended_task_completion_receipts",
+        "extended_task_completion_settings",
         "pandacode_reconciled_schema",
         "sa_approved_work_item_plans",
         "sa_approved_work_item_reservations",

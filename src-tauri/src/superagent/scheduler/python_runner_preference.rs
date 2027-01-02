@@ -741,6 +741,30 @@ pub(crate) fn claim_hint_for(
     Ok((inserted == 1).then_some(hint))
 }
 
+pub(crate) fn readback_hint_for(
+    db: &rusqlite::Connection,
+    ctx: &HintEligibility<'_>,
+    task_id: &str,
+) -> Result<Option<PythonRunnerHint>> {
+    let Some((hint, worktree, scope)) = current_hint_with_scope(db, ctx)? else {
+        return Ok(None);
+    };
+    if task_id.is_empty() {
+        return Ok(None);
+    }
+    let task = task_fingerprint(task_id);
+    let delivered: Option<i64> = db
+        .query_row(
+            "SELECT 1 FROM sa_python_runner_hint_deliveries
+             WHERE worktree_fingerprint=?1 AND scope_fingerprint=?2 AND task_fingerprint=?3",
+            params![worktree, scope, task],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(delivered.map(|_| hint))
+}
+
 /// Clear the remembered preference and all partial evidence for a worktree.
 pub(crate) fn clear_all(db: &rusqlite::Connection) -> Result<usize> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -976,6 +1000,35 @@ pub(crate) fn hint_for_active_task(
     )
 }
 
+pub(crate) fn readback_hint_for_active_task(
+    store: &Store,
+    session_id: &str,
+) -> Result<Option<PythonRunnerHint>> {
+    let desktop = desktop_path_allowed();
+    if !learning_enabled() || !desktop {
+        return Ok(None);
+    }
+    let Some(task) = active_authorized_task(&store.db, session_id, storage::now())? else {
+        return Ok(None);
+    };
+    let worktree = store.workspace_root(&task.project_id, Some(session_id))?;
+    let authority = authority_for(&task);
+    readback_hint_for(
+        &store.db,
+        &HintEligibility {
+            enabled: true,
+            authorized: true,
+            desktop,
+            remote: false,
+            headless: crate::headless::active(),
+            reviewer: false,
+            authority: &authority,
+            worktree_root: &worktree,
+        },
+        &task.ticket_id,
+    )
+}
+
 #[tauri::command]
 pub async fn python_test_runner_hint(
     state: tauri::State<'_, AppState>,
@@ -983,6 +1036,15 @@ pub async fn python_test_runner_hint(
 ) -> Result<Option<PythonRunnerHint>> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     hint_for_active_task(&store, &session_id)
+}
+
+#[tauri::command]
+pub async fn python_test_runner_hint_readback(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<PythonRunnerHint>> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    readback_hint_for_active_task(&store, &session_id)
 }
 
 #[tauri::command]
@@ -2425,5 +2487,137 @@ mod tests {
         assert!(claim_eligible(&db, root, authority, "task-a", 40).is_none());
         assert!(claim_eligible(&db, root, authority, "task-c", 41).is_some());
         assert_eq!(delivery_count(&db), 2);
+    }
+
+    #[test]
+    fn readback_hint_requires_claim_and_never_claims_or_mutates_rows() {
+        let (fixture, db, authority) = learned_fixture("readback");
+        let root = fixture.path();
+        let ctx = HintEligibility {
+            enabled: true,
+            authorized: true,
+            desktop: true,
+            remote: false,
+            headless: false,
+            reviewer: false,
+            authority,
+            worktree_root: root,
+        };
+        assert!(readback_hint_for(&db, &ctx, "task-a").unwrap().is_none());
+        assert_eq!(delivery_count(&db), 0);
+        assert_eq!(rows(&db), (1, 0));
+
+        let claimed = claim_hint_for(&db, &ctx, "task-a", 20)
+            .unwrap()
+            .expect("claim");
+        assert_eq!(claimed.preference, PREFERENCE_VENV_PYTEST);
+        assert_eq!(claimed.text, hint_text());
+        assert_eq!(delivery_count(&db), 1);
+
+        let readback = readback_hint_for(&db, &ctx, "task-a")
+            .unwrap()
+            .expect("readback after claim");
+        assert_eq!(readback, claimed);
+        for _ in 0..3 {
+            assert_eq!(
+                readback_hint_for(&db, &ctx, "task-a").unwrap(),
+                Some(claimed.clone())
+            );
+        }
+        assert!(readback_hint_for(&db, &ctx, "task-b").unwrap().is_none());
+        assert!(readback_hint_for(&db, &ctx, "").unwrap().is_none());
+        assert_eq!(delivery_count(&db), 1);
+        assert_eq!(rows(&db), (1, 0));
+        assert!(
+            !root.join("interpreter-was-executed").exists(),
+            "hint readback must not execute or replay the interpreter"
+        );
+
+        clear_all(&db).unwrap();
+        assert!(readback_hint_for(&db, &ctx, "task-a").unwrap().is_none());
+        assert_eq!(delivery_count(&db), 0);
+        assert_eq!(rows(&db), (0, 0));
+        assert!(readback_hint_for(&db, &ctx, "task-a").unwrap().is_none());
+        assert_eq!(delivery_count(&db), 0);
+        assert_eq!(rows(&db), (0, 0));
+    }
+
+    #[test]
+    fn readback_hint_rejects_ineligible_contexts_and_scope_mismatch() {
+        let (fixture, db, authority) = learned_fixture("readback-scope");
+        let root = fixture.path();
+        let ctx = HintEligibility {
+            enabled: true,
+            authorized: true,
+            desktop: true,
+            remote: false,
+            headless: false,
+            reviewer: false,
+            authority,
+            worktree_root: root,
+        };
+        claim_hint_for(&db, &ctx, "task-a", 20)
+            .unwrap()
+            .expect("claim");
+        assert_eq!(delivery_count(&db), 1);
+        for (label, enabled, authorized, desktop, remote, headless, reviewer) in [
+            ("disabled", false, true, true, false, false, false),
+            ("unauthorized", true, false, true, false, false, false),
+            ("non-desktop", true, true, false, false, false, false),
+            ("remote", true, true, true, true, false, false),
+            ("headless", true, true, true, false, true, false),
+            ("reviewer", true, true, true, false, false, true),
+        ] {
+            let ineligible = HintEligibility {
+                enabled,
+                authorized,
+                desktop,
+                remote,
+                headless,
+                reviewer,
+                authority,
+                worktree_root: root,
+            };
+            assert!(
+                readback_hint_for(&db, &ineligible, "task-a")
+                    .unwrap()
+                    .is_none(),
+                "ineligible context returned readback: {label}"
+            );
+            assert_eq!(delivery_count(&db), 1);
+            assert_eq!(rows(&db), (1, 0));
+        }
+
+        let manifest = root.join("pyproject.toml");
+        let original = fs::read(&manifest).unwrap();
+        fs::write(&manifest, b"[project]\nname = \"changed\"\n").unwrap();
+        assert!(readback_hint_for(&db, &ctx, "task-a").unwrap().is_none());
+        assert_eq!(rows(&db), (0, 0));
+        assert_eq!(delivery_count(&db), 1);
+
+        learn_two_tasks(&db, root, authority, 30);
+        assert!(current_hint_for(&db, &ctx).unwrap().is_some());
+        assert!(readback_hint_for(&db, &ctx, "task-a").unwrap().is_none());
+        assert_eq!(delivery_count(&db), 1);
+        assert_eq!(rows(&db), (1, 0));
+
+        fs::write(&manifest, &original).unwrap();
+        clear_all(&db).unwrap();
+        learn_two_tasks(&db, root, authority, 40);
+        assert!(claim_hint_for(&db, &ctx, "task-a", 50)
+            .unwrap()
+            .is_some());
+        assert!(readback_hint_for(&db, &ctx, "task-a").unwrap().is_some());
+        fs::write(
+            root.join(venv_interpreter_relative()),
+            b"#!/bin/sh\nexit 1\n",
+        )
+        .unwrap();
+        assert!(readback_hint_for(&db, &ctx, "task-a").unwrap().is_none());
+        assert_eq!(rows(&db), (0, 0));
+        assert!(
+            !root.join("interpreter-was-executed").exists(),
+            "hint readback must not execute or replay the interpreter"
+        );
     }
 }

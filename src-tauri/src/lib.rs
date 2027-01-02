@@ -15017,6 +15017,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         feature_controls::feature_controls_get,
         feature_controls::feature_controls_set,
         superagent::scheduler::python_runner_preference::python_test_runner_hint,
+        superagent::scheduler::python_runner_preference::python_test_runner_hint_readback,
         superagent::scheduler::python_runner_preference::python_test_runner_clear,
         superagent::scheduler::python_runner_preference::python_test_runner_clear_all,
         moodboards::list_moodboards,

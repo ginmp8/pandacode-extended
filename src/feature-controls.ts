@@ -1,4 +1,5 @@
 import { call } from './bridge';
+import { PYTHON_RUNNER_HINT_INVALIDATED_EVENT } from './python-runner-hint';
 
 type Flag = 'agentUpdateChecks' | 'cloudCredentialTransfer' | 'agentCloudManagement' | 'externalMcpServers' | 'botsPaused' | 'localTestLearning';
 type Flags = Record<Flag, boolean>;
@@ -122,6 +123,7 @@ export function mountFeatureControls(host: HTMLElement): () => void {
         direct = (await call<DirectRoutes>('remote_set_direct_routes', { enabled })).directRoutes;
       } else if (id) {
         flags = await call<Flags>('feature_controls_set', { key: id, enabled });
+        if (id === 'localTestLearning' && flags?.localTestLearning === false) window.dispatchEvent(new Event(PYTHON_RUNNER_HINT_INVALIDATED_EVENT));
       }
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
@@ -139,6 +141,7 @@ export function mountFeatureControls(host: HTMLElement): () => void {
     render();
     try {
       await call<number>('python_test_runner_clear_all');
+      window.dispatchEvent(new Event(PYTHON_RUNNER_HINT_INVALIDATED_EVENT));
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
     } finally {

@@ -2143,6 +2143,7 @@ fn web_blocked_command(command: &str) -> bool {
         "feature_controls_get",
         "feature_controls_set",
         "python_test_runner_hint",
+        "python_test_runner_hint_readback",
         "python_test_runner_clear",
         "python_test_runner_clear_all",
         "remote_direct_routes_status",

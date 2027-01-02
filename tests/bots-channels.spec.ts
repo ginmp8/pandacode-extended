@@ -1277,7 +1277,6 @@ test.describe('shared bot channels', () => {
       const doomed = await invoke<any>('bot_shared_channel_create', { name: 'doomed-158-fail', memberIds: launch.memberIds.slice(0, 1) });
       await invoke('bot_shared_channel_post', { channelId: keep.id, text: 'Keep sibling history' });
       await invoke('bot_shared_channel_post', { channelId: doomed.id, text: 'Doomed history' });
-      await invoke('bot_shared_channel_archive', { channelId: doomed.id, archived: true });
       return { keepId: keep.id as string, doomedId: doomed.id as string };
     });
     await expect(sidebar(page).getByRole('button', { name: '#keep-158-fail' })).toBeVisible();
@@ -1289,7 +1288,26 @@ test.describe('shared bot channels', () => {
     const doomedRow = sidebar(page).getByRole('button', { name: '#doomed-158-fail' });
     await doomedRow.click();
     await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-fail');
+    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toContainText('Doomed history');
+    // Stage the draft while the channel is active; an archived channel is read-only.
     await box.fill('doomed draft must go');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId), { timeout: 2_000 }).toBe('doomed draft must go');
+    await page.evaluate(async id => {
+      const { invoke } = await import('/src/preview.ts');
+      await invoke('bot_shared_channel_archive', { channelId: id, archived: true });
+    }, ids.doomedId);
+    await expect(sidebar(page).getByRole('group', { name: 'Deleted channels' })).toContainText('#doomed-158-fail');
+    const archived = page.locator('.conversation-pane.channel-thread .bc-archived');
+    await expect(archived).toContainText('Deleted channel. Preview only.');
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(0);
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId), { timeout: 2_000 }).toBe('doomed draft must go');
+    // Reopen the sibling, then the archived channel: its draft stays stored and it remains read-only.
+    await sidebar(page).getByRole('button', { name: '#keep-158-fail' }).click();
+    await expect(box).toHaveValue('keep draft survives');
+    await doomedRow.click();
+    await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-fail');
+    await expect(archived).toContainText('Deleted channel. Preview only.');
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(0);
     await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId), { timeout: 2_000 }).toBe('doomed draft must go');
 
     await page.evaluate(() => {
@@ -1390,7 +1408,6 @@ test.describe('shared bot channels', () => {
       const doomed = await invoke<any>('bot_shared_channel_create', { name: 'doomed-158-keep', memberIds: launch.memberIds.slice(0, 1) });
       await invoke('bot_shared_channel_post', { channelId: keep.id, text: 'Sibling history stays' });
       await invoke('bot_shared_channel_post', { channelId: doomed.id, text: 'Selected history stays' });
-      await invoke('bot_shared_channel_archive', { channelId: doomed.id, archived: true });
       return { keepId: keep.id as string, doomedId: doomed.id as string };
     });
     await expect(sidebar(page).getByRole('button', { name: '#keep-158-keep' })).toBeVisible();
@@ -1401,9 +1418,19 @@ test.describe('shared bot channels', () => {
     const doomedRow = sidebar(page).getByRole('button', { name: '#doomed-158-keep' });
     await doomedRow.click();
     await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-keep');
+    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toContainText('Selected history stays');
+    // Stage the draft while the channel is active; an archived channel is read-only.
     await box.fill('selected draft stays');
     await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId), { timeout: 2_000 }).toBe('selected draft stays');
-    await expect(page.locator('.conversation-pane.channel-thread .bc-history')).toContainText('Selected history stays');
+    await page.evaluate(async id => {
+      const { invoke } = await import('/src/preview.ts');
+      await invoke('bot_shared_channel_archive', { channelId: id, archived: true });
+    }, ids.doomedId);
+    await expect(sidebar(page).getByRole('group', { name: 'Deleted channels' })).toContainText('#doomed-158-keep');
+    const archived = page.locator('.conversation-pane.channel-thread .bc-archived');
+    await expect(archived).toContainText('Deleted channel. Preview only.');
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(0);
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId), { timeout: 2_000 }).toBe('selected draft stays');
 
     await doomedRow.click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Delete permanently', exact: true }).click();
@@ -1412,7 +1439,8 @@ test.describe('shared bot channels', () => {
     await expect(dialog).toBeHidden();
     await expect(sidebar(page).locator('.channel-row[aria-current="page"]')).toHaveText('#doomed-158-keep');
     await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-keep');
-    await expect(box).toHaveValue('selected draft stays');
+    await expect(archived).toContainText('Deleted channel. Preview only.');
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(0);
     await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId)).toBe('selected draft stays');
     await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId)).toBe('sibling draft stays');
     await expect(sidebar(page).getByRole('button', { name: '#keep-158-keep' })).toBeVisible();
@@ -1438,13 +1466,15 @@ test.describe('shared bot channels', () => {
     await expect(dialog).toBeVisible();
     await expect(sidebar(page).locator('.channel-row[aria-current="page"]')).toHaveText('#doomed-158-keep');
     await expect(page.locator('#breadcrumb')).toContainText('#doomed-158-keep');
-    await expect(box).toHaveValue('selected draft stays');
+    await expect(archived).toContainText('Deleted channel. Preview only.');
+    await expect(page.getByRole('textbox', { name: 'Message channel' })).toHaveCount(0);
     await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId)).toBe('selected draft stays');
     await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.keepId)).toBe('sibling draft stays');
     await expect(sidebar(page).getByRole('button', { name: '#keep-158-keep' })).toBeVisible();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(dialog).toBeHidden();
-    await expect(box).toHaveValue('selected draft stays');
+    await expect(archived).toContainText('Deleted channel. Preview only.');
+    await expect.poll(() => page.evaluate(id => JSON.parse(localStorage.getItem(`pandacode.draft:channel:${id}`) ?? 'null')?.text, ids.doomedId)).toBe('selected draft stays');
     expect(pageErrors).toEqual([]);
   });
 

@@ -259,7 +259,7 @@ fn peer_dependencies(files: &Files) -> Result<Vec<String>, String> {
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
-fn content_hash(files: &[(String, Vec<u8>)]) -> String {
+pub(crate) fn content_hash(files: &[(String, Vec<u8>)]) -> String {
     let mut sorted: Vec<_> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
@@ -271,7 +271,7 @@ fn content_hash(files: &[(String, Vec<u8>)]) -> String {
     }
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let mut out = String::new();
     for c in name.trim().to_ascii_lowercase().chars() {
         if c.is_ascii_alphanumeric() {

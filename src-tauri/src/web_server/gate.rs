@@ -97,7 +97,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "queue_holds", "queue_remove", "queue_reorder", "queue_take", "queue_take_steered",
     // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.
     "bots_list", "bot_activity", "bot_assign_task", "bot_create", "bot_delete", "bot_desktop_thread",
-    "bot_detail", "bot_forget", "bot_project_ids", "bot_remember", "bot_reset", "bot_set_capabilities",
+    "bot_detail", "bot_discovered_skills", "bot_forget", "bot_link_discovered_skill", "bot_project_ids", "bot_remember", "bot_reset", "bot_set_capabilities",
     "bot_task_brief", "bot_task_links", "bot_update", "bot_channel_configure", "bot_channel_remove",
     "bot_channel_test", "bot_pairing_decide", "bot_failover_pending", "bot_model_switches", "bot_rule_add",
     "bot_rule_delete", "bot_schedule_delete", "bot_message_markers", "bot_shared_channel_archive",

@@ -15220,6 +15220,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bots::failover::bot_failover_pending,
         bots::failover::bot_model_switches,
         bots::bot_set_capabilities, bots::bot_assign_task, bots::bot_task_links, bots::bot_task_brief,
+        bots::harness_skills::bot_discovered_skills, bots::harness_skills::bot_link_discovered_skill,
         bots::schedule::bot_schedule_create,
         bots::schedule::bot_schedule_set_enabled,
         bots::schedule::bot_schedule_delete,

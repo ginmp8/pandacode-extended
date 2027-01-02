@@ -11,6 +11,9 @@ pub(crate) mod failover;
 pub(crate) mod extended;
 pub(crate) mod gateway;
 pub(crate) mod guard;
+pub(crate) mod harness_skills;
+#[cfg(test)]
+mod harness_skills_tests;
 pub(crate) mod schedule;
 pub(crate) mod shared_channels;
 mod secrets;
@@ -653,13 +656,22 @@ pub(crate) fn migrate_capabilities(db: &rusqlite::Connection) -> Result<()> {
 
 const MAX_REFERENCES: usize = 50;
 
+/// The skill reference rules `set_capabilities` enforces: a library slug.
+pub(crate) fn valid_skill_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
 /// Distinct, bounded references: skill ids are library slugs, MCP names short labels.
 fn references(values: &[String], skill: bool) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for value in values.iter().map(|v| v.trim()) {
-        let ok = !value.is_empty()
-            && value.len() <= if skill { 64 } else { 100 }
-            && if skill { value.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') } else { !value.chars().any(char::is_control) };
+        let ok = if skill {
+            valid_skill_id(value)
+        } else {
+            !value.is_empty() && value.len() <= 100 && !value.chars().any(char::is_control)
+        };
         if !ok {
             return Err(format!("{} is not a valid {} name.", value.chars().take(64).collect::<String>(), if skill { "skill" } else { "MCP server" }));
         }

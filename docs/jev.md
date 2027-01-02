@@ -27,6 +27,17 @@ project rules and opening reports never call a model. Reports persist locally;
 **Use report in prompt** appends a draft for you to send. Source diff links open
 the immutable saved snapshot, including from older reports.
 
+Preparation is deterministic and self-describing. Every source considered for
+packing appears in a coverage manifest with its provenance (source kind, whether
+it is a state fact, a human/model claim, a tool observation, or an assertion),
+its original size, and — when it was shortened or left out — the exact reason.
+Omitted sources are named, never silently dropped, and their content is not
+sent. Review evidence includes failed browser checks before ordinary excerpts;
+work review packs the latest saved browser run by default, and the native
+prepare/run contract accepts a specific saved run ID instead. The packing policy
+version is bound into the preview fingerprint and recorded on each report, so a
+future packing change invalidates stale previews and labels older reports.
+
 These are probability-based judgments, not tests or proof of correctness. An
 uncertain answer stays uncertain. Worker selection does not automatically change
 models, dispatch work, or claim a cost saving. Context matching preserves the
@@ -57,15 +68,40 @@ background evaluation or required startup network call is introduced.
 
 **OpenRouter (optional).** In **Set up Jev** you can send decisions to OpenRouter
 instead of TypeSafe, which stays the default. The adapter builds the same bounded
-state and typed questions, posts them to
-`https://openrouter.ai/api/v1/chat/completions` as a JSON-mode chat completion at
-temperature 0, and holds the model's answers to the same validation rules as
-TypeSafe's. The OpenRouter key is kept in the app secret store (never in the
-webview or `settings.json`). The model menu lists `jev-1.13.0` for TypeSafe; for
-OpenRouter it fetches the public `https://openrouter.ai/api/v1/models` catalog
-(no key sent) only when you open the menu or press Refresh, keeping models whose
-`supported_parameters` include `response_format` or `structured_outputs`.
-Nothing contacts OpenRouter until you pick it.
+state and typed questions, posts them to OpenRouter's System One / Decisions API
+(`https://openrouter.ai/api/v1/decisions`), and holds the model's typed answers
+to the same probability validation rules as TypeSafe's (failing closed on refusals
+or malformed distributions). The OpenRouter key is kept in the app secret store
+(never in the webview or `settings.json`). The model menu lists `jev-1.13.0` for
+TypeSafe; for OpenRouter it fetches the public
+`https://openrouter.ai/api/v1/models?output_modalities=decisions` catalog (no key
+sent) only when you open the menu or press Refresh, keeping text-input decision
+models served by a decisions endpoint (excluding text-only LLMs and
+extraction-only models). Nothing contacts OpenRouter until you pick it. This
+choice applies to decision assistance only: a browser test's own decision calls
+go to TypeSafe or your Local Laya server, so an OpenRouter-only setup needs a
+saved TypeSafe key before browser tests can decide at all.
+
+**Local Laya (optional).** Decision assistance can also call a decision server
+you run on this device instead of a hosted provider. Choose **Local Laya**, keep
+the loopback URL at its default `http://127.0.0.1:8000`, and start a server that
+speaks Jev's `POST /v1/systemone` contract, such as the upstream Python server
+(`pip install "laya[serve]"`, then `laya-serve`). It serves the open-source
+System-1 decision model and downloads its model bundle from Hugging Face on
+first start (about 1.7 GB, explicit, then fully offline); model downloads and
+updates are the server's own business, and PandaCode never downloads models or
+contacts the server in the background. PandaCode sends the same bounded state
+and typed questions, with no API key, to the loopback address you configured
+(127.0.0.1, ::1, or localhost only), and holds the answers to the same
+probability validation rules as TypeSafe's; the one difference is that a local
+server names its own model instead of the pinned `jev-1.13.0`. The URL you save
+is normalized and must be a loopback address (localhost, ::1, or 127.0.0.0/8)
+without credentials, query parameters, or fragments. A local decision
+that cannot complete fails visibly and never falls back to TypeSafe or
+OpenRouter. **Check setup** runs one real local evaluation to verify the server.
+Browser tests can use the same local decisions (the runner redirects their
+decision calls to your server), but their text helper still needs its own key
+and provider, and page text still goes to that text model.
 
 Contract sources: [TypeSafe API](https://docs.typesafe.ai/api),
 [Choice](https://docs.typesafe.ai/primitives/choice),
@@ -78,9 +114,10 @@ a guarantee that an answer is correct. Source text is treated as untrusted data.
 ## Set up browser testing
 
 1. Open **Settings → Agents → Jev · Optional add-on → Set up Jev**.
-2. Add a TypeSafe API key and a text model API key. The default text helper uses
-   OpenRouter with `inception/mercury-2.5`; Advanced allows an HTTPS
-   OpenAI-compatible base URL and model name.
+2. Add a text model API key, plus a TypeSafe API key unless you chose Local Laya
+   for decisions. The default text helper uses OpenRouter with
+   `inception/mercury-2.5`; Advanced allows an HTTPS OpenAI-compatible base URL
+   and model name.
 3. Save settings, then choose **Install Jev runtime**. Install `uv` or Python
    3.12+ first if neither is found. The installer uses `uv` when available and
    otherwise creates a venv with Python. It installs only in PandaCode's private
@@ -175,9 +212,10 @@ Listing reports, waiting, and viewing existing screenshots do not run a model.
 
 Enabling Jev authorizes an additional integration, not background monitoring.
 Only a requested test launches a browser and model work. The test goal and
-visible page representation go directly to TypeSafe; text entry can call the
-configured helper provider. Provider usage is billed separately. Their privacy
-policies apply. No report or page content goes to PandaCode's servers.
+visible page representation go to the decision provider (TypeSafe, or your own
+loopback server with Local Laya) and to the configured text helper provider.
+Provider usage is billed separately. Their privacy policies apply. No report or
+page content goes to PandaCode's servers.
 
 Every test owns a new Chrome profile and a private Browser Harness daemon;
 personal tabs, cookies, and browser profiles are not reused. Browser Harness

@@ -15,9 +15,6 @@ const KINDS: [&str; 4] = ["prompt", "slash", "check", "approval"];
 /// stream input, Codex uses `turn/steer`, Pi and omp use their own steer, Muse takes
 /// one on the wire, and OpenCode folds a second `session/prompt` into its running loop.
 const STEERING: [&str; 9] = ["claude", "glm", "mimo", "codex", "pi", "omp", "muse", "opencode", "devin"];
-const HARNESSES: [&str; 19] = [
-    "claude", "codex", "kimi", "glm", "opencode", "antigravity", "grok", "mimo", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes",
-];
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -132,10 +129,12 @@ pub fn list_dir(dir: &Path, scope: &str) -> Vec<Recipe> {
         .filter_map(|entry| {
             let path = entry.path();
             let stem = path.file_stem()?.to_str()?.to_string();
-            if path.extension()? != "json" || !valid_name(&stem) || entry.metadata().ok()?.len() > MAX_FILE {
+            if path.extension()? != "json" || !valid_name(&stem) {
                 return None;
             }
-            let mut recipe: Recipe = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+            // Round 24: bounded and never through a symlink or FIFO (a View phone lists these).
+            let bytes = crate::workspace::read_regular(&path, MAX_FILE).ok()?;
+            let mut recipe: Recipe = serde_json::from_slice(&bytes).ok()?;
             (recipe.name == stem && validate(&recipe).is_ok()).then(|| {
                 recipe.scope = scope.into();
                 recipe
@@ -202,7 +201,7 @@ fn rank(status: &str) -> u8 {
 /// `/`) the harness offers in this task, from `list_slash_commands`. A step never silently
 /// takes a weaker path: a missing command is `blocked`, unless the step carries fallback text.
 pub fn dry_run(recipe: &Recipe, provider: &str, slash: &[String]) -> Result<Vec<StepReport>, String> {
-    if !HARNESSES.contains(&provider) {
+    if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider) {
         return Err("Unknown harness.".into());
     }
     validate(recipe)?;
@@ -337,6 +336,24 @@ mod tests {
         let _ = fs::remove_dir_all(global);
     }
 
+    /// Round 24: a symlink to `/dev/zero` or a FIFO named like a recipe is skipped, not read.
+    #[cfg(unix)]
+    #[test]
+    fn listing_skips_links_and_fifos() {
+        let dir = temp("special");
+        save(&dir, &recipe(vec![step("prompt", Some("Review the diff"), None, &[])])).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", dir.join("zero.json")).unwrap();
+        std::os::unix::fs::symlink(dir.join("review.json"), dir.join("linked.json")).unwrap();
+        let fifo = std::ffi::CString::new(dir.join("fifo.json").to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        fs::write(dir.join("huge.json"), vec![b' '; MAX_FILE as usize + 1]).unwrap();
+        let started = std::time::Instant::now();
+        let names: Vec<String> = list_dir(&dir, "project").into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["review"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "a FIFO never blocks");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn dry_run_resolves_each_step() {
         let r = recipe(vec![
@@ -379,9 +396,15 @@ mod tests {
     fn every_harness_the_app_supports_can_run_a_recipe() {
         let r = recipe(vec![step("prompt", Some("hi"), None, &[])]);
         for (provider, _) in crate::providers::PROVIDERS {
-            assert!(HARNESSES.contains(&provider), "{provider} is missing from the recipe harnesses");
-            assert!(dry_run(&r, provider, &[]).is_ok(), "{provider} cannot run a recipe");
+            let planned = plan(&r, provider, &[]).unwrap_or_else(|error| panic!("{provider} cannot run a recipe: {error}"));
+            assert_eq!(planned.messages, vec!["hi".to_string()], "{provider} must queue the recipe prompt");
         }
+    }
+
+    #[test]
+    fn unregistered_harness_still_cannot_plan_a_recipe() {
+        let r = recipe(vec![step("prompt", Some("hi"), None, &[])]);
+        assert_eq!(plan(&r, "unregistered-harness", &[]).unwrap_err(), "Unknown harness.");
     }
 
     #[test]
@@ -391,7 +414,7 @@ mod tests {
             let reports = dry_run(&r, provider, &[]).unwrap();
             assert_eq!(reports[0].status, "supported", "{provider} takes a message mid-turn");
         }
-        for provider in ["kimi", "grok", "deepseek", "commandcode", "cline", "antigravity", "github-copilot", "hermes"] {
+        for (provider, _) in crate::providers::PROVIDERS.into_iter().filter(|(provider, _)| !STEERING.contains(provider)) {
             let reports = dry_run(&r, provider, &[]).unwrap();
             assert_eq!(reports[0].status, "fallback", "{provider} holds the message until the run ends");
         }

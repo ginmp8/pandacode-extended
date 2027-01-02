@@ -3,7 +3,14 @@ import type { Bot } from './bots';
 import { escape, icon } from './dom';
 import { resetLabel } from './usage-limit';
 import { botAvatarHtml } from './bot-avatars';
-import { channelFaceCluster, type SharedChannelSummary } from './bot-shared-channels';
+import type { SharedChannelSummary } from './bot-shared-channels';
+
+function channelFaceCluster(ids: string[], bots: Bot[]): string {
+  const members = ids.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is Bot => Boolean(bot));
+  if (!members.length) return `<span class="bc-empty-face" aria-hidden="true">${icon('bot')}</span>`;
+  const shown = members.length > 4 ? members.slice(0, 3) : members;
+  return `<span class="bc-faces bc-cluster" aria-label="${escape(members.map(bot => bot.name).join(', '))}">${shown.map(bot => botAvatarHtml(bot.avatar, bot.name, 'bc-face', bot.color)).join('')}${members.length > 4 ? `<span class="bc-face-count">+${members.length - 3}</span>` : ''}</span>`;
+}
 
 /* The sidebar's Bots view: a bar at the bottom of the sidebar switches the whole sidebar
  * between tasks and a list of bots, each with its avatar, latest message and time. */
@@ -107,7 +114,7 @@ export function botsBarHtml(view: SidebarView, count: number, unread: number): s
 }
 
 export function botsPanelHeadHtml(): string {
-  return `<div class="bots-panel-head"><label class="bots-panel-search">${icon('search')}<input type="search" data-bots-search placeholder="Search" aria-label="Search bots and channels" autocomplete="off" spellcheck="false"></label><button type="button" class="bots-mark-read" data-action="mark-bots-read" hidden>Mark all read</button><button type="button" class="icon-button" data-action="new-bot-menu" aria-label="Add bot or channel" title="New bot or channel" aria-haspopup="menu" aria-expanded="false" aria-controls="bot-create-menu">${icon('plus')}</button><div id="bot-create-menu" class="bot-create-menu" role="menu" aria-label="Create" hidden><button type="button" role="menuitem" data-action="new-bot">${icon('bot')}New bot</button><button type="button" role="menuitem" data-action="new-channel">${icon('chat')}New channel</button></div></div><div class="bots-panel-list"></div><span class="sr-only" id="bots-reorder-live" aria-live="polite"></span>`;
+  return `<div class="bots-panel-head"><label class="bots-panel-search">${icon('search')}<input type="search" data-bots-search placeholder="Search" aria-label="Search bots and channels" autocomplete="off" spellcheck="false"></label><button type="button" class="bots-mark-read" data-action="mark-bots-read" hidden>Mark all read</button><button type="button" class="icon-button" data-action="new-bot-menu" aria-label="Bot actions" title="Bot actions" aria-haspopup="menu" aria-expanded="false" aria-controls="bot-create-menu">${icon('plus')}</button><div id="bot-create-menu" class="bot-create-menu" role="menu" aria-label="Bot actions" hidden><button type="button" role="menuitem" data-action="new-bot">${icon('bot')}New bot</button><button type="button" role="menuitem" data-action="new-channel">${icon('chat')}New channel</button><button type="button" role="menuitem" data-action="orchestrations">${icon('team')}Orchestrations</button><button type="button" role="menuitem" data-action="import-sync-bots">${icon('upload')}Import / Sync bots…</button><button type="button" role="menuitem" data-action="export-bots">${icon('download')}Export bots…</button></div></div><div class="bots-panel-list"></div><span class="sr-only" id="bots-reorder-live" aria-live="polite"></span>`;
 }
 
 const CLOCK = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>';

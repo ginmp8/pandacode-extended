@@ -4,6 +4,7 @@
 import './remote-pairing-prompt.css';
 import { escape } from './dom';
 import type { RemoteHost } from './remote-types';
+import { errorText } from './error-text';
 
 export type GrantScope = 'pending' | 'view' | 'control' | 'full' | 'blocked';
 export interface DeviceGrant { deviceId: string; name: string; platform: string; fingerprint: string; scope: GrantScope; online: boolean; requested: boolean }
@@ -49,9 +50,11 @@ export function mountPairingPrompt(host: RemoteHost): () => void {
     if (target.hasAttribute('data-later')) { element.remove(); return; }
     const scope = target.hasAttribute('data-block') ? 'blocked' : element.querySelector('select')!.value;
     target.disabled = true;
-    void host.call('remote_set_device_grant', { deviceId, scope }).then(() => element.remove(), error => { target.disabled = false; host.notify(error instanceof Error ? error.message : String(error)); });
+    void host.call('remote_set_device_grant', { deviceId, scope }).then(() => element.remove(), error => { target.disabled = false; (host.notifyError ?? host.notify)(errorText(error)); });
   });
   const unlisten: Promise<() => void>[] = [
+    // A device on the relay starting or finishing an agent sign-in here (src-tauri/src/remote/methods/agents.rs).
+    host.listen('remote://agent-sign-in', (notice: { text?: string }) => { if (typeof notice?.text === 'string') host.notify(notice.text); }),
     host.listen('remote://device-pending', (pending: DevicePending) => { if (pending?.deviceId) show(pending); }),
     host.listen('remote://device-grants', (grants: DeviceGrant[]) => {
       if (Array.isArray(grants)) for (const element of [...stack.children]) if (grants.some(grant => grant.deviceId === (element as HTMLElement).dataset.device && grant.scope !== 'pending')) element.remove();

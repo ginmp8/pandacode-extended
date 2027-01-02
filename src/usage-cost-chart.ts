@@ -1,7 +1,6 @@
-import type { ProviderId } from './types';
-import { formatUsd, formatUsdAxis } from './usage-ledger.ts';
+import { formatUsd, formatUsdAxis, type CostCoverage, type ProviderCostSeries } from './usage-ledger.ts';
 
-export interface CostSeries { provider: ProviderId; name: string; values: number[]; }
+export interface CostSeries extends ProviderCostSeries { name: string; }
 export interface CostChartOptions { series: CostSeries[]; buckets: { start: string; end: string }[]; }
 
 const WIDTH = 600, HEIGHT = 180;
@@ -53,6 +52,14 @@ function bucketLabel(bucket: { start: string; end: string }): string {
   return bucket.start === bucket.end ? shortDay.format(localDate(bucket.end)) : `${shortDay.format(localDate(bucket.start))} – ${shortDay.format(localDate(bucket.end))}`;
 }
 
+const costKnown = (coverage: CostCoverage): boolean => coverage === 'known' || coverage === 'partial';
+
+function costReadout(value: number, coverage: CostCoverage): string {
+  if (coverage === 'none') return 'No recorded usage';
+  if (coverage === 'unknown') return 'Cost unavailable';
+  return coverage === 'partial' ? `${formatUsd(value)} (partial cost)` : formatUsd(value);
+}
+
 /** Cost over time, one line per agent in its fixed color. A crosshair (pointer or arrow keys) reads every agent at that point. */
 export function costChart(options: CostChartOptions): HTMLElement {
   const { series, buckets } = options;
@@ -66,10 +73,23 @@ export function costChart(options: CostChartOptions): HTMLElement {
   const chart = svg('svg', { viewBox: `0 0 ${WIDTH} ${HEIGHT}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
   for (const tick of ticks) chart.append(svg('line', { class: tick ? 'cost-grid' : 'cost-baseline', x1: '0', x2: String(WIDTH), y1: String(y(tick)), y2: String(y(tick)) }));
   for (const line of series) {
-    const points = line.values.map((value, i) => [x(i), y(value)] as [number, number]);
-    const path = smoothPath(points);
-    chart.append(svg('path', { class: 'cost-area', 'data-provider': line.provider, d: `${path}L${x(buckets.length - 1)},${HEIGHT}L${x(0)},${HEIGHT}Z` }));
-    chart.append(svg('path', { class: 'cost-line', 'data-provider': line.provider, d: path }));
+    let segment: [number, number][] = [];
+    const drawSegment = () => {
+      if (segment.length === 1) {
+        const [cx, cy] = segment[0];
+        chart.append(svg('circle', { 'data-provider': line.provider, fill: 'var(--agent)', cx: String(cx), cy: String(cy), r: '3' }));
+      } else if (segment.length > 1) {
+        const path = smoothPath(segment);
+        chart.append(svg('path', { class: 'cost-area', 'data-provider': line.provider, d: `${path}L${segment[segment.length - 1][0]},${HEIGHT}L${segment[0][0]},${HEIGHT}Z` }));
+        chart.append(svg('path', { class: 'cost-line', 'data-provider': line.provider, d: path }));
+      }
+      segment = [];
+    };
+    line.values.forEach((value, i) => {
+      if (costKnown(line.coverage[i])) segment.push([x(i), y(value)]);
+      else drawSegment();
+    });
+    drawSegment();
   }
   const axis = element('div', 'cost-chart-y'); axis.setAttribute('aria-hidden', 'true');
   for (const tick of ticks) { const label = element('span', '', formatUsdAxis(tick)); label.style.bottom = `${(tick / top) * 100}%`; axis.append(label); }
@@ -82,7 +102,7 @@ export function costChart(options: CostChartOptions): HTMLElement {
   plot.append(chart, cursor);
   const frame = element('div', 'cost-chart-frame'); frame.append(axis, plot, dates);
   frame.tabIndex = 0; frame.setAttribute('role', 'img');
-  frame.setAttribute('aria-label', `Estimated API cost over time. ${series.map(line => `${line.name}: ${formatUsd(line.values.reduce((a, b) => a + b, 0))}`).join('. ')}. Use the arrow keys to read each point.`);
+  frame.setAttribute('aria-label', `Estimated API cost over time. ${series.map(line => `${line.name}: ${costReadout(line.values.reduce((a, b) => a + b, 0), line.coverage.some(value => value === 'unknown' || value === 'partial') ? 'partial' : 'known')}`).join('. ')}. Use the arrow keys to read each point.`);
   figure.append(readout, frame);
 
   const whole = bucketLabel({ start: buckets[0].start, end: buckets[buckets.length - 1].end });
@@ -91,9 +111,13 @@ export function costChart(options: CostChartOptions): HTMLElement {
   const show = (index: number) => {
     active = Math.max(0, Math.min(buckets.length - 1, index));
     cursor.hidden = false; cursor.style.left = `${(x(active) / WIDTH) * 100}%`;
-    series.forEach((line, i) => { dots[i].style.bottom = `${(line.values[active] / top) * 100}%`; });
+    series.forEach((line, i) => {
+      const dot = dots[i];
+      dot.hidden = !costKnown(line.coverage[active]);
+      if (!dot.hidden) dot.style.bottom = `${(line.values[active] / top) * 100}%`;
+    });
     const parts = series.map(line => {
-      const item = element('span', 'cost-chart-value'); item.dataset.provider = line.provider; item.append(element('strong', '', formatUsd(line.values[active])), element('span', '', line.name));
+      const item = element('span', 'cost-chart-value'); item.dataset.provider = line.provider; item.append(element('strong', '', costReadout(line.values[active], line.coverage[active])), element('span', '', line.name));
       return item;
     });
     readout.replaceChildren(element('span', 'cost-chart-caption', bucketLabel(buckets[active])), ...parts);

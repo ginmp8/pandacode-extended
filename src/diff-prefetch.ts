@@ -1,19 +1,89 @@
 // Warm paths for the inspector's Changes view: the viewer module, its worker pool and
-// themes start after the app's first paint, and the pool warms the grammars of the
-// files in the current git status first. The patch splitting here is shared with
-// mounting, so every viewer derives the same pool cache keys.
+// themes start only on real intent (preloadDiffsWhenWanted: a diff target hovered or focused, or
+// preloadDiffsAfterPaint when a diff or code view is about to mount), never on a timer or because a
+// panel is visible: the engine (worker JSC heap, Shiki WASM, grammars) costs hundreds of MB in
+// WebContent. diff-viewer retires it again once no diff or code view has been mounted for a while,
+// and forgets this preload so the next intent starts it afresh. The patch splitting here is shared
+// with mounting, so every viewer derives the same pool cache keys.
 
 let preloaded: Promise<unknown> | undefined;
-/** Imports the diff viewer and starts @pierre/diffs, its worker pool and themes, once. */
+/** Imports the diff viewer and starts @pierre/diffs, its worker pool and themes, once per engine life. */
 export function preloadDiffs(): Promise<unknown> {
   preloaded ??= import('./diff-viewer').then(viewer => viewer.preloadDiffViewer()).catch(() => { preloaded = undefined; });
   return preloaded;
 }
+/** Called by diff-viewer when it retires the engine: the next intent or mount starts a new one. */
+export function forgetDiffPreload(): void { preloaded = undefined; }
 
-/** preloadDiffs() right after the next paint, so it never delays the list it belongs to. */
+// Invalidate intent even if the governor import is still in flight.
+let afterPaint: object | undefined;
+let thread: string | null = null;
+let governor: typeof import('./loom-governor') | undefined;
+let predictor: import('./loom-governor').ThreadPredictor | undefined;
+let delay = 0;
+/** The real thread is known before the lazy sky mounts. Its first setThread
+ * must not cancel a hover that began on this very thread during boot. */
+export function noteDiffThread(id: string | null): void {
+  if (id === thread) return;
+  const from = thread;
+  delay = 0;
+  if (from && id) void import('./loom-governor').then(module => {
+    predictor ??= new module.ThreadPredictor();
+    // Give repeat destinations first chance after paint. A new route waits
+    // one extra frame for input before starting speculative work.
+    if (thread === id) delay = predictor.predict(from, [id]) ? 0 : 16;
+    predictor.recordTransition(from, id);
+  }).catch(() => {});
+  thread = id;
+  afterPaint = undefined;
+  governor?.setLoomThread(id);
+}
+
+async function loadViewer(): Promise<() => void> {
+  const viewer = await import('./diff-viewer');
+  return () => {
+    preloaded = viewer.preloadDiffViewer().catch(() => { preloaded = undefined; });
+  };
+}
+
+/** Speculate only after paint. The import itself can't be aborted, so recheck
+ * the same frontier and input budget before starting the expensive worker pool. */
 export function preloadDiffsAfterPaint(): void {
-  if (preloaded) return;
-  requestAnimationFrame(() => setTimeout(() => void preloadDiffs(), 0));
+  if (preloaded || afterPaint) return;
+  const intent = afterPaint = {};
+  requestAnimationFrame(() => setTimeout(() => {
+    if (intent !== afterPaint) return;
+    void import('./loom-governor').then(module => {
+      if (intent !== afterPaint) return;
+      afterPaint = undefined;
+      governor = module;
+      governor.setLoomThread(thread);
+      governor.scheduleDiffPrefetch(() => !!preloaded, loadViewer);
+    }).catch(() => {
+      if (intent === afterPaint) afterPaint = undefined;
+    });
+  }, delay));
+}
+
+/** Pointing at or focusing one of these is a diff about to be opened: change rows, Open diff, the Changes tab. */
+export const DIFF_INTENT = '.turn-changes, [data-action="open-turn-diff"], [data-action="tab-changes"], .cv-file, .change-review-files';
+let watching: Pick<Document, 'addEventListener'> | undefined;
+
+/**
+ * Starts the engine only when a diff is likely: something matching DIFF_INTENT is hovered or
+ * focused (keyboard focus counts). The listeners stay for the app's life, so intent after the engine
+ * retired starts it again. There is no idle preload: a diff opened without any intent still renders,
+ * since mounting starts the engine itself.
+ */
+export function preloadDiffsWhenWanted(doc: Pick<Document, 'addEventListener'> = document): void {
+  if (watching === doc) return;
+  watching = doc;
+  const near = (event: Event) => {
+    if (preloaded || afterPaint) return;
+    if ((event.target as Element | null)?.closest?.(DIFF_INTENT)) preloadDiffsAfterPaint();
+  };
+  doc.addEventListener('pointerover', near, { passive: true });
+  doc.addEventListener('focusin', near);
 }
 
 let changedNames: string[] = [];

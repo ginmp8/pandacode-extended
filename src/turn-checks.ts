@@ -75,7 +75,8 @@ export async function afterRun(sessionId: string, context: ChecksContext): Promi
   const stale = () => !enabled() || !idle(context) || (manualSends.get(sessionId) ?? 0) !== sends;
   let report: CheckReport;
   try {
-    report = await context.call<CheckReport>('run_turn_checks', { sessionId });
+    // The window's own call: native code still isolates the checks after an unattended run.
+    report = await context.call<CheckReport>('run_turn_checks', { sessionId, attended: true });
   } catch (error) {
     context.onError(error);
     return;
@@ -85,7 +86,8 @@ export async function afterRun(sessionId: string, context: ChecksContext): Promi
   if (!shouldRepair({ on: enabled(), report, alreadyRepaired: repaired.has(sessionId) })) return;
   repaired.add(sessionId);
   try {
-    await context.call('queue_add', { sessionId, text: repairPrompt(report), attachments: [] });
+    // An automatic follow-up: native code gives it the run's origin.
+    await context.call('queue_add', { sessionId, text: repairPrompt(report), attachments: [], followUp: true });
     context.onQueued(sessionId);
   } catch (error) {
     repaired.delete(sessionId);

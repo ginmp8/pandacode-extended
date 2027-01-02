@@ -7,18 +7,21 @@
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
-    "expo": "~58.0.19",
+    "expo": "~58.0.26",
     "expo-asset": "~58.0.18",
     "expo-blur": "~58.0.5",
     "expo-clipboard": "~58.0.4",
     "expo-constants": "~58.0.13",
     "expo-crypto": "~58.0.7",
     "expo-device": "~58.0.5",
+    "expo-document-picker": "~58.0.4",
     "expo-file-system": "~58.0.11",
     "expo-font": "~58.0.10",
     "expo-glass-effect": "~58.0.5",
     "expo-haptics": "~58.0.7",
     "expo-image": "~58.0.17",
+    "expo-image-manipulator": "~58.0.16",
+    "expo-image-picker": "~58.0.10",
     "expo-linking": "~58.0.14",
     "expo-notifications": "~58.1.6",
     "expo-router": "~58.0.26",
@@ -72,10 +75,17 @@
     }
   },
   "overrides": {
-    "deepmerge": "file:./vendor/extended/deepmerge",
-    "glob": "14.0.3",
-    "minimatch": "11.0.3",
-    "node-forge": "1.4.2",
-    "zod": "4.6.7"
+    "cross-spawn": "7.1.2",
+    "minimatch": {
+      ".": "11.0.31",
+      "brace-expansion": "5.1.6"
+    },
+    "node-forge": "1.7.0",
+    "ua-parser-js@0.7.x": "0.7.42",
+    "ua-parser-js@1.x": "1.0.42",
+    "zod": "4.6.7",
+    "js-yaml@4.x": "4.3.3",
+    "ws@7.x": "7.5.16",
+    "ws@8.x": "8.23.4"
   }
 }

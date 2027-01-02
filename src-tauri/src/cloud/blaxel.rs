@@ -177,15 +177,17 @@ pub fn connect(key: &str, options: &Value) -> Result<()> {
     }
     block(Blaxel::new(None, key.into(), workspace.into()).api(reqwest::Method::GET, "/sandboxes", None))?;
     super::set_secret("blaxel_key", key)?;
-    let mut settings = super::settings();
-    settings.providers.insert("blaxel".into(), BTreeMap::from([("workspace".into(), workspace.into()), ("detail".into(), format!("Workspace {workspace}"))]));
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.insert("blaxel".into(), BTreeMap::from([("workspace".into(), workspace.into()), ("detail".into(), format!("Workspace {workspace}"))]));
+        Ok(())
+    })
 }
 pub fn disconnect() -> Result<()> {
     super::remove_secret("blaxel_key");
-    let mut settings = super::settings();
-    settings.providers.remove("blaxel");
-    super::save_settings(&settings)
+    super::update_settings(|settings| {
+        settings.providers.remove("blaxel");
+        Ok(())
+    })
 }
 pub fn sandbox() -> Result<Box<dyn Sandbox>> {
     Ok(Box::new(Blaxel::connected()?))

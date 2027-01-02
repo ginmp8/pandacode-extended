@@ -26,7 +26,14 @@ export function previewGrants(command: string, args: Record<string, any>): unkno
     }
     case 'remote_pair_code': {
       (w.__pairCodeCalls ??= []).push({ ...args });
-      return { code: w.__pairCode ?? '428917', scope: args.scope, expiresAt: Date.now() + 600_000 };
+      const reply = { code: w.__pairCode ?? '428917', scope: args.scope, expiresAt: Date.now() + 600_000 };
+      // A one-shot preview test gate delays delivery, not the simulated issuance.
+      const gate = w.__pairCodeReplyGate as Promise<void> | undefined;
+      if (gate) {
+        delete w.__pairCodeReplyGate;
+        return gate.then(() => reply);
+      }
+      return reply;
     }
     case 'remote_pair_code_cancel': w.__pairCodeCancelled = (w.__pairCodeCancelled ?? 0) + 1; return undefined;
     case 'remote_pair_redeem':

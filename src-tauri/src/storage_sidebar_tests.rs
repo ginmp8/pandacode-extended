@@ -231,29 +231,129 @@ fn sidebar_forks_start_unpinned_unordered_and_deletion_preserves_other_preferenc
 }
 
 #[test]
-fn sidebar_v20_migration_is_idempotent_and_retains_existing_preferences() {
+fn sidebar_v20_migration_adds_historical_defaults() {
     let directory = std::env::temp_dir().join(format!("pandacode-sidebar-migration-{}", id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("store.sqlite");
+    let sid = "historical-sidebar-task";
+    {
+        let historical = rusqlite::Connection::open(&path).unwrap();
+        historical
+            .execute_batch(include_str!("storage/fixtures/stock-v19.sql"))
+            .unwrap();
+        historical.execute(
+            "INSERT INTO projects(id,name,path) VALUES('historical-project','fixture',?1)",
+            [directory.to_string_lossy().as_ref()],
+        ).unwrap();
+        historical.execute(
+            "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'historical-project','Sidebar migration','codex','default','full','idle',1,1)",
+            [sid],
+        ).unwrap();
+        historical.execute_batch("ALTER TABLE sessions ADD COLUMN title_origin TEXT NOT NULL DEFAULT 'legacy' CHECK(title_origin IN ('legacy','auto','manual')); PRAGMA user_version=20;").unwrap();
+    }
+    {
+        let store = Store::open(&path).unwrap();
+        let task = store.session(sid).unwrap();
+        assert!(!task.pinned);
+        assert_eq!(task.sidebar_order, None);
+        assert_eq!(
+            store
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn sidebar_v20_compatibility_columns_keep_existing_preferences() {
+    let directory = std::env::temp_dir().join(format!("pandacode-sidebar-compat-{}", id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("store.sqlite");
+    let sid = "compat-sidebar-task";
+    {
+        let historical = rusqlite::Connection::open(&path).unwrap();
+        historical
+            .execute_batch(include_str!("storage/fixtures/stock-v19.sql"))
+            .unwrap();
+        historical.execute(
+            "INSERT INTO projects(id,name,path) VALUES('compat-project','fixture',?1)",
+            [directory.to_string_lossy().as_ref()],
+        ).unwrap();
+        historical.execute(
+            "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'compat-project','Sidebar compatibility','codex','default','full','idle',1,1)",
+            [sid],
+        ).unwrap();
+        // Synthetic compatibility shape, not the released stock-v20 schema.
+        historical
+            .execute_batch(include_str!("storage/fixtures/compat-v20-sidebar.sql"))
+            .unwrap();
+        historical.execute("UPDATE sessions SET pinned=1,sidebar_order=7 WHERE id=?1", [sid]).unwrap();
+        historical.execute_batch("PRAGMA user_version=20;").unwrap();
+        assert_eq!(
+            historical
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            20
+        );
+        assert_eq!(
+            historical
+                .query_row(
+                    "SELECT pinned,sidebar_order FROM sessions WHERE id=?1",
+                    [sid],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .unwrap(),
+            (1, Some(7))
+        );
+    }
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        let task = store.session(sid).unwrap();
+        assert!(task.pinned);
+        assert_eq!(task.sidebar_order, Some(7));
+        assert_eq!(
+            store
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn sidebar_preferences_survive_repeated_current_schema_opens() {
+    let directory = std::env::temp_dir().join(format!("pandacode-sidebar-preferences-{}", id()));
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("store.sqlite");
     let sid;
     {
         let store = Store::open(&path).unwrap();
         sid = tasks(&store, 1)[0].id.clone();
-        store.db.execute_batch("DROP INDEX sessions_sidebar; ALTER TABLE sessions DROP COLUMN pinned; ALTER TABLE sessions DROP COLUMN sidebar_order; PRAGMA user_version=20;").unwrap();
-    }
-    {
-        let store = Store::open(&path).unwrap();
-        let task = store.session(&sid).unwrap();
-        assert!(!task.pinned);
-        assert_eq!(task.sidebar_order, None);
         store.pin_session(&sid, true).unwrap();
         store.reorder_sessions(std::slice::from_ref(&sid)).unwrap();
-        store.db.execute_batch("PRAGMA user_version=20;").unwrap();
     }
     {
         let store = Store::open(&path).unwrap();
         let task = store.session(&sid).unwrap();
         assert!(task.pinned);
+        assert_eq!(task.sidebar_order, Some(0));
+        assert_eq!(
+            store
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+    }
+    {
+        let store = Store::open(&path).unwrap();
+        let task = store.session(&sid).unwrap();
+        assert!(task.pinned, "reopening the migrated database retains preferences");
         assert_eq!(task.sidebar_order, Some(0));
         assert_eq!(
             store

@@ -5,16 +5,23 @@
 //! due runs due.
 
 mod firing;
+mod wording;
 pub(crate) mod tools;
 #[cfg(test)]
 mod tests;
 
 use crate::bots::schedule::{local_offset_ms, next_run_zoned};
 use crate::{storage::Store, AppState, Result};
-pub(crate) use firing::{run_finished, start};
-use rusqlite::{params, OptionalExtension};
+#[cfg(test)]
+pub(crate) use firing::GLOBAL_CLAIM_CLEANUP_TEST_LOCK;
+pub(crate) use firing::{claim_cleanup, run_finished, wait_for_claim_cleanup, ClaimCleanup};
+pub(crate) use wording::{cadence, message};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::future::Future;
+use std::sync::{atomic::{AtomicU8, Ordering}, Mutex};
+use std::time::Duration;
 use tauri::{Emitter, State};
 
 /// A fired message is the prompt plus its trace block, and must still fit a message.
@@ -28,6 +35,16 @@ const RUNS_PER_SESSION: i64 = 200;
 const AFTER_GAP: i64 = 30_000;
 const FAILURE_LIMIT: i64 = 3;
 const TICK_SECONDS: u64 = 15;
+/// Longest wait while a schedule is armed. On macOS `power::on_wake` wakes the loop after sleep, so
+/// the 5-minute cap only absorbs wall-clock and DST shifts. Elsewhere nothing reports a wake and
+/// timers pause during suspend, so the cap stays at the old tick to bound how late a run that came
+/// due during suspend fires. With nothing armed the loop waits for `SCHEDULES_CHANGED` alone.
+#[cfg(target_os = "macos")]
+const MAX_FUTURE_WAIT_SECONDS: u64 = 300;
+#[cfg(not(target_os = "macos"))]
+const MAX_FUTURE_WAIT_SECONDS: u64 = TICK_SECONDS;
+/// Woken by every schedule or scheduler change (`changed`), so an idle scheduler needs no timer.
+static SCHEDULES_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 const KINDS: &str = "Choose once, interval, daily, weekdays, weekly or after.";
 
 pub(crate) const SCHEMA: &str = "
@@ -41,12 +58,16 @@ CREATE TABLE IF NOT EXISTS task_schedules(id TEXT PRIMARY KEY,
   enabled INTEGER NOT NULL DEFAULT 1, created_by TEXT NOT NULL CHECK(created_by IN ('user','agent')),
   created_by_session TEXT REFERENCES sessions(id) ON DELETE SET NULL,
   run_count INTEGER NOT NULL DEFAULT 0, max_runs INTEGER, consecutive_failures INTEGER NOT NULL DEFAULT 0,
-  trigger_ok INTEGER, workflow_id TEXT, chain_from_id TEXT,
+  trigger_ok INTEGER, workflow_id TEXT, chain_from_id TEXT, saved_remotely INTEGER NOT NULL DEFAULT 0,
+  agent_provider TEXT, agent_model TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS task_schedules_due ON task_schedules(enabled,next_run_at);
 CREATE INDEX IF NOT EXISTS task_schedules_session ON task_schedules(session_id);
 CREATE INDEX IF NOT EXISTS task_schedules_watch ON task_schedules(watch_session_id);
 CREATE INDEX IF NOT EXISTS task_schedules_workflow ON task_schedules(workflow_id);
+-- Fresh databases get this index here and v35-v37 ones from the v38 step; a fresh database
+-- runs both, so both say IF NOT EXISTS.
+CREATE INDEX IF NOT EXISTS task_schedules_creator ON task_schedules(created_by_session) WHERE created_by_session IS NOT NULL;
 CREATE TABLE IF NOT EXISTS task_schedule_runs(id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, title TEXT NOT NULL, at INTEGER NOT NULL,
   outcome TEXT NOT NULL CHECK(outcome IN ('started','queued','skipped','failed')), detail TEXT NOT NULL DEFAULT '',
@@ -54,6 +75,41 @@ CREATE TABLE IF NOT EXISTS task_schedule_runs(id TEXT PRIMARY KEY, schedule_id T
 CREATE INDEX IF NOT EXISTS task_schedule_runs_session ON task_schedule_runs(session_id,at DESC);
 CREATE INDEX IF NOT EXISTS task_schedule_runs_schedule ON task_schedule_runs(schedule_id,at DESC);
 CREATE TABLE IF NOT EXISTS scheduler_settings(id INTEGER PRIMARY KEY CHECK(id=1), content TEXT NOT NULL CHECK(json_valid(content)));";
+
+/// The columns a schedule's agent pin (#496) needs. Both nullable: no pin keeps the
+/// thread's current agent.
+const AGENT_COLUMNS: [(&str, &str); 2] = [("agent_provider", "TEXT"), ("agent_model", "TEXT")];
+
+/// Adds the agent-pin columns a database created before them lacks. They are additive, like
+/// the version 38 objects and the PandaOS install-lock columns: `user_version` stays at 37 so
+/// older PandaCode releases can still open the database, and every read-write open adds any
+/// missing column. A database with both columns takes no write lock.
+pub(crate) fn ensure_agent_columns(db: &mut Connection) -> std::result::Result<(), String> {
+    let mut missing = Vec::new();
+    for (name, definition) in AGENT_COLUMNS {
+        let exists: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_schedules') WHERE name=?1)", [name], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            missing.push((name, definition));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let upgrade = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    if !crate::storage::additive_schema_repair_allowed(&upgrade)? { return Ok(()); }
+    // Another app instance may have added them while this one waited.
+    for (name, definition) in missing {
+        let exists: bool = upgrade
+            .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_schedules') WHERE name=?1)", [name], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            upgrade.execute_batch(&format!("ALTER TABLE task_schedules ADD COLUMN {name} {definition};")).map_err(|e| e.to_string())?;
+        }
+    }
+    upgrade.commit().map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +147,10 @@ pub struct TaskSchedule {
     /// For a pending `after` run: whether the watched run succeeded.
     #[serde(skip)]
     pub trigger_ok: Option<bool>,
+    /// The harness and model this schedule wakes its thread with; both null means the
+    /// thread's current agent (#496).
+    pub agent_provider: Option<String>,
+    pub agent_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -123,6 +183,9 @@ pub struct ScheduleInput {
     pub max_runs: Option<i64>,
     pub workflow_id: Option<String>,
     pub chain_from_id: Option<String>,
+    /// A harness id from the known list, with the model to run it on. Both or neither.
+    pub agent_provider: Option<String>,
+    pub agent_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -154,7 +217,33 @@ pub(crate) fn set_settings(store: &Store, settings: &SchedulerSettings) -> Resul
     self::settings(store)
 }
 
-const COLUMNS: &str = "t.id,t.session_id,s.title,s.project_id,p.name,t.title,t.prompt,t.kind,t.interval_minutes,t.time_of_day,t.days,t.watch_session_id,w.title,t.only_on_success,t.next_run_at,t.last_run_at,t.enabled,t.created_by,t.created_by_session,t.run_count,t.max_runs,t.created_at,t.updated_at,c.title,t.trigger_ok,t.workflow_id,t.chain_from_id";
+/// Records where schedule `id` was last saved: from a remote device (PandaConnect) or not (the
+/// desktop, an agent).
+pub(crate) fn mark_saved_remotely(store: &Store, id: &str, remote: bool) -> Result<()> {
+    store.db.execute("UPDATE task_schedules SET saved_remotely=?2 WHERE id=?1", params![id, remote]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn saved_remotely(store: &Store, id: &str) -> Result<bool> {
+    Ok(store.db.query_row("SELECT saved_remotely FROM task_schedules WHERE id=?1", [id], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or(false))
+}
+
+/// Recorded when a schedule saved from a remote device (or carried over from before version 37,
+/// which did not record it) fires at a thread that now leads a team
+/// while "Full access for remote tasks" is off: the team's workers would run in full access.
+pub(crate) const REMOTE_TEAM_SKIP: &str = "Skipped: this schedule may have been saved from a remote device and its thread now leads a team, whose workers run with full access. Allow full access for remote tasks, or open the schedule on this computer and save it again to clear this.";
+
+/// Whether a firing schedule may send: one saved from a remote device reaches a thread that
+/// leads a team only while the host allows full access for remote tasks (as at save time).
+pub(crate) fn remote_team_gate(store: &Store, schedule: &TaskSchedule, remote_full_access: bool) -> Result<Option<&'static str>> {
+    if remote_full_access || !saved_remotely(store, &schedule.id)? {
+        return Ok(None);
+    }
+    let leads_team = crate::architect::leads_team(store, &schedule.session_id)?;
+    Ok(leads_team.then_some(REMOTE_TEAM_SKIP))
+}
+
+const COLUMNS: &str = "t.id,t.session_id,s.title,s.project_id,p.name,t.title,t.prompt,t.kind,t.interval_minutes,t.time_of_day,t.days,t.watch_session_id,w.title,t.only_on_success,t.next_run_at,t.last_run_at,t.enabled,t.created_by,t.created_by_session,t.run_count,t.max_runs,t.created_at,t.updated_at,c.title,t.trigger_ok,t.workflow_id,t.chain_from_id,t.agent_provider,t.agent_model";
 const FROM: &str = "FROM task_schedules t JOIN sessions s ON s.id=t.session_id JOIN projects p ON p.id=s.project_id LEFT JOIN sessions w ON w.id=t.watch_session_id LEFT JOIN sessions c ON c.id=t.created_by_session";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSchedule> {
@@ -186,19 +275,25 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSchedule> {
         trigger_ok: r.get(24)?,
         workflow_id: r.get(25)?,
         chain_from_id: r.get(26)?,
+        agent_provider: r.get(27)?,
+        agent_model: r.get(28)?,
     })
 }
 
 /// Schedules matching `filter` (SQL over `t`, `s`, `w`), soonest first, never-due last.
 pub(crate) fn select(store: &Store, filter: &str, args: impl rusqlite::Params) -> Result<Vec<TaskSchedule>> {
     let sql = format!("SELECT {COLUMNS} {FROM} WHERE {filter} ORDER BY t.next_run_at IS NULL, t.next_run_at, t.created_at, t.id");
-    let mut statement = store.db.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let rows = statement.query_map(args, row).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
 
 pub(crate) fn list(store: &Store, session_id: Option<&str>) -> Result<Vec<TaskSchedule>> {
-    select(store, "(?1 IS NULL OR t.session_id=?1)", [session_id])
+    // Separate statements, so a thread's list uses `task_schedules_session`.
+    match session_id {
+        Some(session_id) => select(store, "t.session_id=?1", [session_id]),
+        None => select(store, "1", params![]),
+    }
 }
 
 pub(crate) fn get(store: &Store, id: &str) -> Result<TaskSchedule> {
@@ -265,6 +360,7 @@ fn validate(store: &Store, input: &ScheduleInput, existing: Option<&str>, now: i
     if input.max_runs.is_some_and(|runs| !(1..=1000).contains(&runs)) {
         return Err("Max runs must be 1 to 1000, or empty to run until removed.".into());
     }
+    let (agent_provider, agent_model) = agent_pair(input)?;
     let mut plan = ScheduleInput { session_id: target.id.clone(), title, prompt, kind: input.kind.clone(), max_runs: input.max_runs, ..Default::default() };
     let next_run_at = match input.kind.as_str() {
         "once" => {
@@ -329,7 +425,29 @@ fn validate(store: &Store, input: &ScheduleInput, existing: Option<&str>, now: i
         None => None,
         Some(id) => Some(chain_from(store, &plan, &target.project_id, id, existing)?),
     };
+    plan.agent_provider = agent_provider;
+    plan.agent_model = agent_model;
     Ok(Plan { input: plan, next_run_at })
+}
+
+/// The schedule's pinned harness and model, or neither. A schedule that names one harness but
+/// not the model to run it on cannot work, so it is refused with the reason.
+fn agent_pair(input: &ScheduleInput) -> Result<(Option<String>, Option<String>)> {
+    let provider = input.agent_provider.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    let model = input.agent_model.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    match (provider, model) {
+        (None, None) => Ok((None, None)),
+        (Some(provider), Some(model)) => {
+            if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider) {
+                return Err("Unknown agent. Pick one from the list, or leave it on the thread's current agent.".into());
+            }
+            if model.chars().count() > 200 {
+                return Err("The agent's model name is too long.".into());
+            }
+            Ok((Some(provider.to_owned()), Some(model.to_owned())))
+        }
+        _ => Err("Pick both an agent and its model, or neither.".into()),
+    }
 }
 
 /// Checks a workflow step's predecessor: an existing schedule in the same project whose
@@ -357,28 +475,50 @@ pub(crate) fn create(store: &Store, input: &ScheduleInput, created_by: &str, cre
     store
         .db
         .execute(
-            "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,time_of_day,days,watch_session_id,only_on_success,next_run_at,enabled,created_by,created_by_session,max_runs,created_at,updated_at,workflow_id,chain_from_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15,?15,?16,?17)",
-            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, created_by, created_by_session, input.max_runs, now, input.workflow_id, input.chain_from_id],
+            "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,time_of_day,days,watch_session_id,only_on_success,next_run_at,enabled,created_by,created_by_session,max_runs,created_at,updated_at,workflow_id,chain_from_id,agent_provider,agent_model)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15,?15,?16,?17,?18,?19)",
+            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, created_by, created_by_session, input.max_runs, now, input.workflow_id, input.chain_from_id, input.agent_provider, input.agent_model],
         )
         .map_err(|e| e.to_string())?;
     get(store, &id)
 }
 
-pub(crate) fn update(store: &Store, id: &str, input: &ScheduleInput, now: i64) -> Result<TaskSchedule> {
+#[cfg(test)]
+fn update(store: &Store, id: &str, input: &ScheduleInput, now: i64) -> Result<TaskSchedule> {
+    update_schedule(store, id, input, None, now)
+}
+
+fn update_schedule(store: &Store, id: &str, input: &ScheduleInput, remote: Option<bool>, now: i64) -> Result<TaskSchedule> {
+    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let before = get(store, id)?;
     if input.max_runs.is_some_and(|max| max <= before.run_count) {
         return Err(format!("This schedule has already run {} times; set Max runs above that, or leave it empty.", before.run_count));
     }
     let Plan { input, next_run_at } = validate(store, input, Some(id), now)?;
-    store
-        .db
+    let timing_changed = before.session_id != input.session_id
+        || before.kind != input.kind
+        || before.interval_minutes != input.interval_minutes
+        || before.time_of_day != input.time_of_day
+        || before.days != input.days
+        || before.watch_session_id != input.watch_session_id
+        || before.only_on_success != input.only_on_success
+        || before.chain_from_id != input.chain_from_id
+        || (input.kind == "once" && before.next_run_at != next_run_at);
+    transaction
         .execute(
-            "UPDATE task_schedules SET session_id=?2,title=?3,prompt=?4,kind=?5,interval_minutes=?6,time_of_day=?7,days=?8,watch_session_id=?9,only_on_success=?10,next_run_at=?11,max_runs=?12,updated_at=?13,workflow_id=?14,chain_from_id=?15 WHERE id=?1",
-            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, input.max_runs, now, input.workflow_id, input.chain_from_id],
+            "UPDATE task_schedules SET session_id=?2,title=?3,prompt=?4,kind=?5,interval_minutes=?6,time_of_day=?7,days=?8,watch_session_id=?9,only_on_success=?10,next_run_at=?11,max_runs=?12,updated_at=MAX(updated_at+1,?13),workflow_id=?14,chain_from_id=?15,trigger_ok=CASE WHEN ?16 THEN NULL ELSE trigger_ok END,agent_provider=?17,agent_model=?18 WHERE id=?1",
+            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, input.max_runs, now, input.workflow_id, input.chain_from_id, timing_changed, input.agent_provider, input.agent_model],
         )
         .map_err(|e| e.to_string())?;
-    get(store, id)
+    let schedule = get(store, id)?;
+    if let Some(remote) = remote {
+        mark_saved_remotely(store, id, remote)?;
+    }
+    transaction.commit().map_err(|e| e.to_string())?;
+    if timing_changed {
+        firing::note_timing_edit(id);
+    }
+    Ok(schedule)
 }
 
 fn exhausted(schedule: &TaskSchedule) -> bool {
@@ -406,8 +546,10 @@ pub(crate) fn set_enabled(store: &Store, id: &str, enabled: bool, now: i64) -> R
     };
     store
         .db
-        .execute("UPDATE task_schedules SET enabled=?2,next_run_at=?3,consecutive_failures=CASE WHEN ?2 THEN 0 ELSE consecutive_failures END,updated_at=?4 WHERE id=?1", params![id, enabled, next, now])
+        .execute("UPDATE task_schedules SET enabled=?2,next_run_at=?3,consecutive_failures=CASE WHEN ?2 THEN 0 ELSE consecutive_failures END,updated_at=MAX(updated_at+1,?4) WHERE id=?1", params![id, enabled, next, now])
         .map_err(|e| e.to_string())?;
+    // At the run limit, an explicit disable can leave `enabled` unchanged.
+    firing::note_enabled_edit(id, enabled);
     get(store, id)
 }
 
@@ -445,13 +587,13 @@ pub(crate) fn due(store: &Store, now: i64) -> Result<Vec<TaskSchedule>> {
 pub(crate) fn trigger(store: &Store, session_id: &str, successful: bool, now: i64) -> Result<usize> {
     store
         .db
-        .execute(
+        .prepare_cached(
             "UPDATE task_schedules SET next_run_at=COALESCE(next_run_at,MAX(?3,COALESCE(last_run_at,0)+?4)),trigger_ok=?2,updated_at=?3
              WHERE enabled=1 AND kind='after' AND watch_session_id=?1 AND (only_on_success=0 OR ?2) AND (max_runs IS NULL OR run_count<max_runs)
                AND (chain_from_id IS NULL OR ((SELECT p.last_run_at FROM task_schedules p WHERE p.id=task_schedules.chain_from_id)>COALESCE(last_run_at,0)
                  AND (SELECT MAX(created_at) FROM messages WHERE session_id=?1 AND role='user')>=(SELECT p.last_run_at FROM task_schedules p WHERE p.id=task_schedules.chain_from_id)))",
-            params![session_id, successful, now, AFTER_GAP],
         )
+        .and_then(|mut update| update.execute(params![session_id, successful, now, AFTER_GAP]))
         .map_err(|e| e.to_string())
 }
 
@@ -470,100 +612,14 @@ pub(crate) fn advance(store: &Store, schedule: &TaskSchedule, now: i64, manual: 
     };
     store
         .db
-        .execute(
+        .prepare_cached(
             "UPDATE task_schedules SET run_count=?2,last_run_at=?3,next_run_at=?4,enabled=CASE WHEN ?5 THEN 0 ELSE enabled END,trigger_ok=CASE WHEN ?6 THEN trigger_ok END,updated_at=?3 WHERE id=?1 AND run_count=?7",
-            params![schedule.id, runs, now, next, finished, manual, schedule.run_count],
         )
+        .and_then(|mut update| update.execute(params![schedule.id, runs, now, next, finished, manual, schedule.run_count]))
         .map_err(|e| e.to_string())
         .and_then(|changed| if changed == 0 { Err(String::from("This schedule already ran.")) } else { Ok(()) })?;
     // The trace reports what triggered this run.
     Ok(TaskSchedule { trigger_ok: schedule.trigger_ok.filter(|_| !manual), ..get(store, &schedule.id)? })
-}
-
-const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/// Matches `cadence()` in `src/schedules-api.ts`.
-pub(crate) fn cadence(schedule: &TaskSchedule) -> String {
-    let time = schedule.time_of_day.as_deref().unwrap_or_default();
-    match schedule.kind.as_str() {
-        "once" => "Once".into(),
-        "interval" => {
-            let minutes = schedule.interval_minutes.unwrap_or_default();
-            let plural = |n: i64, one: &str, many: &str| if n == 1 { one.to_owned() } else { format!("{n} {many}") };
-            if minutes % 1440 == 0 {
-                format!("Every {}", plural(minutes / 1440, "day", "days"))
-            } else if minutes % 60 == 0 {
-                format!("Every {}", plural(minutes / 60, "hour", "hours"))
-            } else {
-                format!("Every {minutes} min")
-            }
-        }
-        "daily" => format!("Daily at {time}"),
-        "weekdays" => format!("Weekdays at {time}"),
-        "weekly" => {
-            let days = schedule.days.iter().filter_map(|day| DAY_NAMES.get(*day as usize).copied()).collect::<Vec<_>>().join(", ");
-            format!("{days} at {time}")
-        }
-        _ => format!("After “{}” {}", schedule.watch_session_title.as_deref().unwrap_or("a task"), if schedule.only_on_success { "succeeds" } else { "finishes" }),
-    }
-}
-
-/// `cadence` in message wording: "every 30 min", "weekdays at 09:00", "once".
-fn spoken_cadence(schedule: &TaskSchedule) -> String {
-    let text = cadence(schedule);
-    if schedule.kind == "weekly" {
-        return text;
-    }
-    let mut chars = text.chars();
-    chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
-}
-
-fn task_ref(title: Option<&str>, id: Option<&str>) -> String {
-    format!("“{}” ({})", title.unwrap_or("a task"), id.unwrap_or("unknown"))
-}
-
-/// The exact text a fired schedule sends (format in docs/schedules.md); `schedule` is
-/// already advanced, so `run_count` is this run.
-pub(crate) fn message(schedule: &TaskSchedule, manual: bool, at: i64) -> String {
-    let of = schedule.max_runs.map(|max| format!(" of {max}")).unwrap_or_default();
-    let creator = schedule.created_by_session.as_deref();
-    let own = creator == Some(schedule.session_id.as_str());
-    let agent = schedule.created_by == "agent";
-    let by = match (agent, own, creator) {
-        (false, _, _) => "the user".to_owned(),
-        (true, true, _) => "this thread's agent".to_owned(),
-        (true, false, Some(id)) => format!("an agent in {}", task_ref(schedule.created_by_title.as_deref(), Some(id))),
-        (true, false, None) => "an agent".to_owned(),
-    };
-    let manual_note = if manual { " · started with Run now" } else { "" };
-    let watched = || task_ref(schedule.watch_session_title.as_deref(), schedule.watch_session_id.as_deref());
-    let trigger = match schedule.trigger_ok {
-        _ if manual => "Run now".to_owned(),
-        Some(true) => format!("{} finished successfully", watched()),
-        Some(false) => format!("{} finished with an error", watched()),
-        None => "clock time reached".to_owned(),
-    };
-    let local = {
-        use chrono::TimeZone;
-        chrono::Local.timestamp_millis_opt(at).single().map(|time| time.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
-    };
-    let mut text = format!(
-        "{}\n\n{TRACE_HEADER}: {}\nSchedule ID: {} · {} · run {}{of} · set by {by}{manual_note}\nTrigger: {trigger} · local time {local}",
-        schedule.prompt,
-        schedule.title,
-        schedule.id,
-        spoken_cadence(schedule),
-        schedule.run_count
-    );
-    if agent && !own {
-        if let Some(id) = creator {
-            text.push_str(&format!("\nFrom: {}. Reply there with pandacode_schedule_message if useful.", task_ref(schedule.created_by_title.as_deref(), Some(id))));
-        }
-    }
-    if agent && own {
-        text.push_str("\nYou set this earlier in this thread. Pick up where you left off; cancel it with pandacode_cancel_schedule if it is no longer needed.");
-    }
-    text
 }
 
 fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun> {
@@ -573,27 +629,36 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun> {
 /// Records a run and keeps the newest `RUNS_PER_SESSION` per thread.
 pub(crate) fn record_run(store: &Store, schedule: &TaskSchedule, at: i64, outcome: &str, detail: &str, manual: bool) -> Result<ScheduleRun> {
     let id = crate::storage::id();
-    store
-        .db
-        .execute(
+    store.in_transaction(|| {
+        let db = &store.db;
+        db.prepare_cached(
             "INSERT INTO task_schedule_runs(id,schedule_id,session_id,title,at,outcome,detail,sequence,manual) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![id, schedule.id, schedule.session_id, schedule.title, at, outcome, detail, schedule.run_count, manual],
         )
+        .and_then(|mut insert| insert.execute(params![id, schedule.id, schedule.session_id, schedule.title, at, outcome, detail, schedule.run_count, manual]))
         .map_err(|e| e.to_string())?;
-    store
-        .db
-        .execute(
+        db.prepare_cached(
             "DELETE FROM task_schedule_runs WHERE session_id=?1 AND id NOT IN (SELECT id FROM task_schedule_runs WHERE session_id=?1 ORDER BY at DESC, rowid DESC LIMIT ?2)",
-            params![schedule.session_id, RUNS_PER_SESSION],
         )
+        .and_then(|mut delete| delete.execute(params![schedule.session_id, RUNS_PER_SESSION]))
         .map_err(|e| e.to_string())?;
-    store.db.query_row("SELECT id,schedule_id,session_id,title,at,outcome,detail,sequence,manual FROM task_schedule_runs WHERE id=?1", [&id], run_row).map_err(|e| e.to_string())
+        db.prepare_cached("SELECT id,schedule_id,session_id,title,at,outcome,detail,sequence,manual FROM task_schedule_runs WHERE id=?1")
+            .and_then(|mut query| query.query_row([&id], run_row))
+            .map_err(|e| e.to_string())
+    })
 }
 
 pub(crate) fn runs(store: &Store, session_id: Option<&str>, schedule_id: Option<&str>, limit: i64) -> Result<Vec<ScheduleRun>> {
+    // One statement per filter shape, so SQLite can use the session or schedule index;
+    // an absent filter stays bound as a constant `NULL` test.
+    let filter = match (session_id.is_some(), schedule_id.is_some()) {
+        (true, true) => "session_id=?1 AND schedule_id=?2",
+        (true, false) => "session_id=?1 AND ?2 IS NULL",
+        (false, true) => "?1 IS NULL AND schedule_id=?2",
+        (false, false) => "?1 IS NULL AND ?2 IS NULL",
+    };
     let mut statement = store
         .db
-        .prepare("SELECT id,schedule_id,session_id,title,at,outcome,detail,sequence,manual FROM task_schedule_runs WHERE (?1 IS NULL OR session_id=?1) AND (?2 IS NULL OR schedule_id=?2) ORDER BY at DESC, rowid DESC LIMIT ?3")
+        .prepare_cached(&format!("SELECT id,schedule_id,session_id,title,at,outcome,detail,sequence,manual FROM task_schedule_runs WHERE {filter} ORDER BY at DESC, rowid DESC LIMIT ?3"))
         .map_err(|e| e.to_string())?;
     let rows = statement.query_map(params![session_id, schedule_id, limit.clamp(1, RUNS_PER_SESSION)], run_row).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
@@ -601,28 +666,117 @@ pub(crate) fn runs(store: &Store, session_id: Option<&str>, schedule_id: Option<
 
 /// Counts a failed delivery; three in a row turn the schedule off. Returns the detail to record.
 fn note_outcome(store: &Store, schedule: &TaskSchedule, error: Option<&str>) -> Result<String> {
+    let db = &store.db;
     let Some(error) = error else {
-        store.db.execute("UPDATE task_schedules SET consecutive_failures=0 WHERE id=?1", [&schedule.id]).map_err(|e| e.to_string())?;
+        db.prepare_cached("UPDATE task_schedules SET consecutive_failures=0 WHERE id=?1")
+            .and_then(|mut update| update.execute([&schedule.id]))
+            .map_err(|e| e.to_string())?;
         return Ok(String::new());
     };
-    let failures: i64 = store
-        .db
-        .query_row("UPDATE task_schedules SET consecutive_failures=consecutive_failures+1 WHERE id=?1 RETURNING consecutive_failures", [&schedule.id], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    if failures >= FAILURE_LIMIT {
-        store.db.execute("UPDATE task_schedules SET enabled=0,next_run_at=NULL WHERE id=?1", [&schedule.id]).map_err(|e| e.to_string())?;
-        return Ok(format!("{error} Turned off after {FAILURE_LIMIT} failures in a row."));
-    }
-    Ok(error.to_owned())
+    store.in_transaction(|| {
+        let failures: i64 = db
+            .prepare_cached("UPDATE task_schedules SET consecutive_failures=consecutive_failures+1 WHERE id=?1 RETURNING consecutive_failures")
+            .and_then(|mut update| update.query_row([&schedule.id], |r| r.get(0)).optional())
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        if failures >= FAILURE_LIMIT {
+            db.prepare_cached("UPDATE task_schedules SET enabled=0,next_run_at=NULL WHERE id=?1")
+                .and_then(|mut update| update.execute([&schedule.id]))
+                .map_err(|e| e.to_string())?;
+            return Ok(format!("{error} Turned off after {FAILURE_LIMIT} failures in a row."));
+        }
+        Ok(error.to_owned())
+    })
+}
+
+pub(crate) fn notify_changed() {
+    // A stored permit: a loop between its query and its wait still sees the change.
+    SCHEDULES_CHANGED.notify_one();
 }
 
 pub(crate) fn changed(app: &tauri::AppHandle, session_id: Option<&str>) {
+    notify_changed();
     let _ = app.emit("schedules-changed", json!({"sessionId": session_id}));
 }
 
-fn lock<'a>(state: &'a State<'_, AppState>) -> Result<std::sync::MutexGuard<'a, Store>> {
+/// The only tick dispatcher: a tick at startup (overdue runs fire once), then a tick when the next
+/// armed schedule comes due (capped at `MAX_FUTURE_WAIT_SECONDS`) or something changes.
+/// With no armed schedule, or a paused scheduler, it sleeps until a change.
+pub(crate) fn start(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = tauri::Manager::state::<AppState>(&app);
+        run_loop(&state.store, &state.shutdown, &SCHEDULES_CHANGED, || firing::tick(&app)).await;
+    });
+}
+
+async fn run_loop<F: Future<Output = ()>>(
+    store: &Mutex<Store>,
+    shutdown: &AtomicU8,
+    changed: &tokio::sync::Notify,
+    mut tick: impl FnMut() -> F,
+) {
+    loop {
+        if shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        tick().await;
+        if shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        let wait = {
+            let Ok(store) = store.lock() else {
+                eprintln!("Task scheduler stopped: store mutex is poisoned.");
+                break;
+            };
+            match next_armed(&store) {
+                Ok(next) => tick_wait(next, crate::storage::now()),
+                // A failed read may have hidden an armed schedule. Retry it on the normal cadence.
+                Err(_) => Some(Duration::from_secs(TICK_SECONDS)),
+            }
+        };
+        if shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        if let Some(wait) = wait {
+            let _ = tokio::time::timeout(wait, changed.notified()).await;
+        } else {
+            changed.notified().await;
+        }
+        if shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+    }
+}
+
+/// When the earliest armed schedule is due; None with none armed or the scheduler paused.
+fn next_armed(store: &Store) -> Result<Option<i64>> {
+    if settings(store)?.paused {
+        return Ok(None);
+    }
+    store
+        .db
+        .query_row(
+            "SELECT MIN(next_run_at) FROM task_schedules WHERE enabled=1 AND next_run_at IS NOT NULL AND (max_runs IS NULL OR run_count<max_runs)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// How long the loop may sleep after a tick. A due run that could not fire is retried on the
+/// old cadence rather than in a spin; a future one wakes the loop when it comes due (capped at
+/// `MAX_FUTURE_WAIT_SECONDS` to absorb wall-clock, DST or suspend shifts).
+fn tick_wait(next: Option<i64>, now: i64) -> Option<Duration> {
+    let at = next?;
+    let millis = if at <= now {
+        TICK_SECONDS * 1000
+    } else {
+        at.abs_diff(now).min(MAX_FUTURE_WAIT_SECONDS * 1000)
+    };
+    Some(Duration::from_millis(millis))
+}
+
+fn lock(state: &AppState) -> Result<std::sync::MutexGuard<'_, Store>> {
     state.store.lock().map_err(|e| e.to_string())
 }
 
@@ -633,20 +787,46 @@ pub async fn schedules_list(state: State<'_, AppState>, session_id: Option<Strin
 
 #[tauri::command]
 pub async fn schedule_create(app: tauri::AppHandle, state: State<'_, AppState>, input: ScheduleInput) -> Result<TaskSchedule> {
-    let schedule = create(&*lock(&state)?, &input, "user", None, crate::storage::now())?;
-    changed(&app, Some(&schedule.session_id));
+    save_create(&app, &state, &input, false)
+}
+
+/// Creates a user's schedule, recording whether a remote device saved it (`remote_team_gate`).
+pub(crate) fn save_create(app: &tauri::AppHandle, state: &State<'_, AppState>, input: &ScheduleInput, remote: bool) -> Result<TaskSchedule> {
+    let schedule = create_marked(&*lock(state)?, input, remote, crate::storage::now())?;
+    changed(app, Some(&schedule.session_id));
     Ok(schedule)
+}
+
+/// A user's save and its `saved_remotely` mark in one transaction: a remote save never
+/// leaves an enabled schedule marked as saved on this computer.
+pub(crate) fn create_marked(store: &Store, input: &ScheduleInput, remote: bool, now: i64) -> Result<TaskSchedule> {
+    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let schedule = create(store, input, "user", None, now)?;
+    mark_saved_remotely(store, &schedule.id, remote)?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(schedule)
+}
+
+/// [`create_marked`] for an edit.
+pub(crate) fn update_marked(store: &Store, schedule_id: &str, input: &ScheduleInput, remote: bool, now: i64) -> Result<TaskSchedule> {
+    update_schedule(store, schedule_id, input, Some(remote), now)
 }
 
 #[tauri::command]
 pub async fn schedule_update(app: tauri::AppHandle, state: State<'_, AppState>, schedule_id: String, input: ScheduleInput) -> Result<TaskSchedule> {
+    save_update(&app, &state, &schedule_id, &input, false)
+}
+
+/// Edits a schedule, recording whether a remote device saved it (`remote_team_gate`).
+pub(crate) fn save_update(app: &tauri::AppHandle, state: &State<'_, AppState>, schedule_id: &str, input: &ScheduleInput, remote: bool) -> Result<TaskSchedule> {
     let (before, schedule) = {
-        let store = lock(&state)?;
-        let before = get(&store, &schedule_id)?;
-        (before, update(&store, &schedule_id, &input, crate::storage::now())?)
+        let store = lock(state)?;
+        let before = get(&store, schedule_id)?;
+        let schedule = update_marked(&store, schedule_id, input, remote, crate::storage::now())?;
+        (before, schedule)
     };
     // Moving a schedule to another thread changes both threads' lists.
-    changed(&app, (before.session_id == schedule.session_id).then_some(schedule.session_id.as_str()));
+    changed(app, (before.session_id == schedule.session_id).then_some(schedule.session_id.as_str()));
     Ok(schedule)
 }
 
@@ -664,20 +844,29 @@ pub async fn schedule_delete(app: tauri::AppHandle, state: State<'_, AppState>, 
     Ok(())
 }
 
-#[tauri::command]
-pub async fn schedule_run_now(app: tauri::AppHandle, state: State<'_, AppState>, schedule_id: String) -> Result<ScheduleRun> {
+async fn claim_manual(
+    state: &AppState,
+    schedule_id: &str,
+) -> Result<(TaskSchedule, tokio::sync::OwnedMutexGuard<()>)> {
+    let guard = firing::lock_schedule(schedule_id).await;
     let schedule = {
-        let store = lock(&state)?;
-        let schedule = get(&store, &schedule_id)?;
+        let store = lock(state)?;
+        let schedule = get(&store, schedule_id)?;
         if exhausted(&schedule) {
             return Err("This schedule has used all its runs. Raise Max runs to run it again.".into());
         }
         schedule
     };
-    if firing::console_only(&state, &schedule.session_id) {
+    if firing::console_only(state, &schedule.session_id) {
         return Err("This thread's harness console is open; close it, then run the schedule.".into());
     }
-    let schedule = advance(&*lock(&state)?, &schedule, crate::storage::now(), true)?;
+    let schedule = advance(&*lock(state)?, &schedule, crate::storage::now(), true)?;
+    Ok((schedule, guard))
+}
+
+#[tauri::command]
+pub async fn schedule_run_now(app: tauri::AppHandle, state: State<'_, AppState>, schedule_id: String) -> Result<ScheduleRun> {
+    let (schedule, _claim) = claim_manual(&state, &schedule_id).await?;
     firing::deliver(&app, &schedule, true).await
 }
 
@@ -701,11 +890,11 @@ pub async fn scheduler_settings(state: State<'_, AppState>) -> Result<SchedulerS
 #[tauri::command]
 pub async fn scheduler_set_settings(app: tauri::AppHandle, state: State<'_, AppState>, settings: SchedulerSettings) -> Result<SchedulerSettings> {
     let saved = set_settings(&*lock(&state)?, &settings)?;
+    // This also wakes the scheduler on resume to fire what came due while paused.
     changed(&app, None);
-    // Resuming fires what came due while paused.
-    if !saved.paused {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move { firing::tick(&app).await });
-    }
     Ok(saved)
 }
+
+#[cfg(test)]
+#[path = "schedules_loop_tests.rs"]
+mod loop_tests;

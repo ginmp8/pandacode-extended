@@ -3,6 +3,7 @@
  * with the node set its web renderer supports. Math renders through KaTeX on demand. */
 
 import { brandFor } from './trace-brands.ts';
+import { ADMONITIONS } from './admonitions.ts';
 
 type NodeType =
   | 'Document' | 'Paragraph' | 'Text' | 'Link' | 'Heading' | 'LineBreak' | 'SoftBreak' | 'Strong' | 'Emphasis'
@@ -31,11 +32,15 @@ export const LARGE_INPUT = 512 * 1024;
 type Factory = (options?: { instantiateWasm?: (imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance) => void) => object }) =>
   Promise<{ cwrap: (name: string, returns: string, args: string[]) => Parse }>;
 
-// The vendored glue keeps its wasm bytes private, so the compiled module is read once from the one
-// instantiate its first start makes; the patch is in place only for that start, never two at once.
+// The vendored glue keeps its wasm bytes private, so read the compiled module from its first instantiate.
+// Keep an in-flight compile separate from the cache so a fresh compile waits for the old patch to clear.
 let compiled: Promise<WebAssembly.Module> | undefined;
-function compiledModule(factory: Factory): Promise<WebAssembly.Module> {
-  compiled ??= (async () => {
+let compiling: Promise<WebAssembly.Module> | undefined;
+function compiledModule(loadingFactory: Promise<Factory>): Promise<WebAssembly.Module> {
+  if (compiled) return compiled;
+  const pending = (async () => {
+    if (compiling) await compiling.catch(() => {});
+    const factory = await loadingFactory;
     const instantiate = WebAssembly.instantiate;
     let found: WebAssembly.Module | undefined;
     WebAssembly.instantiate = (async (...args: unknown[]) => {
@@ -46,15 +51,18 @@ function compiledModule(factory: Factory): Promise<WebAssembly.Module> {
     try { await factory(); } finally { WebAssembly.instantiate = instantiate; }
     if (!found) throw new Error('Markdown engine did not start.');
     return found;
-  })().catch(error => { compiled = undefined; throw error; });
-  return compiled;
+  })().catch(error => {
+    if (compiled === pending) compiled = undefined;
+    throw error;
+  }).finally(() => { if (compiling === pending) compiling = undefined; });
+  return compiled = compiling = pending;
 }
 
 // Every engine instantiates the cached module through the glue's own hook, so its memory is read
 // straight from the instance and nothing global changes. Re-creating costs about 1 ms.
 async function createEngine(): Promise<Engine> {
-  const factory = (await import('./vendor/enriched-markdown/md4c.js')).default as Factory;
-  const module = await compiledModule(factory);
+  const loadingFactory = import('./vendor/enriched-markdown/md4c.js').then(module => module.default as Factory);
+  const [module, factory] = await Promise.all([compiledModule(loadingFactory), loadingFactory]);
   let memory: WebAssembly.Memory | undefined;
   let fail: (error: unknown) => void = () => {};
   const failed = new Promise<never>((_, reject) => { fail = reject; });
@@ -72,11 +80,24 @@ async function createEngine(): Promise<Engine> {
 
 let engine: Promise<Engine> | undefined;
 function load(): Promise<Engine> {
-  engine ??= createEngine().catch(error => { engine = undefined; throw error; });
+  if (!engine) {
+    const pending = createEngine().catch(error => {
+      if (engine === pending) engine = undefined;
+      throw error;
+    });
+    engine = pending;
+  }
   return engine;
 }
 
-/** Bytes held by the long-lived parser's memory (0 before it loads). */
+/** Release the live instance and compiled module. Any pending compile can finish for its caller. */
+export function shedMarkdownParser(): void {
+  engine = undefined;
+  compiled = undefined;
+}
+if (typeof window !== 'undefined') window.addEventListener('pandacode:memory-shed', shedMarkdownParser);
+
+/** Bytes held by the long-lived parser's memory (0 when no engine is cached). */
 export async function parserMemory(): Promise<number> {
   return engine ? (await engine).memory?.buffer.byteLength ?? 0 : 0;
 }
@@ -98,9 +119,8 @@ export async function parseMarkdown(markdown: string): Promise<MarkdownNode> {
 const escapeText = (text: string) => text.replace(/[&<>]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;');
 const escapeAttr = (text: string) => escapeText(text).replace(/"/g, '&quot;');
 const text = (node: MarkdownNode): string => node.content ?? (node.children ?? []).map(text).join('');
-const ADMONITIONS: Record<string, string> = { note: 'Note', tip: 'Tip', important: 'Important', warning: 'Warning', caution: 'Caution' };
 const ALIGN = new Set(['left', 'center', 'right']);
-const GENERATIVE = new Set(['ui', 'chart', 'svg', 'html', 'mermaid']);
+const GENERATIVE = new Set(['ui', 'chart', 'svg', 'html', 'mermaid', 'board']);
 // Raw HTML is text to md4c; these collapsibles are the one HTML form agents rely on.
 const DETAILS_OPEN = /^<details( open)?>\s*(?:<summary>([\s\S]*?)<\/summary>)?$/i;
 const SUMMARY = /^<summary>([\s\S]*?)<\/summary>$/i;
@@ -116,21 +136,21 @@ export function renderMarkdown(root: MarkdownNode, options: RenderOptions = {}):
     const a = node.attributes ?? {};
     const raw = node.children?.every(child => child.type === 'Text' || child.type === 'SoftBreak') ? text(node).trim() : '';
     const open = raw.match(DETAILS_OPEN);
-    if (open) { details++; return `<details${open[1] ? ' open' : ''}>${open[2] === undefined ? '' : `<summary>${escapeText(open[2])}</summary>`}\n`; }
+    if (open) { details++; return `<details${open[1] ? ' open' : ''}>${open[2] === undefined ? '' : `<summary dir="auto">${escapeText(open[2])}</summary>`}\n`; }
     const summary = details ? raw.match(SUMMARY) : null;
-    if (summary) return `<summary>${escapeText(summary[1])}</summary>\n`;
+    if (summary) return `<summary dir="auto">${escapeText(summary[1])}</summary>\n`;
     if (/^<\/details>$/i.test(raw) && details) { details--; return '</details>\n'; }
     const followups: { label: string; prompt: string }[] = [];
     const html = kids(node).replace(FOLLOWUP, (_, label: string, _quote: string, prompt?: string) => {
       followups.push({ label: unescapeText(label), prompt: unescapeText(prompt ?? label) });
       return '';
     });
-    const body = html.trim() ? (a.tight === 'true' ? html : `<p>${html}</p>\n`) : '';
+    const body = html.trim() ? (a.tight === 'true' ? html : `<p dir="auto">${html}</p>\n`) : '';
     return followups.length ? `${body}<pandacode-ui><pre><code class="language-ui">${escapeText(JSON.stringify({ type: 'followups', items: followups.slice(0, 8) }))}</code></pre></pandacode-ui>\n` : body;
   };
   const cell = (tag: string, node: MarkdownNode) => {
     const align = node.attributes?.align ?? '';
-    return `<${tag}${ALIGN.has(align) ? ` class="md-align-${align}"` : ''}>${kids(node)}</${tag}>`;
+    return `<${tag} dir="auto"${ALIGN.has(align) ? ` class="md-align-${align}"` : ''}>${kids(node)}</${tag}>`;
   };
   function render(node: MarkdownNode): string {
     const a = node.attributes ?? {};
@@ -141,7 +161,7 @@ export function renderMarkdown(root: MarkdownNode, options: RenderOptions = {}):
       case 'Text': return escapeText(node.content ?? '');
       case 'SoftBreak': return '\n';
       case 'LineBreak': return '<br>\n';
-      case 'Heading': { const level = Math.min(6, Math.max(1, Number(a.level) || 1)); return `<h${level}>${kids(node)}</h${level}>\n`; }
+      case 'Heading': { const level = Math.min(6, Math.max(1, Number(a.level) || 1)); return `<h${level} dir="auto">${kids(node)}</h${level}>\n`; }
       case 'Strong': return `<strong>${kids(node)}</strong>`;
       case 'Emphasis': return `<em>${kids(node)}</em>`;
       case 'Strikethrough': return `<del>${kids(node)}</del>`;
@@ -149,7 +169,7 @@ export function renderMarkdown(root: MarkdownNode, options: RenderOptions = {}):
       case 'Superscript': return `<sup>${kids(node)}</sup>`;
       case 'Subscript': return `<sub>${kids(node)}</sub>`;
       case 'Highlight': return `<mark>${kids(node)}</mark>`;
-      case 'Code': return `<code>${escapeText(text(node))}</code>`;
+      case 'Code': return `<code dir="ltr">${escapeText(text(node))}</code>`;
       case 'Link': {
         // A citation chip only for a real web link whose text is not the URL itself; brandFor alone would chip bare words.
         const url = a.url ?? '';
@@ -167,18 +187,18 @@ export function renderMarkdown(root: MarkdownNode, options: RenderOptions = {}):
       }
       case 'UnorderedList': case 'OrderedList': {
         const tag = node.type === 'OrderedList' ? 'ol' : 'ul';
-        const tasks = node.children?.some(item => item.attributes?.isTask === 'true');
+        const tasks = Boolean(node.children?.length) && node.children!.every(item => item.attributes?.isTask === 'true');
         const start = Number(a.start);
         return `<${tag}${tasks ? ' class="md-task-list"' : ''}${tag === 'ol' && Number.isInteger(start) && start !== 1 ? ` start="${start}"` : ''}>\n${kids(node)}</${tag}>\n`;
       }
       case 'ListItem': {
-        if (a.isTask !== 'true') return `<li>${kids(node)}</li>\n`;
+        if (a.isTask !== 'true') return `<li dir="auto">${kids(node)}</li>\n`;
         const done = a.taskChecked === 'true';
-        return `<li class="md-task${done ? ' md-task-done' : ''}"><span class="md-checkbox" role="img" aria-label="${done ? 'Done' : 'Not done'}"></span>${kids(node)}</li>\n`;
+        return `<li dir="auto" class="md-task${done ? ' md-task-done' : ''}"><span class="md-checkbox" role="img" aria-label="${done ? 'Done' : 'Not done'}"></span>${kids(node)}</li>\n`;
       }
       case 'CodeBlock': {
         const language = (a.language ?? '').trim().split(/\s/)[0];
-        const code = `<pre><code${language ? ` class="language-${escapeAttr(language)}"` : ''}>${escapeText(text(node))}</code></pre>`;
+        const code = `<pre dir="ltr"><code dir="ltr"${language ? ` class="language-${escapeAttr(language)}"` : ''}>${escapeText(text(node))}</code></pre>`;
         // Generative UI: the source stays in the light DOM; <pandacode-ui> draws it in a shadow root.
         // Other code gets a copy button from <pandacode-code>, which slots the block unchanged.
         return GENERATIVE.has(language.toLowerCase()) ? `<pandacode-ui>${code}</pandacode-ui>\n` : `<pandacode-code>${code}</pandacode-code>\n`;
@@ -210,10 +230,10 @@ export async function typesetMath(html: string): Promise<string> {
   katex ??= import('./math').then(module => module.default as Katex);
   const engine = await katex;
   const typeset = (tex: string, display: boolean) => {
-    try { return engine.renderToString(unescapeText(tex), { displayMode: display, throwOnError: false, trust: false, strict: 'ignore', output: 'htmlAndMathml', maxExpand: 1000, maxSize: 20 }); }
-    catch { return `<code class="md-math-error">${tex}</code>`; }
+    try { return engine.renderToString(unescapeText(tex), { displayMode: display, throwOnError: false, trust: false, strict: 'ignore', output: 'htmlAndMathml', maxExpand: 1000, maxSize: 20 }).replace('<span class="katex', '<span dir="ltr" class="katex'); }
+    catch { return `<code dir="ltr" class="md-math-error">${tex}</code>`; }
   };
   return html
-    .replace(/<pre class="md-math-display"><code class="md-math">([\s\S]*?)<\/code><\/pre>/g, (_, tex: string) => `<div class="md-math-block">${typeset(tex, true)}</div>`)
+    .replace(/<pre class="md-math-display"><code class="md-math">([\s\S]*?)<\/code><\/pre>/g, (_, tex: string) => `<div dir="ltr" class="md-math-block">${typeset(tex, true)}</div>`)
     .replace(/<code class="md-math">([\s\S]*?)<\/code>/g, (_, tex: string) => typeset(tex, false));
 }

@@ -33,8 +33,8 @@ async function showTasksView(page: Page): Promise<void> {
 async function openBots(page: Page): Promise<void> {
   await page.goto('/');
   await showBotsView(page);
-  await sidebar(page).getByRole('button', { name: 'Add bot or channel' }).click();
-  await sidebar(page).getByRole('menu', { name: 'Create' }).getByRole('menuitem', { name: 'New bot' }).click();
+  await sidebar(page).getByRole('button', { name: 'Bot actions' }).click();
+  await sidebar(page).getByRole('menu', { name: 'Bot actions' }).getByRole('menuitem', { name: 'New bot' }).click();
   await expect(bots(page)).toBeVisible();
 }
 
@@ -57,6 +57,162 @@ async function openSettings(page: Page, section?: string, name = 'Scout'): Promi
 }
 
 test.describe('bots', () => {
+  test('capability profile is informational and opt-out preference is editable', async ({ page }) => {
+    await page.goto('/?bots=sample');
+    await showBotsView(page);
+    await sidebar(page).getByRole('button', { name: 'Scout settings', exact: true }).click();
+    await tab(page, 'Capabilities').click();
+    const profile = panel(page).getByRole('region', { name: 'Capability profile' });
+    await expect(profile).toContainText('Not an execution grant');
+    await expect(profile).toContainText('Private instructions');
+    await expect(profile).toContainText('Capability summary');
+    await profile.getByRole('combobox', { name: 'Who can discover this bot' }).selectOption('owner_only');
+    await profile.getByRole('textbox', { name: /Public capability summary/ }).fill('Automated testing');
+    await profile.getByRole('button', { name: 'Save discovery preferences' }).click();
+    await expect(profile.getByRole('combobox', { name: 'Who can discover this bot' })).toHaveValue('owner_only');
+    await profile.getByRole('textbox', { name: 'Question' }).fill('What skills are assigned?');
+    await profile.getByRole('button', { name: 'Ask without executing' }).click();
+    await expect(profile.getByRole('region', { name: 'Capability answer' })).toContainText('no task executed');
+    await profile.getByRole('textbox', { name: 'Question' }).fill('What can this bot do?');
+    await profile.getByRole('button', { name: 'Ask without executing' }).click();
+    await expect(profile.getByRole('region', { name: 'Capability answer' })).toContainText('summary');
+  });
+  test('bot actions menu aligns icons and labels to the left', async ({ page }) => {
+    await page.goto('/');
+    await showBotsView(page);
+    await sidebar(page).getByRole('button', { name: 'Bot actions' }).click();
+    const items = sidebar(page).getByRole('menu', { name: 'Bot actions' }).getByRole('menuitem');
+    await expect(items).toHaveCount(5);
+    await expect(items).toHaveText(['New bot', 'New channel', 'Orchestrations', 'Import / Sync bots…', 'Export bots…']);
+    const positions = await items.evaluateAll(elements => elements.map(element => {
+      const icon = element.querySelector('.icon');
+      if (!icon) throw new Error('Bot action is missing its icon.');
+      return {
+        justification: getComputedStyle(element).justifyContent,
+        iconLeft: icon.getBoundingClientRect().left,
+      };
+    }));
+    expect(positions.every(position => position.justification === 'flex-start')).toBe(true);
+    expect(Math.max(...positions.map(position => position.iconLeft)) -
+      Math.min(...positions.map(position => position.iconLeft))).toBeLessThan(1);
+  });
+
+  test('resized bot settings textareas retain their size across a background refresh', async ({ page }) => {
+    // Creating the preview bot settings, resizing two controls and waiting for
+    // the asynchronous refresh can exceed the default 20s on shared CI runners.
+    // Preserve all measured-height and background-refresh assertions.
+    test.setTimeout(60_000);
+    await page.goto('/?bots=sample');
+    await showBotsView(page);
+    await sidebar(page).getByRole('button', { name: 'Scout settings', exact: true }).click();
+    const settings = panel(page);
+    await expect(settings).toBeVisible();
+    const instructions = settings.getByRole('textbox', { name: 'Instructions' });
+    const goals = settings.getByRole('textbox', { name: 'Standing goals' });
+    await expect(instructions).toBeVisible();
+    await instructions.evaluate(field => { (field as HTMLTextAreaElement).style.height = '280px'; });
+    await goals.evaluate(field => { (field as HTMLTextAreaElement).style.height = '175px'; });
+    // Unfocus the textareas: restoring only the active input does not preserve all resizes.
+    await settings.getByRole('button', { name: 'More', exact: true }).click();
+    const heights = await settings.evaluate(root =>
+      Object.fromEntries(['instructions', 'goals'].map(name => {
+        const field = root.querySelector<HTMLTextAreaElement>(`textarea[name="${name}"]`)!;
+        return [name, field.getBoundingClientRect().height];
+      })));
+    expect(heights.instructions).toBeGreaterThan(270);
+    expect(heights.goals).toBeGreaterThan(165);
+
+    await page.evaluate(() => (window as any).__previewEmit('bots-changed', {}));
+    await expect.poll(async () => instructions.evaluate(field => field.getBoundingClientRect().height)).toBeGreaterThan(270);
+    await expect.poll(async () => goals.evaluate(field => field.getBoundingClientRect().height)).toBeGreaterThan(165);
+  });
+
+  test('Bot settings loads while the sidebar bot list is still pending', async ({ page }) => {
+    await page.route('**/src/preview-bots.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      await route.fulfill({ response, body: source.replace(marker, `
+        if (command === 'bots_list' && document.querySelector('#dialog.bot-settings-dialog[open]')) await new Promise(() => {});
+        switch (command) {
+      `) });
+    });
+    await newBot(page);
+    await openSettings(page);
+    await expect(panel(page).getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('Scout');
+  });
+
+  test('Bot settings stops showing controls after the bot is removed elsewhere', async ({ page }) => {
+    await newBot(page);
+    const botId = await page.locator('#breadcrumb').getByRole('button', { name: 'Scout settings', exact: true }).getAttribute('data-bot');
+    await openSettings(page);
+    await expect(panel(page).getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('Scout');
+    await page.evaluate(async botId => {
+      const module = '/src/bridge.ts';
+      await (await import(module)).call('bot_delete', { botId });
+    }, botId);
+    await expect(panel(page).getByText('This bot no longer exists.', { exact: true })).toBeVisible();
+    await expect(panel(page).getByRole('textbox', { name: 'Name', exact: true })).toHaveCount(0);
+  });
+
+  test('Bot settings distinguishes a read error from a deleted bot', async ({ page }) => {
+    await page.route('**/src/preview-bots.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      await route.fulfill({ response, body: source.replace(marker, `
+        if (command === 'bot_detail' && document.querySelector('#dialog.bot-settings-dialog[open]')) throw new Error('Unable to read bot details.');
+        switch (command) {
+      `) });
+    });
+    await newBot(page);
+    await openSettings(page);
+    await expect(panel(page).getByRole('alert')).toHaveText('Unable to read bot details.');
+    await panel(page).getByRole('button', { name: 'Dismiss error' }).click();
+    await expect(panel(page).getByText('Bot settings could not load.', { exact: false })).toBeVisible();
+    await expect(panel(page).getByText('This bot no longer exists.', { exact: true })).toHaveCount(0);
+    await expect(panel(page).getByRole('button', { name: 'Close dialog' })).toBeFocused();
+  });
+
+  test('Bot settings retries a failed detail load inline', async ({ page }) => {
+    await page.route('**/src/preview-bots.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      await route.fulfill({ response, body: source.replace(marker, `
+        if (command === 'bot_detail' && document.querySelector('#dialog.bot-settings-dialog[open]') && !document.body.dataset.testBotReadFailed) {
+          document.body.dataset.testBotReadFailed = 'true';
+          throw new Error('Unable to read bot details.');
+        }
+        switch (command) {
+      `) });
+    });
+    await newBot(page);
+    await openSettings(page);
+    await expect(panel(page).getByRole('alert')).toHaveText('Unable to read bot details.');
+    await panel(page).getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(panel(page).getByRole('tab', { name: 'Profile' })).toBeVisible();
+    await expect(panel(page).getByRole('alert')).toHaveCount(0);
+  });
+
+  test('Bot settings pauses the animated sky until the dialog closes', async ({ page }) => {
+    await newBot(page);
+    const sky = page.locator('.main-pane > .thread-sky');
+    const paints = () => page.evaluate(() => (window as any).__sky.frames as number);
+    await expect(sky).toHaveAttribute('data-sky-state', /idle|moving/);
+    await openSettings(page);
+    await expect(sky).toHaveAttribute('data-sky-state', 'paused');
+    const before = await paints();
+    await page.waitForTimeout(400);
+    expect(await paints()).toBe(before);
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+    await expect(sky).toHaveAttribute('data-sky-state', /idle|moving/);
+  });
+
   test('a new bot keeps its draft and caret through background refreshes', async ({ page }) => {
     await openBots(page);
     const form = bots(page).getByRole('form', { name: 'New bot' });
@@ -189,8 +345,8 @@ test.describe('bots', () => {
     await expect(panel(page)).toBeHidden();
     // A second bot on the same harness keeps its own, empty selection (same page: preview bots live in memory).
     await showBotsView(page);
-    await sidebar(page).getByRole('button', { name: 'Add bot or channel' }).click();
-    await sidebar(page).getByRole('menu', { name: 'Create' }).getByRole('menuitem', { name: 'New bot' }).click();
+    await sidebar(page).getByRole('button', { name: 'Bot actions' }).click();
+    await sidebar(page).getByRole('menu', { name: 'Bot actions' }).getByRole('menuitem', { name: 'New bot' }).click();
     await bots(page).getByRole('region', { name: 'Suggestions' }).getByRole('button', { name: /Researcher/ }).click();
     await bots(page).getByRole('textbox', { name: 'Name' }).fill('Writer');
     await bots(page).getByRole('button', { name: 'Create bot' }).click();
@@ -235,21 +391,21 @@ test.describe('bots', () => {
     expect(await page.evaluate(() => (window as any).__botTaskBriefs.filter((item: any) => item.brief).length)).toBe(1);
   });
 
-  test('per-bot fresh context setting is opt-in, explained and independent', async ({ page }) => {
+  test('fresh context stays in Profile; shared history has its own settings', async ({ page }) => {
     await newBot(page, 'Scout');
     await openSettings(page);
-    const toggle = panel(page).getByRole('checkbox', { name: 'Fresh context each message' });
-    const channelHistory = panel(page).getByRole('checkbox', { name: 'Include shared channel history' });
-    await expect(toggle).not.toBeChecked();
-    await expect(channelHistory).toBeChecked();
-    const help = panel(page).getByRole('img', { name: 'About fresh context each message' });
+    const profile = panel(page);
+    const fresh = profile.getByRole('checkbox', { name: 'Fresh context each message' });
+    await expect(fresh).not.toBeChecked();
+    await expect(profile.getByRole('checkbox', { name: 'Include channel history by default' })).toHaveCount(0);
+    // Preserve the existing fresh-context tooltip and alignment regression checks.
+    const help = profile.getByRole('img', { name: 'About fresh context each message' });
     await expect(help).toHaveAttribute('data-tip', /visible transcript, schedules, active work and queued messages remain intact/i);
-    // The title, tooltip and switch belong to the first row; the hint is a separate line.
-    const helpRow = panel(page).locator('.bs-row.has-help', { has: toggle });
+    const helpRow = profile.locator('.bs-row.has-help', { has: fresh });
     const titleBox = await helpRow.locator('.bs-row-help-title strong').boundingBox();
     const tipBox = await help.boundingBox();
     const hintBox = await helpRow.locator('.bs-row-text > small').boundingBox();
-    const switchBox = await toggle.boundingBox();
+    const switchBox = await fresh.boundingBox();
     expect(titleBox && tipBox && hintBox && switchBox).toBeTruthy();
     if (titleBox && tipBox && hintBox && switchBox) {
       const titleCenter = titleBox.y + titleBox.height / 2;
@@ -258,41 +414,101 @@ test.describe('bots', () => {
       expect(Math.abs(switchBox.y + switchBox.height / 2 - titleCenter)).toBeLessThan(12);
     }
     await help.click();
-    await expect(toggle).not.toBeChecked();
-    const historyHelp = panel(page).getByRole('img', { name: 'About include shared channel history' });
-    await expect(historyHelp).toHaveAttribute('data-tip', /up to eight earlier posts and bot replies/i);
+    await expect(fresh).not.toBeChecked();
+    await fresh.check();
+    await expect(profile.locator('.bs-saved')).toContainText('Saved');
+    await tab(page, 'Shared Channels').click();
+    const history = profile.getByRole('checkbox', { name: 'Include channel history by default' });
+    await expect(history).toBeChecked();
+    const historyHelp = profile.getByRole('img', { name: 'About include channel history by default' });
+    await expect(historyHelp).toHaveAttribute('data-tip', /eight recent posts and replies/);
     await historyHelp.click();
-    await expect(channelHistory).toBeChecked();
-    await channelHistory.uncheck();
-    await expect(panel(page).locator('.bs-saved')).toContainText('Saved');
-    await toggle.check();
-    await expect(panel(page).locator('.bs-saved')).toContainText('Saved');
+    await expect(history).toBeChecked();
+    await expect(profile.getByText('This bot is not a member of an active shared channel.')).toBeVisible();
+    await history.uncheck();
+    await expect(profile.locator('.bs-saved')).toContainText('Saved');
     await page.keyboard.press('Escape');
     await openSettings(page);
-    await expect(toggle).toBeChecked();
-    await expect(channelHistory).not.toBeChecked();
+    await expect(fresh).toBeChecked();
+    await tab(page, 'Shared Channels').click();
+    await expect(history).not.toBeChecked();
     await page.keyboard.press('Escape');
 
     await showBotsView(page);
-    await sidebar(page).getByRole('button', { name: 'Add bot or channel' }).click();
-    await sidebar(page).getByRole('menu', { name: 'Create' }).getByRole('menuitem', { name: 'New bot' }).click();
+    await sidebar(page).getByRole('button', { name: 'Bot actions' }).click();
+    await sidebar(page).getByRole('menu', { name: 'Bot actions' }).getByRole('menuitem', { name: 'New bot' }).click();
     await bots(page).getByRole('textbox', { name: 'Name' }).fill('Writer');
     await bots(page).getByRole('button', { name: 'Create bot' }).click();
     await expect(bots(page)).toBeHidden();
     await openSettings(page, undefined, 'Writer');
     await expect(panel(page, 'Writer').getByRole('checkbox', { name: 'Fresh context each message' })).not.toBeChecked();
-    await expect(panel(page, 'Writer').getByRole('checkbox', { name: 'Include shared channel history' })).toBeChecked();
+    await panel(page, 'Writer').getByRole('tab', { name: 'Shared Channels' }).click();
+    await expect(panel(page, 'Writer').getByRole('checkbox', { name: 'Include channel history by default' })).toBeChecked();
     await page.keyboard.press('Escape');
     await showBotsView(page);
     await sidebar(page).getByRole('button', { name: 'Chat with Scout' }).click();
-    await openSettings(page);
-    await expect(toggle).toBeChecked();
-    await expect(channelHistory).not.toBeChecked();
-    await channelHistory.check();
-    await expect(panel(page).locator('.bs-saved')).toContainText('Saved');
+    await openSettings(page, 'Shared Channels');
+    await expect(history).not.toBeChecked();
+    await history.check();
+    await expect(profile.locator('.bs-saved')).toContainText('Saved');
     await page.keyboard.press('Escape');
-    await openSettings(page);
-    await expect(channelHistory).toBeChecked();
+    await openSettings(page, 'Shared Channels');
+    await expect(history).toBeChecked();
+  });
+
+  test('joined channels can override the default independently and clear stale choices', async ({ page }) => {
+    await newBot(page, 'Scout');
+    const call = (command: string, args: Record<string, unknown> = {}) => page.evaluate(async ([command, args]) =>
+      (await import('/src/bridge.ts')).call(command, args), [command, args] as const);
+    const botsList = await call('bots_list') as { id: string; name: string }[];
+    const scoutId = botsList.find(bot => bot.name === 'Scout')!.id;
+    const writer = await call('bot_create', { input: {
+      name: 'Writer', role: '', instructions: '', goals: '', avatar: 'panda:0',
+      provider: 'claude', model: 'default', mode: 'ask', heartbeatMinutes: 0,
+    } }) as { id: string };
+    const launch = await call('bot_shared_channel_create', { name: 'launch', memberIds: [scoutId, writer.id] }) as { id: string };
+    await call('bot_shared_channel_create', { name: 'review', memberIds: [scoutId] });
+    const outsider = await call('bot_shared_channel_create', { name: 'outsider', memberIds: [writer.id] }) as { id: string };
+    await openSettings(page, 'Shared Channels');
+    const settings = panel(page);
+    const global = settings.getByRole('checkbox', { name: 'Include channel history by default' });
+    const choice = (name: string) => settings.getByRole('combobox', { name: `History for #${name}` });
+    await expect(settings.locator('select[name=sharedChannelHistoryMode]')).toHaveCount(2);
+    await expect(choice('launch')).toHaveValue('default');
+    await global.uncheck();
+    await expect(settings.getByText('Excluded via bot default')).toHaveCount(2);
+    await choice('launch').selectOption('include');
+    await expect(settings.getByText('Included via channel override')).toBeVisible();
+    await expect(choice('review')).toHaveValue('default');
+    await global.check();
+    await choice('review').selectOption('exclude');
+    await expect(settings.getByText('Excluded via channel override')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await openSettings(page, 'Shared Channels');
+    await expect(choice('launch')).toHaveValue('include');
+    await expect(choice('review')).toHaveValue('exclude');
+    await expect(call('bot_set_shared_channel_history_override', {
+      botId: scoutId, channelId: outsider.id, mode: 'include',
+    })).rejects.toThrow(/belongs to this channel/);
+    await expect(call('bot_set_shared_channel_history_override', {
+      botId: scoutId, channelId: launch.id, mode: 'invalid',
+    })).rejects.toThrow(/Choose Use default/);
+    await page.keyboard.press('Escape');
+    await call('bot_shared_channel_update', {
+      channelId: launch.id, name: 'launch', memberIds: [writer.id], leadBotId: writer.id,
+    });
+    await call('bot_shared_channel_update', {
+      channelId: launch.id, name: 'launch', memberIds: [scoutId, writer.id], leadBotId: scoutId,
+    });
+    await openSettings(page, 'Shared Channels');
+    await expect(choice('launch')).toHaveValue('default');
+    await choice('launch').selectOption('exclude');
+    await page.keyboard.press('Escape');
+    await call('bot_shared_channel_archive', { channelId: launch.id, archived: true });
+    await call('bot_shared_channel_archive', { channelId: launch.id, archived: false });
+    await openSettings(page, 'Shared Channels');
+    await expect(choice('launch')).toHaveValue('default');
+    await expect(choice('review')).toHaveValue('exclude');
   });
 
   test('chatting with a bot streams like any task and keeps its brief out of the transcript', async ({ page }) => {
@@ -354,7 +570,7 @@ test.describe('bots', () => {
     await page.getByRole('button', { name: /^Model: / }).click();
     const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
     await picker.getByRole('tab', { name: 'Kimi Code' }).click();
-    await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('bot-thread-model');
+    await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('bot-thread-model');
     await picker.getByRole('option', { name: 'Use "bot-thread-model" with Kimi Code', exact: true }).click();
     await expect(page.locator('#composer')).toContainText('bot-thread-model');
     // Both consecutive bot messages must retain the selected harness. Native
@@ -406,6 +622,25 @@ test.describe('bots', () => {
     const choice = picker.locator('.model-menu-option[data-provider="github-copilot"][data-model="default"]');
     await expect(choice).toContainText('Default');
     await expect(choice).toHaveAttribute('aria-current', 'true');
+  });
+
+  test('Instructions explain explicit channel communication without changing the saved instructions', async ({ page }) => {
+    await newBot(page);
+    await openSettings(page, 'Profile');
+    const settings = panel(page);
+    const instructions = settings.getByRole('textbox', { name: 'Instructions' });
+    const original = await instructions.inputValue();
+    const help = settings.getByRole('img', { name: 'About communication tools' });
+    await expect(help).toBeVisible();
+    const examples = settings.locator('.bs-communication-examples');
+    await expect(examples).toHaveCount(1);
+    await expect(examples).not.toHaveAttribute('open', '');
+    await examples.locator('summary').click();
+    await expect(examples).toContainText('pandacode_bot_post_channel');
+    await expect(examples).toContainText('pandacode_bot_request_channel');
+    await expect(examples).toContainText('pandacode_bot_message_bot');
+    await expect(examples).toContainText('explicit recipients');
+    await expect(instructions).toHaveValue(original);
   });
 
   test('the header pauses the bot and opens the right settings', async ({ page }) => {
@@ -583,7 +818,11 @@ test.describe('bots', () => {
     await card.getByRole('button', { name: 'Open web chat' }).click();
     await expect.poll(async () => (await opened(page)).at(-1) ?? '').toMatch(/^http:\/\/127\.0\.0\.1:47321\/chat\/[0-9a-f-]{36}#preview-token$/);
     await card.getByRole('checkbox', { name: /Use from my phone/ }).check();
+    // The step names the tunnel tool the computer actually has, with its real port,
+    // rather than telling everyone to install Tailscale.
+    await expect(card).toContainText('Tailscale');
     await expect(card).toContainText('tailscale serve --bg 47321');
+    await expect(card).not.toContainText('Neither Tailscale nor Cloudflare Tunnel is installed');
     await card.getByPlaceholder('https://your-mac.tailnet.ts.net').fill('https://my-mac.tailnet.ts.net');
     await card.getByRole('button', { name: 'Save' }).click();
     await card.getByRole('button', { name: 'Copy link for my phone' }).click();
@@ -594,6 +833,81 @@ test.describe('bots', () => {
     await expect(tab(page, 'Connections')).toContainText('1');
     await tab(page, 'Activity').click();
     await expect(panel(page).getByRole('button', { name: 'Open web chat' })).toBeVisible();
+  });
+
+  test('web chat saves multiple addresses, switches the default and removes it', async ({ page }) => {
+    await captureOutside(page);
+    await newBot(page);
+    await openSettings(page, 'Connections');
+    await panel(page).getByRole('button', { name: /^Web chat/ }).click();
+    await panel(page).getByRole('button', { name: 'Turn on web chat' }).click();
+    const card = panel(page).locator('.bots-channel');
+    await card.getByText('How to use').click();
+    await card.getByRole('checkbox', { name: /Use from my phone/ }).check();
+    const address = card.locator('[data-public-url]');
+    await card.getByLabel('Address kind').selectOption('tailscale');
+    await address.fill('https://my-mac.tailnet.ts.net/');
+    await card.getByRole('button', { name: 'Save', exact: true }).click();
+    const rows = card.locator('[data-public-entry]');
+    await expect(rows).toHaveCount(1);
+    await expect(address).toHaveValue('');
+    await expect(rows.first()).toHaveAttribute('data-default', 'true');
+    await expect(rows.first()).toContainText('Tailscale');
+    await card.getByLabel('Address kind').selectOption('cloudflared');
+    await address.fill('https://quiet-river.trycloudflare.com');
+    await card.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(rows).toHaveCount(2);
+    const publicRow = rows.filter({ hasText: 'quiet-river.trycloudflare.com' });
+    await publicRow.getByRole('button', { name: 'Make default' }).click();
+    await expect(publicRow).toHaveAttribute('data-default', 'true');
+    await card.getByRole('button', { name: 'Copy link for my phone' }).click();
+    await expect.poll(async () => (await copied(page)).at(-1)).toMatch(/^https:\/\/quiet-river\.trycloudflare\.com\/chat\/[0-9a-f-]{36}#preview-token$/);
+    // Saving the same host updates its row instead of adding a duplicate.
+    await address.fill('https://quiet-river.trycloudflare.com/');
+    await card.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(address).toHaveValue('');
+    await expect(rows).toHaveCount(2);
+    await publicRow.getByRole('button', { name: /^Remove/ }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toHaveAttribute('data-default', 'true');
+    await card.getByRole('button', { name: 'Copy link for my phone' }).click();
+    await expect.poll(async () => (await copied(page)).at(-1)).toMatch(/^https:\/\/my-mac\.tailnet\.ts\.net\/chat\//);
+    await rows.getByRole('button', { name: /^Remove/ }).click();
+    await expect(rows).toHaveCount(0);
+    await expect(card.locator('[data-phone-link]')).toHaveCount(0);
+  });
+
+  test('WhatsApp callbacks use the saved default and preview rejects invalid address lists', async ({ page }) => {
+    await newBot(page);
+    await openSettings(page, 'Connections');
+    const channel = await page.evaluate(async () => {
+      const module = '/src/bridge.ts'; const { call } = await import(module);
+      const [bot] = await call('bots_list');
+      return call('bot_channel_add', { botId: bot.id, input: { kind: 'whatsapp', config: { phoneNumberId: '123456789' }, secrets: { access_token: 'preview', signing_secret: 'preview' } } });
+    });
+    const configure = (config: Record<string, unknown>) => page.evaluate(async ({ channelId, config }) => {
+      const module = '/src/bridge.ts';
+      try { return { channel: await (await import(module)).call('bot_channel_configure', { channelId, config }) }; }
+      catch (cause) { return { error: String(cause) }; }
+    }, { channelId: channel.id, config });
+    const guide = panel(page).locator('.bots-channel .bots-guide');
+    const entries = [{ url: 'https://private.example', kind: 'tailscale' }, { url: 'https://public.example/', kind: 'cloudflared', default: true }];
+    const saved = await configure({ publicUrls: entries });
+    expect(saved.channel.config.publicUrls[1]).toMatchObject({ url: 'https://public.example', default: true, label: 'public.example' });
+    await expect(guide.locator('code', { hasText: '/whatsapp/' })).toHaveText(`https://public.example/whatsapp/${channel.id}`);
+    for (const url of ['http://plain.example', 'https://user:pass@example.com', 'https://example.com/path', 'https://example.com/../', 'https://example.com?q=1', 'https://example.com#fragment', 'https://']) {
+      expect((await configure({ publicUrls: [{ url }] })).error).toContain('https://');
+    }
+    for (const url of ['https://SAME.example/', 'https://same.example.:8443']) {
+      expect((await configure({ publicUrls: [{ url: 'https://same.example' }, { url }] })).error).toContain('different host');
+    }
+    expect((await configure({ publicUrls: entries.map(entry => ({ ...entry, default: true })) })).error).toContain('one default');
+    expect((await configure({ publicUrls: Array.from({ length: 11 }, (_, i) => ({ url: `https://host-${i}.example` })) })).error).toContain('10');
+    const legacy = await configure({ publicUrl: ' https://legacy.example/ ' });
+    expect(legacy.channel.config.publicUrl).toBeUndefined();
+    expect(legacy.channel.config.publicUrls).toHaveLength(1);
+    expect(legacy.channel.config.publicUrls[0]).toMatchObject({ kind: 'custom', default: true, label: 'legacy.example', url: 'https://legacy.example' });
+    await expect(guide.locator('code', { hasText: '/whatsapp/' })).toHaveText(`https://legacy.example/whatsapp/${channel.id}`);
   });
 
   test('rules validate patterns and list allow, ask and deny', async ({ page }) => {
@@ -620,7 +934,7 @@ test.describe('bots', () => {
     await expect(tab(page, 'Profile')).toHaveAttribute('aria-selected', 'true');
     // Sections are a vertical list, like Settings, and arrow keys move through it.
     await expect(panel(page).getByRole('tablist', { name: 'Bot settings' })).toHaveAttribute('aria-orientation', 'vertical');
-    await expect(panel(page).getByRole('tab')).toHaveText([/^Profile/, /^Connections/, /^Schedules/, /^Memory/, /^Skills/, /^Activity/]);
+    await expect(panel(page).getByRole('tab')).toHaveText([/^Profile/, /^Connections/, /^Shared Channels/, /^Schedules/, /^Memory/, /^Skills/, /^Activity/]);
     await tab(page, 'Profile').focus();
     await page.keyboard.press('ArrowDown');
     await expect(tab(page, 'Connections')).toHaveAttribute('aria-selected', 'true');
@@ -792,7 +1106,7 @@ test.describe('bots', () => {
     await expect(sidebar(page).getByText('No bots yet')).toBeVisible({ timeout: 10_000 });
     await expect(sidebar(page).locator('.bot-row-skeleton')).toHaveCount(0);
     await sidebar(page).getByRole('button', { name: 'New bot or channel' }).click();
-    await sidebar(page).getByRole('menu', { name: 'Create' }).getByRole('menuitem', { name: 'New bot' }).click();
+    await sidebar(page).getByRole('menu', { name: 'Bot actions' }).getByRole('menuitem', { name: 'New bot' }).click();
     await expect(bots(page)).toBeVisible();
   });
 });

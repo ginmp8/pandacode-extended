@@ -3,13 +3,13 @@ import { test } from "node:test";
 import { readJsonCapped } from "../src/body.ts";
 import { configured } from "../src/config.ts";
 import { fullBucket, take } from "../src/bucket.ts";
-import { byteLength, parseClientFrame, undeliverableFrame } from "../src/frames.ts";
+import { byteLength, parseClientFrame, scanSendTarget, undeliverableFrame } from "../src/frames.ts";
 import { githubUser } from "../src/github.ts";
-import { MAX_FRAME_BYTES, STALE_MS, TOKEN_TTL_SECONDS } from "../src/limits.ts";
+import { MAX_FRAME_BYTES, RATE_LIMITED_PARSE_CHARS, STALE_MS, TOKEN_TTL_SECONDS } from "../src/limits.ts";
 import { hostChanged, isStale, issuedAfterRegistration, keyChanged, tokenCurrent } from "../src/policy.ts";
 import { isKnownRoute } from "../src/routes.ts";
 import { signToken, verifyToken } from "../src/token.ts";
-import { parseDevice } from "../src/validate.ts";
+import { displayText, hasUnsafeText, parseDevice } from "../src/validate.ts";
 
 const ID = "3f2b8c1e-9a4d-4e0b-8c55-0a1b2c3d4e5f";
 const KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
@@ -71,6 +71,28 @@ test("device validation", () => {
   assert.equal(typeof parseDevice({ ...device, name: "x".repeat(64) }), "object");
 });
 
+test("device names and platforms refuse C0, C1 and bidi/format controls", () => {
+  const refused = [0x00, 0x1f, 0x7f, 0x80, 0x85, 0x9f, 0x061c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069];
+  for (const cp of refused) {
+    const c = String.fromCodePoint(cp);
+    assert.equal(typeof parseDevice({ ...device, name: `Mac${c}Book` }), "string", `name with U+${cp.toString(16)}`);
+    assert.equal(typeof parseDevice({ ...device, platform: `mac${c}os` }), "string", `platform with U+${cp.toString(16)}`);
+    assert.ok(hasUnsafeText(c));
+  }
+  // Neighbours of the refused ranges, and ordinary non-ASCII names, still pass.
+  for (const name of ["Ana\u00a0Mac", "Zoë’s iPad", "\u200d👩‍💻 laptop", "\u2065x", "\u206ax", "\u2010dash", "Mac\u202fmini", "日本語"]) {
+    assert.equal(typeof parseDevice({ ...device, name }), "object", JSON.stringify(name));
+  }
+});
+
+test("displayText makes every refused character visible", () => {
+  assert.equal(displayText("evil\u202Eyppah"), "evil\\u{202E}yppah");
+  assert.equal(displayText("a\u0085b\u2066c\u0007"), "a\\u{0085}b\\u{2066}c\\u{0007}");
+  assert.equal(displayText("plain Zoë"), "plain Zoë");
+  assert.equal(displayText(undefined), "");
+  assert.equal(displayText(42), "42");
+});
+
 test("frame parsing and limits", () => {
   assert.deepEqual(parseClientFrame(JSON.stringify({ to: ID, body: "abc" })), { kind: "send", to: ID, body: "abc" });
   assert.deepEqual(parseClientFrame('{"kind":"host","enabled":true}'), { kind: "host", enabled: true });
@@ -128,6 +150,25 @@ test("undeliverable reply echoes to and ref with a reason", () => {
   assert.deepEqual(JSON.parse(undeliverableFrame(ID, "offline", "r1")), { kind: "undeliverable", to: ID, ref: "r1", reason: "offline" });
   assert.deepEqual(JSON.parse(undeliverableFrame(ID, "rate", "r2")), { kind: "undeliverable", to: ID, ref: "r2", reason: "rate" });
   assert.deepEqual(JSON.parse(undeliverableFrame(ID, "offline")), { kind: "undeliverable", to: ID, reason: "offline" });
+});
+
+test("a large rate-limited send still yields its to and ref from a bounded scan of its ends", () => {
+  const body = "x".repeat(RATE_LIMITED_PARSE_CHARS * 4);
+  // The phone's order (to, body, ref) and the desktop's (to, body), plus ref first.
+  assert.deepEqual(scanSendTarget(JSON.stringify({ to: ID, body, ref: "req-1" })), { to: ID, ref: "req-1" });
+  assert.deepEqual(scanSendTarget(JSON.stringify({ to: ID.toUpperCase(), body })), { to: ID });
+  assert.deepEqual(scanSendTarget(JSON.stringify({ ref: "r2", to: ID, body })), { to: ID, ref: "r2" });
+  assert.deepEqual(scanSendTarget(JSON.stringify({ body, to: ID, ref: "r3" })), { to: ID, ref: "r3" });
+  assert.deepEqual(scanSendTarget(` { "to" : "${ID}" , "body":"${body}" , "ref" : "r4" } `), { to: ID, ref: "r4" });
+  // Members spelled inside the body string are escaped, so they never count.
+  assert.equal(scanSendTarget(JSON.stringify({ body: `${body}","to":"${ID}","ref":"fake"` })), null);
+  assert.deepEqual(scanSendTarget(JSON.stringify({ to: ID, body: `${body}","ref":"fake` })), { to: ID });
+  // to and ref are validated like a parsed frame: an overlong ref is dropped, a bad to gives nothing.
+  assert.deepEqual(scanSendTarget(JSON.stringify({ to: ID, body, ref: "r".repeat(65) })), { to: ID });
+  assert.equal(scanSendTarget(JSON.stringify({ to: "nope", body, ref: "r" })), null);
+  assert.equal(scanSendTarget(body), null);
+  // Members outside the scanned ends are not found (the scan stays bounded).
+  assert.equal(scanSendTarget(JSON.stringify({ a: "y".repeat(600), to: ID, body })), null);
 });
 
 test("socket staleness at 75 s", () => {

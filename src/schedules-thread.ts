@@ -1,7 +1,7 @@
 /** A thread's wake-ups: the row at the top of the prompt box, the quick-add popover, transcript markers,
  *  `/wake` and the sidebar glyph. Data comes from `schedules-api.ts`; main.ts passes callbacks in. */
 import { subscribe } from './bridge';
-import { escape, icon, morph } from './dom';
+import { escape, icon, isImeKey, morph } from './dom';
 import { cadence, clockAt, schedulesApi, TRACE_HEADER, when, type ScheduleInput, type ScheduleRun, type SchedulerSettings, type TaskSchedule, isFinished } from './schedules-api';
 
 export interface WakeHost {
@@ -22,9 +22,14 @@ export const DEFAULT_WAKE_PROMPT = 'Continue where you left off.';
 
 let host: WakeHost | undefined;
 let schedules: TaskSchedule[] = [];
+/** Bumped whenever `schedules` changes: a user message's wake-up mark (scheduledMark) is drawn from them. */
+let version = 0;
+export const schedulesVersion = (): number => version;
 let runs: ScheduleRun[] = [], runsFor = '';
 let settings: SchedulerSettings | null = null;
 let paused = false, expanded = false, confirming = '', loading = 0, ticker = 0;
+/** What the strip and the sidebar clocks last showed: the 30 s ticker writes only what changed. */
+let paintedInner: string | null = null, shownGlyphs = '';
 
 export async function initWakeups(next: WakeHost): Promise<void> {
   host = next;
@@ -35,7 +40,7 @@ export async function initWakeups(next: WakeHost): Promise<void> {
   // Esc folds the open strip before anything else (a running agent included) hears it.
   document.addEventListener('keydown', event => {
     const strip = document.getElementById('wake-strip');
-    if (event.key !== 'Escape' || !expanded || !strip?.contains(document.activeElement) || document.querySelector('.floating-menu:not(.wake-popover)')) return;
+    if (event.key !== 'Escape' || isImeKey(event) || !expanded || !strip?.contains(document.activeElement) || document.querySelector('.floating-menu:not(.wake-popover)')) return;
     event.preventDefault(); event.stopPropagation();
     expanded = false; confirming = ''; paint();
     strip.querySelector<HTMLElement>('.wake-toggle')?.focus();
@@ -55,9 +60,16 @@ export async function refreshWakeups(): Promise<void> {
       schedulesApi.list(null), id ? schedulesApi.runs({ sessionId: id, limit: HISTORY }) : Promise.resolve([]), schedulesApi.settings(),
     ]);
     if (request !== loading) return;
+    // Only a list that changed redraws the user messages that mark a wake-up (main.ts markupEnv reads `version`).
+    if (JSON.stringify(list) !== JSON.stringify(schedules)) version++;
     schedules = list; runs = history; runsFor = id; settings = loaded; paused = loaded.paused;
   } catch (error) { if (request === loading) host.report(error); return; }
-  paint(); host.changed();
+  paint(); shownGlyphs = glyphs(); host.changed();
+}
+
+/** Every sidebar clock, keyed by thread: a changed label or due state needs a sidebar redraw. */
+function glyphs(): string {
+  return [...new Set(schedules.map(s => s.sessionId))].map(id => `${id}:${wakeGlyph(id)}`).join('\n');
 }
 
 function upcoming(sessionId: string): TaskSchedule | undefined {
@@ -90,8 +102,8 @@ function stripInner(sessionId: string): string {
     : next ? `Next wake-up <strong>${escape(when(next.nextRunAt))}</strong> · ${escape(next.title)}`
     : mine.length ? 'No wake-up coming up' : 'Recent wake-ups';
   const count = mine.length ? `<span class="wake-count">${mine.length}<span class="sr-only"> scheduled</span></span>` : '';
-  const hold = paused && mine.length ? '<button type="button" class="wake-text-button wake-resume" data-wake="resume-all">Resume</button><button type="button" class="wake-text-button wake-settings" data-wake="settings">Settings</button>' : '';
-  const line = `<div class="wake-line"><button type="button" class="wake-toggle" data-wake="expand" aria-expanded="${expanded}" aria-controls="wake-body">${icon('clock')}<span class="wake-summary">${summary}</span>${count}${icon('down', 'wake-chevron')}</button>${hold}<button type="button" class="icon-button wake-add" data-wake="add" aria-label="Wake this thread later" title="Wake this thread later" aria-haspopup="dialog">${icon('plus')}</button></div>`;
+  const hold = paused && mine.length ? '<button type="button" class="ds-btn wake-resume" data-wake="resume-all">Resume</button><button type="button" class="ds-btn wake-settings" data-wake="settings">Settings</button>' : '';
+  const line = `<div class="wake-line ds-status-row"><button type="button" class="wake-toggle" data-wake="expand" aria-expanded="${expanded}" aria-controls="wake-body">${icon('clock')}<span class="wake-summary">${summary}</span>${count}${icon('down', 'wake-chevron')}</button>${hold}<button type="button" class="icon-button wake-add" data-wake="add" aria-label="Wake this thread later" title="Wake this thread later" aria-haspopup="dialog">${icon('plus')}</button></div>`;
   if (!expanded) return line;
   const list = mine.length ? `<ul class="wake-list">${mine.map(row).join('')}</ul>` : '';
   const trace = history.length ? `<section class="wake-history" aria-label="Wake-up history"><h4>History</h4><ol>${history.map(run => `<li class="wake-run"><span class="wake-dot" data-outcome="${run.outcome}" role="img" aria-label="${OUTCOME[run.outcome]}" title="${OUTCOME[run.outcome]}"></span><span class="wake-run-title">${escape(run.title)}</span><span class="wake-run-detail">${escape(run.detail)}${run.manual ? ' · Run now' : ''}</span><time>${escape(when(run.at))}</time></li>`).join('')}</ol></section>` : '';
@@ -129,12 +141,20 @@ function paint(): void {
   const strip = document.getElementById('wake-strip');
   if (!strip || !host) return stopTicker();
   const inner = stripInner(host.sessionId());
+  paintedInner = inner;
   strip.hidden = !inner; strip.classList.toggle('is-paused', paused); morph(strip, inner, 6);
   // morph patches attributes; a switch the user already flipped keeps its property, so sync it.
   strip.querySelectorAll<HTMLInputElement>('.wake-switch').forEach(input => { input.checked = input.hasAttribute('checked'); });
   if (inner && !document.hidden) startTicker(); else stopTicker();
 }
-function startTicker(): void { if (!ticker) ticker = window.setInterval(() => { if (document.hidden || document.getElementById('wake-strip')?.hidden !== false) stopTicker(); else { paint(); host?.changed(); } }, TICK); }
+function startTicker(): void { if (!ticker) ticker = window.setInterval(tickStrip, TICK); }
+/** Relative times ("in 5 min", "Running for 3m") age: repaint the strip and the sidebar only when their markup moved. */
+function tickStrip(): void {
+  if (!host || document.hidden || document.getElementById('wake-strip')?.hidden !== false) { stopTicker(); return; }
+  if (stripInner(host.sessionId()) !== paintedInner) paint();
+  const next = glyphs();
+  if (next !== shownGlyphs) { shownGlyphs = next; host.changed(); }
+}
 function stopTicker(): void { window.clearInterval(ticker); ticker = 0; }
 
 /** Opens the strip on a schedule and focuses its row, if it is still there. */
@@ -267,6 +287,7 @@ export async function wakeCommand(sessionId: string, args: string, anchor: HTMLE
 
 // Quick add ------------------------------------------------------------------------------------
 let closePopover: (() => void) | undefined;
+let popoverAnchor: HTMLElement | undefined;
 const pad = (n: number) => String(n).padStart(2, '0');
 const localValue = (at: number) => { const d = new Date(at); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 function presets(now = Date.now()): { id: string; label: string; at: () => number }[] {
@@ -285,7 +306,11 @@ function presets(now = Date.now()): { id: string; label: string; at: () => numbe
 /** Opens "Wake this thread later" over `anchor` for a thread (the open one by default). */
 export function openWakeComposer(anchor: HTMLElement, sessionId = host?.sessionId() ?? ''): void {
   if (!host || !sessionId) return;
+  const toggle = anchor.matches('[data-wake="add"]');
+  const same = toggle && popoverAnchor === anchor;
   closePopover?.();
+  if (same) return;
+  popoverAnchor = toggle ? anchor : undefined;
   const choices = presets();
   let preset = '60';
   const popover = document.createElement('div');
@@ -314,10 +339,14 @@ export function openWakeComposer(anchor: HTMLElement, sessionId = host?.sessionI
     form.querySelector<HTMLElement>('.wake-at')!.hidden = hourly;
   });
   const close = (refocus = true) => {
-    popover.remove(); document.removeEventListener('pointerdown', outside, true); closePopover = undefined;
+    popover.remove(); document.removeEventListener('pointerdown', outside, true); closePopover = undefined; popoverAnchor = undefined;
     if (refocus) (anchor.isConnected ? anchor : document.querySelector<HTMLElement>('#prompt'))?.focus({ preventScroll: true });
   };
-  const outside = (event: Event) => { if (!popover.contains(event.target as Node)) close(false); };
+  const outside = (event: PointerEvent) => {
+    const target = event.target as Node | null;
+    if (toggle && target && anchor.contains(target) && event.button === 0) return;
+    if (!target || !popover.contains(target)) close(false);
+  };
   closePopover = () => close(false);
   popover.addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); return; }

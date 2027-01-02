@@ -1,5 +1,5 @@
 /** Browser preview for bots: in-memory sample data, no network, no channels. Native builds use src-tauri/src/bots. */
-import type { Activity, Bot, BotDetail, BotInput, Channel, FailoverAsk, Memory, Pairing, Rule, Schedule, Thread } from './bots';
+import type { Activity, Bot, BotDetail, BotInput, Channel, FailoverAsk, Memory, Pairing, Rule, Schedule, SharedChannelHistoryMode, SharedChannelHistoryPreference, Thread } from './bots';
 import type { Project, Session } from './types';
 import type { SharedChannelDetail, SharedChannelMessage, SharedChannelSummary } from './bot-shared-channels';
 
@@ -12,6 +12,11 @@ interface Store { bot: Bot; memories: Memory[]; schedules: Schedule[]; channels:
 const bots = new Map<string, Store>();
 const failoverAsks = new Map<string, FailoverAsk>();
 const sharedChannels = new Map<string, SharedChannelDetail>();
+const channelHistoryOverrides = new Map<string, Map<string, 'include' | 'exclude'>>();
+const capabilityPreferences = new Map<string, { visibility: string; summary: string }>();
+export function previewCapabilityVisibility(id: string): string {
+  return capabilityPreferences.get(id)?.visibility ?? 'local_bots';
+}
 let activityId = 1;
 /** Ordinary tasks started with a bot, and those that have had its brief. */
 const taskBots = new Map<string, string>(), taskBriefed = new Set<string>();
@@ -37,8 +42,19 @@ function nextRun(input: Pick<Schedule, 'kind' | 'intervalMinutes' | 'timeOfDay'>
   while (next.getTime() <= now || input.kind === 'weekdays' && [0, 6].includes(next.getDay())) next.setDate(next.getDate() + 1);
   return next.getTime();
 }
+function historyPreferences(entry: Store): SharedChannelHistoryPreference[] {
+  const overrides = channelHistoryOverrides.get(entry.bot.id);
+  return [...sharedChannels.values()]
+    .filter(channel => !channel.archived && channel.memberIds.includes(entry.bot.id))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+    .map(channel => {
+      const mode: SharedChannelHistoryMode = overrides?.get(channel.id) ?? 'default';
+      return { channelId: channel.id, name: channel.name, mode,
+        effective: mode === 'include' || (mode === 'default' && entry.includeSharedChannelHistory) };
+    });
+}
 function detail(entry: Store): BotDetail {
-  return structuredClone({ bot: entry.bot, memories: entry.memories, schedules: entry.schedules, channels: entry.channels, pairings: entry.pairings, threads: entry.threads, rules: entry.rules, freshContextEachMessage: entry.freshContextEachMessage, includeSharedChannelHistory: entry.includeSharedChannelHistory, serverPort: 47321 });
+  return structuredClone({ bot: entry.bot, memories: entry.memories, schedules: entry.schedules, channels: entry.channels, pairings: entry.pairings, threads: entry.threads, rules: entry.rules, freshContextEachMessage: entry.freshContextEachMessage, includeSharedChannelHistory: entry.includeSharedChannelHistory, sharedChannelHistory: historyPreferences(entry), serverPort: 47321 });
 }
 function channelOf(id: string): [Store, Channel] {
   for (const entry of bots.values()) { const channel = entry.channels.find(item => item.id === id); if (channel) return [entry, channel]; }
@@ -101,8 +117,24 @@ async function lastMessage(host: PreviewBotsHost, sessionId: string): Promise<Bo
   return { role: latest.role as 'user' | 'assistant', text: [...line].length > 160 ? [...line].slice(0, 160).join('') + '…' : line, at: latest.createdAt ?? latest.created_at ?? Date.now() };
 }
 
+function createBot(host: PreviewBotsHost, input: BotInput, projectId?: string): Bot {
+  const normalized = validate(input);
+  const id = crypto.randomUUID(), now = Date.now();
+  const bot: Bot = { ...normalized, soul: normalized.soul ?? '', skills: [], mcp: [], id,
+    projectId: projectId ?? host.addProject(normalized.name).id, paused: false, memoryVersion: 0,
+    notifyChannelId: null, notifyThread: null,
+    nextHeartbeatAt: normalized.heartbeatMinutes ? now + normalized.heartbeatMinutes * MINUTE : null,
+    createdAt: now, updatedAt: now };
+  const entry: Store = { bot, memories: [], schedules: [], channels: [], pairings: [], threads: [], rules: [],
+    activity: [], freshContextEachMessage: false, includeSharedChannelHistory: true };
+  log(entry, 'created', `Created ${bot.name}`);
+  bots.set(id, entry);
+  host.emit('bots-changed', null);
+  return structuredClone(bot);
+}
+
 const params = typeof location === 'undefined' ? new URLSearchParams() : new URLSearchParams(location.search);
-let sampled = false;
+let sampleSeed: Promise<void> | undefined;
 let sampleChannelSeeded = false;
 /** Sample threads that look busy (their work is simulated by events, not a preview run), so a message waits in the queue as it would natively. */
 const sampleBusy = new Set<string>();
@@ -110,11 +142,19 @@ const sampleBusy = new Set<string>();
 export const previewBotBusy = (sessionId: string): boolean => sampleBusy.has(sessionId);
 /** `?bots=sample` starts with four bots, one in each sidebar state: waiting for approval, working,
  *  at a usage limit, and paused. `?botsDelay=ms` holds the first list, to show the loading rows. */
-async function seedSamples(host: PreviewBotsHost): Promise<void> {
-  if (sampled || params.get('bots') !== 'sample') return;
-  sampled = true;
-  const base = { instructions: 'Sample bot.', goals: '', provider: 'claude', model: 'sonnet', mode: 'ask', heartbeatMinutes: 0 };
-  const make = (name: string, role: string, avatar: string, profile: Partial<BotInput> = {}) => invokeBots<Bot>('bot_create', { input: { ...base, name, role, avatar, ...profile } }, host);
+function seedSamples(host: PreviewBotsHost): Promise<void> {
+  if (params.get('bots') !== 'sample') return Promise.resolve();
+  // Boot lists bots and channels concurrently. Every reader must await the same
+  // seed, including reloads triggered synchronously by the seed's own events.
+  return sampleSeed ??= Promise.resolve().then(() => seedSampleData(host));
+}
+async function seedSampleData(host: PreviewBotsHost): Promise<void> {
+  const base: Pick<BotInput, 'instructions' | 'goals' | 'provider' | 'model' | 'mode' | 'heartbeatMinutes'> = {
+    instructions: 'Sample bot.', goals: '', provider: 'claude', model: 'sonnet', mode: 'ask', heartbeatMinutes: 0,
+  };
+  const sampleProjectId = host.addProject('Sample bots').id;
+  const make = (name: string, role: string, avatar: string, profile: Partial<BotInput> = {}) =>
+    createBot(host, { ...base, name, role, avatar, ...profile }, sampleProjectId);
   const [waiting, working, limited, paused] = await Promise.all([make('Scout', 'Research', 'panda:5'), make('Writer', 'Drafts posts', 'panda:4'), make('Ledger', 'Finance', 'panda:7', { color: '#14b8a6', reasoningEffort: 'high', backupModels: [{ provider: 'codex', model: 'gpt-5' }], fallbackMode: 'auto', notify: false, whileWorking: 'steer', showPlan: true }), make('Dozy', 'Night shift', 'panda:8')]);
   if (!sampleChannelSeeded) {
     sampleChannelSeeded = true;
@@ -141,6 +181,14 @@ function stopChannelWork(channel: SharedChannelDetail, botIds?: string[]): void 
   if (latest && !channel.activeBotIds.length) latest.status = 'Stopped';
 }
 
+type SharedChannelPreviewOperation = 'detail' | 'post';
+
+// Browser tests can hold a real preview operation without rewriting Vite modules.
+function waitForSharedChannelPreviewOperation(operation: SharedChannelPreviewOperation, channelId: string): Promise<void> | undefined {
+  const w = window as Window & { __previewSharedChannelGate?: (operation: SharedChannelPreviewOperation, channelId: string) => Promise<void> | undefined };
+  return w.__previewSharedChannelGate?.(operation, channelId);
+}
+
 export async function invokeBots<T>(command: string, args: Record<string, any>, host: PreviewBotsHost): Promise<T> {
   const changed = () => host.emit('bots-changed', null);
   let result: unknown = null;
@@ -153,7 +201,10 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     case 'bot_project_ids': result = [...bots.values()].map(entry => entry.bot.projectId); break;
     case 'bot_shared_channels': await seedSamples(host); result = [...sharedChannels.values()].map(({ messages: _messages, activeBotIds: _active, ...channel }) => structuredClone(channel)); break;
     case 'bot_shared_channel_detail': {
-      const channel = sharedChannels.get(String(args.channelId));
+      const channelId = String(args.channelId);
+      const pending = waitForSharedChannelPreviewOperation('detail', channelId);
+      if (pending) await pending;
+      const channel = sharedChannels.get(channelId);
       if (!channel) throw new Error('This channel no longer exists.');
       // Like the native side: the latest `limit` rows, and whether older ones exist.
       const limit = Math.max(1, Number(args.limit) || 100);
@@ -174,18 +225,27 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       const requested = String(args.leadBotId ?? '');
       channel.name = String(args.name ?? channel.name).trim().replace(/^#+/, '').slice(0, 48) || channel.name;
       const removed = channel.memberIds.filter(id => !memberIds.includes(id));
-      if (removed.length) stopChannelWork(channel, removed);
+      if (removed.length) {
+        stopChannelWork(channel, removed);
+        for (const id of removed) channelHistoryOverrides.get(id)?.delete(channel.id);
+      }
       channel.memberIds = memberIds; channel.leadBotId = memberIds.includes(requested) ? requested : memberIds[0] ?? null; channel.updatedAt = Date.now();
       result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
     }
     case 'bot_shared_channel_archive': {
       const channel = sharedChannels.get(String(args.channelId));
       if (!channel) throw new Error('This channel no longer exists.');
-      if (args.archived) stopChannelWork(channel);
+      if (args.archived) {
+        stopChannelWork(channel);
+        for (const overrides of channelHistoryOverrides.values()) overrides.delete(channel.id);
+      }
       channel.archived = Boolean(args.archived); channel.updatedAt = Date.now(); result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
     }
     case 'bot_shared_channel_post': {
-      const channel = sharedChannels.get(String(args.channelId));
+      const channelId = String(args.channelId);
+      const pending = waitForSharedChannelPreviewOperation('post', channelId);
+      if (pending) await pending;
+      const channel = sharedChannels.get(channelId);
       if (!channel || channel.archived) throw new Error('This channel is deleted.');
       const text = String(args.text ?? '').trim(); if (!text) throw new Error('Send some text.');
       const requested = Array.isArray(args.recipients) ? args.recipients.map(String) : [];
@@ -220,16 +280,59 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       if (!ask || !['send', 'wait'].includes(String(args.action))) throw new Error('This message is no longer on hold.');
       failoverAsks.delete(sessionId); result = null; changed(); break;
     }
-    case 'bot_detail': result = detail(store(args.botId)); break;
-    case 'bot_create': {
-      const input = validate(args.input);
-      const id = crypto.randomUUID(), now = Date.now();
-      const project = host.addProject(input.name);
-      const bot: Bot = { ...input, soul: input.soul ?? '', skills: [], mcp: [], id, projectId: project.id, paused: false, memoryVersion: 0, notifyChannelId: null, notifyThread: null, nextHeartbeatAt: input.heartbeatMinutes ? now + input.heartbeatMinutes * MINUTE : null, createdAt: now, updatedAt: now };
-      const entry: Store = { bot, memories: [], schedules: [], channels: [], pairings: [], threads: [], rules: [], activity: [], freshContextEachMessage: false, includeSharedChannelHistory: true };
-      log(entry, 'created', `Created ${bot.name}`);
-      bots.set(id, entry); result = structuredClone(bot); changed(); break;
+    case 'bot_capability_profile': {
+      const bot = store(args.botId).bot;
+      const prefs = capabilityPreferences.get(bot.id) ?? { visibility: 'local_bots', summary: '' };
+      result = { schemaVersion: 1, botId: bot.id, name: bot.name,
+        role: { value: bot.role || null, source: 'user_declared', status: bot.role ? 'self_report' : 'missing' },
+        summary: { value: prefs.summary || null, source: 'explicitly_published', status: prefs.summary ? 'self_report' : 'missing' },
+        conciseSummary: { value: prefs.summary || ('Declared role: ' + (bot.role || 'not declared') +
+          '. Assigned Skill references: ' + (bot.skills.join(', ') || 'none') +
+          '. Runtime execution capability is not verified.'),
+          source: prefs.summary ? 'explicitly_published' : 'native_declared_configuration',
+          status: prefs.summary ? 'self_report' : 'summarized' },
+        instructions: { configured: !!bot.instructions, status: 'restricted' },
+        skills: bot.skills.map(id => ({ id, status: 'not_verified', source: 'assigned_bot_config' })),
+        mcp: bot.mcp.map(name => ({ name, status: 'not_verified' })),
+        tools: [{ name: 'pandacode_bot_inspect_capabilities', status: 'conditional_on_runtime_scope' },
+          { name: 'pandacode_bot_ask_capability', status: 'conditional_on_runtime_scope' }],
+        provider: { value: bot.provider, status: 'current' },
+        model: { value: bot.model, status: 'current' },
+        permissionMode: { value: bot.mode, status: 'not_an_execution_grant' },
+        projectScope: { projectId: bot.projectId, status: 'project_reference_only' },
+        availability: { status: bot.paused ? 'unavailable' : 'not_paused_runtime_unknown', paused: bot.paused },
+        executionLimits: { status: 'unknown' }, visibility: prefs.visibility,
+        configurationUpdatedAt: bot.updatedAt, observedAt: Date.now(), cacheStatus: 'live' };
+      break;
     }
+    case 'bot_capability_question': {
+      const bot = store(args.botId).bot;
+      const q = String(args.question ?? '').toLowerCase();
+      const topic = q.includes('skill') ? 'skills' : q.includes('what can') || q.includes('capabilit') || q.includes('role') ? 'summary' : q.includes('permission') ? 'permissions'
+        : q.includes('model') ? 'harness' : q.includes('tool') ? 'tools'
+        : q.includes('instruction') ? 'instructions' : 'unsupported';
+      result = { botId: bot.id, topic, status: topic === 'unsupported' ? 'unsupported' : 'informational',
+        fields: topic === 'skills' ? { skills: bot.skills.map(id => ({ id, status: 'not_verified' })) }
+          : topic === 'summary' ? { conciseSummary: { value: 'Declared role: ' + (bot.role || 'not declared') + '; Skill references: ' + (bot.skills.join(', ') || 'none'), source: 'native_declared_configuration', status: 'summarized' } }
+          : topic === 'permissions' ? { permissionMode: { value: bot.mode, status: 'not_an_execution_grant' } }
+          : topic === 'harness' ? { model: bot.model, provider: bot.provider }
+          : topic === 'instructions' ? { instructions: { status: 'restricted', configured: !!bot.instructions } }
+          : topic === 'tools' ? { tools: ['pandacode_bot_inspect_capabilities'] } : { status: 'unsupported' },
+        executed: false, authorizationGranted: false, observedAt: Date.now() };
+      break;
+    }
+    case 'bot_capability_preferences_set': {
+      store(args.botId);
+      const visibility = String(args.visibility);
+      if (!['local_bots', 'owner_only'].includes(visibility)) throw new Error('Invalid visibility.');
+      const summary = String(args.summary ?? '').trim();
+      if (summary.length > 500 || /api_key|password|secret=|token=/i.test(summary))
+        throw new Error('Capability summary may not contain credentials.');
+      capabilityPreferences.set(args.botId, { visibility, summary });
+      result = { visibility, summary }; changed(); break;
+    }
+    case 'bot_detail': result = detail(store(args.botId)); break;
+    case 'bot_create': result = createBot(host, args.input); break;
     case 'bot_update': {
       const entry = store(args.botId); const input = validate(args.input);
       entry.bot = { ...entry.bot, ...input, memoryVersion: entry.bot.memoryVersion + 1, updatedAt: Date.now() };
@@ -245,6 +348,21 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       entry.includeSharedChannelHistory = args.enabled === true;
       result = entry.includeSharedChannelHistory; changed(); break;
     }
+    case 'bot_set_shared_channel_history_override': {
+      const entry = store(args.botId);
+      const mode = String(args.mode ?? '');
+      if (!['default', 'include', 'exclude'].includes(mode)) throw new Error('Choose Use default, Include or Exclude.');
+      const channel = sharedChannels.get(String(args.channelId));
+      if (!channel || channel.archived || !channel.memberIds.includes(entry.bot.id)) {
+        throw new Error('Choose a bot that belongs to this channel.');
+      }
+      let overrides = channelHistoryOverrides.get(entry.bot.id);
+      if (!overrides) { overrides = new Map(); channelHistoryOverrides.set(entry.bot.id, overrides); }
+      if (mode === 'default') overrides.delete(channel.id);
+      else overrides.set(channel.id, mode as 'include' | 'exclude');
+      result = historyPreferences(entry).find(item => item.channelId === channel.id);
+      changed(); break;
+    }
     case 'bot_set_mode': {
       const entry = store(args.botId), mode = String(args.mode ?? '');
       if (!MODES.includes(mode)) throw new Error('Choose a permission mode for the bot.');
@@ -258,7 +376,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     }
     case 'bot_set_paused': { const entry = store(args.botId); entry.bot = { ...entry.bot, paused: Boolean(args.paused), updatedAt: Date.now() }; log(entry, 'updated', args.paused ? 'Paused' : 'Resumed'); result = structuredClone(entry.bot); changed(); break; }
     case 'bot_reset': { const entry = store(args.botId); entry.memories = []; entry.schedules = []; entry.threads = []; entry.activity = []; log(entry, 'reset', 'Reset: conversations, memories and schedules cleared'); result = structuredClone(entry.bot); changed(); break; }
-    case 'bot_delete': store(args.botId); bots.delete(args.botId); changed(); break;
+    case 'bot_delete': store(args.botId); capabilityPreferences.delete(String(args.botId)); bots.delete(args.botId); channelHistoryOverrides.delete(String(args.botId)); changed(); break;
     case 'bot_remember': {
       const entry = store(args.botId); const content = String(args.content ?? '').trim().slice(0, 2000);
       if (!content) throw new Error('A memory needs some text.');
@@ -340,10 +458,34 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       const [, channel] = channelOf(args.channelId);
       for (const [key, value] of Object.entries(args.config ?? {})) {
         if (key === 'remote' && channel.kind === 'web') channel.config = { ...channel.config, remote: Boolean(value) };
-        else if (key === 'publicUrl' && ['web', 'whatsapp'].includes(channel.kind)) {
-          const url = String(value ?? '').trim().replace(/\/+$/, '');
-          if (url && !/^https:\/\/[^/?#@\s]+$/.test(url)) throw new Error('Use the https:// address your tunnel or Tailscale shows, without a path or query.');
-          channel.config = { ...channel.config, publicUrl: url };
+        else if (['publicUrl', 'publicUrls'].includes(key) && ['web', 'whatsapp'].includes(channel.kind)) {
+          const raw = key === 'publicUrl' ? (String(value ?? '').trim() ? [{ url: value, kind: 'custom', default: true }] : []) : value;
+          if (!Array.isArray(raw) || raw.length > 10) throw new Error('Save at most 10 external addresses.');
+          const hosts = new Set<string>(), ids = new Set<string>(); let defaults = 0;
+          const entries = raw.map(entry => {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.url !== 'string') throw new Error('Paste the full address, starting with https://');
+            const url = entry.url.trim().replace(/\/+$/, '');
+            const invalid = () => new Error('Use the https:// address your tunnel or Tailscale shows, without a path or query.');
+            if (!/^https:\/\/[^/\\?#@\s]+$/i.test(url)) throw invalid();
+            let parsed: URL; try { parsed = new URL(url); } catch { throw invalid(); }
+            if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') throw invalid();
+            const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
+            if (hosts.has(host)) throw new Error('Each external address must have a different host.');
+            hosts.add(host);
+            for (const name of ['id', 'kind', 'label']) if (entry[name] !== undefined && typeof entry[name] !== 'string') throw new Error(`${name} must be text.`);
+            const id = entry.id ?? host;
+            if (!id || [...id].length > 64 || ids.has(id)) throw new Error('Each address needs a unique ID of at most 64 characters.');
+            ids.add(id);
+            const kind = entry.kind ?? 'custom';
+            if (!['tailscale', 'cloudflared', 'ngrok', 'custom'].includes(kind)) throw new Error('Choose tailscale, cloudflared, ngrok or custom.');
+            if (entry.default !== undefined && typeof entry.default !== 'boolean') throw new Error('Default is on or off.');
+            const isDefault = entry.default === true; if (isDefault) defaults++;
+            return { id, kind, label: entry.label ?? host, url, default: isDefault };
+          });
+          if (defaults > 1) throw new Error('Choose only one default external address.');
+          if (entries.length && !defaults) entries[0].default = true;
+          channel.config = { ...channel.config, publicUrls: entries };
+          delete channel.config.publicUrl;
         } else throw new Error(`${key} cannot be changed for this channel.`);
       }
       result = channel; changed(); break;
@@ -370,6 +512,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     }
     case 'bot_web_new_link': { const [entry, channel] = channelOf(args.channelId); if (channel.kind !== 'web') throw new Error('Only web channels have a chat link.'); log(entry, 'channel', 'Created a new web chat link; old links stopped working'); changed(); result = `http://127.0.0.1:47321/chat/${channel.id}#preview-token-${crypto.randomUUID().slice(0, 8)}`; break; }
     case 'bot_web_link': { const [, channel] = channelOf(args.channelId); if (channel.kind !== 'web') throw new Error('Only web channels have a chat link.'); result = `http://127.0.0.1:47321/chat/${channel.id}#preview-token`; break; }
+    case 'bot_tunnel_candidates': { result = [{ id: 'tailscale', label: 'Tailscale', stable: true, command: 'tailscale serve --bg 47321', hint: 'It prints an address like https://your-mac.tailnet.ts.net.' }]; break; }
     case 'bot_rule_add': {
       const entry = store(args.botId); const pattern = String(args.pattern ?? '').trim().slice(0, 200);
       if (pattern.replaceAll('*', '').trim().length < 2) throw new Error('A rule needs a pattern of at least two characters.');

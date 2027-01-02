@@ -52,6 +52,7 @@ async function installSubagents(page: Page, seeds: Record<string, Subagent[]> = 
           partialRow(sessionId, data) { agent({ sessionId, kind: 'subagent', text: '', data: { ...structuredClone(data), partial: true } }); },
           parentText(sessionId, text) { agent({ sessionId, kind: 'text', text }); },
           runDone(sessionId) { agent({ sessionId, kind: 'done', text: 'Turn complete' }); },
+          settle(sessionId) { sessions.find(s => s.id === sessionId).status = 'idle'; agent({ sessionId, kind: 'done', text: 'Turn complete' }); emit('sessions-changed', {}); },
           endWithNote(sessionId, text) { messages[sessionId].push({ id: ++id, sessionId, role: 'system', content: text, createdAt: Date.now() }); agent({ sessionId, kind: 'note', text }); agent({ sessionId, kind: 'done', text: 'Turn complete' }); },
           publishOverlay(target) { emit('overlay-open-task', structuredClone(target)); },
           refresh() { emit('sessions-changed', {}); },
@@ -119,6 +120,22 @@ async function subagentSurface(element: Locator) {
 }
 
 test.describe('subagents', () => {
+  test('a damaged saved child stays listed without being counted as running', async ({ page }) => {
+    const damaged = child('damaged', 'Unavailable', {
+      status: 'unreadable' as Subagent['status'],
+      response: 'Saved child snapshot is unavailable.',
+    });
+    const healthy = child('healthy', 'Reviewer', { status: 'completed', response: 'Done' });
+    await installSubagents(page, { 'session-1': [damaged, healthy] }, true);
+    await trigger(page).click();
+    await expect(panel(page).locator('.subagent-row')).toHaveCount(2);
+    await expect(row(page, 'damaged')).toContainText('Unavailable');
+    await expect(row(page, 'damaged').locator('.subagent-row-status')).toHaveText('Stopped');
+    await expect(row(page, 'healthy').locator('.subagent-row-status')).toHaveText('Completed');
+    await row(page, 'damaged').click();
+    await expect(response(page)).toContainText('Saved child snapshot is unavailable.');
+  });
+
   test('lists every subagent and settles one past the old cap of 64', async ({ page }) => {
     await page.goto('/');
     await expect(page.locator('.task-item.selected')).toBeVisible();
@@ -312,7 +329,14 @@ test.describe('subagents', () => {
       await expect(page.locator('.workspace')).toHaveAttribute('data-wallpaper', 'mon-morning');
       await trigger(page).click(); await expect(panel(page)).toBeVisible();
       await expect(panel(page)).toHaveCSS('opacity', '1'); await expect(panel(page)).toHaveCSS('filter', 'none');
-      // The Agents flyout around the panel is the app's glass: translucent over a blur, with no gradient or border.
+      // The three seeded runs stream with the parent on screen, so the flyout takes the solid streaming fill (motion.css).
+      await expect(page.locator('html')).toHaveAttribute('data-streaming', '');
+      const solid = await subagentSurface(page.locator('#agents-flyout'));
+      expect(solid.alpha).toBe(1); expect(solid.blur).toBe('none'); expect(solid.image).toBe('none');
+      // Once the runs end, the Agents flyout around the panel is the app's glass: translucent over a blur, with no gradient or border.
+      await page.evaluate(() => { for (const id of ['session-1', 'session-2', 'session-3']) (window as any).__subagents.settle(id); });
+      await expect(page.locator('html')).not.toHaveAttribute('data-streaming');
+      await expect(panel(page)).toBeVisible();
       const material = await subagentSurface(page.locator('#agents-flyout'));
       expect(material.alpha).toBeLessThan(1); expect(material.image).toBe('none');
       expect(material.blur).toContain('blur');
@@ -644,6 +668,8 @@ test.describe('subagents', () => {
 
   test('closes with Escape and supports keyboard drilldown without stopping the parent', async ({ page }) => {
     await installSubagents(page, { 'session-1': [child('keyboard', 'Keyboard reviewer', { response: 'Keyboard-accessible details.' })] });
+    // The Agents item stays hidden until the subagent snapshot loads, and focus() does not wait for visibility.
+    await expect(trigger(page)).toBeVisible();
     await trigger(page).focus();
     await page.keyboard.press('Enter');
     await expect(panel(page)).toBeVisible();

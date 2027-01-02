@@ -4,7 +4,9 @@
 //! harness runs, approvals, the queue and history work unchanged.
 
 mod brief;
+pub(crate) mod discovery;
 pub(crate) mod channels;
+pub(crate) mod collaboration;
 pub(crate) mod failover;
 pub(crate) mod extended;
 pub(crate) mod gateway;
@@ -23,7 +25,8 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use tauri::{Emitter, Manager, State};
 
-pub(crate) const SCHEMA: &str = "
+macro_rules! bots_table {
+    () => { "
 CREATE TABLE IF NOT EXISTS bots(
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -52,14 +55,28 @@ CREATE TABLE IF NOT EXISTS bots(
   while_working TEXT NOT NULL DEFAULT 'queue',
   show_plan INTEGER NOT NULL DEFAULT 0 CHECK(show_plan IN (0,1)),
   skills TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(skills)),
-  mcp TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(mcp)));
+  mcp TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(mcp)));"
+    };
+}
+
+macro_rules! bot_tasks_table {
+    () => { "
+CREATE TABLE IF NOT EXISTS bot_tasks(
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  brief_version INTEGER NOT NULL DEFAULT -1);"
+    };
+}
+
+macro_rules! schema_tables {
+    () => {
+        concat!(bots_table!(), "
 CREATE TABLE IF NOT EXISTS bot_memories(
   id TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
   content TEXT NOT NULL,
   source TEXT NOT NULL CHECK(source IN ('user','bot')),
   created_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_memories_bot ON bot_memories(bot_id,created_at);
 CREATE TABLE IF NOT EXISTS bot_threads(
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
   channel_id TEXT NOT NULL,
@@ -68,6 +85,9 @@ CREATE TABLE IF NOT EXISTS bot_threads(
   brief_version INTEGER NOT NULL DEFAULT -1,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY(bot_id,channel_id,external_id));
+CREATE TABLE IF NOT EXISTS bot_detached_threads(
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bot_activity(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -75,7 +95,6 @@ CREATE TABLE IF NOT EXISTS bot_activity(
   summary TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(detail)),
   at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_activity_bot ON bot_activity(bot_id,id);
 CREATE TABLE IF NOT EXISTS bot_schedules(
   id TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -89,7 +108,6 @@ CREATE TABLE IF NOT EXISTS bot_schedules(
   enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
   created_by TEXT NOT NULL CHECK(created_by IN ('user','bot')),
   created_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_schedules_due ON bot_schedules(enabled,next_run_at);
 CREATE TABLE IF NOT EXISTS bot_channels(
   id TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -108,11 +126,7 @@ CREATE TABLE IF NOT EXISTS bot_pairings(
   status TEXT NOT NULL CHECK(status IN ('pending','approved','blocked')),
   code TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  PRIMARY KEY(channel_id,sender_id));
-CREATE TABLE IF NOT EXISTS bot_tasks(
-  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-  bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-  brief_version INTEGER NOT NULL DEFAULT -1);
+  PRIMARY KEY(channel_id,sender_id));", bot_tasks_table!(), "
 CREATE TABLE IF NOT EXISTS bot_rules(
   id TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -140,7 +154,6 @@ CREATE TABLE IF NOT EXISTS bot_shared_channel_messages(
   text TEXT NOT NULL,
   status TEXT CHECK(status IN ('queued','in_progress','completed','failed','stopped')),
   created_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_shared_channel_messages_channel ON bot_shared_channel_messages(channel_id,created_at,id);
 CREATE TABLE IF NOT EXISTS bot_shared_channel_deliveries(
   id TEXT PRIMARY KEY,
   channel_id TEXT NOT NULL REFERENCES bot_shared_channels(id) ON DELETE CASCADE,
@@ -151,7 +164,6 @@ CREATE TABLE IF NOT EXISTS bot_shared_channel_deliveries(
   depth INTEGER NOT NULL DEFAULT 0 CHECK(depth BETWEEN 0 AND 3),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_session ON bot_shared_channel_deliveries(session_id,status,created_at,id);
 CREATE TABLE IF NOT EXISTS bot_messages(
   id TEXT PRIMARY KEY,
   source_bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -167,9 +179,26 @@ CREATE TABLE IF NOT EXISTS bot_messages(
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   CHECK(source_bot_id<>target_bot_id));
+")
+    };
+}
+
+macro_rules! schema_indexes {
+    () => { "
+CREATE INDEX IF NOT EXISTS bot_memories_bot ON bot_memories(bot_id,created_at);
+CREATE INDEX IF NOT EXISTS bot_activity_bot ON bot_activity(bot_id,id);
+CREATE INDEX IF NOT EXISTS bot_schedules_due ON bot_schedules(enabled,next_run_at);
+CREATE INDEX IF NOT EXISTS bot_shared_channel_messages_channel ON bot_shared_channel_messages(channel_id,created_at,id);
+CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_session ON bot_shared_channel_deliveries(session_id,status,created_at,id);
 CREATE INDEX IF NOT EXISTS bot_messages_target ON bot_messages(target_session_id,status,created_at,id);
 CREATE INDEX IF NOT EXISTS bot_messages_source ON bot_messages(source_session_id,created_at,id);
-";
+"
+    };
+}
+
+const SCHEMA_TABLES: &str = schema_tables!();
+const SCHEMA_INDEXES: &str = schema_indexes!();
+pub(crate) const SCHEMA: &str = concat!(schema_tables!(), schema_indexes!());
 
 /// Profile columns added after the bots table first shipped (schema 25). Fresh databases get
 /// them from `SCHEMA`; `upgrade` adds whichever are missing, so it is safe to run every start.
@@ -183,20 +212,170 @@ const ADDED_COLUMNS: [(&str, &str); 7] = [
     ("show_plan", "INTEGER NOT NULL DEFAULT 0 CHECK(show_plan IN (0,1))"),
 ];
 
-pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
+/// Indexes for the bot queries that read past a handful of rows (shared-channel deliveries,
+/// model-switch history, a project's bots). Run by `upgrade` once every bot table and column
+/// exists. Storage setup and bot startup install them. The small per-bot
+/// tables (channels, tasks, rules, schedules, members, bot messages) stay unindexed by `bot_id`:
+/// each holds a few rows per bot, and an index would only add writes.
+/// `bots_project` is `PROJECT_INDEX`, created only when `bots.project_id` exists.
+pub(crate) const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_message ON bot_shared_channel_deliveries(message_id,created_at,id);
+CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_channel ON bot_shared_channel_deliveries(channel_id,created_at,id);
+CREATE INDEX IF NOT EXISTS bot_shared_channel_deliveries_bot_status ON bot_shared_channel_deliveries(bot_id,status);
+CREATE INDEX IF NOT EXISTS bot_activity_model_switch ON bot_activity(id DESC) WHERE kind='model-switch';";
+/// A project's bots (its foreign-key check when a project is deleted, and lookups by project).
+/// `bots.project_id` is in the original table, but `upgrade` never adds it, so a table lacking
+/// it is left unindexed rather than failing.
+pub(crate) const PROJECT_INDEX: &str = "CREATE INDEX IF NOT EXISTS bots_project ON bots(project_id);";
+
+fn has_bot_column(db: &rusqlite::Connection, name: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name=?1 COLLATE NOCASE)",
+        [name],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn upgrade_schema(db: &rusqlite::Connection) -> Result<()> {
     // Bot databases at schema 27 already exist in the wild. Keep these tables idempotent
     // here instead of bumping the app-wide schema version for this bot-only feature.
-    db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    db.execute_batch(SCHEMA_TABLES).map_err(|e| e.to_string())?;
     for (name, definition) in ADDED_COLUMNS {
-        let exists: bool = db
-            .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name=?1)", [name], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        if !exists {
-            db.execute_batch(&format!("ALTER TABLE bots ADD COLUMN {name} {definition};")).map_err(|e| e.to_string())?;
+        if !has_bot_column(db, name)? {
+            db.execute_batch(&format!("ALTER TABLE bots ADD COLUMN {name} {definition};"))
+                .map_err(|e| e.to_string())?;
         }
     }
     extended::upgrade(db)?;
+    collaboration::upgrade(db)?;
+    discovery::upgrade(db)?;
+    // Council is an immutable opt-in on an individual message. Separate
+    // sidecars preserve older channel/bot schemas, threads and import payloads.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS extended_channel_council_requests(
+            message_id TEXT PRIMARY KEY REFERENCES bot_shared_channel_messages(id) ON DELETE CASCADE,
+            council_json TEXT NOT NULL CHECK(json_valid(council_json)),
+            executor_ids TEXT NOT NULL CHECK(json_valid(executor_ids)),
+            created_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS extended_channel_council_deliveries(
+            delivery_id TEXT PRIMARY KEY REFERENCES bot_shared_channel_deliveries(id) ON DELETE CASCADE,
+            channel_id TEXT NOT NULL,
+            source_message_id TEXT NOT NULL,
+            executor_bot_id TEXT NOT NULL,
+            cycle_id TEXT NOT NULL UNIQUE,
+            objective TEXT NOT NULL,
+            artifact_revision TEXT NOT NULL,
+            created_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS extended_channel_council_acceptances(
+            delivery_id TEXT PRIMARY KEY REFERENCES bot_shared_channel_deliveries(id) ON DELETE CASCADE,
+            cycle_id TEXT NOT NULL,
+            council_since INTEGER NOT NULL,
+            dispatch_revision INTEGER NOT NULL,
+            changed_at INTEGER NOT NULL,
+            actor TEXT NOT NULL CHECK(actor='local_user'),
+            reason TEXT NOT NULL CHECK(length(reason) BETWEEN 8 AND 1024),
+            accepted_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS extended_channel_council_followups(
+            delivery_id TEXT PRIMARY KEY REFERENCES bot_shared_channel_deliveries(id) ON DELETE CASCADE,
+            authorization_id TEXT NOT NULL,
+            repository TEXT NOT NULL,
+            revision TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('pending','sending','succeeded','failed','unknown')),
+            issue_url TEXT,
+            error TEXT,
+            updated_at INTEGER NOT NULL);",
+    ).map_err(|e| e.to_string())?;
+    upgrade_council_required(db)
+}
+
+pub(crate) fn upgrade_council_required(db: &rusqlite::Connection) -> Result<()> {
+    // Startup repairs the additive schema if a prior optional bot upgrade
+    // could not finish. Do not make an unrelated legacy bot failure fatal
+    // for Store::open; without all prerequisites no Council work can start.
+    let prerequisites: bool = db.query_row(
+        "SELECT COUNT(*)=7 FROM sqlite_schema WHERE type='table' AND name IN (
+             'bot_threads','bot_shared_channel_messages','bot_shared_channel_deliveries',
+             'extended_channel_council_requests','extended_channel_council_deliveries',
+             'extended_channel_council_acceptances','extended_channel_council_followups'
+         )",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !prerequisites { return Ok(()); }
+    let marker_schema_present: bool = db.query_row(
+        "SELECT COUNT(*)=5 FROM sqlite_schema
+         WHERE (type='table' AND name IN (
+             'extended_channel_council_required_posts','extended_channel_council_required_deliveries'
+         )) OR (type='trigger' AND name IN (
+             'extended_channel_council_required_request_insert',
+             'extended_channel_council_required_link_insert',
+             'extended_channel_council_required_delivery_insert'
+         ))",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !marker_schema_present {
+        crate::storage::run_savepoint(db, "channel_council_required", || {
+            db.execute_batch(include_str!("bots/council_required.sql")).map_err(|e| e.to_string())
+        }, |e| e.to_string())?;
+    }
     Ok(())
+}
+
+/// v48 terminal receipts also prove negative Council intent, even when
+/// neither the request nor isolated context survived. This is not a receipt
+/// repair and does not reconstruct authority to emit a callback.
+pub(crate) fn backfill_council_required_from_terminal_receipts(db: &rusqlite::Connection) -> Result<()> {
+    let marker_schema_present: bool = db.query_row(
+        "SELECT COUNT(*)=4 FROM sqlite_schema WHERE type='table' AND name IN (
+             'bot_shared_channel_deliveries','extended_channel_council_required_posts',
+             'extended_channel_council_required_deliveries','extended_channel_council_terminal_receipts'
+         )",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if marker_schema_present {
+        db.execute_batch(
+            "INSERT OR IGNORE INTO extended_channel_council_required_posts(message_id)
+             SELECT d.message_id FROM bot_shared_channel_deliveries d
+             JOIN extended_channel_council_terminal_receipts r ON r.delivery_id=d.id;
+             INSERT OR IGNORE INTO extended_channel_council_required_deliveries(delivery_id)
+             SELECT d.id FROM bot_shared_channel_deliveries d
+             JOIN extended_channel_council_required_posts p ON p.message_id=d.message_id;",
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn create_optional_indexes(db: &rusqlite::Connection) -> Result<()> {
+    let guard = crate::storage::RollbackGuard::new(db);
+    let statements = SCHEMA_INDEXES
+        .split(';')
+        .chain(INDEXES.split(';'))
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty());
+    let project_index = match has_bot_column(db, "project_id") {
+        Ok(has_column) => has_column.then_some(PROJECT_INDEX),
+        Err(error) if guard.rolled_back() => return Err(error),
+        Err(error) => {
+            eprintln!("Could not check for bots.project_id: {error}");
+            None
+        }
+    };
+    for sql in statements.chain(project_index) {
+        if let Err(error) = db.execute_batch(sql) {
+            eprintln!("Could not create optional bot index ({sql}): {error}");
+            if guard.rolled_back() {
+                return Err(error.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
+    upgrade_schema(db)?;
+    create_optional_indexes(db)
 }
 
 const MAX_TEXT: usize = 16 * 1024;
@@ -396,7 +575,7 @@ fn validate(input: &BotInput) -> Result<BotInput> {
 
 const MAX_BACKUPS: usize = 4;
 
-fn known_provider(provider: &str) -> bool {
+pub(crate) fn known_provider(provider: &str) -> bool {
     matches!(
         provider,
         "claude"
@@ -416,6 +595,9 @@ fn known_provider(provider: &str) -> bool {
             | "devin"
             | "zcode"
             | "hermes"
+            | "cursor"
+            | "vibe"
+            | "local"
     )
 }
 
@@ -450,8 +632,9 @@ mod avatar_tests {
 
 /// Adds the `soul` column to a bots table created before it existed (schema 28). Idempotent.
 pub(crate) fn migrate_soul(db: &rusqlite::Connection) -> Result<()> {
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name='soul')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if !exists {
+    // A partial legacy bot schema can block indexes on unrelated tables.
+    db.execute_batch(bots_table!()).map_err(|e| e.to_string())?;
+    if !has_bot_column(db, "soul")? {
         db.execute_batch("ALTER TABLE bots ADD COLUMN soul TEXT NOT NULL DEFAULT '';").map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -459,13 +642,13 @@ pub(crate) fn migrate_soul(db: &rusqlite::Connection) -> Result<()> {
 
 /// Adds bot skill and MCP references and the task-to-bot links (schema 29). Idempotent.
 pub(crate) fn migrate_capabilities(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(concat!(bots_table!(), bot_tasks_table!())).map_err(|e| e.to_string())?;
     for column in ["skills", "mcp"] {
-        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name=?1)", [column], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if !exists {
+        if !has_bot_column(db, column)? {
             db.execute_batch(&format!("ALTER TABLE bots ADD COLUMN {column} TEXT NOT NULL DEFAULT '[]' CHECK(json_valid({column}));")).map_err(|e| e.to_string())?;
         }
     }
-    db.execute_batch(SCHEMA).map_err(|e| e.to_string())
+    Ok(())
 }
 
 const MAX_REFERENCES: usize = 50;
@@ -551,14 +734,14 @@ pub(crate) fn workspace_root() -> PathBuf {
 pub(crate) fn get(store: &Store, id: &str) -> Result<Bot> {
     store
         .db
-        .query_row(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE id=?1"), [id], bot_row)
-        .optional()
+        .prepare_cached(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE id=?1"))
+        .and_then(|mut statement| statement.query_row([id], bot_row).optional())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "This bot no longer exists.".into())
 }
 
 pub(crate) fn list(store: &Store) -> Result<Vec<Bot>> {
-    let mut statement = store.db.prepare(&format!("SELECT {BOT_COLUMNS} FROM bots ORDER BY created_at")).map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached(&format!("SELECT {BOT_COLUMNS} FROM bots ORDER BY created_at")).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], bot_row).map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
@@ -568,10 +751,18 @@ pub(crate) fn create(store: &Store, input: &BotInput, root: &std::path::Path) ->
     let input = validate(input)?;
     let id = crate::storage::id();
     let folder = root.join(slug(&input.name, &id));
-    std::fs::create_dir_all(&folder).map_err(|e| format!("Could not create the bot's workspace: {e}"))?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| format!("Could not create the bot's workspace: {e}"))?;
     let project = store.add_project(&folder)?;
+    crate::skill_manager::projects_changed();
     // The sidebar shows the bot's name, not its folder's.
-    store.db.execute("UPDATE projects SET name=?2 WHERE id=?1", params![project.id, input.name]).map_err(|e| e.to_string())?;
+    store
+        .db
+        .execute(
+            "UPDATE projects SET name=?2 WHERE id=?1",
+            params![project.id, input.name],
+        )
+        .map_err(|e| e.to_string())?;
     let now = crate::storage::now();
     store
         .db
@@ -580,6 +771,7 @@ pub(crate) fn create(store: &Store, input: &BotInput, root: &std::path::Path) ->
             params![id, input.name, input.role, input.instructions, input.goals, input.avatar, project.id, input.provider, input.model, input.mode, input.heartbeat_minutes, schedule::heartbeat_after(input.heartbeat_minutes, now), now, input.color, input.reasoning_effort, json!(input.backup_models).to_string(), input.fallback_mode, input.notify, input.while_working, input.show_plan, input.soul],
         )
         .map_err(|e| e.to_string())?;
+    schedule::notify();
     log(store, &id, "created", &format!("Created {}", input.name), json!({}))?;
     get(store, &id)
 }
@@ -598,6 +790,7 @@ pub(crate) fn update(store: &Store, id: &str, input: &BotInput) -> Result<Bot> {
             params![id, input.name, input.role, input.instructions, input.goals, input.avatar, input.provider, input.model, input.mode, input.heartbeat_minutes, next, brief_changed as i64, now, input.color, input.reasoning_effort, json!(input.backup_models).to_string(), input.fallback_mode, input.notify, input.while_working, input.show_plan, input.soul],
         )
         .map_err(|e| e.to_string())?;
+    schedule::notify();
     if before.name != input.name {
         store.db.execute("UPDATE projects SET name=?2 WHERE id=?1", params![before.project_id, input.name]).map_err(|e| e.to_string())?;
     }
@@ -613,10 +806,14 @@ pub(crate) fn update(store: &Store, id: &str, input: &BotInput) -> Result<Bot> {
 /// Reuse upstream profile synchronization, preserving a desktop-only harness choice
 /// unless the bot's default harness/model was explicitly changed in Settings.
 fn sync_thread_profiles(store: &Store, bot: &Bot, preserve_desktop_model: bool) -> Result<()> {
-    let mut statement = store.db.prepare("SELECT session_id,channel_id FROM bot_threads WHERE bot_id=?1 ORDER BY updated_at").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare("SELECT session_id,channel_id FROM bot_threads WHERE bot_id=?1 UNION ALL SELECT session_id,'' FROM bot_detached_threads WHERE bot_id=?1").map_err(|e| e.to_string())?;
     let rows = statement.query_map([&bot.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
     for (session_id, channel_id) in rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())? {
-        sync_thread_profile(store, bot, &session_id, !preserve_desktop_model || channel_id != DESKTOP)?;
+        // An admitted SuperAgent session pins its provider, model and permission mode.
+        // Bot profile edits apply only to future native task sessions.
+        if channel_id != crate::superagent::CHANNEL {
+            sync_thread_profile(store, bot, &session_id, !preserve_desktop_model || channel_id != DESKTOP)?;
+        }
     }
     Ok(())
 }
@@ -642,6 +839,11 @@ pub(crate) fn set_mode(store: &Store, id: &str, mode: &str) -> Result<Bot> {
 fn sync_thread_profile(store: &Store, bot: &Bot, session_id: &str, sync_model: bool) -> Result<()> {
     let session = store.session(session_id)?;
     if matches!(session.status.as_str(), "running" | "waiting") { return Ok(()); }
+    // Callers hold the mode gate from before their Store lock. A console owns
+    // this session's settings until the child has finished.
+    if crate::terminal::has_live_harness(session_id)? {
+        return Ok(());
+    }
     if sync_model && (session.provider != bot.provider || session.model != bot.model) {
         store.configure(session_id, &bot.provider, &bot.model, None)?;
     }
@@ -650,61 +852,286 @@ fn sync_thread_profile(store: &Store, bot: &Bot, session_id: &str, sync_model: b
 }
 
 pub(crate) fn set_paused(store: &Store, id: &str, paused: bool) -> Result<Bot> {
+    let _dispatch_fence = crate::superagent::effects::lock_dispatch(&store.path)?;
     store.db.execute("UPDATE bots SET paused=?2,updated_at=?3 WHERE id=?1", params![id, paused, crate::storage::now()]).map_err(|e| e.to_string())?;
+    schedule::notify();
     log(store, id, if paused { "paused" } else { "resumed" }, if paused { "Paused" } else { "Resumed" }, json!({}))?;
     get(store, id)
 }
 
-/// Reset deletes the bot's conversations, memories, schedules and activity together.
+// Resolve every descendant before deleting leads cascades away the ownership edges.
+// UNION also terminates if a damaged worker graph contains a cycle.
+fn delete_conversations(store: &Store, id: &str) -> Result<()> {
+    store.db.execute(
+        "WITH RECURSIVE bot_tree(sid) AS (
+            SELECT session_id FROM bot_threads WHERE bot_id=?1
+            UNION SELECT session_id FROM bot_detached_threads WHERE bot_id=?1
+            UNION SELECT aw.session_id FROM architect_workers aw
+                  JOIN bot_tree bt ON aw.parent_session_id=bt.sid
+         ) DELETE FROM sessions WHERE id IN (SELECT sid FROM bot_tree)",
+        [id],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// Arm immediately after commit, even if subsequent activity logging fails.
+// Desktop commands drop this after releasing the store guard. Remote callers
+// can also enqueue the work without passing their guard to the GC task.
+#[derive(Default)]
+pub(crate) struct ColdCleanup(Option<PathBuf>);
+
+impl ColdCleanup {
+    pub(crate) fn reset(&mut self, store: &Store, id: &str) -> Result<Bot> {
+        let bot = get(store, id)?;
+        let dispatch_fence = crate::superagent::effects::lock_dispatch(&store.path)?;
+        let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        crate::superagent::invalidate_bot(store, id, false, &dispatch_fence)?;
+        let open = shared_channels::open_posts(store, id)?;
+        delete_conversations(store, id)?;
+        delete_detached(store, id)?;
+        shared_channels::settle_posts(store, &open)?;
+        for table in ["bot_memories", "bot_schedules", "bot_activity"] {
+            store.db.execute(&format!("DELETE FROM {table} WHERE bot_id=?1"), [id]).map_err(|e| e.to_string())?;
+        }
+        store.db.execute("UPDATE bots SET memory_version=memory_version+1,notify_thread=NULL,updated_at=?2 WHERE id=?1", params![id, crate::storage::now()]).map_err(|e| e.to_string())?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        self.0 = Some(store.path.clone());
+        schedule::notify();
+        log(store, id, "reset", &format!("{} was reset", bot.name), json!({}))?;
+        get(store, id)
+    }
+
+    pub(crate) fn delete(&mut self, store: &Store, id: &str) -> Result<()> {
+        let dispatch_fence = crate::superagent::effects::lock_dispatch(&store.path)?;
+        let channels: Vec<String> = store.in_transaction_immediate(|| {
+            crate::superagent::invalidate_bot(store, id, true, &dispatch_fence)?;
+            let open = shared_channels::open_posts(store, id)?;
+            delete_conversations(store, id)?;
+            // Nothing cascades from `bots` to the detached rows, so they go explicitly, with the bot.
+            delete_detached(store, id)?;
+            let channels: Vec<String> = {
+                let mut statement = store.db.prepare_cached("SELECT id FROM bot_channels WHERE bot_id=?1").map_err(|e| e.to_string())?;
+                let rows = statement.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+            };
+            store.db.prepare_cached("DELETE FROM bots WHERE id=?1").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
+            shared_channels::settle_posts(store, &open)?;
+            Ok(channels)
+        })?;
+        self.0 = Some(store.path.clone());
+        // Its channels' public URLs stop being walled for computer use.
+        channels::web::channels_changed();
+        // Secrets go once the records are: a failed delete leaves the bot whole.
+        for channel in channels {
+            secrets::remove_all(&channel);
+        }
+        schedule::notify();
+        Ok(())
+    }
+
+    pub(crate) fn schedule(&mut self) -> Option<tauri::async_runtime::JoinHandle<()>> {
+        self.0.take().map(crate::loom_reconcile_cold_for_store)
+    }
+}
+
+impl Drop for ColdCleanup {
+    fn drop(&mut self) {
+        drop(self.schedule());
+    }
+}
+
+/// Reset deletes the bot's conversations (channel threads and detached `/new` ones), memories,
+/// schedules and activity together.
 pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
-    let bot = get(store, id)?;
-    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let open = shared_channels::open_posts(store, id)?;
-    store.db.execute("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_threads WHERE bot_id=?1)", [id]).map_err(|e| e.to_string())?;
-    shared_channels::settle_posts(store, &open)?;
-    for table in ["bot_memories", "bot_schedules", "bot_activity"] {
-        store.db.execute(&format!("DELETE FROM {table} WHERE bot_id=?1"), [id]).map_err(|e| e.to_string())?;
-    }
-    store.db.execute("UPDATE bots SET memory_version=memory_version+1,notify_thread=NULL,updated_at=?2 WHERE id=?1", params![id, crate::storage::now()]).map_err(|e| e.to_string())?;
-    transaction.commit().map_err(|e| e.to_string())?;
-    log(store, id, "reset", &format!("{} was reset", bot.name), json!({}))?;
-    get(store, id)
+    ColdCleanup::default().reset(store, id)
 }
 
-/// Deletes the bot and its records. Its workspace folder stays on disk.
+/// Deletes the bot and its records, its detached (`/new`) conversations included. Its
+/// workspace folder stays on disk.
 pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
-    let open = shared_channels::open_posts(store, id)?;
-    store.db.execute("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_threads WHERE bot_id=?1)", [id]).map_err(|e| e.to_string())?;
-    let channels: Vec<String> = {
-        let mut statement = store.db.prepare("SELECT id FROM bot_channels WHERE bot_id=?1").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
-    };
-    for channel in channels {
-        secrets::remove_all(&channel);
+    ColdCleanup::default().delete(store, id)
+}
+
+/// Activity rows kept per bot; older ones are trimmed as new ones are logged.
+const ACTIVITY_CAP: i64 = 5000;
+
+/// Appends one activity row in autocommit mode or in the caller's transaction. The Store lock
+/// keeps the `MAX(id)` read and the insert together. The occasional trim is a separate statement.
+/// A trim failure is logged and deferred to the next rowid block if the insert survives.
+/// If SQLite rolls back the caller's transaction during the trim, the trim error is returned.
+pub(crate) fn log(store: &Store, bot_id: &str, kind: &str, summary: &str, detail: Value) -> Result<()> {
+    log_entry(store, bot_id, kind, summary, detail).map(|_| ())
+}
+
+/// [`log`], returning the entry's id so a caller can take it back with [`unlog`].
+pub(crate) fn log_entry(store: &Store, bot_id: &str, kind: &str, summary: &str, detail: Value) -> Result<i64> {
+    let (summary, detail) = (clean(summary, 300), detail.to_string());
+    // The bot's newest row before this insert: one seek of `bot_activity_bot(bot_id,id)`.
+    let previous: Option<i64> = store
+        .db
+        .prepare_cached("SELECT MAX(id) FROM bot_activity WHERE bot_id=?1")
+        .and_then(|mut statement| statement.query_row([bot_id], |r| r.get(0)))
+        .map_err(|e| e.to_string())?;
+    store
+        .db
+        .prepare_cached("INSERT INTO bot_activity(bot_id,kind,summary,detail,at) VALUES(?1,?2,?3,?4,?5)")
+        .and_then(|mut statement| statement.execute(params![bot_id, kind, summary, detail, crate::storage::now()]))
+        .map_err(|e| e.to_string())?;
+    let inserted = store.db.last_insert_rowid();
+    if trim_due(previous, inserted) {
+        // The cutoff walks ACTIVITY_CAP entries of the covering `bot_activity_bot(bot_id,id)`
+        // index (no table rows read).
+        let guard = crate::storage::RollbackGuard::new(&store.db);
+        let trimmed = store
+            .db
+            .prepare_cached("DELETE FROM bot_activity WHERE bot_id=?1 AND id <= (SELECT id FROM bot_activity WHERE bot_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)")
+            .and_then(|mut statement| statement.execute(params![bot_id, ACTIVITY_CAP]));
+        if let Err(error) = trimmed {
+            if guard.rolled_back() {
+                return Err(error.to_string());
+            }
+            eprintln!("Trimming bot {bot_id} activity: {error}");
+        }
     }
-    store.db.execute("DELETE FROM bots WHERE id=?1", [id]).map_err(|e| e.to_string())?;
-    shared_channels::settle_posts(store, &open)?;
+    Ok(inserted)
+}
+
+/// Takes back an entry from [`log_entry`] whose event did not happen after all.
+pub(crate) fn unlog(store: &Store, bot_id: &str, entry: i64) -> Result<()> {
+    store.db.execute("DELETE FROM bot_activity WHERE id=?1 AND bot_id=?2", params![entry, bot_id]).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub(crate) fn log(store: &Store, bot_id: &str, kind: &str, summary: &str, detail: Value) -> Result<()> {
-    store
-        .db
-        .execute("INSERT INTO bot_activity(bot_id,kind,summary,detail,at) VALUES(?1,?2,?3,?4,?5)", params![bot_id, kind, clean(summary, 300), detail.to_string(), crate::storage::now()])
-        .map_err(|e| e.to_string())?;
-    // Keep the audit trail bounded per bot.
-    store
-        .db
-        .execute("DELETE FROM bot_activity WHERE bot_id=?1 AND id <= (SELECT id FROM bot_activity WHERE bot_id=?1 ORDER BY id DESC LIMIT 1 OFFSET 5000)", [bot_id])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+/// Rowid block width for the periodic trim in `log`.
+const TRIM_EVERY: i64 = 128;
+
+/// Whether `log` trims after inserting row `inserted`, given the bot's newest row before it.
+///
+/// Trimming walks ACTIVITY_CAP index entries, so it runs only when this insert enters a new
+/// block of TRIM_EVERY rowids for this bot (always when `inserted % 128 == 0` follows an older
+/// row), or when the bot had no row. Rowids are AUTOINCREMENT, so increasing and never reused:
+/// a run of untrimmed inserts and the insert before it all fall in one block of 128 ids, so at
+/// most 127 rows land between trims, even with other bots' rows interleaved. A bot therefore
+/// holds at most ACTIVITY_CAP + 127 rows. (Gating on the global `inserted % 128 == 0` alone
+/// would not bound it: two bots logging alternately could leave one of them never trimmed.)
+fn trim_due(previous: Option<i64>, inserted: i64) -> bool {
+    previous.is_none_or(|previous| previous.div_euclid(TRIM_EVERY) != inserted.div_euclid(TRIM_EVERY))
+}
+
+#[cfg(test)]
+mod log_trim_tests {
+    use super::*;
+
+    fn count(store: &Store, bot_id: &str) -> i64 {
+        store.db.query_row("SELECT COUNT(*) FROM bot_activity WHERE bot_id=?1", [bot_id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn log_reports_rejected_commit_without_persisting_activity() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        // The bundled SQLite exposes this hook without rusqlite's optional hooks feature.
+        unsafe extern "C" fn reject_commit(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+            1
+        }
+        // SAFETY: The connection is live and the callback uses no context or borrowed data.
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(
+                store.db.handle(),
+                Some(reject_commit),
+                std::ptr::null_mut(),
+            );
+        }
+        let result = log(&store, "a", "note", "unsaved", json!({}));
+        assert_eq!(count(&store, "a"), 0);
+        assert!(result.is_err(), "log must report the rejected commit");
+    }
+
+    #[test]
+    fn trim_runs_once_per_rowid_block() {
+        assert!(trim_due(None, 7));
+        assert!(!trim_due(Some(128), 129));
+        assert!(!trim_due(Some(128), 255));
+        assert!(trim_due(Some(127), 128));
+        assert!(trim_due(Some(10), 200));
+    }
+
+    #[test]
+    fn logging_past_the_cap_keeps_each_bot_bounded_and_newest_rows() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let total = ACTIVITY_CAP + 300;
+        for n in 0..total {
+            // Interleaved bots share the rowid sequence; each must still be bounded.
+            log(&store, "a", "note", &format!("a{n}"), json!({})).unwrap();
+            log(&store, "b", "note", &format!("b{n}"), json!({})).unwrap();
+            for bot in ["a", "b"] {
+                assert!(count(&store, bot) < ACTIVITY_CAP + TRIM_EVERY, "{bot} after {n}");
+            }
+        }
+        for bot in ["a", "b"] {
+            assert!(count(&store, bot) >= ACTIVITY_CAP, "{bot}");
+            let newest: String = store.db.query_row("SELECT summary FROM bot_activity WHERE bot_id=?1 ORDER BY id DESC LIMIT 1", [bot], |r| r.get(0)).unwrap();
+            assert_eq!(newest, format!("{bot}{}", total - 1));
+            let oldest_kept: i64 = store.db.query_row("SELECT COUNT(*) FROM bot_activity WHERE bot_id=?1 AND summary=?2", params![bot, format!("{bot}0")], |r| r.get(0)).unwrap();
+            assert_eq!(oldest_kept, 0, "the oldest rows were trimmed");
+        }
+    }
+
+    fn store_due_for_trim() -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        // Rows 1..=5119 put the next insert (5120) at the start of a new block, so it trims,
+        // and there are more than ACTIVITY_CAP rows for the trim to delete.
+        store.db.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5119) INSERT INTO bot_activity(id,bot_id,kind,summary,detail,at) SELECT i,'a','note','old','{}',0 FROM n").unwrap();
+        store
+    }
+
+    #[test]
+    fn a_failed_trim_still_reports_the_saved_row() {
+        let store = store_due_for_trim();
+        store.db.execute_batch("CREATE TEMP TRIGGER block_trim BEFORE DELETE ON main.bot_activity BEGIN SELECT RAISE(ABORT,'trim blocked'); END;").unwrap();
+        log(&store, "a", "note", "new", json!({})).unwrap();
+        let saved: (i64, String) = store.db.query_row("SELECT id,summary FROM bot_activity WHERE bot_id='a' ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(saved, (5120, "new".into()));
+        assert_eq!(count(&store, "a"), 5120, "the blocked trim deleted nothing");
+        assert!(store.db.is_autocommit());
+    }
+
+    #[test]
+    fn a_failed_trim_in_transaction_keeps_outer_transaction_intact() {
+        let store = store_due_for_trim();
+        store.db.execute_batch("CREATE TEMP TRIGGER block_trim BEFORE DELETE ON main.bot_activity BEGIN SELECT RAISE(ABORT,'trim blocked'); END;").unwrap();
+        store.in_transaction(|| {
+            log(&store, "a", "note", "new", json!({})).unwrap();
+            assert!(!store.db.is_autocommit());
+            Ok(())
+        }).unwrap();
+        assert!(store.db.is_autocommit());
+        assert_eq!(activity(&store, "a", None, 1).unwrap()[0].summary, "new");
+        assert_eq!(count(&store, "a"), 5120);
+    }
+
+    #[test]
+    fn a_rolled_back_trim_in_transaction_returns_error() {
+        let store = store_due_for_trim();
+        store.db.execute_batch("CREATE TEMP TRIGGER rollback_trim BEFORE DELETE ON main.bot_activity BEGIN SELECT RAISE(ROLLBACK,'trim rollback'); END;").unwrap();
+        let error = store.in_transaction(|| {
+            let result = log(&store, "a", "note", "new", json!({}));
+            assert!(result.as_ref().unwrap_err().contains("trim rollback"));
+            result
+        }).unwrap_err();
+        assert!(error.contains("trim rollback"), "{error}");
+        assert!(store.db.is_autocommit());
+        assert_eq!(activity(&store, "a", None, 1).unwrap()[0].summary, "old");
+        assert_eq!(count(&store, "a"), 5119);
+    }
 }
 
 pub(crate) fn activity(store: &Store, bot_id: &str, before: Option<i64>, limit: i64) -> Result<Vec<Activity>> {
     let mut statement = store
         .db
-        .prepare("SELECT id,kind,summary,detail,at FROM bot_activity WHERE bot_id=?1 AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3")
+        .prepare_cached("SELECT id,kind,summary,detail,at FROM bot_activity WHERE bot_id=?1 AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3")
         .map_err(|e| e.to_string())?;
     let rows = statement
         .query_map(params![bot_id, before, limit.clamp(1, 200)], |r| {
@@ -715,7 +1142,7 @@ pub(crate) fn activity(store: &Store, bot_id: &str, before: Option<i64>, limit: 
 }
 
 pub(crate) fn memories(store: &Store, bot_id: &str) -> Result<Vec<Memory>> {
-    let mut statement = store.db.prepare("SELECT id,content,source,created_at FROM bot_memories WHERE bot_id=?1 ORDER BY created_at").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached("SELECT id,content,source,created_at FROM bot_memories WHERE bot_id=?1 ORDER BY created_at").map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([bot_id], |r| Ok(Memory { id: r.get(0)?, content: r.get(1)?, source: r.get(2)?, created_at: r.get(3)? }))
         .map_err(|e| e.to_string())?;
@@ -728,37 +1155,69 @@ pub(crate) fn remember(store: &Store, bot_id: &str, content: &str, source: &str)
     if content.is_empty() {
         return Err("A memory needs some text.".into());
     }
-    let count: i64 = store.db.query_row("SELECT COUNT(*) FROM bot_memories WHERE bot_id=?1", [bot_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let count: i64 = store.db.prepare_cached("SELECT COUNT(*) FROM bot_memories WHERE bot_id=?1").and_then(|mut statement| statement.query_row([bot_id], |r| r.get(0))).map_err(|e| e.to_string())?;
     if count >= MAX_MEMORIES {
         return Err(format!("A bot keeps up to {MAX_MEMORIES} memories. Remove some first."));
     }
-    let duplicate: Option<String> = store.db.query_row("SELECT id FROM bot_memories WHERE bot_id=?1 AND lower(content)=lower(?2)", params![bot_id, content], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let duplicate: Option<String> = store.db.prepare_cached("SELECT id FROM bot_memories WHERE bot_id=?1 AND lower(content)=lower(?2)").and_then(|mut statement| statement.query_row(params![bot_id, content], |r| r.get(0)).optional()).map_err(|e| e.to_string())?;
     if let Some(existing) = duplicate {
         return memories(store, bot_id)?.into_iter().find(|memory| memory.id == existing).ok_or_else(|| "Memory not found.".into());
     }
     let id = crate::storage::id();
     let now = crate::storage::now();
-    store.db.execute("INSERT INTO bot_memories(id,bot_id,content,source,created_at) VALUES(?1,?2,?3,?4,?5)", params![id, bot_id, content, source, now]).map_err(|e| e.to_string())?;
-    store.db.execute("UPDATE bots SET memory_version=memory_version+1 WHERE id=?1", [bot_id]).map_err(|e| e.to_string())?;
-    log(store, bot_id, "memory", &format!("Remembered: {}", content.chars().take(120).collect::<String>()), json!({"source": source}))?;
+    store.in_transaction(|| {
+        store.db.prepare_cached("INSERT INTO bot_memories(id,bot_id,content,source,created_at) VALUES(?1,?2,?3,?4,?5)").and_then(|mut statement| statement.execute(params![id, bot_id, content, source, now])).map_err(|e| e.to_string())?;
+        bump_memory_version(store, bot_id)?;
+        log(store, bot_id, "memory", &format!("Remembered: {}", content.chars().take(120).collect::<String>()), json!({"source": source}))
+    })?;
     Ok(Memory { id, content, source: source.into(), created_at: now })
 }
 
+fn bump_memory_version(store: &Store, bot_id: &str) -> Result<()> {
+    store.db.prepare_cached("UPDATE bots SET memory_version=memory_version+1 WHERE id=?1").and_then(|mut statement| statement.execute([bot_id])).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn forget(store: &Store, bot_id: &str, memory_id: &str) -> Result<()> {
-    let removed = store.db.execute("DELETE FROM bot_memories WHERE id=?1 AND bot_id=?2", params![memory_id, bot_id]).map_err(|e| e.to_string())?;
-    if removed == 0 {
-        return Err("That memory was already removed.".into());
-    }
-    store.db.execute("UPDATE bots SET memory_version=memory_version+1 WHERE id=?1", [bot_id]).map_err(|e| e.to_string())?;
-    log(store, bot_id, "memory", "Forgot a memory", json!({}))
+    store.in_transaction(|| {
+        let removed = store.db.prepare_cached("DELETE FROM bot_memories WHERE id=?1 AND bot_id=?2").and_then(|mut statement| statement.execute(params![memory_id, bot_id])).map_err(|e| e.to_string())?;
+        if removed == 0 {
+            return Err("That memory was already removed.".into());
+        }
+        bump_memory_version(store, bot_id)?;
+        log(store, bot_id, "memory", "Forgot a memory", json!({}))
+    })
 }
 
 pub(crate) fn threads(store: &Store, bot_id: &str) -> Result<Vec<Thread>> {
-    let mut statement = store.db.prepare("SELECT channel_id,external_id,session_id,updated_at FROM bot_threads WHERE bot_id=?1 ORDER BY updated_at DESC").map_err(|e| e.to_string())?;
+    let mut statement = store.db.prepare_cached("SELECT channel_id,external_id,session_id,updated_at FROM bot_threads WHERE bot_id=?1 ORDER BY updated_at DESC").map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([bot_id], |r| Ok(Thread { channel_id: r.get(0)?, external_id: r.get(1)?, session_id: r.get(2)?, updated_at: r.get(3)? }))
         .map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
+/// Every conversation the bot owns: its channel threads and the conversations `/new`
+/// detached (`bot_detached_threads`). The kill switch, Reset and Delete reach both kinds;
+/// the Conversations list stays [`threads`], which names each row by its channel.
+pub(crate) fn owned_sessions(store: &Store, bot_id: &str) -> Result<Vec<String>> {
+    let mut statement = store
+        .db
+        .prepare(
+            "SELECT session_id FROM bot_threads WHERE bot_id=?1
+             UNION ALL
+             SELECT session_id FROM bot_detached_threads WHERE bot_id=?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement.query_map([bot_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
+/// The bot's detached (`/new`) conversation rows. Nothing cascades from `bots` to them by
+/// bot, so Reset and Delete remove them in their own transaction.
+fn delete_detached(store: &Store, bot_id: &str) -> Result<()> {
+    store.db.execute("DELETE FROM bot_detached_threads WHERE bot_id=?1", [bot_id]).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The bot that owns a task, if the task is a bot conversation.
@@ -776,6 +1235,68 @@ pub(crate) fn owner_of(store: &Store, session_id: &str) -> Result<Option<(Bot, T
     }
 }
 
+/// How many team levels [`conversation_through_team`] climbs (a worker of a worker of a lead…)
+/// before it gives up with an error.
+const MAX_TEAM_DEPTH: usize = 16;
+
+/// The bot conversation a task belongs to: the thread that owns it, or the conversation that
+/// leads its team. A detached conversation (`/new`) keeps its bot but has no channel thread.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Conversation {
+    pub bot: Bot,
+    pub thread: Option<Thread>,
+}
+
+/// The bot whose Design policy applies to a task, including detached conversations and
+/// nested team workers. An unreadable owner or team chain is an error so callers fail closed.
+pub(crate) fn owner_through_team(store: &Store, session_id: &str) -> Result<Option<Bot>> {
+    Ok(conversation_through_team(store, session_id)?.map(|conversation| conversation.bot))
+}
+
+/// The conversation a task's requests are routed through: a bot thread is its own, a team
+/// worker's is the thread that leads its team, however many levels up. An unreadable owner or
+/// team chain is an error so callers fail closed.
+pub(crate) fn conversation_through_team(store: &Store, session_id: &str) -> Result<Option<Conversation>> {
+    let mut current = session_id.to_owned();
+    let mut seen = std::collections::HashSet::from([current.clone()]);
+    let mut owner = store.db.prepare(
+        "SELECT bot_id FROM bot_threads WHERE session_id=?1
+         UNION ALL SELECT bot_id FROM bot_detached_threads WHERE session_id=?1 LIMIT 1",
+    ).map_err(|e| e.to_string())?;
+    for _ in 0..MAX_TEAM_DEPTH {
+        let bot_id: Option<String> = owner.query_row([&current], |row| row.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        if let Some(bot_id) = bot_id {
+            let conversation = match owner_of(store, &current)? {
+                Some((bot, thread)) => Conversation { bot, thread: Some(thread) },
+                None => Conversation { bot: get(store, &bot_id)?, thread: None },
+            };
+            return Ok(Some(conversation));
+        }
+        match crate::architect::parent_of(store, &current)? {
+            None => return Ok(None),
+            Some(lead) if !seen.insert(lead.clone()) => {
+                return Err("The task's team chain loops.".into());
+            }
+            Some(lead) => current = lead,
+        }
+    }
+    Err("The task's team chain is too deep.".into())
+}
+
+/// Frees the channel address for /new while keeping the previous task's Design policy.
+pub(crate) fn detach_thread(store: &Store, session_id: &str) -> Result<()> {
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO bot_detached_threads(session_id,bot_id)
+         SELECT session_id,bot_id FROM bot_threads WHERE session_id=?1",
+        [session_id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM bot_threads WHERE session_id=?1", [session_id])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// The task for a conversation thread, created on first use in the bot's workspace.
 pub(crate) fn thread_session(store: &Store, bot: &Bot, channel_id: &str, external_id: &str, title: &str) -> Result<(String, bool)> {
     let existing: Option<String> = store
@@ -784,10 +1305,15 @@ pub(crate) fn thread_session(store: &Store, bot: &Bot, channel_id: &str, externa
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some(session) = existing {
-        if store.session(&session).is_ok() {
-            // A manual model pick in the bot's desktop conversation belongs to that
-            // conversation. Channel and scheduled threads still follow the bot profile.
-            sync_thread_profile(store, bot, &session, channel_id != DESKTOP)?;
+        let exists: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&session], |row| row.get(0)).map_err(|e| e.to_string())?;
+        if exists {
+            store.session(&session)?;
+            // Desktop model picks remain local; ordinary channel/schedule threads follow
+            // the bot. A SuperAgent assignment instead retains its admitted session
+            // profile, including mode and reasoning effort, across delivery/retry.
+            if channel_id != crate::superagent::CHANNEL {
+                sync_thread_profile(store, bot, &session, channel_id != DESKTOP)?;
+            }
             store.db.execute("UPDATE bot_threads SET updated_at=?2 WHERE session_id=?1", params![session, crate::storage::now()]).map_err(|e| e.to_string())?;
             return Ok((session, false));
         }
@@ -844,6 +1370,8 @@ pub struct BotDetail {
     fresh_context_each_message: bool,
     /// Extended-only; upstream local channels include their recent messages by default.
     include_shared_channel_history: bool,
+    /// Joined local channels and their Extended-only history preferences.
+    shared_channel_history: Vec<extended::SharedChannelHistoryPreference>,
     /// The local server's port, for web chat links and the WhatsApp webhook URL.
     server_port: u16,
 }
@@ -907,7 +1435,7 @@ pub(crate) fn summaries(store: &Store) -> Result<Vec<BotSummary>> {
         .map(|bot| {
             let desktop_session = store
                 .db
-                .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2", params![bot.id, DESKTOP], |r| r.get(0))
+                .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2 AND external_id=?3", params![bot.id, DESKTOP, DESKTOP], |r| r.get(0))
                 .optional()
                 .map_err(|e| e.to_string())?;
             let last_message = match desktop_session.as_deref() { Some(session) => last_message(store, session)?, None => None };
@@ -925,7 +1453,7 @@ pub async fn bots_list(state: State<'_, AppState>) -> Result<Vec<BotSummary>> {
 #[tauri::command]
 pub async fn bot_desktop_thread(app: tauri::AppHandle, state: State<'_, AppState>, bot_id: String) -> Result<String> {
     let (session, created) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         let bot = get(&store, &bot_id)?;
         thread_session(&store, &bot, DESKTOP, DESKTOP, &format!("{} · You", bot.name))?
     };
@@ -949,6 +1477,7 @@ pub async fn bot_detail(state: State<'_, AppState>, bot_id: String) -> Result<Bo
         rules: guard::rules(&store, &bot_id)?,
         fresh_context_each_message: extended::enabled(&store, &bot_id)?,
         include_shared_channel_history: extended::include_shared_channel_history(&store, &bot_id)?,
+        shared_channel_history: extended::channel_history_preferences(&store, &bot_id)?,
         server_port: channels::http::port(),
     })
 }
@@ -964,6 +1493,7 @@ pub async fn bot_create(app: tauri::AppHandle, window: tauri::WebviewWindow, sta
 #[tauri::command]
 pub async fn bot_update(app: tauri::AppHandle, window: tauri::WebviewWindow, state: State<'_, AppState>, bot_id: String, input: BotInput) -> Result<Bot> {
     guard_main(&window)?;
+    let _mode_gate = crate::task_mode_gate::write();
     let bot = update(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id, &input)?;
     let _ = app.emit("bots-changed", ());
     Ok(bot)
@@ -993,7 +1523,9 @@ pub async fn bot_set_paused(app: tauri::AppHandle, window: tauri::WebviewWindow,
 pub async fn bot_reset(app: tauri::AppHandle, window: tauri::WebviewWindow, state: State<'_, AppState>, bot_id: String) -> Result<Bot> {
     guard_main(&window)?;
     gateway::stop_bot(&app, &bot_id).await;
-    let bot = reset(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id)?;
+    let mut cleanup = ColdCleanup::default();
+    let bot = cleanup.reset(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id)?;
+    drop(cleanup);
     let _ = app.emit("bot-shared-channel-changed", json!({}));
     let _ = app.emit("bots-changed", ());
     let _ = app.emit("sessions-changed", ());
@@ -1005,7 +1537,9 @@ pub async fn bot_delete(app: tauri::AppHandle, window: tauri::WebviewWindow, sta
     guard_main(&window)?;
     gateway::stop_bot(&app, &bot_id).await;
     channels::stop_bot_channels(&app, &bot_id).await;
-    delete(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id)?;
+    let mut cleanup = ColdCleanup::default();
+    cleanup.delete(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id)?;
+    drop(cleanup);
     let _ = app.emit("bot-shared-channel-changed", json!({}));
     let _ = app.emit("bots-changed", ());
     let _ = app.emit("sessions-changed", ());
@@ -1038,64 +1572,468 @@ pub async fn bot_project_ids(state: State<'_, AppState>) -> Result<Vec<String>> 
 
 /// Sends a message to the bot from the desktop app, in its desktop conversation.
 #[tauri::command]
-pub async fn bot_message(app: tauri::AppHandle, bot_id: String, text: String, image_ids: Option<Vec<String>>, moodboard_ids: Option<Vec<String>>, force_queue: Option<bool>) -> Result<String> {
-    gateway::deliver_with_queue(&app, gateway::Inbound { bot_id, channel_id: DESKTOP.into(), thread: DESKTOP.into(), sender_id: DESKTOP.into(), sender_name: "You".into(), text, trusted: true, image_ids, moodboard_ids }, force_queue.unwrap_or(false)).await
+pub async fn bot_message(
+    app: tauri::AppHandle,
+    bot_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    moodboard_ids: Option<Vec<String>>,
+    force_queue: Option<bool>,
+) -> Result<String> {
+    gateway::deliver_with_queue(
+        &app,
+        gateway::Inbound {
+            bot_id,
+            channel_id: DESKTOP.into(),
+            thread: DESKTOP.into(),
+            sender_id: DESKTOP.into(),
+            sender_name: "You".into(),
+            text,
+            trusted: true,
+            image_ids,
+            moodboard_ids,
+        },
+        force_queue.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
-pub async fn bot_set_capabilities(app: tauri::AppHandle, window: tauri::WebviewWindow, state: State<'_, AppState>, bot_id: String, skills: Vec<String>, mcp: Vec<String>) -> Result<Bot> {
+pub async fn bot_set_capabilities(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    bot_id: String,
+    skills: Vec<String>,
+    mcp: Vec<String>,
+) -> Result<Bot> {
     guard_main(&window)?;
-    let bot = set_capabilities(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id, &skills, &mcp)?;
+    let bot = set_capabilities(
+        &*state.store.lock().map_err(|e| e.to_string())?,
+        &bot_id,
+        &skills,
+        &mcp,
+    )?;
     let _ = app.emit("bots-changed", ());
     Ok(bot)
 }
 
 /// Starts an ordinary task with a bot (or none). The window then applies the bot's harness and model.
 #[tauri::command]
-pub async fn bot_assign_task(window: tauri::WebviewWindow, state: State<'_, AppState>, session_id: String, bot_id: Option<String>) -> Result<Option<Bot>> {
+pub async fn bot_assign_task(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: String,
+    bot_id: Option<String>,
+) -> Result<Option<Bot>> {
     guard_main(&window)?;
-    assign_task(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, bot_id.as_deref())
+    assign_task(
+        &*state.store.lock().map_err(|e| e.to_string())?,
+        &session_id,
+        bot_id.as_deref(),
+    )
 }
 
 #[tauri::command]
-pub async fn bot_task_links(state: State<'_, AppState>) -> Result<std::collections::HashMap<String, String>> {
+pub async fn bot_task_links(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, String>> {
     task_links(&*state.store.lock().map_err(|e| e.to_string())?)
 }
 
 /// The brief a bot task's next message carries, or nothing when the task has no bot or has
 /// seen this version. Skills are the bot's plus the project's, deduplicated by id; the bot's
 /// ride in the prompt, so nothing is written into a checkout other tasks may share.
-pub(crate) fn task_brief(store: &Store, library: Option<&crate::skills::Library>, session_id: &str) -> Result<Option<String>> {
-    let Some((bot, seen)) = task_bot(store, session_id)? else { return Ok(None) };
+/// The app goes through `task_brief_shared`; this form serves tests on a bare store.
+#[cfg(test)]
+/// The app goes through `task_brief_shared`; this form serves tests on a bare store.
+#[cfg(test)]
+pub(crate) fn task_brief(
+    store: &Store,
+    library: Option<&crate::skills::Library>,
+    session_id: &str,
+) -> Result<Option<String>> {
+    task_brief_with(store, library, session_id, || {
+        crate::skill_manager::disabled_for(session_id)
+    })
+}
+
+/// `task_brief` for the app's shared store: the session's switched-off skills are read (a
+/// settings file and the database) with the store unlocked, so other commands are never kept
+/// waiting on that I/O. Nothing is read when the task has no brief due.
+fn task_brief_shared(
+    store: &std::sync::Mutex<Store>,
+    library: Option<&crate::skills::Library>,
+    session_id: &str,
+    disabled: impl FnOnce() -> std::collections::BTreeSet<String>,
+) -> Result<Option<String>> {
+    let due = {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        task_bot(&store, session_id)?.is_some_and(|(bot, seen)| seen != bot.memory_version)
+    };
+    if !due {
+        return Ok(None);
+    }
+    let disabled = disabled();
+    let store = store.lock().map_err(|e| e.to_string())?;
+    task_brief_with(&store, library, session_id, || disabled)
+}
+
+/// `disabled` gives the session's switched-off skills (All projects and its project): they are
+/// neither inlined nor announced as installed.
+fn task_brief_with(
+    store: &Store,
+    library: Option<&crate::skills::Library>,
+    session_id: &str,
+    disabled: impl FnOnce() -> std::collections::BTreeSet<String>,
+) -> Result<Option<String>> {
+    let Some((bot, seen)) = task_bot(store, session_id)? else {
+        return Ok(None);
+    };
     if seen == bot.memory_version {
         return Ok(None);
     }
     let task = store.session(session_id)?;
     let root = store.workspace_root(&task.project_id, Some(session_id))?;
-    let project = library.map(|l| l.project_active(&task.provider, &root)).unwrap_or_default();
-    let resolved = crate::skills::scoped::resolve(&bot.skills, &project);
+    let project = library
+        .map(|l| l.project_active(&task.provider, &root))
+        .unwrap_or_default();
+    let mut resolved = crate::skills::scoped::resolve(&bot.skills, &project);
+    let disabled = disabled();
+    let mut skipped = Vec::new();
+    if let Some(library) = library {
+        let ids: Vec<String> = resolved.iter().map(|r| r.id.clone()).collect();
+        let (kept, off) = library.without_switched_off(&ids, &disabled);
+        resolved.retain(|r| kept.contains(&r.id));
+        skipped = off;
+    }
     let files = crate::skills::scoped::has_skill_folder(&task.provider);
     // Harnesses with skill folders already read the project's; the rest get every skill as text.
-    let inline: Vec<String> = resolved.iter().filter(|r| !files || r.provenance == "bot").map(|r| r.id.clone()).collect();
-    let installed: Vec<String> = resolved.iter().filter(|r| files && r.provenance != "bot").map(|r| format!("{} ({})", r.id, if r.provenance == "both" { "bot and project" } else { "project" })).collect();
-    let (text, skipped) = library.map(|l| l.prompt_text(&inline)).unwrap_or_default();
+    let inline: Vec<String> = resolved
+        .iter()
+        .filter(|r| !files || r.provenance == "bot")
+        .map(|r| r.id.clone())
+        .collect();
+    let installed: Vec<String> = resolved
+        .iter()
+        .filter(|r| files && r.provenance != "bot")
+        .map(|r| {
+            format!(
+                "{} ({})",
+                r.id,
+                if r.provenance == "both" {
+                    "bot and project"
+                } else {
+                    "project"
+                }
+            )
+        })
+        .collect();
+    let (text, more) = library
+        .map(|l| l.prompt_text_filtered(&inline, &disabled))
+        .unwrap_or_default();
+    skipped.extend(more);
     let memories = memories(store, &bot.id)?;
-    store.db.execute("UPDATE bot_tasks SET brief_version=?2 WHERE session_id=?1", params![session_id, bot.memory_version]).map_err(|e| e.to_string())?;
-    Ok(Some(format!("{}{}", brief::compose(&bot, &memories, brief::TASK, ""), brief::skills(&text, &installed, &skipped))))
+    store
+        .db
+        .execute(
+            "UPDATE bot_tasks SET brief_version=?2 WHERE session_id=?1",
+            params![session_id, bot.memory_version],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(Some(format!(
+        "{}{}",
+        brief::compose(&bot, &memories, brief::TASK, ""),
+        brief::skills(&text, &installed, &skipped)
+    )))
 }
 
 #[tauri::command]
-pub async fn bot_task_brief(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<Option<String>> {
+pub async fn bot_task_brief(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<String>> {
     let library = crate::skills::library(&app).ok();
-    task_brief(&*state.store.lock().map_err(|e| e.to_string())?, library.as_ref(), &session_id)
+    let store = state.store.clone();
+    crate::blocking(move || {
+        task_brief_shared(&store, library.as_ref(), &session_id, || {
+            crate::skill_manager::disabled_for(&session_id)
+        })
+    })
+    .await
+}
+
+/// Settle old assignments before any work can start. Cache errors too: retrying deferred
+/// recovery after the window opens could mark this launch's assignments as interrupted.
+pub(crate) fn recover_at_startup(store: &Store) -> Result<()> {
+    store
+        .bot_startup_recovery
+        .get_or_init(|| startup_prepare(store))
+        .clone()
+}
+
+/// Prepares the bot schema and recovers interrupted deliveries before startup.
+pub(crate) fn startup_prepare(store: &Store) -> Result<()> {
+    let db = &store.db;
+    let run_upgrade = || {
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|error| format!("Could not read the schema version: {error}"))?;
+        if version > crate::storage::SCHEMA_VERSION {
+            return Ok(());
+        }
+        upgrade(db)
+    };
+    let upgraded = crate::storage::with_migration_pragmas(db, true, || {
+        store.in_transaction_immediate(run_upgrade)
+    });
+    if let Err(error) = upgraded {
+        eprintln!("Could not upgrade the bots table: {error}");
+    }
+    shared_channels::reconcile_in_progress(store)?;
+    collaboration::reconcile_unsent_requests(store)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    struct TestDatabase(PathBuf);
+    impl Drop for TestDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn store_with_interrupted_delivery() -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        // The recovery SQL only needs these delivery fields. Disable foreign keys
+        // while building the fixture so we can simulate a legacy bots table.
+        store.db.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO bot_shared_channel_deliveries
+               (id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+             VALUES('delivery','channel','message','bot','task','in_progress',1,1);
+             PRAGMA foreign_keys=ON;",
+        ).unwrap();
+        store
+    }
+
+    fn assert_delivery_reconciled(store: &Store) {
+        let status: String = store.db.query_row(
+            "SELECT status FROM bot_shared_channel_deliveries WHERE id='delivery'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn v25_without_a_bots_table_migrates_bot_profile_columns() {
+        let path = TestDatabase(std::env::temp_dir().join(format!("pandacode-bots-{}.db", crate::storage::id())));
+        let db = rusqlite::Connection::open(&path.0).unwrap();
+        db.execute_batch(include_str!("storage/fixtures/stock-v25.sql")).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE IF EXISTS bot_tasks; DROP TABLE bots;").unwrap();
+        drop(db);
+
+        let store = Store::open(&path.0).unwrap();
+        for column in ["soul", "skills", "mcp"] {
+            assert!(has_bot_column(&store.db, column).unwrap(), "missing bots.{column}");
+        }
+        store.db.prepare("SELECT session_id,bot_id,brief_version FROM bot_tasks").unwrap();
+        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, crate::storage::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v25_with_partial_bot_activity_migrates_bot_profile_columns() {
+        let path = TestDatabase(std::env::temp_dir().join(format!("pandacode-bots-{}.db", crate::storage::id())));
+        let db = rusqlite::Connection::open(&path.0).unwrap();
+        db.execute_batch(include_str!("storage/fixtures/stock-v25.sql")).unwrap();
+        db.execute_batch(
+            "DROP TABLE bot_activity;
+             CREATE TABLE bot_activity(id INTEGER PRIMARY KEY, kind TEXT);
+             INSERT INTO bot_activity VALUES(1,'legacy');
+             DROP TABLE IF EXISTS bot_tasks;",
+        ).unwrap();
+        drop(db);
+
+        let store = Store::open(&path.0).unwrap();
+        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, crate::storage::SCHEMA_VERSION);
+        for column in ["soul", "skills", "mcp"] {
+            assert!(has_bot_column(&store.db, column).unwrap(), "missing bots.{column}");
+        }
+        store.db.prepare("SELECT session_id,bot_id,brief_version FROM bot_tasks").unwrap();
+        let kind: String = store.db.query_row("SELECT kind FROM bot_activity WHERE id=1", [], |row| row.get(0)).unwrap();
+        assert_eq!(kind, "legacy");
+    }
+
+    #[test]
+    fn startup_prepare_restores_steady_storage_pragmas() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch(
+            "DROP INDEX bots_project;
+             PRAGMA temp_store=FILE;
+             PRAGMA cache_size=-65536;",
+        ).unwrap();
+
+        startup_prepare(&store).unwrap();
+
+        let temp_store: i64 = store.db.pragma_query_value(None, "temp_store", |row| row.get(0)).unwrap();
+        let cache_size: i64 = store.db.pragma_query_value(None, "cache_size", |row| row.get(0)).unwrap();
+        assert_eq!((temp_store, cache_size), (2, -8192));
+        assert!(store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='bots_project')",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+    }
+
+    #[test]
+    fn startup_prepare_keeps_published_drafts_in_sidebar_order() {
+        let path = TestDatabase(std::env::temp_dir().join(format!("pandacode-bots-{}.db", crate::storage::id())));
+        let store = Store::open(&path.0).unwrap();
+        store.db.execute_batch(
+            "INSERT INTO projects(id,name,path) VALUES('project','Project','/project');
+             INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,draft,sidebar_order)
+             VALUES('ranked','project','Ranked','codex','default','ask','idle',1,1,0,0),
+                   ('draft','project','Draft','codex','default','ask','idle',2,2,1,NULL);",
+        ).unwrap();
+        drop(store);
+
+        let store = Store::open(&path.0).unwrap();
+        startup_prepare(&store).unwrap();
+        store.db.execute("UPDATE sessions SET draft=0 WHERE id='draft'", []).unwrap();
+        let rank = |id| store.db.query_row(
+            "SELECT sidebar_order FROM sessions WHERE id=?1",
+            [id],
+            |row| row.get::<_, Option<i64>>(0),
+        ).unwrap();
+        assert_eq!((rank("draft"), rank("ranked")), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn startup_prepare_checks_schema_after_waiting_for_the_writer() {
+        thread_local! {
+            static MIGRATION: std::cell::RefCell<Option<rusqlite::Connection>> = const {
+                std::cell::RefCell::new(None)
+            };
+        }
+
+        let path = TestDatabase(std::env::temp_dir().join(format!("pandacode-bots-{}.db", crate::storage::id())));
+        let mut store = Store::open(&path.0).unwrap();
+        let writer = rusqlite::Connection::open(&path.0).unwrap();
+        writer.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             BEGIN IMMEDIATE;
+             DROP TABLE bots;
+             CREATE TABLE bots(id TEXT PRIMARY KEY, project_id TEXT, future_profile BLOB);
+             PRAGMA user_version=73;",
+        ).unwrap();
+        MIGRATION.with(|migration| migration.replace(Some(writer)));
+        // Commit on the first attempt to acquire the writer lock, then let SQLite retry.
+        store.db.busy_handler(Some(|_| {
+            MIGRATION.with(|migration| {
+                migration.take().is_some_and(|writer| writer.execute_batch("COMMIT").is_ok())
+            })
+        })).unwrap();
+
+        assert_eq!(startup_prepare(&store), Ok(()));
+        let (version, columns, has_project_index): (i64, i64, bool) = store.db.query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version),
+                    (SELECT count(*) FROM pragma_table_info('bots')),
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE name='bots_project')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!((version, columns, has_project_index), (73, 3, false));
+    }
+
+    #[test]
+    fn startup_prepare_reconciles_deliveries_even_when_optional_index_is_blocked() {
+        let store = store_with_interrupted_delivery();
+        store.db.execute_batch(
+            "DROP INDEX IF EXISTS bot_activity_model_switch;
+             CREATE TABLE bot_activity_model_switch(id INTEGER);
+             DROP INDEX IF EXISTS bots_project;",
+        ).unwrap();
+
+        assert_eq!(startup_prepare(&store), Ok(()));
+        assert_delivery_reconciled(&store);
+        assert!(store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='bots_project')",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+    }
+
+    #[test]
+    fn startup_prepare_preserves_newer_schema_and_rolls_back_failed_upgrade() {
+        let store = store_with_interrupted_delivery();
+        store.db.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP TABLE bots;
+             CREATE TABLE bots(id TEXT PRIMARY KEY);
+             PRAGMA foreign_keys=ON;
+             PRAGMA user_version=73;",
+        ).unwrap();
+        assert_eq!(startup_prepare(&store), Ok(()));
+        assert_delivery_reconciled(&store);
+        let columns: i64 = store.db.query_row(
+            "SELECT count(*) FROM pragma_table_info('bots')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(columns, 1);
+
+        // Drop a table outside the recovery queries so we can verify both rollback
+        // and successful reconciliation against the surviving delivery tables.
+        store.db.pragma_update(None, "user_version", crate::storage::SCHEMA_VERSION).unwrap();
+        store.db.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP TABLE bots;
+             CREATE VIEW bots AS SELECT 'b' AS id;
+             PRAGMA foreign_keys=ON;
+             DROP TABLE bot_memories;
+             DROP INDEX IF EXISTS bot_activity_model_switch;
+             UPDATE bot_shared_channel_deliveries SET status='in_progress';",
+        ).unwrap();
+        assert_eq!(startup_prepare(&store), Ok(()));
+        assert_delivery_reconciled(&store);
+        assert!(!store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('bot_memories','bot_activity_model_switch'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap());
+    }
 }
 
 /// Starts the scheduler and channel connections once the app is ready.
 pub(crate) fn start(app: &tauri::AppHandle) {
     // Before the scheduler or any window reads a bot, so older databases have the profile columns.
-    let upgraded = app.state::<AppState>().store.lock().map_err(|e| e.to_string()).and_then(|store| { upgrade(&store.db)?; shared_channels::reconcile_in_progress(&store) });
-    if let Err(error) = upgraded {
-        eprintln!("Could not upgrade the bots table: {error}");
+    let prepared = app
+        .state::<AppState>()
+        .store
+        .lock()
+        .map_err(|e| e.to_string())
+        .and_then(|store| recover_at_startup(&store));
+    if let Err(error) = prepared {
+        eprintln!("Could not prepare bots at startup: {error}");
+    } else {
+        if let Ok(store) = app.state::<AppState>().store.lock() {
+            if let Ok(library) = crate::skills::library(app) {
+                if let Err(error) = crate::skills::reviewer::cleanup_orphaned(&library, &store) {
+                    eprintln!("Could not reclaim orphaned Council reviewer snapshots: {error}");
+                }
+            }
+        }
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            collaboration::resume_callbacks(&app).await;
+            shared_channels::resume_post_acceptance_issues(&app).await;
+        });
     }
     schedule::start(app.clone());
     channels::start_all(app.clone());
@@ -1113,24 +2051,200 @@ pub(crate) async fn pause_all(app: &tauri::AppHandle) {
     }
 }
 
+/// A Shared Channel Council delivery is not finished merely because the latest
+/// harness turn ended. Only the matching native Council terminal verdict can
+/// authorize a final reply. Ordinary bot conversations retain per-turn delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelCouncilOutcome {
+    Ordinary,
+    Waiting,
+    Approved,
+    Denied(&'static str),
+}
+
+pub(crate) fn team_state(store: &Store, session_id: &str) -> Result<Option<String>> {
+    Ok(crate::architect::load(store, session_id)?.map(|team| team.status))
+}
+
+pub(crate) fn channel_council_outcome(store: &Store, session_id: &str) -> Result<ChannelCouncilOutcome> {
+    let (required, delivery_id): (i64, Option<String>) = store.db.query_row(
+        "SELECT COUNT(*),MIN(d.id) FROM bot_shared_channel_deliveries d
+         JOIN extended_channel_council_required_deliveries r ON r.delivery_id=d.id
+         WHERE d.session_id=?1 AND d.status IN ('queued','in_progress')",
+        [session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|error| error.to_string())?;
+    match (required, delivery_id) {
+        (0, _) => Ok(ChannelCouncilOutcome::Ordinary),
+        (1, Some(id)) => channel_council_outcome_for_delivery(store, session_id, &id),
+        _ => Ok(ChannelCouncilOutcome::Waiting),
+    }
+}
+
+fn channel_council_outcome_for_delivery(
+    store: &Store, session_id: &str, delivery_id: &str,
+) -> Result<ChannelCouncilOutcome> {
+    let delivery: Option<(String, Option<String>)> = store.db.query_row(
+        "SELECT d.message_id,c.artifact_revision FROM bot_shared_channel_deliveries d
+         JOIN extended_channel_council_required_deliveries r ON r.delivery_id=d.id
+         LEFT JOIN extended_channel_council_deliveries c ON c.delivery_id=d.id
+             AND c.channel_id=d.channel_id AND c.source_message_id=d.message_id
+             AND c.executor_bot_id=d.bot_id
+             AND EXISTS(SELECT 1 FROM bot_threads t
+                 WHERE t.session_id=d.session_id AND t.bot_id=d.bot_id AND t.channel_id='desktop'
+                   AND t.external_id='channel-council:' || d.id)
+         WHERE d.id=?1 AND d.session_id=?2 AND d.status IN ('queued','in_progress')",
+        params![delivery_id,session_id], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional().map_err(|error| error.to_string())?;
+    let Some((original, frozen)) = delivery else { return Ok(ChannelCouncilOutcome::Ordinary) };
+    let Some(frozen) = frozen else {
+        return Ok(ChannelCouncilOutcome::Denied("Council delivery is missing its matching native cycle."));
+    };
+    if !shared_channels::council_scope_active(store, delivery_id)? {
+        return Ok(ChannelCouncilOutcome::Denied("Council delivery channel or executor is no longer available."));
+    }
+    let Some(team) = crate::architect::load(store, session_id)? else {
+        return Ok(ChannelCouncilOutcome::Denied("Council delivery has no native team."));
+    };
+    let Some(config) = team.config.council.as_ref() else {
+        return Ok(ChannelCouncilOutcome::Denied("Council was removed from the delivery."));
+    };
+    let requested = shared_channels::council_request(store, &original)?;
+    if requested.is_none_or(|request| request.council != *config) {
+        return Ok(ChannelCouncilOutcome::Denied("Council settings changed after the channel message was authorized."));
+    }
+    if frozen != format!("cycle:{}",team.council_since) {
+        return Ok(ChannelCouncilOutcome::Waiting);
+    }
+    match team.status.as_str() {
+        "completed" if !crate::architect::council_evidence_is_current(store, &team) =>
+            Ok(ChannelCouncilOutcome::Denied("Council evidence changed after the last native review.")),
+        "completed" => match team.council_status.as_ref() {
+            Some(status) if status.state == "passed" && !status.stale
+                && crate::architect::verified_council_pass(store, &team) => Ok(ChannelCouncilOutcome::Approved),
+            Some(status) if status.state == "limit" => Ok(ChannelCouncilOutcome::Waiting),
+            Some(status) if status.state == "accepted" && !status.stale => {
+                let proof: Option<(String, i64, i64, i64)> = store.db.query_row(
+                    "SELECT a.cycle_id,a.council_since,a.dispatch_revision,a.changed_at
+                     FROM extended_channel_council_acceptances a
+                     JOIN extended_channel_council_deliveries c ON c.delivery_id=a.delivery_id
+                     JOIN bot_shared_channel_deliveries d ON d.id=a.delivery_id
+                     WHERE d.id=?1 AND d.status='in_progress' AND a.cycle_id=c.cycle_id
+                       AND a.actor='local_user'",
+                    [delivery_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+                ).optional().map_err(|error| error.to_string())?;
+                if proof.is_some_and(|(_, since, revision, changed)| {
+                    team.council_accepted == Some(since) && team.council_since == since
+                        && team.dispatch_revision as i64 == revision && team.changed_at == changed
+                }) { Ok(ChannelCouncilOutcome::Approved) }
+                else { Ok(ChannelCouncilOutcome::Waiting) }
+            },
+            Some(status) if status.state == "accepted" => Ok(ChannelCouncilOutcome::Waiting),
+            _ => Ok(ChannelCouncilOutcome::Denied("Council has no verified, current passing review.")),
+        },
+        // Store::open intentionally interrupts native running/waiting teams.
+        // This is a recoverable pause, NOT a failed Council verdict, but only
+        // when the task was interrupted by restart and not stopped by the user.
+        "interrupted" => {
+            let recoverable: bool = store.db.query_row(
+                "SELECT restart_interrupted=1 AND stop_requested=0
+                 FROM sessions WHERE id=?1 AND status='interrupted'",
+                [session_id], |row| row.get(0),
+            ).optional().map_err(|error| error.to_string())?.unwrap_or(false);
+            Ok(if recoverable { ChannelCouncilOutcome::Waiting }
+                else { ChannelCouncilOutcome::Denied("Council team ended without approval.") })
+        },
+        "failed" | "stopped" => Ok(ChannelCouncilOutcome::Denied("Council team ended without approval.")),
+        _ => Ok(ChannelCouncilOutcome::Waiting),
+    }
+}
+
 /// Called when any task's run ends; replies for bot conversations go back to their channel.
 pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool) {
+    defer_run_finished(app, session_id, successful, None);
+}
+
+pub(crate) fn run_finished_with_desktop_epoch(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    successful: bool,
+    epoch: crate::tray::OpenEpoch,
+) {
+    defer_run_finished(app, session_id, successful, Some(epoch));
+}
+
+fn defer_run_finished(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    successful: bool,
+    desktop_epoch: Option<crate::tray::OpenEpoch>,
+) {
     let app = app.clone();
     let session_id = session_id.to_owned();
     tauri::async_runtime::spawn(async move {
+        // A native callback retains its original desktop admission; a reopened
+        // window or an ordinary callback cannot grant a new one.
+        let state = app.state::<AppState>();
+        match gateway::settle_native_turn(&state.store, &session_id, successful, desktop_epoch) {
+            Ok(false) if desktop_epoch.is_none() => {}
+            Ok(true) => {
+                gateway::turn_ended(&session_id);
+                if successful { failover::completed(&session_id); }
+                else { failover::cancel(&session_id); }
+                let _ = app.emit("bots-changed", ());
+                return;
+            }
+            Ok(false) => return,
+            Err(error) => {
+                eprintln!("Native callback ownership or settlement could not be verified: {error}");
+                return;
+            }
+        }
+        let gate = app.state::<AppState>().store.lock().ok()
+            .and_then(|store| channel_council_outcome(&store, &session_id).ok())
+            .unwrap_or(ChannelCouncilOutcome::Waiting);
+        if gate == ChannelCouncilOutcome::Waiting {
+            // An intermediate lead turn cannot drain the queue or emit a callback.
+            return;
+        }
         let reply = app.state::<AppState>().store.lock().ok()
             .and_then(|store| shared_channels::latest_reply(&store, &session_id).ok())
             .unwrap_or_default();
-        if gateway::run_finished(&app, &session_id, successful).await {
-            shared_channels::run_finished(&app, &session_id, successful, &reply).await;
+        let denied = matches!(gate, ChannelCouncilOutcome::Denied(_));
+        // Terminal Council denial is not a provider failure requiring failover.
+        let settled = gateway::run_finished(&app, &session_id, successful || denied, desktop_epoch).await;
+        // Native assignments only settle through their Ticket. A tagged result
+        // does not own ordinary shared-channel delivery or an external callback.
+        if settled && desktop_epoch.is_none() {
+            shared_channels::run_finished(&app, &session_id, successful && !denied, &reply).await;
         }
     });
 }
 
 /// Called when a run asks for approval; bot conversations forward it to their channel.
-pub(crate) fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str) {
+/// `lasting_only`: approving would grant a lasting permission, so no allow rule answers it.
+/// `design_approval_required`: the host requires approval for this individual Design write.
+pub(crate) fn approval_requested(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+    lasting_only: bool,
+    design_approval_required: bool,
+) {
     let (app, session_id, request_id, text) = (app.clone(), session_id.to_owned(), request_id.to_owned(), text.to_owned());
-    tauri::async_runtime::spawn(async move { gateway::approval_requested(&app, &session_id, &request_id, &text).await });
+    tauri::async_runtime::spawn(async move {
+        gateway::approval_requested(&app, &session_id, &request_id, &text, lasting_only, design_approval_required).await;
+    });
+}
+
+/// The run withdrew these approvals (its pooled account changed): bot conversations stop
+/// waiting on them (`gateway::approvals_withdrawn`).
+pub(crate) fn approvals_withdrawn(session_id: &str, request_ids: &[String]) {
+    gateway::approvals_withdrawn(session_id, request_ids);
+}
+
+pub(crate) fn forget_run_approvals(session_id: &str, run_id: &str) {
+    gateway::forget_run_approvals(session_id, run_id);
 }
 
 /// Logs activity from async code without holding the store lock across an await.
@@ -1139,5 +2253,209 @@ pub(crate) fn note(app: &tauri::AppHandle, bot_id: &str, kind: &str, summary: &s
     let result = state.store.lock().map_err(|e| e.to_string()).and_then(|store| log(&store, bot_id, kind, summary, detail));
     if let Err(error) = result {
         eprintln!("Could not record bot activity: {error}");
+    }
+}
+
+#[cfg(test)]
+mod skill_switch_tests {
+    use super::*;
+
+    fn library(root: &std::path::Path, names: &[&str]) -> crate::skills::Library {
+        let library = crate::skills::Library::new(root.join("library"), root.join("home"));
+        let source = || crate::skills::Source {
+            kind: "folder".into(),
+            location: "x".into(),
+            git_ref: None,
+            commit: None,
+        };
+        for name in names {
+            library
+                .import(
+                    crate::skills::Kind::Skill,
+                    vec![(
+                        "SKILL.md".into(),
+                        format!("---\nname: {name}\ndescription: {name} things\n---\nDo {name}.\n")
+                            .into_bytes(),
+                    )],
+                    name,
+                    source(),
+                )
+                .unwrap();
+        }
+        library
+    }
+
+    #[test]
+    fn bots_task_brief_leaves_out_skills_switched_off_for_the_session() {
+        let root =
+            std::env::temp_dir().join(format!("pandacode-bot-switch-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let library = library(&root, &["review", "lint", "keep"]);
+        let checkout = root.join("project");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let project = store.add_project(&checkout).unwrap();
+        let main = store.workspace_root(&project.id, None).unwrap();
+        for (id, harness) in [("lint", "claude"), ("keep", "claude")] {
+            library
+                .activate(
+                    id,
+                    harness,
+                    crate::skills::Scope::Project,
+                    Some(&main),
+                    false,
+                )
+                .unwrap();
+        }
+        let input = BotInput {
+            name: "Scout".into(),
+            role: "r".into(),
+            instructions: "i".into(),
+            provider: "claude".into(),
+            model: "default".into(),
+            mode: "ask".into(),
+            ..Default::default()
+        };
+        let bot = create(&store, &input, &root).unwrap();
+        let bot = set_capabilities(&store, &bot.id, &["review".into()], &[]).unwrap();
+        let task = store
+            .create_session(&project.id, "claude", "default", "ask")
+            .unwrap();
+        assign_task(&store, &task.id, Some(&bot.id)).unwrap();
+        let off = std::collections::BTreeSet::from(["review".to_string(), "lint".to_string()]);
+        let brief = task_brief_with(&store, Some(&library), &task.id, || off)
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        // Neither inlined (bot skill) nor announced as installed (project skill)…
+        assert!(!brief.contains("Do review."), "{brief}");
+        assert!(!brief.contains("lint (project)"), "{brief}");
+        // …while skills that are on still are, and the brief says why the others are missing.
+        assert!(brief.contains("keep (project)"), "{brief}");
+        assert!(
+            brief.contains("review is off in Skills.") && brief.contains("lint is off in Skills."),
+            "{brief}"
+        );
+    }
+
+    #[test]
+    fn bots_task_brief_reads_switched_off_skills_with_the_store_unlocked() {
+        let root =
+            std::env::temp_dir().join(format!("pandacode-bot-unlocked-{}", crate::storage::id()));
+        let checkout = root.join("project");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&checkout).unwrap();
+        let input = BotInput {
+            name: "Scout".into(),
+            role: "r".into(),
+            instructions: "i".into(),
+            provider: "claude".into(),
+            model: "default".into(),
+            mode: "ask".into(),
+            ..Default::default()
+        };
+        let bot = create(&store, &input, &root).unwrap();
+        let plain = store
+            .create_session(&project.id, "claude", "default", "ask")
+            .unwrap();
+        let task = store
+            .create_session(&project.id, "claude", "default", "ask")
+            .unwrap();
+        assign_task(&store, &task.id, Some(&bot.id)).unwrap();
+        let store = std::sync::Mutex::new(store);
+        let never = || -> std::collections::BTreeSet<String> {
+            panic!("switches are read only when a brief is due")
+        };
+        // No bot, no brief, no switch I/O.
+        assert_eq!(
+            task_brief_shared(&store, None, &plain.id, never).unwrap(),
+            None
+        );
+        let mut read = false;
+        let brief = task_brief_shared(&store, None, &task.id, || {
+            read = true;
+            assert!(
+                store.try_lock().is_ok(),
+                "the store is locked during switch I/O"
+            );
+            Default::default()
+        })
+        .unwrap();
+        assert!(read && brief.is_some());
+        // The brief goes once; the next message reads nothing.
+        assert_eq!(
+            task_brief_shared(&store, None, &task.id, never).unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod team_owner_tests {
+    use super::*;
+
+    struct Fixture {
+        store: Store,
+        root: std::path::PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-team-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        Fixture { store: Store::open(std::path::Path::new(":memory:")).unwrap(), root }
+    }
+
+    fn worker_of(store: &Store, project_id: &str, lead: &str, worker_id: &str) -> String {
+        let worker = store.create_session(project_id, "claude", "default", "full").unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",
+                params![lead, worker_id, worker.id],
+            )
+            .unwrap();
+        worker.id
+    }
+
+    #[test]
+    fn a_bots_team_workers_resolve_to_the_bot_through_their_lead() {
+        let f = fixture();
+        let input = BotInput { name: "Scout".into(), role: "Designer".into(), instructions: "Be brief.".into(), provider: "claude".into(), model: "default".into(), mode: "full".into(), ..Default::default() };
+        let bot = create(&f.store, &input, &f.root).unwrap();
+        let (lead, _) = thread_session(&f.store, &bot, "web", "thread-1", "Design").unwrap();
+        let worker = worker_of(&f.store, &bot.project_id, &lead, "w1");
+        let nested = worker_of(&f.store, &bot.project_id, &worker, "w2");
+        // The worker alone is no bot thread; through its lead it is the bot's.
+        assert!(owner_of(&f.store, &worker).unwrap().is_none());
+        for session in [&lead, &worker, &nested] {
+            let owner = owner_through_team(&f.store, session).unwrap().unwrap();
+            assert_eq!(owner.id, bot.id, "{session}");
+            assert_eq!(owner.mode, "full");
+        }
+        // An ordinary task and its workers have no bot.
+        let task = f.store.create_session(&bot.project_id, "claude", "default", "full").unwrap();
+        let helper = worker_of(&f.store, &bot.project_id, &task.id, "w3");
+        assert!(owner_through_team(&f.store, &task.id).unwrap().is_none());
+        assert!(owner_through_team(&f.store, &helper).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unreadable_team_chain_fails_closed() {
+        let f = fixture();
+        let input = BotInput { name: "Scout".into(), role: "Designer".into(), instructions: "Be brief.".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = create(&f.store, &input, &f.root).unwrap();
+        let task = f.store.create_session(&bot.project_id, "claude", "default", "full").unwrap();
+        let worker = worker_of(&f.store, &bot.project_id, &task.id, "w1");
+        // A team table that cannot be read is an error, never "no bot".
+        f.store.db.execute_batch("DROP TABLE architect_workers").unwrap();
+        assert!(owner_through_team(&f.store, &worker).is_err());
     }
 }

@@ -12,6 +12,8 @@
 use std::path::{Path, PathBuf};
 
 const IDENTITY: &str = "PandaCode Local Signing";
+/// The engine programs shipped beside PandaCode's own executable (src-tauri/engines).
+pub(crate) const ENGINE_HELPERS: [&str; 2] = ["pandacode-speech", "pandacode-profiler"];
 
 /// `.../X.app/Contents/MacOS/bin` → `.../X.app`; `None` when not running from an app bundle.
 fn bundle_of(exe: &Path) -> Option<PathBuf> {
@@ -59,6 +61,69 @@ pub fn sign_running_app() -> Result<(), String> {
         Some(bundle) => ensure_signed(&bundle),
         None => Ok(()),
     }
+}
+
+/// Startup's pass: `sign_running_app`, unless the last startup pass already settled this
+/// bundle (signed, signed by someone else, or failed, such as "no identity found" on a machine
+/// whose keychain cannot sign) and neither the executable nor the signing keychain changed
+/// since. Then it spawns nothing. The npx installer (`cli`) and the updater always try.
+pub fn sign_running_app_at_startup() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let Some(bundle) = bundle_of(&exe) else { return Ok(()) };
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let Some((keychain, marker)) = memory_paths() else { return ensure_signed(&bundle) };
+    settle_once(&marker, || fingerprint(&exe, &keychain), || ensure_signed(&bundle))
+}
+
+/// The signing keychain and the file that remembers the last startup pass.
+fn memory_paths() -> Option<(PathBuf, PathBuf)> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    Some((
+        home.join("Library/Keychains/pandacode-signing.keychain-db"),
+        home.join("Library/Application Support/ai.pandacode.desktop/local-signing.checked"),
+    ))
+}
+
+/// What a startup pass depends on: this build, and the executable's and keychain's size and
+/// modification time (signing rewrites the executable; an update replaces it; a repaired or
+/// recreated identity rewrites the keychain).
+fn fingerprint(exe: &Path, keychain: &Path) -> String {
+    let stamp = |path: &Path| match std::fs::metadata(path) {
+        Ok(meta) => {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_nanos());
+            format!("{}:{modified}", meta.len())
+        }
+        Err(_) => "-".to_owned(),
+    };
+    format!("v1\n{}\n{}\n{}\n{}\n", env!("CARGO_PKG_VERSION"), exe.display(), stamp(exe), stamp(keychain))
+}
+
+/// Runs `sign` unless `marker` holds the current fingerprint, then records the fingerprint as
+/// it stands afterwards, so a pass that failed (or signed) is not repeated on every launch.
+/// A failure is returned (and logged by the caller) once; later launches skip it silently.
+fn settle_once(
+    marker: &Path,
+    fingerprint: impl Fn() -> String,
+    sign: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if std::fs::read_to_string(marker).is_ok_and(|saved| saved == fingerprint()) {
+        return Ok(());
+    }
+    let result = sign();
+    let remembered = marker
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(marker, fingerprint()));
+    if let Err(error) = remembered {
+        eprintln!("PandaCode: could not remember the local signing check: {error}");
+    }
+    result
 }
 
 /// `pandacode --local-sign`, run by the npx installer: sign, report, exit code.
@@ -149,21 +214,26 @@ mod mac {
             return Ok(());
         }
         let (keychain, hash) = identity()?;
-        run(
-            CODESIGN,
-            &[
-                "--force",
-                "--deep",
-                "--preserve-metadata=identifier,entitlements,flags,runtime",
-                "--sign",
-                &hash,
-                "--keychain",
-                utf8(&keychain)?,
-                bundle,
-            ],
-            None,
-            SIGN,
-        )?;
+        // Inside out: the engine helpers beside the app, then the bundle that seals them.
+        let macos = Path::new(bundle).join("Contents/MacOS");
+        let helpers = super::ENGINE_HELPERS.map(|name| macos.join(name));
+        for path in helpers.iter().map(PathBuf::as_path).filter(|path| path.is_file()).chain([Path::new(bundle)]) {
+            run(
+                CODESIGN,
+                &[
+                    "--force",
+                    "--deep",
+                    "--preserve-metadata=identifier,entitlements,flags,runtime",
+                    "--sign",
+                    &hash,
+                    "--keychain",
+                    utf8(&keychain)?,
+                    utf8(path)?,
+                ],
+                None,
+                SIGN,
+            )?;
+        }
         run(CODESIGN, &["--verify", "--deep", "--strict", bundle], None, SIGN)?;
         Ok(())
     }
@@ -304,6 +374,58 @@ mod tests {
         assert_eq!(identity_hash("  0 identities found\n"), None);
     }
 
+    fn scratch_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pandacode-sign-memory-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_settled_startup_pass_is_not_repeated_until_its_inputs_change() {
+        use std::cell::Cell;
+        let dir = scratch_dir();
+        let marker = dir.join("state/local-signing.checked");
+        let stamp = Cell::new("a");
+        let calls = Cell::new(0);
+        let failing = || {
+            calls.set(calls.get() + 1);
+            Err("codesign --force failed: no identity found".to_owned())
+        };
+        assert!(settle_once(&marker, || stamp.get().to_owned(), failing).is_err(), "reported the first time");
+        assert!(settle_once(&marker, || stamp.get().to_owned(), failing).is_ok(), "then silent");
+        assert_eq!(calls.get(), 1, "no codesign on the second launch");
+        stamp.set("b"); // An update, or a repaired keychain.
+        assert!(settle_once(&marker, || stamp.get().to_owned(), failing).is_err());
+        assert_eq!(calls.get(), 2);
+        // Signing rewrites the executable: the fingerprint is taken after the pass.
+        let signing = || {
+            calls.set(calls.get() + 1);
+            stamp.set("signed");
+            Ok(())
+        };
+        stamp.set("c");
+        assert!(settle_once(&marker, || stamp.get().to_owned(), signing).is_ok());
+        assert!(settle_once(&marker, || stamp.get().to_owned(), signing).is_ok());
+        assert_eq!(calls.get(), 3, "a signed bundle is not checked again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fingerprint_follows_the_executable_and_the_keychain() {
+        let dir = scratch_dir();
+        let (exe, keychain) = (dir.join("pandacode"), dir.join("signing.keychain-db"));
+        std::fs::write(&exe, b"one").unwrap();
+        let before = fingerprint(&exe, &keychain);
+        assert_eq!(before, fingerprint(&exe, &keychain), "stable while nothing changes");
+        assert!(before.ends_with("\n-\n"), "a missing keychain reads as missing: {before}");
+        std::fs::write(&keychain, b"k").unwrap();
+        let with_keychain = fingerprint(&exe, &keychain);
+        assert_ne!(before, with_keychain);
+        std::fs::write(&exe, b"rewritten").unwrap();
+        assert_ne!(with_keychain, fingerprint(&exe, &keychain));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Creates (or reuses) the real per-machine identity and signs a scratch bundle.
     /// Run with `cargo test --manifest-path src-tauri/Cargo.toml local_signing -- --ignored`.
     #[cfg(target_os = "macos")]
@@ -315,7 +437,9 @@ mod tests {
         let bundle = root.join("Scratch.app");
         let macos = bundle.join("Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
-        std::fs::copy("/usr/bin/true", macos.join("scratch")).unwrap();
+        for name in ["scratch", super::ENGINE_HELPERS[0], super::ENGINE_HELPERS[1]] {
+            std::fs::copy("/usr/bin/true", macos.join(name)).unwrap();
+        }
         std::fs::write(
             bundle.join("Contents/Info.plist"),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
@@ -329,6 +453,10 @@ mod tests {
         let details = String::from_utf8_lossy(&codesign(&["-dvv"]).stderr).into_owned();
         assert_eq!(signer(&details), Signer::Ours, "{details}");
         assert!(details.contains("runtime"), "hardened runtime flag kept: {details}");
+        for name in super::ENGINE_HELPERS {
+            let output = Command::new("/usr/bin/codesign").arg("-dvv").arg(macos.join(name)).output().unwrap();
+            assert_eq!(signer(&String::from_utf8_lossy(&output.stderr)), Signer::Ours, "{name}");
+        }
         ensure_signed(&bundle).unwrap(); // Already ours: nothing to do.
         std::fs::remove_dir_all(&root).unwrap();
     }

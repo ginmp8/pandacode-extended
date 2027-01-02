@@ -13,7 +13,7 @@ const NONCE: usize = 24;
 pub(crate) type Key = [u8; 32];
 
 pub(crate) fn generate() -> StaticSecret {
-    StaticSecret::random_from_rng(OsRng)
+    StaticSecret::random()
 }
 
 pub(crate) fn encode_secret(secret: &StaticSecret) -> String {
@@ -145,6 +145,18 @@ mod tests {
         // A third device derives a different key.
         let c = generate();
         assert_ne!(pair_key(&c, "dev-c", &public_key(&b), "dev-b").unwrap(), ab);
+    }
+
+    // RFC 7748 keys and the existing v1 HKDF transcript, independently derived.
+    #[test]
+    fn legacy_pairing_keys_remain_wire_compatible() {
+        let a = decode_secret("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=").unwrap();
+        let b = decode_secret("XasIfmJKikt54X+Lg4AO5m87sSkmGLb9HC+LJ/+I4Os=").unwrap();
+        assert_eq!(public_key(&a), "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=");
+        assert_eq!(public_key(&b), "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=");
+        let ab = pair_key(&a, "dev-a", &public_key(&b), "dev-b").unwrap();
+        assert_eq!(STANDARD.encode(ab), "PQWbwK2m0laU/mAjwzuQH2yfNmiL92o2MlmhVZGGsuU=");
+        assert_eq!(pair_key(&b, "dev-b", &public_key(&a), "dev-a").unwrap(), ab);
     }
 
     #[test]

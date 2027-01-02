@@ -1,6 +1,7 @@
 //! PandaCode Connect (docs/remote-access.md): sign-in, one end-to-end encrypted relay
 //! socket, host RPC for this computer's tasks, and mirrors: local tasks that run on
 //! another of the user's computers. The desktop connects only after explicit opt-in.
+pub(crate) mod agent_login;
 mod auth;
 mod bench;
 pub(crate) mod catalog;
@@ -10,6 +11,7 @@ mod crypto;
 pub(crate) mod diagnostics;
 pub(crate) mod grants;
 mod host;
+mod methods;
 mod images;
 #[cfg(test)]
 mod loopback;
@@ -19,6 +21,10 @@ pub(crate) mod routes;
 mod secrets;
 mod socket;
 mod start;
+#[cfg(test)]
+mod workspace_image;
+#[cfg(test)]
+mod workspace_search;
 
 pub(crate) use mirror::route;
 
@@ -150,6 +156,9 @@ impl Inner {
         if used.is_some_and(|used| self.token.as_deref() != Some(used)) {
             return false;
         }
+        // Every sign-out and account change comes through here (local, headless, a relay switch or
+        // reset): no device on the old account may follow a sign-in of this computer's agents.
+        methods::agents::stop_all(methods::agents::SIGNED_OUT);
         self.generation += 1;
         self.outbox = None;
         self.connected = false;
@@ -178,6 +187,8 @@ pub(crate) struct Remote {
 
 impl Remote {
     fn lock(&self) -> MutexGuard<'_, Inner> {
+        #[cfg(debug_assertions)]
+        debug_assert!(!crate::registry_locks::store_held(), "the remote state was locked while the store is held");
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -252,6 +263,16 @@ fn remote(app: &tauri::AppHandle) -> tauri::State<'_, Remote> {
     app.state::<Remote>()
 }
 
+/// The host switch "Full access for remote tasks" as it is now (off before remote access is set up).
+pub(crate) fn full_access_for_remote_tasks(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Remote>().is_some_and(|remote| remote.lock().settings.remote_full_access)
+}
+
+/// Whether this computer hosts remote devices (PandaConnect), so a phone could be driving a task.
+pub(crate) fn hosting(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Remote>().is_some_and(|remote| remote.lock().settings.host_enabled)
+}
+
 fn emit_status(app: &tauri::AppHandle) {
     let _ = app.emit("remote://status", remote(app).status());
 }
@@ -290,6 +311,11 @@ fn sign_out_local(app: &tauri::AppHandle, used: Option<&str>) {
     orchestrate::links::signed_out(app);
     emit_status(app);
     emit_presence(app);
+}
+
+/// PandaCode is quitting: agent sign-ins started from another computer end with their process groups.
+pub(crate) fn kill_agent_sign_ins() {
+    methods::agents::kill_all();
 }
 
 /// Hooked into every agent event: forwards it to devices mirroring that task.

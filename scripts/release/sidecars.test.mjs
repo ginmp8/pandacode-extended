@@ -202,12 +202,14 @@ test('all six release rows use the CI speech CPU flags and gate the upload on pa
   const ci = await workflow('ci.yml');
   const release = job(await workflow('release.yml'), 'build');
   const platforms = job(ci, 'rust-platforms');
+  const platformRows = job(ci, 'rust-platforms-matrix');
+  assert.match(platforms, /matrix: \$\{\{ fromJSON\(needs\.rust-platforms-matrix\.outputs\.include\) \}\}/);
   for (const [target, triple] of matrix) {
     const row = release.split('\n').find(line => line.includes(`target: ${target}, triple: ${triple},`));
     assert.ok(row, target);
     const flags = row.match(/transcribe_cmake: '([^']*)'/)[1];
     if (target === 'linux-x86_64') assert.ok(job(ci, 'rust').includes(`TRANSCRIBE_CMAKE_ARGS: '${flags}'`));
-    else assert.ok(platforms.includes(`target: ${target}, transcribe_cmake: '${flags}'`), target);
+    else assert.ok(platformRows.includes(`"target":"${target}","transcribe_cmake":"${flags}"`), target);
   }
   assert.match(release, /^ +run: .*node scripts\/release\/build.mjs.*\n[\s\S]*run: node scripts\/release\/ci-startup-smoke.mjs[\s\S]*- uses: actions\/upload-artifact/m);
   const build = release.split('- name: Build installer')[1].split(/\n {6}- /)[0];

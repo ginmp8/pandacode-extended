@@ -94,6 +94,9 @@ Wayland portal implementation.
 
 CI (`.github/workflows/ci.yml`) typechecks, runs the unit tests, builds the
 website and runs `cargo check`, `cargo test --lib` and strict Clippy on Linux.
+macOS-specific CI jobs (Panda Router parity, computer-use tests and the Darwin
+`rust-platforms` rows) run only on a manual `workflow_dispatch` with
+`macos=true`; routine runs skip them, and skipped macOS jobs do not validate macOS.
 The release workflow builds each installer on its native runner and, on Windows
 and Linux, installs or launches the packaged app and checks that it stays alive
 for a fixed interval (`scripts/release/ci-startup-smoke.mjs`). The Windows

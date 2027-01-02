@@ -626,12 +626,13 @@ fn message_status_raw(store: &Store, message_id: &str) -> rusqlite::Result<&'sta
         rows.collect::<rusqlite::Result<_>>()?
     };
     if rows.is_empty() { return Ok("stopped"); }
+    if rows.iter().any(|(status, _, _)| status == "in_progress") { return Ok("in_progress"); }
+    if rows.iter().any(|(status, _, _)| status == "queued") { return Ok("queued"); }
+    let newest_created = rows.iter().map(|(_, created, _)| *created).max().unwrap_or(i64::MIN);
     let statuses: Vec<&str> = rows.iter()
-        .filter(|(status, _, ended_at)| !matches!(status.as_str(), "stopped" | "failed") || !rows.iter().any(|(_, created, _)| created > ended_at))
+        .filter(|(_, created, _)| *created == newest_created)
         .map(|(status, _, _)| status.as_str()).collect();
-    let status = if statuses.contains(&"in_progress") { "in_progress" }
-        else if statuses.contains(&"queued") { "queued" }
-        else if statuses.contains(&"failed") { "failed" }
+    let status = if statuses.contains(&"failed") { "failed" }
         else if statuses.contains(&"stopped") { "stopped" }
         else { "completed" };
     Ok(status)
@@ -1875,12 +1876,46 @@ pub async fn bot_shared_channel_stop(app:tauri::AppHandle,channel_id:String) -> 
     Ok(())
 }
 
+fn newest_attempt_bots(store:&Store,message_id:&str)->Result<Vec<String>> {
+    let mut statement=store.db.prepare(
+        "SELECT DISTINCT bot_id FROM bot_shared_channel_deliveries
+         WHERE message_id=?1 AND created_at=(SELECT MAX(created_at) FROM bot_shared_channel_deliveries WHERE message_id=?1)
+         ORDER BY bot_id",
+    ).map_err(|e|e.to_string())?;
+    let rows=statement.query_map([message_id],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())
+}
+
+fn next_retry_at(store:&Store,message_id:&str,now:i64)->Result<i64> {
+    let latest:Option<i64>=store.db.query_row(
+        "SELECT MAX(CASE WHEN created_at > updated_at THEN created_at ELSE updated_at END)
+         FROM bot_shared_channel_deliveries WHERE message_id=?1",
+        [message_id], |row| row.get(0),
+    ).map_err(|e|e.to_string())?;
+    Ok(latest.map_or(now, |at| now.max(at.saturating_add(1))))
+}
+
 fn continue_target(store:&Store,channel_id:&str,message_id:&str,requested_bot:Option<&str>) -> Result<(SharedChannel,String,String)> {
     let channel=shared_channel(store,channel_id)?;
     if channel.archived { return Err("This channel is deleted.".into()); }
     let (text,status):(String,String)=store.db.query_row("SELECT text,status FROM bot_shared_channel_messages WHERE id=?1 AND channel_id=?2 AND kind='user'",params![message_id,channel_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?.ok_or("This channel message no longer exists.")?;
     if status!="stopped" && status!="failed" { return Err("This message is no longer stopped.".into()); }
-    let bot_id=requested_bot.map(str::to_owned).or(channel.lead_bot_id.clone()).or_else(||channel.member_ids.first().cloned()).ok_or("Add a bot in channel settings to continue.")?;
+    if matches!(message_status_raw(store,message_id).map_err(|e|e.to_string())?,"queued" | "in_progress") {
+        return Err("This message is no longer stopped.".into());
+    }
+    let bot_id=if let Some(requested)=requested_bot {
+        requested.to_owned()
+    } else {
+        let newest=newest_attempt_bots(store,message_id)?;
+        let lead_in_wave=channel.lead_bot_id.as_ref()
+            .filter(|lead| channel.member_ids.contains(*lead) && newest.contains(*lead))
+            .cloned();
+        lead_in_wave
+            .or_else(||channel.member_ids.iter().find(|member| newest.contains(*member)).cloned())
+            .or_else(||channel.lead_bot_id.clone())
+            .or_else(||channel.member_ids.first().cloned())
+            .ok_or("Add a bot in channel settings to continue.")?
+    };
     if !channel.member_ids.contains(&bot_id) { return Err("Choose a bot that belongs to this channel.".into()); }
     let bot=super::get(store,&bot_id)?;
     if bot.paused { return Err(format!("{} is paused.",bot.name)); }
@@ -1888,13 +1923,14 @@ fn continue_target(store:&Store,channel_id:&str,message_id:&str,requested_bot:Op
 }
 
 async fn continue_message(app:&tauri::AppHandle,state:&tauri::State<'_,AppState>,channel_id:&str,message_id:&str,requested_bot:Option<&str>) -> Result<()> {
-    let (channel,text,bot_id)={
+    let (channel,text,bot_id,created_at)={
         let store=state.store.lock().map_err(|e|e.to_string())?;
         let (channel,text,bot_id)=continue_target(&store,channel_id,message_id,requested_bot)?;
+        let created_at=next_retry_at(&store,message_id,crate::storage::now())?;
         store.db.execute("UPDATE bot_shared_channel_messages SET status='in_progress' WHERE id=?1",[message_id]).map_err(|e|e.to_string())?;
-        (channel,text,bot_id)
+        (channel,text,bot_id,created_at)
     };
-    if let Err(error)=send_channel_assignment(app,channel_id,message_id,&bot_id,&text,crate::storage::now(),0).await {
+    if let Err(error)=send_channel_assignment(app,channel_id,message_id,&bot_id,&text,created_at,0).await {
         // send_channel_assignment already persisted the failed attempt; recompute defensively.
         if let Ok(store)=state.store.lock() { let _=update_message_status(&store,message_id); }
         let _=app.emit("bot-shared-channel-changed",serde_json::json!({"channelId":channel_id}));

@@ -1607,6 +1607,198 @@ test.describe('shared bot channels', () => {
     await expect(actions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
   });
 
+  test('reassignment keeps the previous paused attempt historical and reports only the newest attempt wave', async ({ page }) => {
+    await page.goto('/?bots=sample');
+    const fixtures = await page.evaluate(async () => {
+      const { sharedChannelActionsHtml, sharedChannelThreadHtml } = await import('/src/bot-shared-channels.ts');
+      const bots = [
+        { id: 'dozy', name: 'Dozy', avatar: 'panda:8', color: '', paused: true },
+        { id: 'scout', name: 'Scout', avatar: 'panda:5', color: '', paused: false },
+      ];
+      const render = (postStatus: string, newest: Record<string, unknown>) => {
+        const channel = {
+          id: 'reassigned', name: 'reassigned', memberIds: ['dozy', 'scout'], leadBotId: 'dozy', archived: false, updatedAt: 1, activeBotIds: [],
+          messages: [
+            { id: 'reassign-post', kind: 'user', authorBotId: null, text: 'Reassigned delivery', status: postStatus, createdAt: 1 },
+            { id: 'old-paused', kind: 'assigned', authorBotId: 'dozy', text: 'Assigned to Dozy', status: 'Failed', createdAt: 2, sourceMessageId: 'reassign-post', failure: 'paused' },
+            { id: 'new-attempt', kind: 'assigned', authorBotId: 'scout', text: 'Assigned to Scout', createdAt: 3, sourceMessageId: 'reassign-post', ...newest },
+          ],
+        };
+        return {
+          actions: sharedChannelActionsHtml(channel as any, bots as any),
+          thread: sharedChannelThreadHtml(channel as any, bots as any),
+        };
+      };
+      return {
+        failed: render('Failed', { status: 'Failed', failure: 'failed' }),
+        stopped: render('Stopped', { status: 'Stopped' }),
+      };
+    });
+
+    await page.setContent(`<div id="failed">${fixtures.failed.thread}${fixtures.failed.actions}</div>`);
+    const failed = page.locator('#failed');
+    const failedUser = failed.locator('.bc-message.from-user[data-message-id="reassign-post"]');
+    await expect(failedUser.locator('.bc-message-status')).toHaveText('Failed');
+    await expect(failedUser).not.toHaveAttribute('data-failure', 'paused');
+    const failedHistorical = failed.locator('.bc-assigned[data-message-id="old-paused"]');
+    await expect(failedHistorical).toHaveAttribute('data-failure', 'paused');
+    await expect(failedHistorical).toContainText('Paused');
+    await expect(failedHistorical).not.toContainText('Failed');
+    const failedNewest = failed.locator('.bc-assigned[data-message-id="new-attempt"]');
+    await expect(failedNewest).toContainText('Assigned to Scout');
+    await expect(failedNewest).toContainText('Failed');
+    await expect(failedNewest).not.toHaveAttribute('data-failure', 'paused');
+    await expect(failedNewest).not.toContainText('Paused');
+    const failedActions = failed.locator('.bc-channel-actions');
+    await expect(failedActions).toContainText('This message failed.');
+    await expect(failedActions).not.toContainText('paused');
+    await expect(failedActions.locator('[data-shared-action="resume-member"]')).toHaveCount(0);
+    await expect(failedActions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+
+    await page.setContent(`<div id="stopped">${fixtures.stopped.thread}${fixtures.stopped.actions}</div>`);
+    const stopped = page.locator('#stopped');
+    const stoppedUser = stopped.locator('.bc-message.from-user[data-message-id="reassign-post"]');
+    await expect(stoppedUser.locator('.bc-message-status')).toHaveText('Stopped');
+    await expect(stoppedUser).not.toHaveAttribute('data-failure', 'paused');
+    const stoppedHistorical = stopped.locator('.bc-assigned[data-message-id="old-paused"]');
+    await expect(stoppedHistorical).toHaveAttribute('data-failure', 'paused');
+    await expect(stoppedHistorical).toContainText('Paused');
+    const stoppedNewest = stopped.locator('.bc-assigned[data-message-id="new-attempt"]');
+    await expect(stoppedNewest).toContainText('Assigned to Scout');
+    await expect(stoppedNewest).toContainText('Stopped');
+    await expect(stoppedNewest).not.toHaveAttribute('data-failure', 'paused');
+    const stoppedActions = stopped.locator('.bc-channel-actions');
+    await expect(stoppedActions).toContainText('This message stopped.');
+    await expect(stoppedActions).not.toContainText('paused');
+    await expect(stoppedActions.locator('[data-shared-action="resume-member"]')).toHaveCount(0);
+    await expect(stoppedActions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+  });
+
+  test('paused reassignment rejects blocked targets, creates one retry, and reports only the new attempt', async ({ page }) => {
+    test.setTimeout(120_000);
+    await showBots(page);
+    const info = await openPausedDozyChannel(page, 'reassign-paused');
+    const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
+    const actions = page.locator('#composer-area .bc-channel-actions');
+    await channel.getByRole('button', { name: 'Channel settings' }).click();
+    const settings = page.getByRole('dialog', { name: 'Channel settings' });
+    await settings.getByRole('checkbox', { name: 'Scout' }).check();
+    await settings.getByRole('button', { name: 'Save' }).click();
+    await expect(page.getByRole('dialog', { name: 'Channel settings' })).toHaveCount(0);
+    await expect(channel.locator('.bc-member-names')).toContainText('Scout');
+    await expect(channel.locator('.bc-member-names')).toContainText('Dozy');
+
+    await page.getByRole('textbox', { name: 'Message channel' }).fill('Paused delivery then reassigned [retry-fails]');
+    await page.getByRole('textbox', { name: 'Message channel' }).press('Enter');
+    await expect(actions).toContainText('Dozy is paused');
+    await expect(channel.locator('.bc-assigned')).toHaveCount(1);
+
+    const readMessages = (channelId: string) => page.evaluate(async channelId => {
+      const { invoke } = await import('/src/preview.ts');
+      const channel = await invoke<any>('bot_shared_channel_detail', { channelId });
+      return {
+        activeBotIds: channel.activeBotIds as string[],
+        messages: channel.messages.map((item: any) => ({
+          id: item.id, kind: item.kind, authorBotId: item.authorBotId ?? null, text: item.text,
+          status: item.status ?? null, failure: item.failure ?? null,
+          sourceMessageId: item.sourceMessageId ?? null, createdAt: item.createdAt,
+        })),
+      };
+    }, channelId);
+
+    const before = await readMessages(info.channelId);
+    const post = before.messages.find((item: any) => item.kind === 'user')!;
+    const oldAttempt = before.messages.find((item: any) => item.kind === 'assigned')!;
+    expect(post.status).toBe('Failed');
+    expect(oldAttempt).toMatchObject({ status: 'Failed', failure: 'paused', sourceMessageId: post.id, authorBotId: info.dozyId });
+
+    const guard = await page.evaluate(async ({ channelId, messageId, dozyId }) => {
+      const { invoke } = await import('/src/preview.ts');
+      const errorOf = async (command: string, args: Record<string, unknown>) => {
+        try { await invoke(command, args); return null; }
+        catch (error) { return error instanceof Error ? error.message : String(error); }
+      };
+      const errors = {
+        continuePausedLead: await errorOf('bot_shared_channel_continue', { channelId, messageId }),
+        pausedReassign: await errorOf('bot_shared_channel_reassign', { channelId, messageId, botId: dozyId }),
+        nonMemberReassign: await errorOf('bot_shared_channel_reassign', { channelId, messageId, botId: 'missing-member' }),
+      };
+      const detail = await invoke<any>('bot_shared_channel_detail', { channelId });
+      return {
+        errors,
+        activeBotIds: detail.activeBotIds,
+        messages: detail.messages.map((item: any) => ({
+          id: item.id, kind: item.kind, authorBotId: item.authorBotId ?? null, text: item.text,
+          status: item.status ?? null, failure: item.failure ?? null,
+          sourceMessageId: item.sourceMessageId ?? null, createdAt: item.createdAt,
+        })),
+      };
+    }, { channelId: info.channelId, messageId: post.id, dozyId: info.dozyId });
+    expect(guard.errors).toEqual({
+      continuePausedLead: 'Dozy is paused.',
+      pausedReassign: 'Dozy is paused.',
+      nonMemberReassign: 'Choose a channel member.',
+    });
+    expect(guard.messages).toEqual(before.messages);
+    expect(guard.activeBotIds).toEqual(before.activeBotIds);
+
+    await actions.getByRole('button', { name: /Reassign/ }).click();
+    const menu = page.locator('#composer-area .bc-reassign-menu');
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole('button', { name: 'Dozy', exact: true })).toBeDisabled();
+    await menu.getByRole('button', { name: 'Scout', exact: true }).click();
+
+    await expect(actions).toContainText('This message failed.');
+    await expect(actions).not.toContainText('paused');
+    await expect(actions.locator('[data-shared-action="resume-member"]')).toHaveCount(0);
+    await expect(actions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+    const userMessage = channel.locator(`.bc-message.from-user[data-message-id="${post.id}"]`);
+    await expect(userMessage.locator('.bc-message-status')).toHaveText('Failed');
+    await expect(userMessage).not.toHaveAttribute('data-failure', 'paused');
+    const historical = channel.locator(`.bc-assigned[data-message-id="${oldAttempt.id}"]`);
+    await expect(historical).toHaveCount(1);
+    await expect(historical).toHaveAttribute('data-failure', 'paused');
+    await expect(historical).toContainText('Paused');
+    await expect(historical).not.toContainText('Failed');
+
+    const after = await readMessages(info.channelId);
+    const userAfter = after.messages.find((item: any) => item.kind === 'user')!;
+    const attempts = after.messages.filter((item: any) => item.kind === 'assigned');
+    expect(userAfter.status).toBe('Failed');
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toEqual(oldAttempt);
+    expect(attempts[1]).toMatchObject({ status: 'Failed', failure: 'failed', sourceMessageId: post.id, authorBotId: expect.any(String) });
+    expect(attempts[1].authorBotId).not.toBe(info.dozyId);
+    expect(attempts[1].createdAt).toBeGreaterThan(oldAttempt.createdAt);
+    const newest = channel.locator(`.bc-assigned[data-message-id="${attempts[1].id}"]`);
+    await expect(newest).toContainText('Assigned to Scout');
+    await expect(newest).toContainText('Failed');
+    await expect(newest).not.toHaveAttribute('data-failure', 'paused');
+    await expect(newest).not.toContainText('Paused');
+
+    // Continue retries the newest attempt's recipient (Scout), not the historical paused lead (Dozy).
+    await actions.getByRole('button', { name: 'Continue', exact: true }).click();
+    await expect(channel.locator('.bc-assigned')).toHaveCount(3);
+    await expect(actions).toContainText('This message failed.');
+    await expect(actions).not.toContainText('paused');
+    await expect(actions.locator('[data-shared-action="resume-member"]')).toHaveCount(0);
+    await expect(actions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+    await expect(historical).toHaveAttribute('data-failure', 'paused');
+    await expect(historical).toContainText('Paused');
+    const continued = await readMessages(info.channelId);
+    const continuedAttempts = continued.messages.filter((item: any) => item.kind === 'assigned');
+    expect(continuedAttempts).toHaveLength(3);
+    expect(continuedAttempts[0]).toEqual(oldAttempt);
+    expect(continuedAttempts[1]).toEqual(attempts[1]);
+    expect(continuedAttempts[2]).toMatchObject({ authorBotId: attempts[1].authorBotId, status: 'Failed', failure: 'failed', sourceMessageId: post.id });
+    expect(continuedAttempts[2].createdAt).toBeGreaterThan(attempts[1].createdAt);
+    const continuedRow = channel.locator(`.bc-assigned[data-message-id="${continuedAttempts[2].id}"]`);
+    await expect(continuedRow).toContainText('Assigned to Scout');
+    await expect(continuedRow).toContainText('Failed');
+    await expect(continuedRow).not.toHaveAttribute('data-failure', 'paused');
+    await expect(continuedRow).not.toContainText('Paused');
+  });
+
   test('mixed current paused and provider failures keep per-member classifications', async ({ page }) => {
     await page.goto('/?bots=sample');
     const fixture = await page.evaluate(async () => {
@@ -1619,8 +1811,9 @@ test.describe('shared bot channels', () => {
         id: 'mixed', name: 'mixed', memberIds: ['dozy', 'scout'], leadBotId: 'dozy', archived: false, updatedAt: 1, activeBotIds: [],
         messages: [
           { id: 'mixed-post', kind: 'user', authorBotId: null, text: 'Mixed check', status: 'Failed', createdAt: 1 },
+          // Both deliveries belong to one fan-out wave, so both are current attempts.
           { id: 'mixed-paused', kind: 'assigned', authorBotId: 'dozy', text: 'Assigned to Dozy', status: 'Failed', createdAt: 2, sourceMessageId: 'mixed-post', failure: 'paused' },
-          { id: 'mixed-failed', kind: 'assigned', authorBotId: 'scout', text: 'Assigned to Scout', status: 'Failed', createdAt: 3, sourceMessageId: 'mixed-post', failure: 'failed' },
+          { id: 'mixed-failed', kind: 'assigned', authorBotId: 'scout', text: 'Assigned to Scout', status: 'Failed', createdAt: 2, sourceMessageId: 'mixed-post', failure: 'failed' },
         ],
       };
       return {
@@ -1643,6 +1836,106 @@ test.describe('shared bot channels', () => {
     await expect(actions.locator('[data-shared-action="resume-member"]')).toHaveCount(1);
     await expect(actions.locator('[data-shared-action="resume-member"][data-bot="dozy"]')).toHaveCount(1);
     await expect(actions.locator('[data-shared-action="continue"]')).toBeDisabled();
+  });
+
+  test('Continue guard follows the native recipient and never resumes non-target or removed members', async ({ page }) => {
+    await page.goto('/?bots=sample');
+    const fixtures = await page.evaluate(async () => {
+      const { sharedChannelActionsHtml, sharedChannelThreadHtml } = await import('/src/bot-shared-channels.ts');
+      const render = (bots: any[], channel: any) => ({
+        actions: sharedChannelActionsHtml(channel, bots),
+        thread: sharedChannelThreadHtml(channel, bots),
+      });
+      const dozy = { id: 'dozy', name: 'Dozy', avatar: 'panda:8', color: '', paused: true };
+      const scout = { id: 'scout', name: 'Scout', avatar: 'panda:5', color: '', paused: false };
+      const writer = { id: 'writer', name: 'Writer', avatar: 'panda:4', color: '', paused: false };
+      const mixed = (status: string, leadAttempt: Record<string, unknown>) => ({
+        id: 'mixed-target', name: 'mixed', memberIds: ['dozy', 'writer'], leadBotId: 'writer', archived: false, updatedAt: 1, activeBotIds: [],
+        messages: [
+          { id: 'mixed-post', kind: 'user', authorBotId: null, text: 'Mixed check', status, createdAt: 1 },
+          { id: 'mixed-paused', kind: 'assigned', authorBotId: 'dozy', text: 'Assigned to Dozy', status: 'Failed', createdAt: 2, sourceMessageId: 'mixed-post', failure: 'paused' },
+          { id: 'mixed-lead', kind: 'assigned', authorBotId: 'writer', text: 'Assigned to Writer', createdAt: 2, sourceMessageId: 'mixed-post', ...leadAttempt },
+        ],
+      });
+      const removed = {
+        id: 'removed-target', name: 'removed', memberIds: ['scout'], leadBotId: 'scout', archived: false, updatedAt: 1, activeBotIds: [],
+        messages: [
+          { id: 'removed-post', kind: 'user', authorBotId: null, text: 'Removed check', status: 'Failed', createdAt: 1 },
+          { id: 'removed-paused', kind: 'assigned', authorBotId: 'dozy', text: 'Assigned to Dozy', status: 'Failed', createdAt: 2, sourceMessageId: 'removed-post', failure: 'paused' },
+        ],
+      };
+      const stoppedThenPaused = {
+        id: 'stopped-paused', name: 'stopped', memberIds: ['dozy'], leadBotId: 'dozy', archived: false, updatedAt: 1, activeBotIds: [],
+        messages: [
+          { id: 'stopped-post', kind: 'user', authorBotId: null, text: 'Stopped check', status: 'Stopped', createdAt: 1 },
+          { id: 'stopped-attempt', kind: 'assigned', authorBotId: 'dozy', text: 'Assigned to Dozy', status: 'Stopped', createdAt: 2, sourceMessageId: 'stopped-post' },
+        ],
+      };
+      return {
+        mixedFailed: render([dozy, writer], mixed('Failed', { status: 'Failed', failure: 'failed' })),
+        mixedStopped: render([dozy, writer], mixed('Stopped', { status: 'Stopped' })),
+        removedActive: render([dozy, scout], removed),
+        removedTargetPaused: render([dozy, { ...scout, paused: true }], removed),
+        stoppedThenPaused: render([dozy], stoppedThenPaused),
+      };
+    });
+
+    await page.setContent(`<div id="mixed-failed">${fixtures.mixedFailed.thread}${fixtures.mixedFailed.actions}</div>`);
+    const mixedFailed = page.locator('#mixed-failed');
+    const mixedFailedActions = mixedFailed.locator('.bc-channel-actions');
+    await expect(mixedFailed.locator('.bc-message.from-user .bc-message-status')).toHaveText('Failed');
+    await expect(mixedFailed.locator('.bc-assigned[data-message-id="mixed-paused"]')).toHaveAttribute('data-failure', 'paused');
+    await expect(mixedFailed.locator('.bc-assigned[data-message-id="mixed-paused"]')).toContainText('Paused');
+    await expect(mixedFailed.locator('.bc-assigned[data-message-id="mixed-lead"]')).toContainText('Failed');
+    await expect(mixedFailedActions).toContainText('This message failed.');
+    await expect(mixedFailedActions).not.toContainText('paused');
+    await expect(mixedFailedActions.locator('[data-shared-action="resume-member"]')).toHaveCount(0);
+    await expect(mixedFailedActions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+
+    await page.setContent(`<div id="mixed-stopped">${fixtures.mixedStopped.thread}${fixtures.mixedStopped.actions}</div>`);
+    const mixedStopped = page.locator('#mixed-stopped');
+    const mixedStoppedActions = mixedStopped.locator('.bc-channel-actions');
+    await expect(mixedStopped.locator('.bc-message.from-user .bc-message-status')).toHaveText('Stopped');
+    await expect(mixedStopped.locator('.bc-assigned[data-message-id="mixed-paused"]')).toHaveAttribute('data-failure', 'paused');
+    await expect(mixedStopped.locator('.bc-assigned[data-message-id="mixed-paused"]')).toContainText('Paused');
+    await expect(mixedStopped.locator('.bc-assigned[data-message-id="mixed-lead"]')).toContainText('Stopped');
+    await expect(mixedStoppedActions).toContainText('This message stopped.');
+    await expect(mixedStoppedActions).not.toContainText('paused');
+    await expect(mixedStoppedActions.locator('[data-shared-action="resume-member"]')).toHaveCount(0);
+    await expect(mixedStoppedActions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+
+    await page.setContent(`<div id="removed-active">${fixtures.removedActive.thread}${fixtures.removedActive.actions}</div>`);
+    const removedActive = page.locator('#removed-active');
+    const removedActiveActions = removedActive.locator('.bc-channel-actions');
+    await expect(removedActive.locator('.bc-assigned[data-message-id="removed-paused"]')).toHaveAttribute('data-failure', 'paused');
+    await expect(removedActive.locator('.bc-assigned[data-message-id="removed-paused"]')).toContainText('Paused');
+    await expect(removedActiveActions).toContainText('This message failed.');
+    await expect(removedActiveActions.locator('[data-shared-action="resume-member"]')).toHaveCount(0);
+    await expect(removedActiveActions).not.toContainText('Resume Dozy');
+    await expect(removedActiveActions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+
+    await page.setContent(`<div id="removed-paused-target">${fixtures.removedTargetPaused.thread}${fixtures.removedTargetPaused.actions}</div>`);
+    const removedPaused = page.locator('#removed-paused-target');
+    const removedPausedActions = removedPaused.locator('.bc-channel-actions');
+    await expect(removedPausedActions).toContainText('This message failed. Scout is paused; resume Scout, then choose Continue.');
+    await expect(removedPausedActions).not.toContainText('wasn’t delivered');
+    await expect(removedPausedActions.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+    await expect(removedPausedActions.locator('[data-shared-action="resume-member"]')).toHaveCount(1);
+    await expect(removedPausedActions.locator('[data-shared-action="resume-member"][data-bot="scout"]')).toHaveCount(1);
+    await expect(removedPausedActions.locator('[data-shared-action="resume-member"][data-bot="dozy"]')).toHaveCount(0);
+    await expect(removedPaused.locator('.bc-assigned[data-message-id="removed-paused"]')).toHaveAttribute('data-failure', 'paused');
+
+    await page.setContent(`<div id="stopped-paused">${fixtures.stoppedThenPaused.thread}${fixtures.stoppedThenPaused.actions}</div>`);
+    const stoppedPaused = page.locator('#stopped-paused');
+    const stoppedPausedActions = stoppedPaused.locator('.bc-channel-actions');
+    await expect(stoppedPausedActions).toContainText('This message stopped. Dozy is paused; resume Dozy, then choose Continue.');
+    await expect(stoppedPausedActions).not.toContainText('wasn’t delivered');
+    await expect(stoppedPausedActions.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+    await expect(stoppedPausedActions.locator('[data-shared-action="resume-member"][data-bot="dozy"]')).toHaveCount(1);
+    await expect(stoppedPaused.locator('.bc-message.from-user[data-message-id="stopped-post"] .bc-message-status')).toHaveText('Stopped');
+    await expect(stoppedPaused.locator('.bc-message.from-user[data-message-id="stopped-post"]')).not.toHaveAttribute('data-failure', 'paused');
+    await expect(stoppedPaused.locator('.bc-assigned[data-message-id="stopped-attempt"]')).toContainText('Stopped');
+    await expect(stoppedPaused.locator('.bc-assigned[data-message-id="stopped-attempt"]')).not.toHaveAttribute('data-failure', 'paused');
   });
 
   test('resuming a paused member from outside the channel refreshes its open actions', async ({ page }) => {
@@ -1684,26 +1977,61 @@ test.describe('shared bot channels', () => {
     await expect(channel.locator('.bc-message.from-user .bc-message-status')).toHaveText('Failed');
     const providerPaused = await page.evaluate(async () => {
       const { sharedChannelActionsHtml, sharedChannelThreadHtml } = await import('/src/bot-shared-channels.ts');
-      const bots = [{ id: 'dozy', name: 'Dozy', avatar: 'panda:8', color: '', paused: true }];
-      const channel = {
-        id: 'sample-launch', name: 'launch', memberIds: ['dozy'], leadBotId: 'dozy', archived: false, updatedAt: 1, activeBotIds: [],
-        messages: [
-          { id: 'provider-prompt', kind: 'user', authorBotId: null, text: 'provider failed', status: 'Failed', createdAt: 1 },
-          { id: 'provider-attempt', kind: 'assigned', authorBotId: 'dozy', text: 'Assigned to Dozy', status: 'Failed', createdAt: 2, sourceMessageId: 'provider-prompt' },
-        ],
+      const render = (paused: boolean) => {
+        const bots = [{ id: 'dozy', name: 'Dozy', avatar: 'panda:8', color: '', paused }];
+        const channel = {
+          id: 'sample-launch', name: 'launch', memberIds: ['dozy'], leadBotId: 'dozy', archived: false, updatedAt: 1, activeBotIds: [],
+          messages: [
+            { id: 'provider-prompt', kind: 'user', authorBotId: null, text: 'provider failed', status: 'Failed', createdAt: 1 },
+            { id: 'provider-attempt', kind: 'assigned', authorBotId: 'dozy', text: 'Assigned to Dozy', status: 'Failed', createdAt: 2, sourceMessageId: 'provider-prompt' },
+          ],
+        };
+        return {
+          actions: sharedChannelActionsHtml(channel as any, bots as any),
+          thread: sharedChannelThreadHtml(channel as any, bots as any),
+        };
       };
-      return {
-        actions: sharedChannelActionsHtml(channel as any, bots as any),
-        thread: sharedChannelThreadHtml(channel as any, bots as any),
-      };
+      return { paused: render(true), resumed: render(false) };
     });
-    expect(providerPaused.actions).toContain('This message failed.');
-    expect(providerPaused.actions).toContain('data-shared-action="continue" data-message="provider-prompt">Continue</button>');
-    expect(providerPaused.actions).not.toContain('data-shared-action="resume-member"');
-    expect(providerPaused.actions).not.toContain('is paused');
-    expect(providerPaused.thread).toContain('Failed');
-    expect(providerPaused.thread).not.toContain('Paused');
-    expect(providerPaused.thread).not.toContain('data-failure="paused"');
+    expect(providerPaused.paused.actions).toContain('This message failed. Dozy is paused; resume Dozy, then choose Continue.');
+    expect(providerPaused.paused.actions).toContain('data-shared-action="resume-member" data-bot="dozy">Resume Dozy</button>');
+    expect(providerPaused.paused.actions).toContain('data-shared-action="continue" data-message="provider-prompt" disabled title="Resume the paused member before continuing.">Continue</button>');
+    expect(providerPaused.paused.thread).toContain('Failed');
+    expect(providerPaused.paused.thread).not.toContain('Paused');
+    expect(providerPaused.paused.thread).not.toContain('data-failure="paused"');
+    expect(providerPaused.resumed.actions).toContain('This message failed.');
+    expect(providerPaused.resumed.actions).not.toContain('paused');
+    expect(providerPaused.resumed.actions).toContain('data-shared-action="continue" data-message="provider-prompt">Continue</button>');
+    expect(providerPaused.resumed.actions).not.toContain('data-shared-action="resume-member"');
+    expect(providerPaused.resumed.thread).toContain('Failed');
+    expect(providerPaused.resumed.thread).not.toContain('Paused');
+    expect(providerPaused.resumed.thread).not.toContain('data-failure="paused"');
+    const scoutId = await page.evaluate(async () => {
+      const { invoke } = await import('/src/preview.ts');
+      const bots = await invoke<any[]>('bots_list');
+      return bots.find(bot => bot.name === 'Scout')?.id as string;
+    });
+    await page.evaluate(async botId => {
+      const { invoke } = await import('/src/preview.ts');
+      await invoke('bot_set_paused', { botId, paused: true });
+    }, scoutId);
+    await expect(actions).toContainText('This message failed. Scout is paused; resume Scout, then choose Continue.');
+    await expect(actions.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+    await expect(actions.getByRole('button', { name: 'Resume Scout' })).toBeVisible();
+    await expect(channel.locator('.bc-assigned').first()).toContainText('Failed');
+    await expect(channel.locator('.bc-assigned').first()).not.toContainText('Paused');
+    await expect(channel.locator('.bc-assigned').first()).not.toHaveAttribute('data-failure', 'paused');
+    await page.evaluate(async botId => {
+      const { invoke } = await import('/src/preview.ts');
+      await invoke('bot_set_paused', { botId, paused: false });
+    }, scoutId);
+    await expect(actions.getByRole('button', { name: 'Resume Scout' })).toHaveCount(0);
+    await expect(actions).toContainText('This message failed.');
+    await expect(actions).not.toContainText('paused');
+    await expect(actions.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
+    await expect(channel.locator('.bc-assigned').first()).toContainText('Failed');
+    await expect(channel.locator('.bc-assigned').first()).not.toContainText('Paused');
+    await expect(channel.locator('.bc-assigned').first()).not.toHaveAttribute('data-failure', 'paused');
     await actions.getByRole('button', { name: 'Continue' }).click();
     await expect(channel.locator('.bc-working-status')).toHaveText('Scout is working');
     await expect(channel.locator('.bc-assigned')).toHaveCount(2);
@@ -1715,6 +2043,121 @@ test.describe('shared bot channels', () => {
     await expect(actions).toContainText('This message stopped.');
     await expect(channel.locator('.bc-working')).toHaveCount(0);
     await expect(channel.locator('.bc-assigned').last()).toContainText('Stopped');
+  });
+
+  test('preview continue and reassign reject archived and non-user targets before mutating, and continue selects the native recipient', async ({ page }) => {
+    test.setTimeout(120_000);
+    await showBots(page);
+    const result = await page.evaluate(async () => {
+      const { invoke } = await import('/src/preview.ts');
+      const bots = await invoke<any[]>('bots_list');
+      const byName = (name: string) => bots.find(bot => bot.name === name)!;
+      const scout = byName('Scout'), writer = byName('Writer');
+      const errorOf = async (command: string, args: Record<string, unknown>) => {
+        try { await invoke(command, args); return null; }
+        catch (error) { return error instanceof Error ? error.message : String(error); }
+      };
+      const snapshot = async (channelId: string) => {
+        const detail = await invoke<any>('bot_shared_channel_detail', { channelId });
+        return {
+          activeBotIds: detail.activeBotIds as string[],
+          messages: detail.messages.map((item: any) => ({
+            id: item.id, kind: item.kind, authorBotId: item.authorBotId ?? null, text: item.text,
+            status: item.status ?? null, failure: item.failure ?? null,
+            sourceMessageId: item.sourceMessageId ?? null, createdAt: item.createdAt,
+          })),
+        };
+      };
+
+      const archived = await invoke<any>('bot_shared_channel_create', { name: 'preview-archived', memberIds: [scout.id] });
+      await invoke('bot_shared_channel_post', { channelId: archived.id, text: 'Archived post' });
+      await invoke('bot_shared_channel_stop', { channelId: archived.id });
+      const archivedBefore = await snapshot(archived.id);
+      const archivedUser = archivedBefore.messages.find((item: any) => item.kind === 'user')!;
+      await invoke('bot_shared_channel_archive', { channelId: archived.id, archived: true });
+      const archivedAfterArchive = await snapshot(archived.id);
+      const archivedErrors = {
+        continueUser: await errorOf('bot_shared_channel_continue', { channelId: archived.id, messageId: archivedUser.id }),
+        continueMissing: await errorOf('bot_shared_channel_continue', { channelId: archived.id, messageId: 'missing-message' }),
+        reassignUser: await errorOf('bot_shared_channel_reassign', { channelId: archived.id, messageId: archivedUser.id, botId: writer.id }),
+      };
+      const archivedAfter = await snapshot(archived.id);
+
+      const guard = await invoke<any>('bot_shared_channel_create', { name: 'preview-guard', memberIds: [scout.id] });
+      await invoke('bot_shared_channel_post', { channelId: guard.id, text: 'Guard post' });
+      await invoke('bot_shared_channel_stop', { channelId: guard.id });
+      const guardBefore = await snapshot(guard.id);
+      const guardAttempt = guardBefore.messages.find((item: any) => item.kind === 'assigned')!;
+      const nonUserErrors = {
+        continueAttempt: await errorOf('bot_shared_channel_continue', { channelId: guard.id, messageId: guardAttempt.id }),
+        reassignAttempt: await errorOf('bot_shared_channel_reassign', { channelId: guard.id, messageId: guardAttempt.id, botId: writer.id }),
+      };
+      const guardAfterNonUser = await snapshot(guard.id);
+
+      await invoke('bot_shared_channel_post', { channelId: guard.id, text: 'Still active' });
+      const activeBefore = await snapshot(guard.id);
+      const activeUser = activeBefore.messages.find((item: any) => item.kind === 'user' && item.status === 'In progress')!;
+      const activeError = await errorOf('bot_shared_channel_continue', { channelId: guard.id, messageId: activeUser.id });
+      const activeAfter = await snapshot(guard.id);
+
+      const target = await invoke<any>('bot_shared_channel_create', { name: 'preview-target', memberIds: [writer.id, scout.id] });
+      await invoke('bot_shared_channel_post', { channelId: target.id, text: '@Scout take this', recipients: [scout.id] });
+      await invoke('bot_shared_channel_stop', { channelId: target.id });
+      const targetBefore = await snapshot(target.id);
+      const targetUser = targetBefore.messages.find((item: any) => item.kind === 'user')!;
+      await invoke('bot_set_paused', { botId: scout.id, paused: true });
+      const pausedError = await errorOf('bot_shared_channel_continue', { channelId: target.id, messageId: targetUser.id });
+      const targetAfterPaused = await snapshot(target.id);
+      await invoke('bot_set_paused', { botId: scout.id, paused: false });
+      await invoke('bot_shared_channel_continue', { channelId: target.id, messageId: targetUser.id });
+      const targetAfterContinue = await snapshot(target.id);
+
+      const removed = await invoke<any>('bot_shared_channel_create', { name: 'preview-removed', memberIds: [scout.id, writer.id] });
+      await invoke('bot_shared_channel_post', { channelId: removed.id, text: '@Scout then removed', recipients: [scout.id] });
+      await invoke('bot_shared_channel_stop', { channelId: removed.id });
+      await invoke('bot_shared_channel_update', { channelId: removed.id, name: 'preview-removed', memberIds: [writer.id], leadBotId: writer.id });
+      const removedBefore = await snapshot(removed.id);
+      const removedUser = removedBefore.messages.find((item: any) => item.kind === 'user')!;
+      await invoke('bot_shared_channel_continue', { channelId: removed.id, messageId: removedUser.id });
+      const removedAfter = await snapshot(removed.id);
+
+      return {
+        archivedErrors, archivedBefore, archivedAfterArchive, archivedAfter,
+        guardAttempt, guardBefore, guardAfterNonUser, nonUserErrors,
+        activeBefore, activeAfter, activeError,
+        targetBefore, targetAfterPaused, targetAfterContinue, pausedError,
+        removedBefore, removedAfter, scoutId: scout.id, writerId: writer.id,
+      };
+    });
+
+    expect(result.archivedErrors).toEqual({
+      continueUser: 'This channel is deleted.',
+      continueMissing: 'This channel is deleted.',
+      reassignUser: 'This channel is deleted.',
+    });
+    expect(result.archivedAfterArchive).toEqual(result.archivedBefore);
+    expect(result.archivedAfter).toEqual(result.archivedBefore);
+    expect(result.guardAttempt.status).toBe('Stopped');
+    expect(result.nonUserErrors).toEqual({
+      continueAttempt: 'This channel message no longer exists.',
+      reassignAttempt: 'This channel message no longer exists.',
+    });
+    expect(result.guardAfterNonUser).toEqual(result.guardBefore);
+    expect(result.activeError).toBe('This message is no longer stopped.');
+    expect(result.activeAfter).toEqual(result.activeBefore);
+    expect(result.pausedError).toBe('Scout is paused.');
+    expect(result.targetAfterPaused).toEqual(result.targetBefore);
+    const targetPost = result.targetBefore.messages.find((item: any) => item.kind === 'user')!;
+    const targetAttempts = result.targetAfterContinue.messages.filter((item: any) => item.kind === 'assigned');
+    expect(targetAttempts).toHaveLength(2);
+    expect(targetAttempts[0]).toMatchObject({ authorBotId: result.scoutId, status: 'Stopped' });
+    expect(targetAttempts[1]).toMatchObject({ authorBotId: result.scoutId, status: 'In progress', sourceMessageId: targetPost.id });
+    expect(result.targetAfterContinue.activeBotIds).toEqual([result.scoutId]);
+    const removedAttempts = result.removedAfter.messages.filter((item: any) => item.kind === 'assigned');
+    expect(removedAttempts).toHaveLength(2);
+    expect(removedAttempts[0]).toMatchObject({ authorBotId: result.scoutId, status: 'Stopped' });
+    expect(removedAttempts[1]).toMatchObject({ authorBotId: result.writerId, status: 'In progress' });
+    expect(result.removedAfter.activeBotIds).toEqual([result.writerId]);
   });
 
   test('unsent channel text survives a reload, goes when sent, and a deleted channel\'s text goes at boot', async ({ page }) => {

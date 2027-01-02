@@ -2981,20 +2981,20 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       previewGithub.pulls.push({ projectId: s.projectId, number, title: s.pullRequest.title, body: String(args.body ?? ''), base: args.base, head: checkout.branch });
       result = s; break;
     }
-    case 'github_pull_request': {
-      const s = session(args.sessionId); if (!s.pullRequest) throw new Error('This task has no linked pull request.');
-      result = previewGithub.detail(s.projectId, s.pullRequest.number); break;
-    }
+    case 'github_pull_request':
+    case 'github_pull_request_diff':
     case 'github_merge_pull_request': {
-      const s = session(args.sessionId); if (!s.pullRequest) throw new Error('This task has no linked pull request.');
+      const s = session(args.sessionId), link = s.pullRequest, expected = args.expected;
+      if (link?.kind !== 'pull' || expected?.projectId !== s.projectId || expected.worktreePath !== s.worktreePath
+        || expected.worktreeBranch !== (s.worktreeBranch ?? null) || expected.url !== link.url || expected.number !== link.number) {
+        throw new Error('The linked pull request or checkout changed. Refresh before continuing.');
+      }
+      if (command === 'github_pull_request') { result = previewGithub.detail(s.projectId, link.number); break; }
+      if (command === 'github_pull_request_diff') { result = { patch: previewGithub.diff, truncated: false }; break; }
       if (!['squash', 'merge', 'rebase'].includes(String(args.method))) throw new Error('Choose squash, merge or rebase.');
-      previewGithub.merged.set(`${s.projectId}:${s.pullRequest.number}`, new Date().toISOString());
-      s.pullRequest = { ...s.pullRequest, state: 'merged', checkedAt: Date.now() };
+      previewGithub.merged.set(`${s.projectId}:${link.number}`, new Date().toISOString());
+      s.pullRequest = { ...link, state: 'merged', checkedAt: Date.now() };
       result = s; break;
-    }
-    case 'github_pull_request_diff': {
-      const s = session(args.sessionId); if (!s.pullRequest) throw new Error('This task has no linked pull request.');
-      result = { patch: previewGithub.diff, truncated: false }; break;
     }
     case 'github_detect_pull_request': {
       // The sample agent never mentions a PR; tests hook this command to simulate one.

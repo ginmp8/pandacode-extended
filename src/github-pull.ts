@@ -97,10 +97,19 @@ function recall<K, V>(cache: Map<K, V>, key: K): V | undefined {
   return value;
 }
 
+function pullArgs(session: Session) {
+  const link = session.pullRequest;
+  if (link?.kind !== 'pull') return;
+  const { projectId, worktreePath, worktreeBranch } = session;
+  return { sessionId: session.id, attended: true, expected: {
+    projectId, worktreePath, worktreeBranch: worktreeBranch ?? null, number: link.number, url: link.url,
+  } };
+}
+
 export function createPullView(host: PullHost) {
   const details = new Map<string, { at: number; detail: PullDetail }>();
   const diffs = new Map<string, { pending: Promise<PullDiff>; bytes: number }>();
-  let mounted: { key: string; session: Session; root: HTMLElement; section: Section; viewers: Map<string, DiffViewerController>; request: number; merge: 'idle' | 'confirm' | 'merging'; method: MergeMethod; checks: boolean } | undefined;
+  let mounted: { key: string; args: NonNullable<ReturnType<typeof pullArgs>>; shown?: PullDetail; confirming?: PullDetail; session: Session; root: HTMLElement; section: Section; viewers: Map<string, DiffViewerController>; request: number; merge: 'idle' | 'confirm' | 'merging'; method: MergeMethod; checks: boolean } | undefined;
   let requests = 0;
   let closeMergeMenu: (() => void) | undefined;
 
@@ -114,9 +123,9 @@ export function createPullView(host: PullHost) {
 
   /** Show the task's PR in `target`; a repeat call for the same PR keeps the view as it is. */
   function show(target: HTMLElement, session: Session): void {
-    const link = session.pullRequest;
-    if (!link) { dispose(); unobserveCodeScrollIn(target); target.innerHTML = `<div class="inspector-empty">${icon('pull')}<h3>No pull request</h3><p>Link one from the branch menu.</p></div>`; return; }
-    const key = `${session.id}:${link.number}`;
+    const args = pullArgs(session);
+    if (!args) { dispose(); unobserveCodeScrollIn(target); target.innerHTML = `<div class="inspector-empty">${icon('pull')}<h3>No pull request</h3><p>Link one from the branch menu.</p></div>`; return; }
+    const key = `${session.id}:${JSON.stringify(args.expected)}`;
     if (mounted?.key === key && mounted.root.parentElement === target) { mounted.session = session; return; }
     dispose();
     unobserveCodeScrollIn(target);
@@ -124,7 +133,7 @@ export function createPullView(host: PullHost) {
     root.className = 'pull-view';
     root.addEventListener('click', event => void onClick(event));
     target.replaceChildren(root);
-    mounted = { key, session, root, section: 'overview', viewers: new Map(), request: 0, merge: 'idle', method: 'squash', checks: false };
+    mounted = { key, args, session, root, section: 'overview', viewers: new Map(), request: 0, merge: 'idle', method: 'squash', checks: false };
     void load(false);
   }
 
@@ -136,14 +145,21 @@ export function createPullView(host: PullHost) {
     if (hit) { await render(view, hit.detail); view.root.setAttribute('aria-busy', 'true'); }
     else { unobserveCodeScrollIn(view.root); view.root.innerHTML = `<div class="inspector-empty" role="status">${icon('pull')}<p>Loading pull request #${view.session.pullRequest?.number ?? ''}…</p></div>`; }
     try {
-      const detail = await host.call<PullDetail>('github_pull_request', { sessionId: view.session.id, attended: true });
+      const detail = await host.call<PullDetail>('github_pull_request', { ...view.args, attended: true });
+      if (mounted !== view || view.request !== request) return;
+      if (detail.number !== view.args.expected.number || detail.url !== view.args.expected.url) throw new Error('GitHub returned a different pull request.');
+      if (view.merge === 'confirm') { view.merge = 'idle'; view.confirming = undefined; }
       rememberRecent(details, view.key, { at: Date.now(), detail });
       if (force) diffs.delete(view.key);
       trimPullCaches(details, diffs, mounted?.key);
-      if (mounted === view && view.request === request) await render(view, detail);
+      await render(view, detail);
     } catch (error) {
       if (mounted !== view || view.request !== request) return;
-      const url = view.session.pullRequest?.url ?? '';
+      details.delete(view.key);
+      view.shown = undefined;
+      view.confirming = undefined;
+      if (view.merge === 'confirm') view.merge = 'idle';
+      const url = view.args.expected.url;
       unobserveCodeScrollIn(view.root);
       view.root.innerHTML = `<div class="inspector-empty" role="alert">${icon('alert')}<h3>Unable to load the pull request</h3><p class="pull-error">${escape(errorText(error))}</p><div class="pull-error-actions"><button class="secondary-button" data-pull-action="refresh">${icon('refresh')}Retry</button>${url ? `<button class="secondary-button" data-pull-action="open" data-url="${escape(url)}">${icon('globe')}Open on GitHub</button>` : ''}</div></div>`;
     } finally { if (mounted === view && view.request === request) view.root.removeAttribute('aria-busy'); }
@@ -164,18 +180,26 @@ export function createPullView(host: PullHost) {
   }
 
   async function merge(view: NonNullable<typeof mounted>): Promise<void> {
-    const detail = details.get(view.key)?.detail; if (!detail || view.merge === 'merging') return;
+    const detail = view.confirming;
+    if (!detail || view.merge !== 'confirm' || detail !== view.shown || detail !== details.get(view.key)?.detail) return;
     view.method = (view.root.querySelector<HTMLSelectElement>('[data-pull-merge-method]')?.value as MergeMethod | undefined) ?? view.method;
     view.merge = 'merging'; await render(view, detail);
+    if (mounted !== view || !view.root.isConnected || detail !== details.get(view.key)?.detail
+      || JSON.stringify(pullArgs(view.session)) !== JSON.stringify(view.args)) {
+      if (mounted === view) { view.merge = 'idle'; await load(true); }
+      return;
+    }
     try {
-      const saved = await host.call<Session>('github_merge_pull_request', { sessionId: view.session.id, method: view.method, attended: true });
+      const saved = await host.call<Session>('github_merge_pull_request', { ...view.args, method: view.method, attended: true });
       if (mounted === view) { view.session = saved; view.merge = 'idle'; }
       host.notify(`Merged pull request #${detail.number}`);
       host.merged(saved);
       if (mounted === view) await load(true);
     } catch (error) {
       if (mounted !== view) return;
-      view.merge = 'confirm'; await render(view, detail);
+      const current = details.get(view.key)?.detail;
+      view.merge = current === detail ? 'confirm' : 'idle';
+      if (current) await render(view, current);
       (host.notifyError ?? host.notify)(`Couldn’t merge #${detail.number}: ${errorText(error)}`);
     }
   }
@@ -260,7 +284,7 @@ export function createPullView(host: PullHost) {
     tabs.querySelectorAll<HTMLElement>('[role="tab"]').forEach(tab => tab.setAttribute('aria-selected', String(tab.dataset.section === section)));
     trackSegment(tabs, tabs.querySelector<HTMLElement>('[aria-selected="true"]'));
     const content = await sectionHtml(view, detail);
-    if (mounted !== view || view.section !== section) return;
+    if (mounted !== view || details.get(view.key)?.detail !== detail || view.section !== section) return;
     closeMergeMenu?.(); closeMergeMenu = undefined;
     view.viewers.forEach(viewer => viewer.dispose()); view.viewers.clear();
     unobserveCodeScrollIn(panel);
@@ -270,11 +294,12 @@ export function createPullView(host: PullHost) {
 
   async function render(view: NonNullable<typeof mounted>, detail: PullDetail): Promise<void> {
     const content = await sectionHtml(view, detail);
-    if (mounted !== view) return;
+    if (mounted !== view || details.get(view.key)?.detail !== detail) return;
     closeMergeMenu?.(); closeMergeMenu = undefined;
     view.viewers.forEach(viewer => viewer.dispose()); view.viewers.clear();
     const tab = (id: Section, label: string, count?: number) => `<button role="tab" data-pull-action="section" data-section="${id}" aria-selected="${view.section === id}"${count === undefined ? '' : ` title="${escape(`${label}: ${count}`)}"`}>${label}</button>`;
     unobserveCodeScrollIn(view.root);
+    view.shown = detail;
     view.root.innerHTML = `${header(detail)}<div class="pull-tabs ds-seg" role="tablist" aria-label="Pull request sections">${tab('overview', 'Summary')}${tab('commits', 'Commits', detail.commits.length)}${tab('files', 'Files', detail.files.length)}</div><div class="pull-content" role="tabpanel">${content}</div>`;
     if (content.includes('<pre')) syncCodeScrollIn(view.root);
     const tabs = view.root.querySelector<HTMLElement>('.pull-tabs')!;
@@ -292,7 +317,7 @@ export function createPullView(host: PullHost) {
       const key = view.key;
       let cached = recall(diffs, key);
       if (!cached) {
-        const entry = { pending: host.call<PullDiff>('github_pull_request_diff', { sessionId: view.session.id, attended: true }), bytes: 0 };
+        const entry = { pending: host.call<PullDiff>('github_pull_request_diff', { ...view.args, attended: true }), bytes: 0 };
         cached = entry;
         void entry.pending.then(diff => {
           if (diffs.get(key) !== entry) return;
@@ -313,13 +338,15 @@ export function createPullView(host: PullHost) {
 
   async function onClick(event: MouseEvent): Promise<void> {
     const view = mounted; if (!view) return;
+    if (event.currentTarget !== view.root || !view.root.isConnected) return;
     const target = (event.target as Element).closest<HTMLButtonElement>('[data-pull-action]'); if (!target) return;
-    const detail = details.get(view.key)?.detail;
+    const detail = view.shown;
+    if (detail && detail !== details.get(view.key)?.detail) return;
     switch (target.dataset.pullAction) {
       case 'refresh': await load(true); break;
       case 'open': if (target.dataset.url) await host.openUrl(target.dataset.url); break;
       case 'unlink': await host.unlink(view.session); break;
-      case 'merge-start': if (detail) { view.merge = 'confirm'; await render(view, detail); view.root.querySelector<HTMLElement>('[data-pull-action="merge-cancel"]')?.focus(); } break;
+      case 'merge-start': if (detail && view.merge === 'idle') { view.confirming = detail; view.merge = 'confirm'; await render(view, detail); view.root.querySelector<HTMLElement>('[data-pull-action="merge-cancel"]')?.focus(); } break;
       case 'merge-method': { if (closeMergeMenu) { closeMergeMenu(); break; } const { openChoiceMenu } = await import('./choice-menu'); if (mounted !== view || !target.isConnected || closeMergeMenu) break; closeMergeMenu = openChoiceMenu({ anchor: target, title: 'Merge method', items: (Object.keys(MERGE_LABEL) as MergeMethod[]).map(method => ({ id: method, label: MERGE_LABEL[method], icon: 'merge', selected: method === view.method })), onSelect: async id => { view.method = id as MergeMethod; if (detail && mounted === view) { await render(view, detail); view.root.querySelector<HTMLElement>('[data-pull-action="merge-method"]')?.focus(); } }, onClose: () => { closeMergeMenu = undefined; } }); break; }
       case 'merge-cancel': if (detail) { view.merge = 'idle'; await render(view, detail); view.root.querySelector<HTMLElement>('[data-pull-action="merge-start"]')?.focus(); } break;
       case 'merge-confirm': await merge(view); break;

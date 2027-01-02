@@ -11796,28 +11796,22 @@ pub(crate) fn push_and_open_pull(root: &std::path::Path, title: &str, body: &str
     let pull = github::create_pull_request_as(root, title, body, base, &status.branch, draft, trust)?;
     Ok(storage::TaskLink { kind: "pull".into(), number: pull.number, url: pull.url, title: pull.title, state: pull.state, checked_at: 0 })
 }
-/// The task's checkout and its linked pull request number.
-fn linked_pull(state: &AppState, session_id: &str) -> Result<(PathBuf, i64)> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    let task = store.session(session_id)?;
-    let number = task.pull_request.as_ref().map(|link| link.number).ok_or("This task has no linked pull request.")?;
-    Ok((store.workspace_root(&task.project_id, Some(session_id))?, number))
-}
-
 #[tauri::command]
-async fn github_pull_request(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<github_pull::PullDetail> {
+async fn github_pull_request(state: State<'_, AppState>, session_id: String, expected: github_pull::ExpectedPull, attended: Option<bool>) -> Result<github_pull::PullDetail> {
     tab_scoped(attended, async move {
-        let (root, number) = linked_pull(&state, &session_id)?;
-        blocking(move || github_pull::detail(&root, number)).await
+        let pull = github_pull::LinkedPull::capture(&state.store, session_id, expected)?;
+        let store = state.store.clone();
+        blocking(move || pull.detail(&store, &mut github_pull::gh_pr)).await
     })
     .await
 }
 
 #[tauri::command]
-async fn github_pull_request_diff(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<github_pull::PullDiff> {
+async fn github_pull_request_diff(state: State<'_, AppState>, session_id: String, expected: github_pull::ExpectedPull, attended: Option<bool>) -> Result<github_pull::PullDiff> {
     tab_scoped(attended, async move {
-        let (root, number) = linked_pull(&state, &session_id)?;
-        blocking(move || github_pull::diff(&root, number)).await
+        let pull = github_pull::LinkedPull::capture(&state.store, session_id, expected)?;
+        let store = state.store.clone();
+        blocking(move || pull.diff(&store, &mut github_pull::gh_pr)).await
     })
     .await
 }
@@ -11825,15 +11819,11 @@ async fn github_pull_request_diff(state: State<'_, AppState>, session_id: String
 /// Merge the task's linked pull request with the chosen method; returns the task with its link updated.
 #[tauri::command]
 /// `gh pr merge` may run Git in the checkout, so a web tab's merge runs isolated while computer use is on.
-async fn github_merge_pull_request(state: State<'_, AppState>, session_id: String, method: String, attended: Option<bool>) -> Result<Session> {
-    let (root, number) = linked_pull(&state, &session_id)?;
+async fn github_merge_pull_request(state: State<'_, AppState>, session_id: String, expected: github_pull::ExpectedPull, method: String, attended: Option<bool>) -> Result<Session> {
+    let pull = github_pull::LinkedPull::capture(&state.store, session_id, expected)?;
     github_pull::merge_flag(&method)?;
     let store = state.store.clone();
-    blocking_as(unattended(attended), move || {
-        let link = github_pull::merge(&root, number, &method)?;
-        store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link))
-    })
-    .await
+    blocking_as(unattended(attended), move || pull.merge(&store, &method, &mut github_pull::gh_pr)).await
 }
 
 /// After a turn, link the pull request the agent opened, if any. Returns the task only when it changed.

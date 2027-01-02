@@ -264,6 +264,11 @@ test('a pull request the agent opens is linked after the turn and opens as a vie
   await expect(view.locator('.pull-file-diff[data-diff-path="src/lib/search-index.ts"]')).not.toBeEmpty();
   await expect(view.locator('.pull-file-diff[data-diff-path="src/lib/search-index.ts"]')).not.toContainText('Loading diff');
   expect(await calls(page, 'github_pull_request_diff')).toHaveLength(1);
+  const pullArgs = { sessionId: 'session-1', attended: true, expected: {
+    projectId: 'project-1', worktreePath: null, worktreeBranch: null, url: 'https://github.com/orbit-labs/orbit/pull/130', number: 130,
+  } };
+  expect((await calls(page, 'github_pull_request'))[0].args).toEqual(pullArgs);
+  expect((await calls(page, 'github_pull_request_diff'))[0].args).toEqual(pullArgs);
   await view.getByRole('tab', { name: /Commits/ }).click();
   await expect(view.locator('.pull-commits li').first()).toContainText('Debounce search input');
   // Re-rendering the inspector keeps the view; refresh asks GitHub again.
@@ -333,7 +338,56 @@ test('a linked open pull request merges from its inspector tab after choosing a 
   await confirm.getByRole('combobox', { name: 'Merge method' }).selectOption('rebase');
   await confirm.getByRole('button', { name: 'Confirm merge', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('Merged pull request #130');
-  expect((await calls(page, 'github_merge_pull_request')).at(-1).args).toEqual({ sessionId: 'session-1', method: 'rebase', attended: true });
+  const args = { sessionId: 'session-1', attended: true, expected: {
+    projectId: 'project-1', worktreePath: null, worktreeBranch: null, url: 'https://github.com/orbit-labs/orbit/pull/130', number: 130,
+  } };
+  expect((await calls(page, 'github_pull_request'))[0].args).toEqual(args);
+  expect((await calls(page, 'github_merge_pull_request')).at(-1).args).toEqual({ ...args, method: 'rebase' });
   await expect(view.locator('.pull-state')).toHaveText('Merged');
   await expect(view.getByRole('button', { name: 'Merge: Squash and merge', exact: true })).toHaveCount(0);
+});
+
+test('confirmation cannot follow a stored link to the same number in a fork', async ({ page }) => {
+  await probe(page, `
+    if (command === 'github_merge_pull_request') {
+      const task = session(args.sessionId);
+      task.pullRequest = { ...task.pullRequest, url: 'https://github.com/fork/orbit/pull/130' };
+      window.__retargetedTask = task;
+    }
+  `);
+  await page.locator('#branch-chip').click();
+  await page.getByRole('dialog', { name: 'Branch and worktree', exact: true }).getByRole('menuitem', { name: /Link pull request/ }).click();
+  await page.getByRole('dialog', { name: 'Link pull request', exact: true }).locator('[data-pull-number="130"]').click();
+  const view = page.locator('#inspector .pull-view');
+  await view.getByRole('button', { name: 'Merge: Squash and merge', exact: true }).click();
+  await view.getByRole('button', { name: 'Confirm merge', exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('linked pull request or checkout changed');
+  expect((await calls(page, 'github_merge_pull_request')).at(-1).args.expected.url).toBe('https://github.com/orbit-labs/orbit/pull/130');
+  expect(await page.evaluate(() => (window as any).__retargetedTask.pullRequest.state)).toBe('open');
+});
+
+test('a delayed merge response cannot resurrect an unlinked pull request', async ({ page }) => {
+  await probe(page, `
+    if (command === 'github_merge_pull_request') {
+      const task = session(args.sessionId);
+      const saved = structuredClone(task);
+      saved.pullRequest.state = 'merged';
+      return new Promise(resolve => { window.__finishDelayedPullMerge = () => resolve(saved); });
+    }
+  `);
+  await page.locator('#branch-chip').click();
+  await page.getByRole('dialog', { name: 'Branch and worktree', exact: true }).getByRole('menuitem', { name: /Link pull request/ }).click();
+  await page.getByRole('dialog', { name: 'Link pull request', exact: true }).locator('[data-pull-number="130"]').click();
+  const view = page.locator('#inspector .pull-view');
+  await view.getByRole('button', { name: 'Merge: Squash and merge', exact: true }).click();
+  await view.getByRole('button', { name: 'Confirm merge', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__finishDelayedPullMerge)).toBe('function');
+  await view.getByRole('button', { name: 'Unlink pull request', exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('unlinked');
+  await page.evaluate(() => (window as any).__finishDelayedPullMerge());
+  await expect(page.locator('#toast')).toContainText('Merged pull request #130');
+  await page.locator('#branch-chip').click();
+  const branchMenu = page.getByRole('dialog', { name: 'Branch and worktree', exact: true });
+  await expect(branchMenu.getByRole('menuitem', { name: /Link pull request/ })).toBeVisible();
+  await expect(branchMenu.getByRole('menuitem', { name: 'View pull request #130', exact: true })).toHaveCount(0);
 });

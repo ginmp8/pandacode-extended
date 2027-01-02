@@ -1245,9 +1245,15 @@ const pullView = createLazyPullView({
     notify(`Pull request #${task.pullRequest?.number ?? ''} unlinked`);
   },
   merged: saved => {
-    const prevState = state.sessions.find(s => s.id === saved.id)?.pullRequest?.state ?? null;
+    const current = state.sessions.find(s => s.id === saved.id);
+    const link = saved.pullRequest;
+    // A merge may finish after the task was unlinked or retargeted. Do not resurrect its old link.
+    if (!current || !link || current.projectId !== saved.projectId || current.worktreePath !== saved.worktreePath
+      || (current.worktreeBranch ?? null) !== (saved.worktreeBranch ?? null)
+      || current.pullRequest?.number !== link.number || current.pullRequest.url !== link.url) return;
+    const prevState = current.pullRequest.state;
     upsertSession(saved); renderNavigation(); renderHeader();
-    if (saved.pullRequest) run(maybeAutoSettle(saved.id, saved.pullRequest, prevState, saved.pullRequest.state));
+    run(maybeAutoSettle(saved.id, link, prevState, link.state));
   },
   notify, notifyError,
 }, report);

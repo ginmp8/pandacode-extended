@@ -12,6 +12,7 @@ import {
   normalizePromptPath,
   parsePromptFile,
   sanitizePromptDir,
+  undoMagicPromptInsertion,
 } from '../src/magic-prompts.ts';
 
 const entry = (path, isDir = false) => ({ name: path.split('/').pop(), path, isDir });
@@ -329,6 +330,49 @@ test('insertMagicPrompt preserves surrounding text and selection, separates with
   assert.equal(restored.previous.value, 'abc');
   assert.equal(restored.previous.selectionStart, 1);
   assert.equal(restored.previous.selectionEnd, 1);
+});
+
+test('undoMagicPromptInsertion restores the previous draft and selection when the insertion is still current', () => {
+  const insertion = insertMagicPrompt('abcDEFghi', 3, 6, 'X');
+  const result = undoMagicPromptInsertion(insertion, insertion.value, insertion.selectionStart, insertion.selectionEnd);
+  assert.deepEqual(result, {
+    applied: true,
+    value: 'abcDEFghi',
+    selectionStart: 3,
+    selectionEnd: 6,
+  });
+
+  const empty = insertMagicPrompt('', 0, 0, 'Hello');
+  assert.deepEqual(undoMagicPromptInsertion(empty, empty.value, empty.selectionStart, empty.selectionEnd), {
+    applied: true,
+    value: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+  });
+});
+
+test('undoMagicPromptInsertion is a no-op after later draft edits preserve the edit and selection', () => {
+  const insertion = insertMagicPrompt('Start\n', 6, 6, 'Prompt');
+
+  const typedAtCaret = insertion.value + '!';
+  assert.deepEqual(
+    undoMagicPromptInsertion(insertion, typedAtCaret, typedAtCaret.length, typedAtCaret.length),
+    { applied: false, value: typedAtCaret, selectionStart: typedAtCaret.length, selectionEnd: typedAtCaret.length },
+  );
+
+  const editedBefore = 'Prefix ' + insertion.value;
+  assert.deepEqual(undoMagicPromptInsertion(insertion, editedBefore, 3, 5), {
+    applied: false,
+    value: editedBefore,
+    selectionStart: 3,
+    selectionEnd: 5,
+  });
+
+  const editedInside = insertion.value.replace('Prompt', 'Prompts');
+  assert.deepEqual(
+    undoMagicPromptInsertion(insertion, editedInside, insertion.selectionStart, insertion.selectionStart),
+    { applied: false, value: editedInside, selectionStart: insertion.selectionStart, selectionEnd: insertion.selectionStart },
+  );
 });
 
 test('filterMagicPrompts searches fields case-insensitively and returns all for blank queries', () => {

@@ -349,6 +349,24 @@ export function insertMagicPrompt(draft: string, selectionStart: number, selecti
   return { value, selectionStart: caret, selectionEnd: caret, previous };
 }
 
+/** Restore the pre-insert snapshot only while the draft still matches the post-insert value; otherwise no-op. */
+export function undoMagicPromptInsertion(
+  insertion: MagicPromptInsertion,
+  currentValue: string,
+  currentSelectionStart: number,
+  currentSelectionEnd: number,
+): { applied: boolean; value: string; selectionStart: number; selectionEnd: number } {
+  if (currentValue === insertion.value) {
+    return {
+      applied: true,
+      value: insertion.previous.value,
+      selectionStart: insertion.previous.selectionStart,
+      selectionEnd: insertion.previous.selectionEnd,
+    };
+  }
+  return { applied: false, value: currentValue, selectionStart: currentSelectionStart, selectionEnd: currentSelectionEnd };
+}
+
 export function filterMagicPrompts(prompts: readonly MagicPrompt[], query: string): MagicPrompt[] {
   const needle = String(query ?? '').trim().toLowerCase();
   if (!needle) return [...prompts];
@@ -679,15 +697,16 @@ export function mountMagicPrompts(textarea: HTMLTextAreaElement, options: MagicP
     const prompt = selectedPrompt();
     if (!prompt) return;
     const next = insertMagicPrompt(textarea.value, textarea.selectionStart, textarea.selectionEnd, prompt.content);
-    const previous = next.previous;
     textarea.value = next.value;
     textarea.setSelectionRange(next.selectionStart, next.selectionEnd);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
     options.onDraftChange?.();
     const undo = (): void => {
       if (!textarea.isConnected) return;
-      textarea.value = previous.value;
-      textarea.setSelectionRange(previous.selectionStart, previous.selectionEnd);
+      const result = undoMagicPromptInsertion(next, textarea.value, textarea.selectionStart, textarea.selectionEnd);
+      if (!result.applied) return;
+      textarea.value = result.value;
+      textarea.setSelectionRange(result.selectionStart, result.selectionEnd);
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       options.onDraftChange?.();
       textarea.focus({ preventScroll: true });

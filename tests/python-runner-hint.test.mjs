@@ -164,6 +164,119 @@ test('cancel clears rejected pending tokens and cannot cancel stale or newer tok
   assert.equal(state.cancel(afterInvalidate), true);
 });
 
+test('same-session explicit reopen revalidates an unchanged hint once without starting a second claim', () => {
+  const state = new PythonRunnerHintState();
+  const claim = state.beginClaim('task-1', 1);
+  const readback = state.acceptClaim(claim, hint);
+  assert.equal(state.acceptReadback(readback, hint), hint.text);
+
+  const revalidate = state.beginRevalidation('task-1', 2);
+  assert.ok(revalidate);
+  assert.equal(revalidate.phase, 'readback');
+  assert.equal(state.noteFor('task-1'), null, 'cached hint is hidden while native readback is pending');
+  assert.equal(state.isSeen('task-1'), true, 'seen suppression is kept during revalidation');
+  assert.equal(state.beginClaim('task-1', 2), null, 'reopen does not start another claim');
+  assert.equal(state.noteFor('task-1'), null, 'claim attempt during revalidation keeps the hint hidden');
+
+  assert.equal(state.acceptReadback(revalidate, hint), hint.text);
+  assert.equal(state.noteFor('task-1'), hint.text, 'valid native readback restores the exact typed hint');
+  assert.equal(state.isSeen('task-1'), true);
+  assert.equal(state.beginClaim('task-1', 2), null, 'restored hint is not claimed again');
+});
+
+test('changed-scope readback None drops the cached hint and never claims again', () => {
+  const state = new PythonRunnerHintState();
+  const claim = state.beginClaim('task-1', 1);
+  const readback = state.acceptClaim(claim, hint);
+  assert.equal(state.acceptReadback(readback, hint), hint.text);
+
+  const revalidate = state.beginRevalidation('task-1', 2);
+  assert.ok(revalidate);
+  assert.equal(state.noteFor('task-1'), null);
+
+  assert.equal(state.acceptReadback(revalidate, null), null, 'None readback shows nothing');
+  assert.equal(state.noteFor('task-1'), null, 'stale cached hint is dropped on changed scope');
+  assert.equal(state.isSeen('task-1'), true, 'seen remains so the scope cannot re-claim');
+  assert.equal(state.beginClaim('task-1', 2), null, 'no duplicate claim after None');
+  assert.equal(state.beginRevalidation('task-1', 2), null, 'nothing cached is left to revalidate');
+  assert.equal(state.noteFor('task-1'), null, 'later reopen or repaint keeps the hint hidden');
+});
+
+test('invalid readback during revalidation drops the cached hint while keeping seen', () => {
+  const state = new PythonRunnerHintState();
+  const claim = state.beginClaim('task-1', 1);
+  const readback = state.acceptClaim(claim, hint);
+  assert.equal(state.acceptReadback(readback, hint), hint.text);
+
+  const revalidate = state.beginRevalidation('task-1', 2);
+  assert.ok(revalidate);
+  assert.equal(state.acceptReadback(revalidate, { preference: 'venv_python_pytest', text: '   ' }), null);
+  assert.equal(state.noteFor('task-1'), null);
+  assert.equal(state.isSeen('task-1'), true);
+  assert.equal(state.beginClaim('task-1', 2), null);
+});
+
+test('invalidation and clearNote during pending revalidation drop the late readback', () => {
+  const invalidated = new PythonRunnerHintState();
+  const invalidatedClaim = invalidated.beginClaim('task-1', 1);
+  const invalidatedReadback = invalidated.acceptClaim(invalidatedClaim, hint);
+  assert.equal(invalidated.acceptReadback(invalidatedReadback, hint), hint.text);
+  const staleRevalidation = invalidated.beginRevalidation('task-1', 2);
+  assert.ok(staleRevalidation);
+  assert.equal(invalidated.noteFor('task-1'), null);
+  invalidated.invalidate();
+  assert.equal(invalidated.acceptReadback(staleRevalidation, hint), null, 'old epoch revalidation is dropped');
+  assert.equal(invalidated.noteFor('task-1'), null, 'late readback cannot restore an invalidated hint');
+  assert.equal(invalidated.isSeen('task-1'), false);
+
+  const cleared = new PythonRunnerHintState();
+  const clearedClaim = cleared.beginClaim('task-2', 1);
+  const clearedReadback = cleared.acceptClaim(clearedClaim, hint);
+  assert.equal(cleared.acceptReadback(clearedReadback, hint), hint.text);
+  const clearedRevalidation = cleared.beginRevalidation('task-2', 2);
+  assert.ok(clearedRevalidation);
+  assert.equal(cleared.noteFor('task-2'), null);
+  assert.equal(cleared.clearNote('task-2'), true);
+  assert.equal(cleared.noteFor('task-2'), null);
+  assert.equal(cleared.isSeen('task-2'), true);
+  assert.equal(cleared.acceptReadback(clearedRevalidation, hint), null, 'cleared pending revalidation is dropped');
+  assert.equal(cleared.noteFor('task-2'), null, 'late readback cannot restore a cleared hint');
+  assert.equal(cleared.beginClaim('task-2', 2), null, 'cleared-but-seen session does not claim again');
+  assert.equal(cleared.beginRevalidation('task-2', 2), null, 'no cached note remains to revalidate');
+});
+
+test('cancel during pending revalidation removes the token and cached hint', () => {
+  const state = new PythonRunnerHintState();
+  const claim = state.beginClaim('task-1', 1);
+  const readback = state.acceptClaim(claim, hint);
+  assert.equal(state.acceptReadback(readback, hint), hint.text);
+
+  const revalidate = state.beginRevalidation('task-1', 2);
+  assert.ok(revalidate);
+  assert.equal(state.cancel(revalidate), true);
+  assert.equal(state.noteFor('task-1'), null);
+  assert.equal(state.isSeen('task-1'), true);
+  assert.equal(state.acceptReadback(revalidate, hint), null);
+  assert.equal(state.noteFor('task-1'), null);
+  assert.equal(state.beginClaim('task-1', 2), null);
+});
+
+test('replaced revalidation token makes the earlier response stale', () => {
+  const state = new PythonRunnerHintState();
+  const claim = state.beginClaim('task-1', 1);
+  const readback = state.acceptClaim(claim, hint);
+  assert.equal(state.acceptReadback(readback, hint), hint.text);
+
+  const first = state.beginRevalidation('task-1', 2);
+  const second = state.beginRevalidation('task-1', 3);
+  assert.ok(first);
+  assert.ok(second);
+  assert.equal(state.acceptReadback(first, hint), null, 'replaced revalidation token is stale');
+  assert.equal(state.noteFor('task-1'), null, 'newer pending revalidation stays hidden');
+  assert.equal(state.acceptReadback(second, hint), hint.text);
+  assert.equal(state.noteFor('task-1'), hint.text);
+});
+
 test('fixed typed hint validation and invalidation event name', () => {
   assert.equal(isPythonRunnerHint(hint), true);
   assert.equal(isPythonRunnerHint({ preference: 'venv_python_pytest', text: '' }), false);

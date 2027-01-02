@@ -61,6 +61,17 @@ export class PythonRunnerHintState {
     return token;
   }
 
+  beginRevalidation(sessionId: string, generation: number): PythonRunnerHintToken | null {
+    if (!sessionId || !this.seen.has(sessionId) || !this.notes.has(sessionId)) return null;
+    this.current = { sessionId, generation };
+    for (const [pendingId, pending] of this.pending) {
+      if (pendingId !== sessionId || pending.epoch !== this.epoch || pending.generation !== generation) this.pending.delete(pendingId);
+    }
+    const token = this.makeToken(sessionId, generation, 'readback');
+    this.pending.set(sessionId, token);
+    return token;
+  }
+
   /**
    * Validate a claim response. A valid current claim advances to a readback token; nullable/invalid values drop
    * the pending claim without marking the session seen. Stale tokens are ignored without touching newer state.
@@ -83,7 +94,10 @@ export class PythonRunnerHintState {
   acceptReadback(token: PythonRunnerHintToken | null | undefined, value: unknown): string | null {
     if (!token || token.phase !== 'readback' || !this.tokenIsCurrent(token)) return null;
     this.pending.delete(token.sessionId);
-    if (!isPythonRunnerHint(value)) return null;
+    if (!isPythonRunnerHint(value)) {
+      this.notes.delete(token.sessionId);
+      return null;
+    }
     this.notes.set(token.sessionId, value.text);
     this.seen.add(token.sessionId);
     return value.text;
@@ -94,6 +108,7 @@ export class PythonRunnerHintState {
     const pending = this.pending.get(token.sessionId);
     if (!pending || pending.id !== token.id || pending.phase !== token.phase || pending.epoch !== token.epoch || pending.generation !== token.generation) return false;
     this.pending.delete(token.sessionId);
+    this.notes.delete(token.sessionId);
     return true;
   }
 
@@ -108,10 +123,13 @@ export class PythonRunnerHintState {
 
   /** Remove the visible hint note for one session while keeping it seen for this epoch (send/clear path). */
   clearNote(sessionId: string): boolean {
-    return this.notes.delete(sessionId);
+    const had = this.notes.delete(sessionId);
+    if (had && this.pending.get(sessionId)?.phase === 'readback') this.pending.delete(sessionId);
+    return had;
   }
 
   noteFor(sessionId: string): string | null {
+    if (this.pending.get(sessionId)?.phase === 'readback') return null;
     return this.notes.get(sessionId) ?? null;
   }
 

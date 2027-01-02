@@ -49,7 +49,7 @@ import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 import { queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
 import { createQueueOps } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
-import { PYTHON_RUNNER_HINT_INVALIDATED_EVENT, PythonRunnerHintState, type PythonRunnerHintValue } from './python-runner-hint';
+import { PYTHON_RUNNER_HINT_INVALIDATED_EVENT, PythonRunnerHintState, type PythonRunnerHintToken, type PythonRunnerHintValue } from './python-runner-hint';
 import { createBootSnapshot } from './boot-snapshot';
 import { createBootReplay, createBootWork, focusPromptOnBoot } from './boot-replay';
 import { TRACE_HEADER } from './schedules-trace';
@@ -6781,7 +6781,9 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   if (deletedSessions.has(id)) return;
   const s = taskOf(id); if (!s) return;
   const openedFrom = session();
-  if (!openedFrom || openedFrom.id !== id || openedFrom.projectId !== s.projectId || (openedFrom.worktreePath ?? '') !== (s.worktreePath ?? '')) invalidatePythonRunnerHints();
+  const sameSession = Boolean(openedFrom && openedFrom.id === id && openedFrom.projectId === s.projectId && (openedFrom.worktreePath ?? '') === (s.worktreePath ?? ''));
+  if (!sameSession) invalidatePythonRunnerHints();
+  const explicitReopen = sameSession && (reason === 'choice' || reason === 'pick');
   if (reason === 'choice') beginOpen();
   // A direct chat/task pick leaves the channel and saves its unsent draft, including when re-opening the same task.
   if (state.sharedChannelId) leaveSharedChannel();
@@ -6899,6 +6901,9 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   const requestedStream = state.streams.get(id), requestedFinishing = finishingStreams.get(id);
   if (!keepShown) resetTranscriptFollow();
   if (bindingDraft && document.activeElement !== promptField()) focusComposer = false;
+  const revalidation = explicitReopen && !placeholder && !s.draft && !s.remoteDevice
+    ? pythonRunnerHints.beginRevalidation(id, generation)
+    : null;
   // The placeholder has already replaced the old scrollable transcript. The resize observer can follow the
   // empty welcome after layout, without measuring the new transcript during the composer handoff.
   if (keepWelcome) {
@@ -6942,6 +6947,7 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   // not yet painted, owns the mark now.
   const superseded = (): void => { if (state.sessionId !== id) finishThreadRestore(localStorage, id); dispatchHeld(heldQueue, id, taskLoad); };
   const failLoad = (error: unknown, shownMessages: Message[]): boolean => {
+    if (revalidation) pythonRunnerHints.cancel(revalidation);
     if (generation !== state.generation) { superseded(); return false; }
     // A failed load did not take the app down; a later thread's mark stays.
     finishThreadRestore(localStorage, id);
@@ -6968,7 +6974,7 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   let page: MessagePage;
   try { page = await latestMessagePage(id, opening?.then(opened => opened.page)); }
   catch (error) { if (failLoad(error, requestedMessages)) throw error; return; }
-  if (generation !== state.generation) { superseded(); return; }
+  if (generation !== state.generation) { if (revalidation) pythonRunnerHints.cancel(revalidation); superseded(); return; }
   const opened = opening ? await opening.catch(() => undefined) : undefined;
   // A send or completed turn can replace the transcript while this earlier
   // history request is in flight. Keep that newer state instead of erasing it.
@@ -6992,7 +6998,7 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   let details: Session;
   try { [details] = await taskLoad; }
   catch (error) { if (failLoad(error, pageMessages)) throw error; return; }
-  if (generation !== state.generation) { superseded(); return; }
+  if (generation !== state.generation) { if (revalidation) pythonRunnerHints.cancel(revalidation); superseded(); return; }
   taskDetailsPending = undefined;
   // Its details say whether it is still a New task draft (the next launch reopens it as one).
   if (!placeholder) rememberOpenThread(localStorage, id, details.draft);
@@ -7011,8 +7017,11 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   // A Local read here only uses the native catalog cache, even on startup.
   if (providersKnown && provider(details.provider)?.installed) void loadModels(details.provider).catch(() => { /* Keep the exact model ID if discovery is unavailable. */ });
   if (focusComposer && (!bindingDraft || document.activeElement === document.body)) focusPrompt();
-  if (generation !== state.generation) return;
-  if (!placeholder && !details.draft && !details.remoteDevice) requestPythonRunnerHint(details, generation);
+  if (generation !== state.generation) { if (revalidation) pythonRunnerHints.cancel(revalidation); return; }
+  if (revalidation) {
+    if (!details.draft && !details.remoteDevice) revalidatePythonRunnerHint(details, generation, revalidation);
+    else { pythonRunnerHints.cancel(revalidation); syncComposerNote(details); }
+  } else if (!placeholder && !details.draft && !details.remoteDevice) requestPythonRunnerHint(details, generation);
   // The inspector's refresh waits until the thread has painted; nothing waiting on the open (boot, say) waits for a frame.
   run((freshDraft ? afterNextPaint() : nextFrame()).then(async () => {
     if (generation !== state.generation) return;
@@ -7882,6 +7891,25 @@ function requestPythonRunnerHint(s: Session, generation: number): void {
       syncComposerNote(s); announce(shown);
     }).catch(() => { if (state.sessionId === s.id && state.generation === generation) pythonRunnerHints.cancel(readback); });
   }).catch(() => { if (state.sessionId === s.id && state.generation === generation) pythonRunnerHints.cancel(claim); });
+}
+function revalidatePythonRunnerHint(s: Session, generation: number, token: PythonRunnerHintToken): void {
+  if (s.remoteDevice || state.sessionId !== s.id || state.generation !== generation) {
+    pythonRunnerHints.cancel(token);
+    return;
+  }
+  void call<PythonRunnerHintValue | null>('python_test_runner_hint_readback', { sessionId: s.id }).then(live => {
+    if (state.sessionId !== s.id || state.generation !== generation) {
+      pythonRunnerHints.cancel(token);
+      return;
+    }
+    const shown = pythonRunnerHints.acceptReadback(token, live);
+    syncComposerNote(s);
+    if (shown !== null) announce(shown);
+  }).catch(() => {
+    const current = state.sessionId === s.id && state.generation === generation;
+    pythonRunnerHints.cancel(token);
+    if (current) syncComposerNote(s);
+  });
 }
 /** Drop every pending/visible runner hint and reset seen state; old responses can no longer show a note. */
 function invalidatePythonRunnerHints(): void {

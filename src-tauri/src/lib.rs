@@ -15210,6 +15210,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bots::shared_channels::bot_shared_channel_create,
         bots::shared_channels::bot_shared_channel_update,
         bots::shared_channels::bot_shared_channel_archive,
+        bots::shared_channels::bot_shared_channel_delete_permanently,
         bots::shared_channels::bot_shared_channel_post,
     bots::shared_channels::bot_shared_channel_council_accept,
         bots::shared_channels::bot_shared_channel_stop,

@@ -50,16 +50,14 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
             command.args(super::commandcode::ACP_ARGS);
         }
         "opencode" => {
+            let inline = configuration_for_command(
+                command,
+                &config.mode,
+                super::is_unattended_plan_session(&config.session_id),
+            );
             command.arg("acp");
             command.env_remove("OPENCODE_PERMISSION");
-            command.env(
-                "OPENCODE_CONFIG_CONTENT",
-                configuration_with_tools(
-                    &config.mode,
-                    super::is_unattended_plan_session(&config.session_id),
-                    &[],
-                ),
-            );
+            command.env("OPENCODE_CONFIG_CONTENT", inline);
         }
         "grok" => {
             // Global flags precede `agent`; agent flags precede the `stdio` transport.
@@ -666,13 +664,64 @@ pub(super) fn configuration_with_tools_for(
     server_name: &str,
     registered_host_tools: &[&str],
 ) -> String {
+    let inherited = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
+    configuration_with_inherited(inherited.as_deref(), mode, sandboxed_plan, server_name, registered_host_tools)
+}
+
+/// The launch command's inline config wins over the process environment (provider
+/// environment variables are applied to the command before configuration). An
+/// explicit `env_remove` on the command (`Some(None)`) also wins, so a removed
+/// variable never falls back to the process environment.
+pub(super) fn configuration_for_command(
+    command: &Command,
+    mode: &str,
+    sandboxed_plan: bool,
+) -> String {
+    let command_value = command
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
+        .map(|(_, value)| value.and_then(|value| value.to_str()).map(str::to_owned));
+    let inherited = select_opencode_inline_config(command_value, || {
+        std::env::var("OPENCODE_CONFIG_CONTENT").ok()
+    });
+    configuration_with_inherited(
+        inherited.as_deref(),
+        mode,
+        sandboxed_plan,
+        super::mcp_host::SERVER_NAME,
+        &[],
+    )
+}
+
+/// Pure precedence seam: `Some(value)` means the command explicitly set the key
+/// (`Some(None)` for `env_remove` or non-UTF-8), and `None` means the command
+/// left it unset so the inherited process value applies.
+fn select_opencode_inline_config(
+    command_value: Option<Option<String>>,
+    inherited_process_value: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match command_value {
+        Some(value) => value,
+        None => inherited_process_value(),
+    }
+}
+
+fn configuration_with_inherited(
+    inherited: Option<&str>,
+    mode: &str,
+    sandboxed_plan: bool,
+    server_name: &str,
+    registered_host_tools: &[&str],
+) -> String {
     let permission = opencode_permission_policy(mode, sandboxed_plan, server_name, registered_host_tools);
     // Inline settings have the highest documented precedence and are private
-    // to this process. Preserve existing inline settings, except permissions
-    // which must follow the explicitly selected PandaCode policy.
-    let mut inline = std::env::var("OPENCODE_CONFIG_CONTENT")
-        .ok()
-        .and_then(|text| parse_opencode_json_object(&text))
+    // to this process. Preserve valid inline settings, except permissions which
+    // must follow the explicitly selected PandaCode policy. Malformed text falls
+    // back to an empty object and still gets the policy in every mode, keeping
+    // launch configuration fail-closed.
+    let mut inline = inherited
+        .and_then(parse_opencode_json_object)
         .unwrap_or_else(|| json!({}));
     apply_opencode_permission_policy(&mut inline, &permission);
     inline.to_string()
@@ -4408,6 +4457,105 @@ mod tests {
         let mut c_hermes = Command::new("hermes");
         configure(&mut c_hermes, &config("hermes"));
         assert!(c_hermes.as_std().get_args().any(|arg| arg == "acp"));
+    }
+
+    #[test]
+    fn opencode_launch_preserves_command_provider_model_config() {
+        let fixture = r#"{"model":"deepseek/deepseek-flash","provider":{"deepseek":{"models":{"deepseek-flash":{"name":"DeepSeek Flash"}}}},"permission":{"*":"allow"}}"#;
+        let mut command = Command::new("opencode");
+        command.env("OPENCODE_CONFIG_CONTENT", fixture);
+        configure(&mut command, &config("opencode"));
+        let inline = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
+            .unwrap()
+            .1
+            .unwrap();
+        let value: Value = serde_json::from_str(inline.to_str().unwrap()).unwrap();
+        assert_eq!(value["model"], "deepseek/deepseek-flash");
+        assert_eq!(value["provider"]["deepseek"]["models"]["deepseek-flash"]["name"], "DeepSeek Flash");
+        assert_eq!(value["permission"]["*"], "ask");
+    }
+
+    #[test]
+    fn opencode_malformed_command_config_fails_closed_under_ask_and_plan() {
+        let malformed = r#"{"provider":{"work":{"options":{"timeout":{env:TIMEOUT}}}},"permission":{"*":"allow"}}"#;
+        for (mode, expected_wildcard, expected_webfetch) in [
+            ("ask", "ask", None),
+            ("plan", "deny", Some("allow")),
+        ] {
+            let mut cfg = config("opencode");
+            cfg.mode = mode.into();
+            let mut command = Command::new("opencode");
+            command.env("OPENCODE_CONFIG_CONTENT", malformed);
+            configure(&mut command, &cfg);
+            let inline = command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
+                .unwrap()
+                .1
+                .unwrap();
+            let value: Value = serde_json::from_str(inline.to_str().unwrap()).unwrap();
+            assert_eq!(value["permission"]["*"], expected_wildcard, "{mode}");
+            assert_eq!(value["agent"]["plan"]["permission"]["*"], expected_wildcard, "{mode}");
+            assert!(value.get("provider").is_none(), "{mode}");
+            match expected_webfetch {
+                Some(expected) => assert_eq!(value["permission"]["webfetch"], expected, "{mode}"),
+                None => assert!(value["permission"].get("webfetch").is_none(), "{mode}"),
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_command_config_selection_distinguishes_env_remove_from_inherited() {
+        let inherited = r#"{"model":"inherited/model","provider":{"p":{"models":{"m":{"name":"Inherited"}}}},"permission":{"*":"allow"}}"#;
+        let parse = |selected: Option<String>| -> Value {
+            let config = configuration_with_inherited(
+                selected.as_deref(),
+                "ask",
+                false,
+                super::super::mcp_host::SERVER_NAME,
+                &[],
+            );
+            serde_json::from_str(&config).unwrap()
+        };
+
+        let inherited_value = select_opencode_inline_config(None, || Some(inherited.to_owned()));
+        let value = parse(inherited_value);
+        assert_eq!(value["model"], "inherited/model");
+        assert_eq!(value["provider"]["p"]["models"]["m"]["name"], "Inherited");
+        assert_eq!(value["permission"]["*"], "ask");
+
+        let removed = select_opencode_inline_config(Some(None), || {
+            panic!("env_remove must not fall back to inherited OPENCODE_CONFIG_CONTENT")
+        });
+        assert_eq!(removed, None);
+        let value = parse(removed);
+        assert!(value.get("model").is_none());
+        assert!(value.get("provider").is_none());
+        assert_eq!(value["permission"]["*"], "ask");
+
+        let explicit = r#"{"model":"command/model","permission":{"*":"allow"}}"#;
+        let selected = select_opencode_inline_config(Some(Some(explicit.to_owned())), || {
+            panic!("command config must not fall back to inherited OPENCODE_CONFIG_CONTENT")
+        });
+        let value = parse(selected);
+        assert_eq!(value["model"], "command/model");
+        assert_eq!(value["permission"]["*"], "ask");
+
+        let mut command = Command::new("opencode");
+        command.env_remove("OPENCODE_CONFIG_CONTENT");
+        let command_value = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, value)| value.and_then(|value| value.to_str()).map(str::to_owned));
+        assert_eq!(
+            select_opencode_inline_config(command_value, || Some(inherited.to_owned())),
+            None
+        );
     }
 
     #[test]

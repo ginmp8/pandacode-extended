@@ -6210,18 +6210,15 @@ fn configure_command_with_agents(
         }
     }
     if config.provider == "opencode" {
+        let inline = acp::configuration_for_command(
+            command,
+            &config.mode,
+            is_unattended_plan_session(&config.session_id),
+        );
         command.env_remove("OPENCODE_PERMISSION");
         command.env(
             "OPENCODE_CONFIG_CONTENT",
-            crate::skill_manager::opencode_enforcement_with(
-                &acp::configuration_with_tools(
-                    &config.mode,
-                    is_unattended_plan_session(&config.session_id),
-                    &[],
-                ),
-                disabled,
-                opencode_agents,
-            ),
+            crate::skill_manager::opencode_enforcement_with(&inline, disabled, opencode_agents),
         );
     }
 }
@@ -9551,6 +9548,20 @@ echo --include-hook-events
         assert!(value["mcp"]["x"].is_object());
         assert_eq!(value["permission"]["skill"]["review"], "deny");
         assert!(!format!("{}{}", cfg.prompt, cfg.instructions).contains("review"));
+    }
+
+    #[test]
+    fn opencode_worker_launch_preserves_provider_environment_model_config() {
+        let fixture = r#"{"model":"deepseek/deepseek-flash","provider":{"deepseek":{"models":{"deepseek-flash":{"name":"DeepSeek Flash"}}}},"permission":{"*":"allow"}}"#;
+        let mut command = Command::new("opencode");
+        command.env("OPENCODE_CONFIG_CONTENT", fixture);
+        let disabled = std::collections::BTreeSet::from(["review".into()]);
+        configure_command_with_agents(&mut command, &config("opencode"), &disabled, &Default::default());
+        let value: Value = serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        assert_eq!(value["model"], "deepseek/deepseek-flash");
+        assert_eq!(value["provider"]["deepseek"]["models"]["deepseek-flash"]["name"], "DeepSeek Flash");
+        assert_eq!(value["permission"]["*"], "ask");
+        assert_eq!(value["permission"]["skill"]["review"], "deny");
     }
 
     #[test]

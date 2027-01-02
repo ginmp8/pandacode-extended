@@ -67,7 +67,8 @@ export function finalBranchName(name: string): string {
   return /^(pandacode|kingcode|codex)\//.test(trimmed) ? trimmed : trimmed ? `pandacode/${trimmed}` : '';
 }
 const BRANCH_PATTERN = /^(?!.*\.\.)[A-Za-z0-9_/-]+$/;
-const PR_BASE = '@pr';
+const PR_BASE = 'pull-request';
+const LOCAL_BASE_PREFIX = 'branch:';
 
 export function createWorktrees(host: WorktreeHost) {
   let cleanup: { resolve: (decision: CleanupDecision) => void; dialog: HTMLDialogElement } | undefined;
@@ -216,7 +217,7 @@ export function createWorktrees(host: WorktreeHost) {
     });
     void host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id, attended: true }).then(list => {
       if (!select.isConnected) return;
-      for (const name of list.branches) if (name !== list.current) { const option = document.createElement('option'); option.value = name; option.textContent = name; select.append(option); }
+      for (const name of list.branches) if (name !== list.current) { const option = document.createElement('option'); option.value = LOCAL_BASE_PREFIX + name; option.textContent = name; select.append(option); }
     }).catch(() => { /* The current branch remains the start point. */ });
   }
 
@@ -230,8 +231,9 @@ export function createWorktrees(host: WorktreeHost) {
     const session = host.session();
     const mode = form.dataset.mode as 'attach' | 'new';
     if (!session || session.id !== form.dataset.sessionId) { host.closeModal(); return true; }
-    const branch = String(data.get('branch') ?? '').trim(), base = String(data.get('base') ?? '').trim(), existing = data.get('existing') === 'on';
-    const prMode = base === PR_BASE, pr = prSelections.get(form);
+    const branch = String(data.get('branch') ?? '').trim(), selectedBase = String(data.get('base') ?? '').trim(), existing = data.get('existing') === 'on';
+    const prMode = selectedBase === PR_BASE, pr = prSelections.get(form);
+    const base = selectedBase.startsWith(LOCAL_BASE_PREFIX) ? selectedBase.slice(LOCAL_BASE_PREFIX.length) : '';
     const error = form.querySelector<HTMLElement>('.worktree-error')!, existingRow = form.querySelector<HTMLElement>('.worktree-existing')!;
     if (!BRANCH_PATTERN.test(branch)) { error.textContent = 'Use letters, numbers, hyphens, underscores, and slashes.'; error.hidden = false; return true; }
     if (prMode && !pr) { error.textContent = 'Fetch the pull request head before creating the worktree.'; error.hidden = false; return true; }

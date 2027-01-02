@@ -7579,6 +7579,25 @@ mod tests {
     }
 
     #[test]
+    fn worktree_pull_request_target_follows_the_session_project_root() {
+        use crate::storage::Store;
+        let (base, main, _linked) = worktree_pull_request_fixture();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&main).unwrap();
+        let session = store
+            .create_session(&project.id, "claude", "sonnet", "ask")
+            .unwrap();
+        let root = store
+            .workspace_root(&project.id, Some(&session.id))
+            .unwrap();
+        assert_eq!(
+            worktree_pull_request_target(&root, "12"),
+            Ok((12, "orbit-labs/orbit".to_string()))
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn worktree_creates_an_isolated_task_in_the_same_project_and_survives_restart() {
         use crate::storage::Store;
         use std::sync::{Arc, Mutex};

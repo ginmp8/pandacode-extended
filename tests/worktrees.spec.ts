@@ -53,7 +53,7 @@ test('an unstarted task converts in place and keeps its draft, title, and select
   await expect(dialog.locator('#branch-preview')).toContainText('pandacode/fix-the-login-redirect-loop-when-the');
   await expect(dialog.locator('#branch-base option')).toHaveCount(4);
   await branch.fill('login-loop');
-  await dialog.locator('#branch-base').selectOption('main');
+  await dialog.locator('#branch-base').selectOption('branch:main');
   await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', taskId!);
@@ -294,7 +294,7 @@ test('starts a worktree task from an explicit GitHub pull request head and shows
   const dialog = page.locator('#dialog');
   await expect(dialog.locator('#branch-pr')).toBeHidden();
   expect(await calls(page, 'resolve_worktree_pull_request')).toHaveLength(0);
-  await dialog.locator('#branch-base').selectOption('@pr');
+  await dialog.locator('#branch-base').selectOption('pull-request');
   await expect(dialog.locator('#branch-pr')).toBeVisible();
   await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-review');
   await dialog.locator('#branch-pr').fill('12');
@@ -325,7 +325,7 @@ test('a moved pull request head is reported and requires reselection', async ({ 
   await chip(page).click();
   await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
   const dialog = page.locator('#dialog');
-  await dialog.locator('#branch-base').selectOption('@pr');
+  await dialog.locator('#branch-base').selectOption('pull-request');
   await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-moved');
   await dialog.locator('#branch-pr').fill('12');
   await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
@@ -350,13 +350,35 @@ test('a failed pull request fetch is reported without creating a worktree', asyn
   await chip(page).click();
   await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
   const dialog = page.locator('#dialog');
-  await dialog.locator('#branch-base').selectOption('@pr');
+  await dialog.locator('#branch-base').selectOption('pull-request');
   await dialog.locator('#branch-pr').fill('12');
   await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
   await expect(dialog.locator('.worktree-error')).toContainText("Couldn't fetch pull request #12 head from origin: fatal: couldn't find remote ref refs/pull/12/head");
   await expect(page.locator('.composer-local')).toHaveText('Local');
   expect(await calls(page, 'attach_worktree')).toHaveLength(0);
   expect(await calls(page, 'create_worktree')).toHaveLength(0);
+});
+
+test('a local branch named @pr stays a local start branch', async ({ page }) => {
+  await probe(page, `
+    if (command === 'git_branches' && !previewBranches.has('@pr')) previewBranches.add('@pr');
+  `);
+  await page.locator('.new-task-button').click();
+  await expect(page.getByRole('heading', { name: /^What should we build in/ })).toBeVisible();
+  const taskId = await page.locator('#prompt').getAttribute('data-session-id');
+  await chip(page).click();
+  await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+  const dialog = page.locator('#dialog');
+  await expect(dialog.locator('#branch-base option[value="branch:@pr"]')).toHaveCount(1);
+  await dialog.locator('#branch-base').selectOption('branch:@pr');
+  await expect(dialog.locator('.worktree-pr-row')).toBeHidden();
+  await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-at-literal');
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const attached = (await calls(page, 'attach_worktree')).at(-1);
+  expect(attached.args).toMatchObject({ sessionId: taskId, branch: 'pr-at-literal', base: '@pr', existing: false });
+  expect(attached.args).not.toHaveProperty('pr');
+  expect(await calls(page, 'resolve_worktree_pull_request')).toHaveLength(0);
 });
 
 test('a local branch named __pr__ stays a local start branch', async ({ page }) => {
@@ -369,8 +391,8 @@ test('a local branch named __pr__ stays a local start branch', async ({ page }) 
   await chip(page).click();
   await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
   const dialog = page.locator('#dialog');
-  await expect(dialog.locator('#branch-base option[value="__pr__"]')).toHaveCount(1);
-  await dialog.locator('#branch-base').selectOption('__pr__');
+  await expect(dialog.locator('#branch-base option[value="branch:__pr__"]')).toHaveCount(1);
+  await dialog.locator('#branch-base').selectOption('branch:__pr__');
   await expect(dialog.locator('.worktree-pr-row')).toBeHidden();
   await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-literal');
   await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
@@ -401,7 +423,7 @@ test('PR mode hides and unchecks the existing-branch row after a local collision
   const existing = existingRow.locator('input');
   await expect(existingRow).toBeVisible();
   await existing.check();
-  await dialog.locator('#branch-base').selectOption('@pr');
+  await dialog.locator('#branch-base').selectOption('pull-request');
   await expect(existingRow).toBeHidden();
   await expect(existing).not.toBeChecked();
   await dialog.locator('#branch-pr').fill('12');
@@ -425,7 +447,7 @@ for (const [reference, message] of [
     await chip(page).click();
     await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
     const dialog = page.locator('#dialog');
-    await dialog.locator('#branch-base').selectOption('@pr');
+    await dialog.locator('#branch-base').selectOption('pull-request');
     await dialog.locator('#branch-pr').fill(reference);
     await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
     await expect(dialog.locator('.worktree-error')).toHaveText(message);

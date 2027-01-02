@@ -1,5 +1,6 @@
 /** Read-only capability inspection UI. Native configuration owns the truth and permissions. */
 import { escape } from './dom';
+import { webMode } from './bridge';
 import type { BotDetail } from './bots';
 import type { PanelContext } from './bots-panels';
 
@@ -58,6 +59,13 @@ function item(label: string, value: string, status = ''): string {
 
 export function renderCapabilityPanel(detail: BotDetail, context: PanelContext): string {
   const bot = detail.bot;
+  if (webMode) {
+    return '<section aria-label="Capability profile" class="bots-capability-profile" data-capability-web-guidance>' +
+      '<p>Capability profile and discovery preferences are only available in the PandaCode desktop app.</p>' +
+      '<p>Open the desktop app, then go to Bots → ' + escape(bot.name) + ' → Settings → Capabilities to inspect its profile or change discovery visibility.</p>' +
+      '<p>This browser session can still chat with the bot and change its Skills and MCP references.</p>' +
+      '</section>';
+  }
   if (current.botId !== bot.id || current.revision !== bot.updatedAt) {
     reply = { botId: '', value: null };
     load(context, bot.id, bot.updatedAt);
@@ -109,6 +117,7 @@ export function renderCapabilityPanel(detail: BotDetail, context: PanelContext):
 
 export function capabilityClick(target: HTMLElement, context: PanelContext): boolean {
   if (!target.hasAttribute('data-capabilities-refresh')) return false;
+  if (webMode) return true;
   const bot = context.detail()?.bot;
   if (bot) {
     reply = { botId: '', value: null };
@@ -120,6 +129,7 @@ export function capabilityClick(target: HTMLElement, context: PanelContext): boo
 
 export function capabilitySubmit(form: HTMLFormElement, context: PanelContext): boolean {
   if (!form.matches('.bots-capability-settings, .bots-capability-question')) return false;
+  if (webMode) return true;
   const bot = context.detail()?.bot;
   if (!bot) return true;
   const data = new FormData(form);

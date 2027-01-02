@@ -24,7 +24,7 @@ The **Shared Channels** section has a bot-wide default (existing saved on/off va
 - `extended_bot_context` is an additive, bot-ID-keyed settings table created by the existing bot upgrade hook; the upstream `Bot`, `BotInput` and queue schemas do not change. A missing record means fresh context is disabled.
 - `extended_bot_channel_history` is the existing additive bot-ID-keyed preference table; a missing row means **include shared-channel history**, matching upstream. The per-bot setting and saved values survive the additive upgrade without changes to the upstream `Bot`, `BotInput` or queue schema.
 - `extended_bot_channel_history_overrides` stores only `include` / `exclude` exceptions by `(bot_id, channel_id)`, with foreign keys to the bot and local shared channel. Membership and active channel state are checked before reads/writes; removing a member or archiving a channel clears its overrides. Restoring or rejoining starts from the bot default. The upgrade is additive and idempotent.
-- **Fresh context** stays under Profile → Brain; **Shared Channels** owns the existing bot-wide history switch and the per-channel selectors. Only the main app window can change these preferences using guarded `bot_set_fresh_context`, `bot_set_channel_history` and `bot_set_shared_channel_history_override` commands. A bot cannot change them through a bot tool.
+- **Fresh context** stays under Profile → Brain; **Shared Channels** owns the existing bot-wide history switch and the per-channel selectors. All three guarded commands `bot_set_fresh_context`, `bot_set_channel_history` and `bot_set_shared_channel_history_override` can be changed from the desktop main window or an authenticated local browser session (forwarded through the main webview and reviewed in the web allowlist). Each validates and writes only additive SQLite rows, emits `bots-changed`, starts no process and reads no secrets or host paths. Neighbouring Extended commands remain desktop-only: `bot_set_mode`, `bot_shared_channel_council_accept`, `bot_capability_profile`, `bot_capability_question`, `bot_capability_preferences_set`, `bot_manifest_*`, and the blocked skills ZIP import, source/catalog, sync and GitHub-preview commands. A bot cannot change any of them through a bot tool.
 - The gateway attaches current instructions, memories, personality, goals, skill references and channel etiquette on each new message when enabled.
 - After native task admission rejects live runs, the Extended hook clears only the provider resume reference and context usage, suppressing transcript replay for that bot session. It never deletes saved messages, pending approvals, scheduled jobs, queue entries or workspace files.
 - Incoming messages while a run is active go through the existing durable queue instead of steering into the live context. The next queued turn starts fresh. A request queued before the preference changed receives the latest brief at launch without rewriting its stored payload.
@@ -49,7 +49,9 @@ Future upstream compatibility is a verification requirement, not an automatic gu
 - `src-tauri/src/bots/gateway.rs`: conditional brief and queue-before-steer
 - `src-tauri/src/context_recovery.rs`: history-replay exclusion only for explicitly opted-in bot sessions
 - `src-tauri/src/lib.rs`: fresh native context after admission and before context recovery
+- `src-tauri/src/web_server.rs`, `src-tauri/src/web_server/gate.rs`: reviewed default-deny browser allowlist and no-spawn gate; permits `bot_set_fresh_context`, `bot_set_channel_history`, `bot_set_shared_channel_history_override` (with Council reviewer options) while neighbouring desktop-only commands remain blocked
 - `src/bots.ts`, `src/preview-bots.ts`, `tests/bots.spec.ts`: settings, tooltip, preview and browser regression
+- `src/council-panel.ts`, `src/bots-panels.ts`, `tests/council.spec.ts`, `tests/web-bridge.spec.ts`, `tests/bots.spec.ts`: reviewer-options loading/error/retry focus and selection, skills/MCP retry focus, and web-mode bot settings save/readback regressions
 
 ## Verification
 
@@ -59,7 +61,10 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib bots::gateway::te
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 npm run build && npm test
-npx playwright test tests/bots.spec.ts
+npx tsc --noEmit
+npx playwright test tests/bots.spec.ts -g "Bot Skills shows loading|Bot Skills and MCP errors|Skills and MCP retry keep keyboard"
+npx playwright test tests/council.spec.ts -g "reviewer options resolving keep focus|reviewer-options retry keeps keyboard|removing a middle criterion|typed reviewer file path|selected reviewer bots show loading|composition reviewer options show loading"
+npx playwright test tests/web-bridge.spec.ts -g "bot settings save fresh context|shared-channel history"
 ```
 
 Keep test thresholds intact; a failing unrelated test must be reported rather than silently weakened.

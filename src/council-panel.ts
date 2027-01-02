@@ -77,7 +77,7 @@ const usageValue = (value: { status: string; value?: number | null } | undefined
 const validationId = (field: string): string => `council-field-error-${field.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
 const fieldErrorMarkup = (field: string): string => `<small class="council-field-error" id="${validationId(field)}" data-composition-field-error="${escape(field)}" hidden></small>`;
 
-function compositionPlanPreview(active: CouncilComposition, bots: readonly ReviewerBot[]): { summary: string; details: string } {
+function compositionPlanPreview(active: CouncilComposition, bots: readonly ReviewerBot[], optionsReady = true): { summary: string; details: string } {
   const mode = councilCompositionMode(active);
   const unavailable = mode === null;
   const automatic = active.automatic.enabled;
@@ -88,7 +88,7 @@ function compositionPlanPreview(active: CouncilComposition, bots: readonly Revie
   const selectedDetails = active.selected.length
     ? active.selected.map(reviewer => {
       const bot = bots.find(item => item.id === reviewer.botId), name = bot?.name ?? reviewer.botId;
-      const availability = !bot ? ' · unavailable' : bot.paused || bot.available === false ? ' · currently unavailable' : '';
+      const availability = !bot ? (optionsReady ? ' · unavailable' : ' · availability unknown') : bot.paused || bot.available === false ? ' · currently unavailable' : '';
       const child = reviewer.mode === 'nested' ? reviewer.nested : undefined;
       const branch = child
         ? `Child Council · ${child.template.replaceAll('_', ' ')} · ${child.childReviewerCount} reviewers · target ${formatScore(child.target)} · ${child.maxRounds} rounds · ${child.childCriteriaSource} criteria · ${child.escalation.replaceAll('_', ' ')}`
@@ -126,10 +126,10 @@ function renderCompositionFieldErrors(slot: HTMLElement, issues: ReturnType<type
   }
 }
 
-function updateCompositionPlanPreview(slot: HTMLElement, active: CouncilComposition, bots: readonly ReviewerBot[]): void {
+function updateCompositionPlanPreview(slot: HTMLElement, active: CouncilComposition, bots: readonly ReviewerBot[], optionsReady = true): void {
   const preview = slot.querySelector<HTMLElement>('.council-plan-preview');
   if (!preview) return;
-  const value = compositionPlanPreview(active, bots);
+  const value = compositionPlanPreview(active, bots, optionsReady);
   const summary = preview.querySelector<HTMLElement>('[data-plan-preview-summary]'), details = preview.querySelector<HTMLElement>('[data-plan-preview-details]');
   if (summary && summary.textContent !== value.summary) summary.textContent = value.summary;
   if (details && details.innerHTML !== value.details) {
@@ -463,7 +463,10 @@ export function createCouncil(host: CouncilHost) {
    *  shown until they all answer; and a refusal not yet seen in the panel. */
   const pending = new Map<string, { tail: Promise<void>; count: number; asked: CouncilConfig | null }>(), failures = new Map<string, string>();
   const reviewerBots = new Map<string, ReviewerBot[]>();
-  const reviewerLoads = new Map<string, string>();
+  type ReviewerOptionsState = { status: 'loading' } | { status: 'ready' } | { status: 'error'; message: string };
+  const reviewerStates = new Map<string, ReviewerOptionsState>();
+  const reviewerRequests = new Map<string, number>();
+  const reviewerState = (sessionId: string): ReviewerOptionsState => reviewerStates.get(sessionId) ?? { status: 'loading' };
   const reviewerDraft = new Map<string, ReviewerSelection>();
   const compositionDrafts = new Map<string, CompositionPanelDraft>();
   const selection = (sessionId: string): ReviewerSelection => {
@@ -523,14 +526,73 @@ export function createCouncil(host: CouncilHost) {
     host.announce(notChanged(error));
     paint(sessionId);
   }
+  function reviewerOptionsNotice(sessionId: string, scope: 'list' | 'composition'): string {
+    const state = reviewerState(sessionId);
+    if (state.status === 'loading') {
+      return scope === 'list'
+        ? '<p role="status" tabindex="-1" data-reviewer-options-status="loading">Loading available bots…</p>'
+        : '<p class="council-composition-missing" role="status" tabindex="-1" data-composition-reviewers-status="loading">Loading available bots…</p>';
+    }
+    if (state.status === 'error') {
+      const message = `<span>Cannot load bots: ${escape(state.message)}</span>`;
+      return scope === 'list'
+        ? `<div class="council-reviewer-error" role="alert" tabindex="-1" data-reviewer-options-status="error">${message} <button type="button" class="secondary-button" data-retry-reviewer-bots>Retry</button></div>`
+        : `<div class="council-reviewer-error" role="alert" tabindex="-1" data-composition-reviewers-status="error">${message} <button type="button" class="secondary-button" data-retry-reviewer-bots>Retry</button></div>`;
+    }
+    return '';
+  }
+  function reviewerListSelector(node: HTMLElement): string | null {
+    const attribute = [...node.attributes].find(item => [
+      'data-reviewer-bot', 'data-council-optional-skill', 'data-council-required-check',
+      'data-council-scoped', 'data-council-path',
+    ].includes(item.name));
+    if (attribute) {
+      return attribute.name === 'data-council-scoped'
+        ? '[data-council-scoped]'
+        : `[${attribute.name}="${CSS.escape(attribute.value)}"]`;
+    }
+    if (node.matches('[data-reviewer-options-status]')) {
+      return `[data-reviewer-options-status="${CSS.escape(node.dataset.reviewerOptionsStatus ?? '')}"]`;
+    }
+    if (node.matches('[data-retry-reviewer-bots]')) return '[data-retry-reviewer-bots]';
+    return null;
+  }
+  /** Keyboard focus lands on the recovery control, then status, then the next meaningful control. */
+  function focusReviewerFallback(container: HTMLElement, scope: 'list' | 'composition'): void {
+    const status = container.querySelector<HTMLElement>(
+      scope === 'list' ? '[data-reviewer-options-status]' : '[data-composition-reviewers-status]',
+    );
+    const retry = status?.querySelector<HTMLElement>('[data-retry-reviewer-bots]');
+    const target = retry
+      ?? (status?.hasAttribute('tabindex') ? status : null)
+      ?? container.querySelector<HTMLElement>(
+        scope === 'list' ? 'input[data-reviewer-bot]:not(:disabled)' : '[data-composition-bot]:not(:disabled)',
+      )
+      ?? container.querySelector<HTMLElement>(
+        scope === 'list'
+          ? 'input:not(:disabled):not([type=hidden]), select:not(:disabled), button:not(:disabled)'
+          : '[data-composition-bots-enabled], [data-composition-enabled], button:not(:disabled)',
+      )
+      ?? container;
+    if (!target.matches('input,select,textarea,button,a[href],summary') && !target.hasAttribute('tabindex')) {
+      target.setAttribute('tabindex', '-1');
+    }
+    target.focus({ preventScroll: true });
+  }
   function loadReviewerBots(sessionId: string): void {
-    reviewerLoads.set(sessionId, 'Loading available bots…');
+    const request = (reviewerRequests.get(sessionId) ?? 0) + 1;
+    reviewerRequests.set(sessionId, request);
+    reviewerStates.set(sessionId, { status: 'loading' });
+    reviewerBots.delete(sessionId);
     void host.call<ReviewerBot[]>('architect_council_reviewer_options', { sessionId }).then(bots => {
+      if (reviewerRequests.get(sessionId) !== request) return;
       reviewerBots.set(sessionId, bots);
-      reviewerLoads.delete(sessionId);
+      reviewerStates.set(sessionId, { status: 'ready' });
       if (panelSession === sessionId) paint(sessionId);
     }).catch(cause => {
-      reviewerLoads.set(sessionId, `Cannot load bots: ${cause instanceof Error ? cause.message : String(cause)}`);
+      if (reviewerRequests.get(sessionId) !== request) return;
+      reviewerBots.delete(sessionId);
+      reviewerStates.set(sessionId, { status: 'error', message: cause instanceof Error ? cause.message : String(cause) });
       if (panelSession === sessionId) paint(sessionId);
     });
   }
@@ -561,9 +623,14 @@ export function createCouncil(host: CouncilHost) {
   function compositionNodeSelector(node: HTMLElement): string | null {
     if (node.matches('.council-composition-body')) return '.council-composition-body';
     const criterionIndex = node.closest<HTMLElement>('.council-criterion')?.dataset.criterionIndex;
+    if (node.hasAttribute('data-remove-criterion-index')) {
+      return criterionIndex !== undefined
+        ? `.council-criterion[data-criterion-index="${CSS.escape(criterionIndex)}"] [data-remove-criterion-index]`
+        : `[data-remove-criterion-index="${CSS.escape(node.getAttribute('data-remove-criterion-index')!)}"]`;
+    }
     const attribute = [...node.attributes].find(item => item.name.startsWith('data-composition-')
       && item.name !== 'data-composition-field' && item.name !== 'data-composition-field-error')
-      ?? [...node.attributes].find(item => ['data-add-criterion', 'data-remove-criterion', 'data-plan-preview-summary', 'data-plan-preview-details'].includes(item.name));
+      ?? [...node.attributes].find(item => ['data-add-criterion', 'data-plan-preview-summary', 'data-plan-preview-details', 'data-retry-reviewer-bots'].includes(item.name));
     if (!attribute) {
       return node.matches('.council-criterion') && criterionIndex !== undefined
         ? `.council-criterion[data-criterion-index="${CSS.escape(criterionIndex)}"]` : null;
@@ -606,11 +673,16 @@ export function createCouncil(host: CouncilHost) {
     compositionStatus(sessionId);
     const next = selector ? slot.querySelector<HTMLElement>(selector) : null;
     if (next) {
+      if (!next.matches('input,select,textarea,button,a[href],summary') && !next.hasAttribute('tabindex')) {
+        next.setAttribute('tabindex', '-1');
+      }
       next.focus({ preventScroll: true });
       if (selection && (next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement)
         && selection.start !== null && selection.end !== null) {
         try { next.setSelectionRange(selection.start, selection.end, selection.direction ?? undefined); } catch { /* Some input types do not support text selection. */ }
       }
+    } else if (active || preferredFocusSelector) {
+      focusReviewerFallback(slot, 'composition');
     }
     restoreCompositionScroll(slot, scroll);
   }
@@ -629,7 +701,8 @@ export function createCouncil(host: CouncilHost) {
     }
     if (slot) {
       renderCompositionFieldErrors(slot, issues);
-      updateCompositionPlanPreview(slot, activeComposition(sessionId), reviewerBots.get(sessionId) ?? []);
+      const optionsReady = reviewerState(sessionId).status === 'ready';
+      updateCompositionPlanPreview(slot, activeComposition(sessionId), reviewerBots.get(sessionId) ?? [], optionsReady);
     }
     const targetIssue = issues.find(issue => issue.field === 'councilTarget'), targetError = panel.querySelector<HTMLElement>('[data-composition-target-error]'), targetGroup = panel.querySelector<HTMLElement>('[data-field="target"]');
     if (targetError) { targetError.hidden = !targetIssue; targetError.textContent = targetIssue?.message ?? ''; }
@@ -651,17 +724,23 @@ export function createCouncil(host: CouncilHost) {
     const modeState = modeId
       ? `<p class="council-composition-mode-state" role="status" data-composition-mode-state="available">Current mode: <span class="council-composition-mode-readout">${modeReadout}</span></p>`
       : '<p class="council-composition-mode-state" role="status" data-composition-mode-state="unavailable">Current mode: <span class="council-composition-mode-readout">Unavailable</span> · No reviewer source is enabled. Enable automatic reviewers or select at least one bot reviewer.</p>';
-    const bots = reviewerBots.get(sessionId) ?? [];
+    const options = reviewerState(sessionId);
+    const optionsReady = options.status === 'ready';
+    const bots = optionsReady ? reviewerBots.get(sessionId) ?? [] : [];
     const botIds = [...new Set([...bots.map(bot => bot.id), ...state.reviewers.keys()])];
-    const botMarkup = botIds.map(id => {
+    const unavailableNote = optionsReady ? 'Selected reviewer · unavailable'
+      : options.status === 'error' ? 'Selected reviewer · options unavailable' : 'Selected reviewer · checking availability';
+    const botRows = botIds.map(id => {
       const bot = bots.find(item => item.id === id), selected = state.reviewers.get(id), mode = selected?.mode ?? 'direct';
       const nested = selected?.nested ?? defaultNested();
       const reviewerIndex = active.selected.findIndex(reviewer => reviewer.botId === id), reviewerPath = reviewerIndex >= 0 ? `reviewers.${reviewerIndex}.botId` : '';
       const modePath = reviewerIndex >= 0 ? `reviewers.${reviewerIndex}.mode` : '';
       const nestedPath = (field: string) => `reviewers.${reviewerIndex}.nested.${field}`;
       const nestedFields = selected && mode === 'nested' ? `<fieldset class="council-nested-fields"><legend>Child Council · ${escape(id)}</legend><label>Template<select data-composition-nested="template" data-bot-id="${escape(id)}"><option value="explicit_task" ${nested.template === 'explicit_task' ? 'selected' : ''}>Explicit task</option><option value="validated_default" ${nested.template === 'validated_default' ? 'selected' : ''}>Validated default</option></select></label><label>Criteria source<select data-composition-nested="childCriteriaSource" data-bot-id="${escape(id)}">${['architect','user','hybrid'].map(source => `<option value="${source}" ${nested.childCriteriaSource === source ? 'selected' : ''}>${source}</option>`).join('')}</select></label><label data-composition-field="${nestedPath('childReviewerCount')}">Child reviewers<input type="number" min="2" max="8" step="1" value="${nested.childReviewerCount}" data-composition-nested="childReviewerCount" data-bot-id="${escape(id)}">${fieldErrorMarkup(nestedPath('childReviewerCount'))}</label><label data-composition-field="${nestedPath('target')}">Target<input type="number" min="1" max="10" step="0.1" value="${nested.target}" data-composition-nested="target" data-bot-id="${escape(id)}">${fieldErrorMarkup(nestedPath('target'))}</label><label data-composition-field="${nestedPath('maxRounds')}">Max rounds<input type="number" min="1" max="100" step="1" value="${nested.maxRounds}" data-composition-nested="maxRounds" data-bot-id="${escape(id)}">${fieldErrorMarkup(nestedPath('maxRounds'))}</label><label>Escalation<select data-composition-nested="escalation" data-bot-id="${escape(id)}"><option value="on_trigger" ${nested.escalation === 'on_trigger' ? 'selected' : ''}>On trigger</option><option value="always" ${nested.escalation === 'always' ? 'selected' : ''}>Always</option></select></label></fieldset>` : '';
-      return `<article class="council-composition-reviewer${bot && (bot.paused || bot.available === false) ? ' is-unavailable' : ''}"><label class="council-composition-bot"><input type="checkbox" data-composition-bot="${escape(id)}" ${reviewerPath ? `data-composition-field="${reviewerPath}"` : ''} ${selected ? 'checked' : ''}><span><strong>${escape(bot?.name ?? id)}</strong><small>${escape(bot ? `${bot.role || 'Reviewer'} · ${bot.provider} / ${bot.model}` : 'Selected reviewer · unavailable')}</small></span></label>${reviewerPath ? fieldErrorMarkup(reviewerPath) : ''}<label class="council-composition-reviewer-mode"><span>Reviewer mode</span><select data-composition-reviewer-mode="${escape(id)}" ${modePath ? `data-composition-field="${modePath}"` : ''} ${selected ? '' : 'disabled'}><option value="direct" ${mode === 'direct' ? 'selected' : ''}>Direct reviewer</option><option value="nested" ${mode === 'nested' ? 'selected' : ''}>Child Council</option></select></label>${modePath ? fieldErrorMarkup(modePath) : ''}${nestedFields}</article>`;
+      return `<article class="council-composition-reviewer${bot && (bot.paused || bot.available === false) ? ' is-unavailable' : ''}"><label class="council-composition-bot"><input type="checkbox" data-composition-bot="${escape(id)}" ${reviewerPath ? `data-composition-field="${reviewerPath}"` : ''} ${selected ? 'checked' : ''}><span><strong>${escape(bot?.name ?? id)}</strong><small>${escape(bot ? `${bot.role || 'Reviewer'} · ${bot.provider} / ${bot.model}` : unavailableNote)}</small></span></label>${reviewerPath ? fieldErrorMarkup(reviewerPath) : ''}<label class="council-composition-reviewer-mode"><span>Reviewer mode</span><select data-composition-reviewer-mode="${escape(id)}" ${modePath ? `data-composition-field="${modePath}"` : ''} ${selected ? '' : 'disabled'}><option value="direct" ${mode === 'direct' ? 'selected' : ''}>Direct reviewer</option><option value="nested" ${mode === 'nested' ? 'selected' : ''}>Child Council</option></select></label>${modePath ? fieldErrorMarkup(modePath) : ''}${nestedFields}</article>`;
     }).join('');
+    const optionsNotice = reviewerOptionsNotice(sessionId, 'composition');
+    const botMarkup = `${optionsNotice}${botRows || (optionsReady ? '<p class="council-composition-missing">No configured reviewer bots are available.</p>' : '')}`;
     const shownCriteria = draft.criteria.map((item, index) => ({ item, index })).filter(({ item }) => draft.criteriaSource === 'hybrid' || item.source === criterionSourceFor(draft.criteriaSource));
     const criteriaMarkup = shownCriteria.map(({ item, index }) => {
       const path = (field: string) => `criteria.${index}.${field}`;
@@ -669,7 +748,7 @@ export function createCouncil(host: CouncilHost) {
     }).join('');
     const errors = compositionErrors(sessionId);
     const strategyOptions: readonly [CouncilStrategy, string][] = [['parallel','Parallel'], ['escalated','Escalated'], ['two_phase','Two phase']];
-    const planPreview = compositionPlanPreview(active, bots);
+    const planPreview = compositionPlanPreview(active, bots, optionsReady);
     const limitFields = ([['maxDepth','Maximum depth'],['maxRootSeats','Maximum root seats'],['maxConcurrentLeaves','Concurrent leaves'],['maxLeafReviewsPerRound','Leaf reviews per round'],['timeoutMs','Timeout (ms)'],['maxEstimatedCostMicros','Estimated cost cap (micro-units)']] as const).map(([key,label]) => `<label data-composition-field="limits.${key}">${label}<input type="number" data-composition-limit="${key}" min="1" value="${draft.limits[key]}">${fieldErrorMarkup(`limits.${key}`)}</label>`).join('');
     return `<section class="council-composition-editor"><h3>Composition plan</h3><label class="council-composition-toggle"><input type="checkbox" data-composition-enabled checked><span>Use a schema v1 composition plan</span></label><div class="council-composition-body">${modeState}<ol class="council-composition-modes">${COUNCIL_COMPOSITION_MODES.map(mode => `<li data-composition-mode="${mode.id}" aria-current="${mode.id === modeId}"><strong>${mode.id}</strong><span>${escape(mode.label)}</span></li>`).join('')}</ol><label class="council-composition-toggle"><input type="checkbox" data-composition-automatic data-focus-key="automatic-toggle" ${draft.automatic.enabled ? 'checked' : ''}><span>Include automatic Architect reviewers</span></label><label class="council-composition-control" data-composition-field="automatic.count">Automatic reviewer count<select data-composition-automatic-count data-composition-field="automatic.count" data-focus-key="automatic-count" ${draft.automatic.enabled ? '' : 'disabled'}><option value="auto" ${draft.automatic.count === 'auto' ? 'selected' : ''}>Auto</option>${Array.from({length:8},(_,index)=>index+1).map(count => `<option value="${count}" ${draft.automatic.count === count ? 'selected' : ''}>${count}</option>`).join('')}</select>${fieldErrorMarkup('automatic.count')}</label><label class="council-composition-toggle"><input type="checkbox" data-composition-bots-enabled ${state.botsEnabled ? 'checked' : ''}><span>Include selected bot reviewers</span></label><div class="council-composition-bots" role="group" aria-label="Selected reviewer bots" data-composition-field="reviewers">${botMarkup || '<p class="council-composition-missing">No configured reviewer bots are available.</p>'}${fieldErrorMarkup('reviewers')}</div><label class="council-composition-control" data-composition-field="strategy">Execution strategy<select data-composition-strategy>${strategyOptions.map(([strategy,label]) => `<option value="${strategy}" ${draft.strategy === strategy ? 'selected' : ''}>${label}</option>`).join('')}</select>${fieldErrorMarkup('strategy')}</label><label class="council-composition-control" data-composition-field="criteriaSource">Criteria source<select data-composition-criteria-source><option value="architect" ${draft.criteriaSource === 'architect' ? 'selected' : ''}>Architect</option><option value="user" ${draft.criteriaSource === 'user' ? 'selected' : ''}>User</option><option value="hybrid" ${draft.criteriaSource === 'hybrid' ? 'selected' : ''}>Hybrid</option></select>${fieldErrorMarkup('criteriaSource')}</label><section class="council-composition-criteria" role="group" aria-label="Criteria" data-composition-field="criteria"><h3>Criteria</h3>${criteriaMarkup}<span><button type="button" class="ds-btn" data-add-criterion="user">Add user criterion</button> <button type="button" class="ds-btn" data-add-criterion="architect">Add Architect criterion</button></span>${fieldErrorMarkup('criteria')}</section><fieldset class="council-composition-limits"><legend>Hard limits</legend>${limitFields}</fieldset><details class="council-plan-preview"><summary data-plan-preview-summary>${escape(planPreview.summary)}</summary><div data-plan-preview-details>${planPreview.details}</div></details><div class="council-composition-errors" data-composition-errors role="alert" ${errors.length ? '' : 'hidden'}>${errors.length ? `<strong>Fix these settings before applying</strong><ul>${errors.map(error => `<li>${escape(error)}</li>`).join('')}</ul>` : ''}</div><button type="button" class="ds-btn-primary council-composition-apply" data-composition-apply ${errors.length ? 'disabled' : ''}>Apply composition</button></div></section>`;
   }
@@ -784,18 +863,25 @@ export function createCouncil(host: CouncilHost) {
     const failure = failures.get(sessionId) ?? '';
     panel.querySelector<HTMLInputElement>('.council-switch')!.checked = Boolean(shown);
     if (!panel.dataset.compact) {
-      const draft = selection(sessionId), bots = reviewerBots.get(sessionId) ?? [], executor = host.executorBotId?.(sessionId);
+      const draft = selection(sessionId), options = reviewerState(sessionId), optionsReady = options.status === 'ready';
+      const bots = optionsReady ? reviewerBots.get(sessionId) ?? [] : [], executor = host.executorBotId?.(sessionId);
       const list = panel.querySelector<HTMLElement>('.council-bots')!;
       const assignedSkills = [...new Set(bots.filter(bot => draft.ids.includes(bot.id)).flatMap(bot => bot.skills ?? []))].sort();
-      const missing = draft.ids.filter(id => !bots.some(bot => bot.id === id)).map(id => `<label class="council-bot-choice is-unavailable"><input type="checkbox" data-reviewer-bot="${escape(id)}" checked><span class="council-bot-info"><strong>${escape(id)}</strong><small>Selected reviewer · remove to choose another bot</small></span><span class="council-bot-state">${reviewerLoads.has(sessionId) ? 'Unavailable' : 'Missing bot'}</span></label>`).join('');
-      const markup = draft.selected ? `<p class="council-bot-heading">Task reviewers · 2–8 distinct bots</p>${reviewerLoads.has(sessionId) ? `<p role="status">${escape(reviewerLoads.get(sessionId)!)}</p>` : ''}${bots.length ? bots.map(bot => {
+      const missingState = optionsReady ? 'Missing bot' : options.status === 'error' ? 'Options unavailable' : 'Checking…';
+      const missing = draft.ids.filter(id => !bots.some(bot => bot.id === id)).map(id => `<label class="council-bot-choice is-unavailable"><input type="checkbox" data-reviewer-bot="${escape(id)}" checked><span class="council-bot-info"><strong>${escape(id)}</strong><small>Selected reviewer · remove to choose another bot</small></span><span class="council-bot-state">${missingState}</span></label>`).join('');
+      const notice = reviewerOptionsNotice(sessionId, 'list');
+      const markup = draft.selected ? `<p class="council-bot-heading">Task reviewers · 2–8 distinct bots</p>${notice}${bots.length ? bots.map(bot => {
         const unavailable = bot.paused || bot.available === false || bot.id === executor || host.harnessAvailable?.(bot.provider) === false;
         // An unavailable reviewer cannot be added, but an existing selection must remain removable.
         const checked = draft.ids.includes(bot.id), disabled = unavailable && !checked;
         const reason = bot.id === executor ? 'Executor' : bot.paused ? 'Paused' : bot.available === false ? (bot.reason || 'Unavailable') : host.harnessAvailable?.(bot.provider) === false ? 'Harness unavailable' : 'Available';
         return `<label class="council-bot-choice${unavailable ? ' is-unavailable' : ''}"><input type="checkbox" data-reviewer-bot="${escape(bot.id)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span class="council-bot-info"><strong>${escape(bot.name)}</strong><small>${escape(bot.role || 'Reviewer')} · ${escape(bot.provider)} / ${escape(bot.model)}</small></span><span class="council-bot-state">${escape(reason)}</span></label>`;
-      }).join('') : !reviewerLoads.has(sessionId) ? '<p role="status">No configured bots available.</p>' : ''}${missing}<p class="council-bot-hint">${draft.ids.length} of 2–8 reviewers selected${draft.ids.length < 2 ? ' · select at least two to apply' : ''}</p>${draft.ids.length >= 2 && new Set(draft.ids.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is ReviewerBot => Boolean(bot)).map(bot => `${bot.provider}:${bot.model}`)).size < draft.ids.filter(id => bots.some(bot => bot.id === id)).length ? '<p class="council-bot-hint">These bots share a provider/model; model diversity is reduced.</p>' : ''}<div class="council-review-permissions" role="group" aria-label="Optional reviewer skills"><small>Optional skills (unavailable items are reported; required skills always block)</small>${assignedSkills.length ? assignedSkills.map(id => `<label><input type="checkbox" data-council-optional-skill="${escape(id)}" ${draft.optionalSkills?.includes(id) ? 'checked' : ''}><span>${escape(id)}</span></label>`).join('') : '<small>No assigned skills in selected bots.</small>'}</div><div class="council-review-permissions" role="group" aria-label="Required native skill checks"><small>Require a native pinned-input integrity check before Council can pass. This is not a project test.</small>${assignedSkills.length ? assignedSkills.map(id => `<label><input type="checkbox" data-council-required-check="${escape(id)}" ${draft.checkSkills?.includes(id) ? 'checked' : ''}><span>${escape(id)}</span></label>`).join('') : '<small>No assigned skills.</small>'}</div><div class="council-review-permissions"><label><input type="checkbox" data-council-scoped ${draft.scoped ? 'checked' : ''}> Allow one exact native host action (file inspector)</label>${draft.scoped ? `<label>Relative file path<input type="text" data-council-path maxlength="240" autocomplete="off" placeholder="src/example.ts" value="${escape(draft.fileScope ?? '')}" aria-label="Allowed reviewer file path"></label>` : ''}<small>Read-only by default; this per-task action never grants shell or checkout writes.</small></div>` : '';
-      const focusedBot = (document.activeElement as HTMLElement | null)?.closest<HTMLInputElement>('[data-reviewer-bot]')?.dataset.reviewerBot;
+      }).join('') : optionsReady ? '<p role="status">No configured bots available.</p>' : ''}${missing}<p class="council-bot-hint">${draft.ids.length} of 2–8 reviewers selected${draft.ids.length < 2 ? ' · select at least two to apply' : ''}</p>${draft.ids.length >= 2 && new Set(draft.ids.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is ReviewerBot => Boolean(bot)).map(bot => `${bot.provider}:${bot.model}`)).size < draft.ids.filter(id => bots.some(bot => bot.id === id)).length ? '<p class="council-bot-hint">These bots share a provider/model; model diversity is reduced.</p>' : ''}<div class="council-review-permissions" role="group" aria-label="Optional reviewer skills"><small>Optional skills (unavailable items are reported; required skills always block)</small>${assignedSkills.length ? assignedSkills.map(id => `<label><input type="checkbox" data-council-optional-skill="${escape(id)}" ${draft.optionalSkills?.includes(id) ? 'checked' : ''}><span>${escape(id)}</span></label>`).join('') : '<small>No assigned skills in selected bots.</small>'}</div><div class="council-review-permissions" role="group" aria-label="Required native skill checks"><small>Require a native pinned-input integrity check before Council can pass. This is not a project test.</small>${assignedSkills.length ? assignedSkills.map(id => `<label><input type="checkbox" data-council-required-check="${escape(id)}" ${draft.checkSkills?.includes(id) ? 'checked' : ''}><span>${escape(id)}</span></label>`).join('') : '<small>No assigned skills.</small>'}</div><div class="council-review-permissions"><label><input type="checkbox" data-council-scoped ${draft.scoped ? 'checked' : ''}> Allow one exact native host action (file inspector)</label>${draft.scoped ? `<label>Relative file path<input type="text" data-council-path maxlength="240" autocomplete="off" placeholder="src/example.ts" value="${escape(draft.fileScope ?? '')}" aria-label="Allowed reviewer file path"></label>` : ''}<small>Read-only by default; this per-task action never grants shell or checkout writes.</small></div>` : '';
+      const listActive = list.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+      const listSelector = listActive ? reviewerListSelector(listActive) : null;
+      const listSelection = listActive instanceof HTMLInputElement || listActive instanceof HTMLTextAreaElement
+        ? (() => { try { return { start: listActive.selectionStart, end: listActive.selectionEnd, direction: listActive.selectionDirection }; } catch { return undefined; } })()
+        : undefined;
       if (list.innerHTML !== markup) {
         // A checked input's property is not always reconciled by a DOM attribute morph.
         // Recreate only the bot rows; preserve keyboard focus and scroll position.
@@ -803,15 +889,26 @@ export function createCouncil(host: CouncilHost) {
         list.innerHTML = markup;
         list.scrollTop = scroll;
       }
-      if (focusedBot && !list.contains(document.activeElement)) {
-        const next = list.querySelector<HTMLInputElement>(`[data-reviewer-bot="${CSS.escape(focusedBot)}"]:not(:disabled)`) ?? list.querySelector<HTMLInputElement>('input:not(:disabled)');
-        next?.focus({ preventScroll: true });
+      if (listActive && !list.contains(document.activeElement)) {
+        const next = listSelector ? list.querySelector<HTMLElement>(listSelector) : null;
+        if (next && !next.matches(':disabled')) {
+          if (!next.matches('input,select,textarea,button,a[href],summary') && !next.hasAttribute('tabindex')) {
+            next.setAttribute('tabindex', '-1');
+          }
+          next.focus({ preventScroll: true });
+          if (listSelection && (next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement)
+            && listSelection.start !== null && listSelection.end !== null) {
+            try { next.setSelectionRange(listSelection.start, listSelection.end, listSelection.direction ?? undefined); } catch { /* Some input types do not support text selection. */ }
+          }
+        } else {
+          focusReviewerFallback(list, 'list');
+        }
       }
       list.hidden = !draft.selected;
       const compositionSlot = panel.querySelector<HTMLElement>('.council-composition-slot')!;
       const compositionHtml = compositionMarkup(sessionId);
-      if (compositionSlot.innerHTML !== compositionHtml) compositionSlot.innerHTML = compositionHtml;
-      compositionStatus(sessionId);
+      if (compositionSlot.innerHTML !== compositionHtml) replaceCompositionSlot(compositionSlot, sessionId);
+      else compositionStatus(sessionId);
     }
     // Which row had focus before this paint (its focused option may be hidden below).
     const hadFocus = document.activeElement?.closest<HTMLElement>('.council-panel [data-field]') ?? null;
@@ -1104,6 +1201,11 @@ export function createCouncil(host: CouncilHost) {
     };
     const onClick = (event: MouseEvent) => {
       const target = event.target as Element;
+      if (target.closest('[data-retry-reviewer-bots]')) {
+        loadReviewerBots(sessionId);
+        paint(sessionId);
+        return;
+      }
       const applyComposition = target.closest<HTMLElement>('[data-composition-apply]');
       if (applyComposition) {
         const state = compositionState(sessionId), errors = compositionErrors(sessionId);
@@ -1119,12 +1221,23 @@ export function createCouncil(host: CouncilHost) {
       const remove = target.closest<HTMLButtonElement>('[data-remove-criterion-index]');
       if (remove) {
         const slot = panel?.querySelector<HTMLElement>('.council-composition-slot');
-        const removeButtons = slot ? [...slot.querySelectorAll<HTMLButtonElement>('[data-remove-criterion-index]')] : [];
-        const removedIndex = removeButtons.indexOf(remove);
-        const fallback = removeButtons[removedIndex + 1] ?? removeButtons[removedIndex - 1] ?? slot?.querySelector<HTMLElement>('[data-add-criterion="user"]');
-        const fallbackSelector = fallback ? compositionNodeSelector(fallback) : null;
         const state = compositionState(sessionId), removeIndex = Number(remove.dataset.removeCriterionIndex);
-        if (Number.isInteger(removeIndex) && removeIndex >= 0 && removeIndex < state.value.criteria.length) state.value.criteria.splice(removeIndex, 1);
+        let fallbackSelector: string | null = null;
+        if (Number.isInteger(removeIndex) && removeIndex >= 0 && removeIndex < state.value.criteria.length) {
+          const visibleRows = slot ? [...slot.querySelectorAll<HTMLElement>('.council-criterion[data-criterion-index]')]
+            .map(row => ({ row, index: Number(row.dataset.criterionIndex) }))
+            .filter(({ index }) => Number.isInteger(index) && index >= 0 && index < state.value.criteria.length) : [];
+          const removedAt = visibleRows.findIndex(({ index }) => index === removeIndex);
+          state.value.criteria.splice(removeIndex, 1);
+          const target = removedAt >= 0 ? visibleRows[removedAt + 1] ?? visibleRows[removedAt - 1] : undefined;
+          const adjacent = target ? (target.index > removeIndex ? target.index - 1 : target.index) : null;
+          if (adjacent !== null) {
+            fallbackSelector = `.council-criterion[data-criterion-index="${CSS.escape(String(adjacent))}"] [data-remove-criterion-index]`;
+          } else if (slot) {
+            const add = slot.querySelector<HTMLElement>('[data-add-criterion="user"]');
+            fallbackSelector = add ? compositionNodeSelector(add) : null;
+          }
+        }
         if (slot) replaceCompositionSlot(slot, sessionId, fallbackSelector);
         return;
       }
@@ -1181,7 +1294,14 @@ export function createCouncil(host: CouncilHost) {
     panel.addEventListener('change', onChange);
     panel.addEventListener('input', event => {
       const target = event.target as HTMLElement;
-      if (target.closest('.council-composition-slot') && updateCompositionField(sessionId, target)) compositionStatus(sessionId);
+      if (target.closest('.council-composition-slot') && updateCompositionField(sessionId, target)) {
+        compositionStatus(sessionId);
+        return;
+      }
+      if (target.matches('[data-council-path]')) {
+        const draft = selection(sessionId);
+        reviewerDraft.set(sessionId, { ...draft, fileScope: (target as HTMLInputElement).value });
+      }
     });
     panel.addEventListener('click', onClick);
     document.addEventListener('keydown', onKey, true);

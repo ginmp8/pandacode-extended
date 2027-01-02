@@ -229,11 +229,14 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         Fixture { store: Store::open(std::path::Path::new(":memory:")).unwrap(), root }
     }
-    fn bot(f: &Fixture, name: &str) -> super::super::Bot {
-        super::super::create(&f.store, &super::super::BotInput {
+    fn create_bot(store: &Store, root: &std::path::Path, name: &str) -> super::super::Bot {
+        super::super::create(store, &super::super::BotInput {
             name: name.into(), instructions: "Follow current instructions.".into(),
             provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default()
-        }, &f.root).unwrap()
+        }, root).unwrap()
+    }
+    fn bot(f: &Fixture, name: &str) -> super::super::Bot {
+        create_bot(&f.store, &f.root, name)
     }
     #[test]
     fn off_by_default_and_scoped_to_one_bot_conversation() {
@@ -508,5 +511,139 @@ mod tests {
         super::super::delete(&f.store, &bot.id).unwrap();
         let rows: i64 = f.store.db.query_row("SELECT count(*) FROM extended_bot_context", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// The two web-reviewed channel-history commands only persist additive SQLite preferences:
+    /// per-bot defaults and channel overrides survive readback, while invalid or out-of-scope
+    /// writes fail without a row and never touch stored messages, memories or queued work.
+    #[test]
+    fn web_reviewed_channel_history_commands_persist_per_bot_and_reject_invalid_scope() {
+        let f = fixture();
+        let scout = bot(&f, "Scout");
+        let writer = bot(&f, "Writer");
+        let channel = super::super::shared_channels::create(
+            &f.store, "launch", &[scout.id.clone(), writer.id.clone()],
+        ).unwrap();
+        let outsider = super::super::shared_channels::create(
+            &f.store, "outsider", std::slice::from_ref(&writer.id),
+        ).unwrap();
+        f.store.db.execute(
+            "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+             VALUES('stored-post',?1,'user','saved channel message','completed',1)",
+            [&channel.id],
+        ).unwrap();
+        let memory = super::super::remember(&f.store, &scout.id, "Keep this memory", "user").unwrap();
+        let (session, _) = super::super::thread_session(&f.store, &scout, DESKTOP, DESKTOP, "Scout").unwrap();
+        f.store.message(&session, "user", "Saved chat message").unwrap();
+        crate::message_queue::add(&f.store, &session, "Queued work", &json!([])).unwrap();
+
+        assert!(include_shared_channel_history(&f.store, &scout.id).unwrap());
+        let initial = channel_history_preferences(&f.store, &scout.id).unwrap();
+        assert_eq!((initial[0].mode.as_str(), initial[0].effective), ("default", true));
+
+        // Default off/on persists by bot; bot B keeps its own default.
+        assert!(!set_channel_history(&f.store, &scout.id, false).unwrap());
+        let stored_default: i64 = f.store.db.query_row(
+            "SELECT include_history FROM extended_bot_channel_history WHERE bot_id=?1",
+            [&scout.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored_default, 0);
+        assert!(!include_shared_channel_history(&f.store, &scout.id).unwrap());
+        assert!(include_shared_channel_history(&f.store, &writer.id).unwrap());
+        let disabled = channel_history_preferences(&f.store, &scout.id).unwrap();
+        assert_eq!((disabled[0].mode.as_str(), disabled[0].effective), ("default", false));
+        assert!(set_channel_history(&f.store, &scout.id, true).unwrap());
+        let cleared: i64 = f.store.db.query_row(
+            "SELECT count(*) FROM extended_bot_channel_history WHERE bot_id=?1",
+            [&scout.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(cleared, 0, "turning the default on removes the opt-out row");
+
+        // Per-channel include/exclude/default round-trip through SQLite readback.
+        let included = set_channel_history_override(&f.store, &scout.id, &channel.id, "include").unwrap();
+        assert_eq!((included.channel_id.as_str(), included.mode.as_str(), included.effective), (channel.id.as_str(), "include", true));
+        let stored_mode: String = f.store.db.query_row(
+            "SELECT mode FROM extended_bot_channel_history_overrides WHERE bot_id=?1 AND channel_id=?2",
+            rusqlite::params![scout.id, channel.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored_mode, "include");
+        let excluded = set_channel_history_override(&f.store, &scout.id, &channel.id, "exclude").unwrap();
+        assert_eq!((excluded.mode.as_str(), excluded.effective), ("exclude", false));
+        assert!(set_channel_history_override(&f.store, &scout.id, &channel.id, "invalid").is_err());
+        let readback = channel_history_preferences(&f.store, &scout.id).unwrap();
+        assert_eq!((readback[0].mode.as_str(), readback[0].effective), ("exclude", false));
+        assert_eq!(channel_history_preferences(&f.store, &writer.id).unwrap()[0].mode, "default");
+        assert!(channel_history_effective(&f.store, &writer.id, &channel.id).unwrap());
+        assert!(!channel_history_effective(&f.store, &scout.id, &channel.id).unwrap());
+        let defaulted = set_channel_history_override(&f.store, &scout.id, &channel.id, "default").unwrap();
+        assert_eq!((defaulted.mode.as_str(), defaulted.effective), ("default", true));
+        let overrides: i64 = f.store.db.query_row(
+            "SELECT count(*) FROM extended_bot_channel_history_overrides WHERE bot_id=?1",
+            [&scout.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(overrides, 0, "Use default deletes the override row");
+
+        // Unknown bot/channel, non-member and archived channel are refused without a row.
+        assert!(set_channel_history(&f.store, "missing-bot", false).is_err());
+        for (bot_id, channel_id, mode) in [
+            ("missing-bot", channel.id.as_str(), "exclude"),
+            (scout.id.as_str(), "missing-channel", "exclude"),
+            (scout.id.as_str(), outsider.id.as_str(), "include"),
+        ] {
+            assert!(set_channel_history_override(&f.store, bot_id, channel_id, mode).is_err(), "{bot_id}/{channel_id}/{mode}");
+        }
+        super::super::shared_channels::set_archived(&f.store, &channel.id, true).unwrap();
+        assert!(set_channel_history_override(&f.store, &scout.id, &channel.id, "include").is_err());
+        let total_overrides: i64 = f.store.db.query_row(
+            "SELECT count(*) FROM extended_bot_channel_history_overrides", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(total_overrides, 0, "refused writes leave no override row");
+
+        // Preferences leave stored channel posts, bot memories, chat messages and queues intact.
+        assert!(super::super::shared_channels::recent_history(&f.store, &channel.id, "current").unwrap().contains("saved channel message"));
+        assert!(super::super::memories(&f.store, &scout.id).unwrap().iter().any(|item| item.id == memory.id));
+        assert_eq!(f.store.messages(&session, None).unwrap().len(), 1);
+        assert_eq!(crate::message_queue::list(&f.store, Some(&session)).unwrap()[0].text, "Queued work");
+    }
+
+    /// The web-reviewed preferences are durable SQLite state, not process memory: both the
+    /// bot default opt-out and its channel override survive closing and reopening the store file.
+    #[test]
+    fn channel_history_preferences_survive_file_store_reopen() {
+        let root = std::env::temp_dir().join(format!("pandacode-extended-reopen-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("store.sqlite");
+        let scout_id;
+        let writer_id;
+        let channel_id;
+        {
+            let store = Store::open(&db_path).unwrap();
+            let scout = create_bot(&store, &root, "Scout");
+            let writer = create_bot(&store, &root, "Writer");
+            let channel = super::super::shared_channels::create(
+                &store, "launch", &[scout.id.clone(), writer.id.clone()],
+            ).unwrap();
+            assert!(!set_channel_history(&store, &scout.id, false).unwrap());
+            let excluded = set_channel_history_override(&store, &scout.id, &channel.id, "exclude").unwrap();
+            assert_eq!((excluded.channel_id.as_str(), excluded.mode.as_str(), excluded.effective), (channel.id.as_str(), "exclude", false));
+            scout_id = scout.id;
+            writer_id = writer.id;
+            channel_id = channel.id;
+        }
+        let reopened = Store::open(&db_path).unwrap();
+        assert!(!include_shared_channel_history(&reopened, &scout_id).unwrap());
+        assert!(include_shared_channel_history(&reopened, &writer_id).unwrap(),
+            "reopened default opt-out stays scoped to one bot");
+        let scout_prefs = channel_history_preferences(&reopened, &scout_id).unwrap();
+        assert_eq!(scout_prefs.len(), 1);
+        assert_eq!((scout_prefs[0].channel_id.as_str(), scout_prefs[0].mode.as_str(), scout_prefs[0].effective),
+            (channel_id.as_str(), "exclude", false));
+        let writer_prefs = channel_history_preferences(&reopened, &writer_id).unwrap();
+        assert_eq!((writer_prefs[0].mode.as_str(), writer_prefs[0].effective), ("default", true),
+            "reopened channel override stays scoped to one bot");
+        assert!(channel_history_effective(&reopened, &writer_id, &channel_id).unwrap());
+        assert!(!channel_history_effective(&reopened, &scout_id, &channel_id).unwrap());
+        drop(reopened);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

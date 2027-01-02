@@ -25,6 +25,7 @@ async function open(page: Page, url = '/', refuse: Record<string, string> = {}, 
       if (command === 'architect_set_council' && ${delay} && (!${JSON.stringify(delaySession)} || args.sessionId === ${JSON.stringify(delaySession)})) await new Promise(done => setTimeout(done, ${delay}));
       if (${JSON.stringify(slow)}[command]) await new Promise(done => setTimeout(done, ${JSON.stringify(slow)}[command]));
       if (window.__hold?.[command]) { window.__heldCommand = command; await window.__hold[command]; }
+      if (window.__councilFail?.[command]) throw new Error(window.__councilFail[command]);
       if (${JSON.stringify(refuse)}[command]) throw new Error(${JSON.stringify(refuse)}[command]);
       if (command === 'architect_get' && ${Boolean(reviewers)}) {
         const team = architect.get(args.sessionId);
@@ -45,6 +46,8 @@ const disclosure = (page: Page) => strip(page).locator('.council-strip-toggle');
 const ready = (page: Page) => expect(page.locator('html')).toHaveAttribute('data-ready', '');
 /** Past the quiet window after the thread and its actual team have shown. The tray can precede the team snapshot. */
 const settle = async (page: Page) => { await expect(button(page)).toBeVisible(); await expect(strip(page)).toBeVisible(); await ready(page); await page.waitForTimeout(700); };
+/** No seeded team or motion strip to wait for: the composer button and app-ready state are enough. */
+const settleComposer = async (page: Page) => { await expect(button(page)).toBeVisible({ timeout: 30_000 }); await ready(page); };
 
 // One describe, so the WebKit config's title grep can select every Council test.
 test.describe('Council', () => {
@@ -703,6 +706,252 @@ test('selected configured bots are task-scoped, attributed by ID, and automatic 
   await option(page, 'reviewers', 'Auto: the lead picks reviewers for the work').click();
   await expect.poll(async () => (await calls(page)).length).toBe(2);
   expect((await calls(page))[1].reviewerBotIds).toBeUndefined();
+});
+
+test('selected reviewer bots show loading and an honest error with retry instead of no bots', async ({ page }) => {
+  const reviewers: ReviewerFixture = { ids: [], bots: [
+    { id: 'reviewer-a', name: 'Reviewer A', role: 'Reviewer', provider: 'codex', model: 'gpt-6', paused: false, available: true },
+    { id: 'reviewer-b', name: 'Reviewer B', role: 'Reviewer', provider: 'claude', model: 'sonnet', paused: false, available: true },
+  ] };
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.__councilFail = { architect_council_reviewer_options: 'This command is only available in the desktop app.' };
+    w.__hold = { architect_council_reviewer_options: new Promise<void>(resolve => { w.__releaseReviewers = resolve; }) };
+  });
+  await open(page, '/', {}, 0, '', {}, reviewers);
+  await settleComposer(page);
+  await button(page).click();
+  await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  const list = panel(page).locator('.council-bots');
+  await expect(list).toBeVisible();
+  await expect(list.locator('[data-reviewer-options-status="loading"]')).toContainText('Loading available bots…');
+  await expect(list).not.toContainText('No configured bots available.');
+  await page.evaluate(() => (window as any).__releaseReviewers());
+  await expect(list.locator('[data-reviewer-options-status="error"]')).toContainText('Cannot load bots: This command is only available in the desktop app.');
+  await expect(list.locator('[data-reviewer-options-status="error"]').getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(list).not.toContainText('No configured bots available.');
+  await expect(list.locator('input[data-reviewer-bot]')).toHaveCount(0);
+  await page.evaluate(() => { delete (window as any).__councilFail.architect_council_reviewer_options; });
+  await list.getByRole('button', { name: 'Retry' }).click();
+  await expect(eligibleReviewers(page)).toHaveCount(2);
+  await expect(list).not.toContainText('Cannot load bots:');
+  await eligibleReviewers(page).nth(0).check();
+  await eligibleReviewers(page).nth(1).check();
+  await toggle(page).click();
+  await expect.poll(async () => (await calls(page)).length).toBe(1);
+  expect((await calls(page))[0].reviewerBotIds).toEqual(['reviewer-a', 'reviewer-b']);
+});
+
+test('composition reviewer options show loading and error with retry instead of no configured bots', async ({ page }) => {
+  const reviewers: ReviewerFixture = { ids: [], bots: [
+    { id: 'reviewer-a', name: 'Reviewer A', role: 'Reviewer', provider: 'codex', model: 'gpt-6', paused: false, available: true },
+    { id: 'reviewer-b', name: 'Reviewer B', role: 'Reviewer', provider: 'claude', model: 'sonnet', paused: false, available: true },
+  ] };
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.__councilFail = { architect_council_reviewer_options: 'Cannot load reviewer options.' };
+    w.__hold = { architect_council_reviewer_options: new Promise<void>(resolve => { w.__releaseReviewers = resolve; }) };
+  });
+  await open(page, '/?council=composition', {}, 0, '', {}, reviewers);
+  await settleComposer(page);
+  await button(page).click();
+  const editor = panel(page).locator('.council-composition-editor');
+  const bots = editor.locator('.council-composition-bots');
+  await expect(bots.locator('[data-composition-reviewers-status="loading"]')).toContainText('Loading available bots…');
+  await expect(bots).not.toContainText('No configured reviewer bots are available.');
+  await page.evaluate(() => (window as any).__releaseReviewers());
+  await expect(bots.locator('[data-composition-reviewers-status="error"]')).toContainText('Cannot load bots: Cannot load reviewer options.');
+  await expect(bots.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(bots).not.toContainText('No configured reviewer bots are available.');
+  await page.evaluate(() => { delete (window as any).__councilFail.architect_council_reviewer_options; });
+  await bots.getByRole('button', { name: 'Retry' }).click();
+  await expect(editor.locator('.council-composition-bot')).toHaveCount(2);
+  await expect(bots).not.toContainText('No configured reviewer bots are available.');
+  await expect(bots).not.toContainText('Cannot load bots:');
+  await editor.getByRole('checkbox', { name: 'Include selected bot reviewers' }).check();
+  await editor.locator('[data-composition-bot="reviewer-a"]').check();
+  await expect(editor.locator('[data-composition-mode="M3"]')).toHaveAttribute('aria-current', 'true');
+});
+
+test('reviewer options resolving keep focus and selection in a composition field', async ({ page }) => {
+  const reviewers: ReviewerFixture = { ids: [], bots: [
+    { id: 'reviewer-a', name: 'Reviewer A', role: 'Reviewer', provider: 'codex', model: 'gpt-6', paused: false, available: true },
+    { id: 'reviewer-b', name: 'Reviewer B', role: 'Reviewer', provider: 'claude', model: 'sonnet', paused: false, available: true },
+  ] };
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.__hold = { architect_council_reviewer_options: new Promise<void>(resolve => { w.__releaseReviewers = resolve; }) };
+  });
+  await open(page, '/?council=composition', {}, 0, '', {}, reviewers);
+  await settleComposer(page);
+  await button(page).click();
+  const editor = panel(page).locator('.council-composition-editor');
+  await expect(editor.locator('[data-composition-reviewers-status="loading"]')).toBeVisible();
+  await editor.locator('[data-composition-criteria-source]').selectOption('user');
+  await editor.getByRole('button', { name: 'Add user criterion' }).click();
+  const idField = editor.locator('[data-composition-criterion="id"]').first();
+  await expect(idField).toBeVisible();
+  await idField.focus();
+  await idField.press('Home');
+  await idField.press('Shift+End');
+  const selection = await idField.evaluate(node => [node.selectionStart, node.selectionEnd]);
+  await page.evaluate(() => (window as any).__releaseReviewers());
+  await expect(editor.locator('.council-composition-bot')).toHaveCount(2);
+  await expect(editor.locator('[data-composition-reviewers-status="loading"]')).toHaveCount(0);
+  await expect(idField).toBeFocused();
+  await expect(idField).toHaveJSProperty('selectionStart', selection[0]);
+  await expect(idField).toHaveJSProperty('selectionEnd', selection[1]);
+});
+
+test('list reviewer-options retry keeps keyboard focus through loading and ready', async ({ page }) => {
+  const reviewers: ReviewerFixture = { ids: [], bots: [
+    { id: 'reviewer-a', name: 'Reviewer A', role: 'Reviewer', provider: 'codex', model: 'gpt-6', paused: false, available: true },
+    { id: 'reviewer-b', name: 'Reviewer B', role: 'Reviewer', provider: 'claude', model: 'sonnet', paused: false, available: true },
+  ] };
+  await page.addInitScript(() => {
+    (window as any).__councilFail = { architect_council_reviewer_options: 'Cannot load reviewer options.' };
+  });
+  await open(page, '/', {}, 0, '', {}, reviewers);
+  await settleComposer(page);
+  await button(page).click();
+  await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  const list = panel(page).locator('.council-bots');
+  const error = list.locator('[data-reviewer-options-status="error"]');
+  await expect(error).toBeVisible();
+  await page.evaluate(() => {
+    const w = window as any;
+    delete w.__councilFail.architect_council_reviewer_options;
+    w.__hold = { architect_council_reviewer_options: new Promise<void>(resolve => { w.__releaseRetry = resolve; }) };
+  });
+  const retry = error.locator('[data-retry-reviewer-bots]');
+  await retry.focus();
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(list.locator('[data-reviewer-options-status="loading"]')).toBeFocused();
+  await page.evaluate(() => (window as any).__releaseRetry());
+  await expect(list.locator('[data-reviewer-options-status="loading"]')).toHaveCount(0);
+  await expect(eligibleReviewers(page)).toHaveCount(2);
+  await expect(eligibleReviewers(page).first()).toBeFocused();
+});
+
+test('composition reviewer-options retry keeps keyboard focus through loading and ready', async ({ page }) => {
+  const reviewers: ReviewerFixture = { ids: [], bots: [
+    { id: 'reviewer-a', name: 'Reviewer A', role: 'Reviewer', provider: 'codex', model: 'gpt-6', paused: false, available: true },
+    { id: 'reviewer-b', name: 'Reviewer B', role: 'Reviewer', provider: 'claude', model: 'sonnet', paused: false, available: true },
+  ] };
+  await page.addInitScript(() => {
+    (window as any).__councilFail = { architect_council_reviewer_options: 'Cannot load reviewer options.' };
+  });
+  await open(page, '/?council=composition', {}, 0, '', {}, reviewers);
+  await settleComposer(page);
+  await button(page).click();
+  const editor = panel(page).locator('.council-composition-editor');
+  const error = editor.locator('[data-composition-reviewers-status="error"]');
+  await expect(error).toBeVisible();
+  await page.evaluate(() => {
+    const w = window as any;
+    delete w.__councilFail.architect_council_reviewer_options;
+    w.__hold = { architect_council_reviewer_options: new Promise<void>(resolve => { w.__releaseRetry = resolve; }) };
+  });
+  const retry = error.locator('[data-retry-reviewer-bots]');
+  await retry.focus();
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(editor.locator('[data-composition-reviewers-status="loading"]')).toBeFocused();
+  await page.evaluate(() => (window as any).__releaseRetry());
+  await expect(editor.locator('[data-composition-reviewers-status="loading"]')).toHaveCount(0);
+  await expect(editor.locator('.council-composition-bot')).toHaveCount(2);
+  await expect(editor.locator('[data-composition-bot]:not(:disabled)').first()).toBeFocused();
+});
+
+test('removing a middle criterion focuses the adjacent Remove control and keeps remaining criteria', async ({ page }) => {
+  await open(page, '/?council=composition');
+  await settleComposer(page);
+  await button(page).click();
+  const editor = panel(page).locator('.council-composition-editor');
+  await editor.locator('[data-composition-criteria-source]').selectOption('user');
+  const add = editor.getByRole('button', { name: 'Add user criterion' });
+  for (let index = 0; index < 3; index++) await add.click();
+  const ids = editor.locator('[data-composition-criterion="id"]');
+  await expect(ids).toHaveCount(3);
+  for (const [index, id] of ['first', 'middle', 'third'].entries()) await ids.nth(index).fill(id);
+  const remove = editor.locator('[data-criterion-index] [data-remove-criterion-index]');
+  await expect(remove).toHaveCount(3);
+  await remove.nth(1).focus();
+  await expect(remove.nth(1)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(ids).toHaveCount(2);
+  await expect(ids.nth(0)).toHaveValue('first');
+  await expect(ids.nth(1)).toHaveValue('third');
+  await expect(remove).toHaveCount(2);
+  await expect(editor.locator('.council-criterion[data-criterion-index="1"] [data-remove-criterion-index]')).toBeFocused();
+});
+
+test('removing a mixed-source criterion focuses the adjacent visible Remove control and keeps hidden criteria unchanged', async ({ page }) => {
+  await open(page, '/?council=composition');
+  await settleComposer(page);
+  await button(page).click();
+  const editor = panel(page).locator('.council-composition-editor');
+  await editor.locator('[data-composition-criteria-source]').selectOption('hybrid');
+  const addUser = editor.getByRole('button', { name: 'Add user criterion' });
+  const addArchitect = editor.getByRole('button', { name: 'Add Architect criterion' });
+  await addUser.click();
+  await addUser.click();
+  await addArchitect.click();
+  await addUser.click();
+  const ids = editor.locator('[data-composition-criterion="id"]');
+  await expect(ids).toHaveCount(4);
+  for (const [index, id] of ['first', 'middle', 'hidden-architect', 'third'].entries()) await ids.nth(index).fill(id);
+  await editor.locator('[data-composition-criteria-source]').selectOption('user');
+  await expect(editor.locator('.council-criterion')).toHaveCount(3);
+  const remove = editor.locator('.council-criterion [data-remove-criterion-index]');
+  await expect(remove).toHaveCount(3);
+  await remove.nth(1).focus();
+  await page.keyboard.press('Enter');
+  await expect(ids).toHaveCount(2);
+  await expect(ids.nth(0)).toHaveValue('first');
+  await expect(ids.nth(1)).toHaveValue('third');
+  await expect(editor.locator('.council-criterion[data-criterion-index="2"] [data-remove-criterion-index]')).toBeFocused();
+  await editor.locator('[data-composition-criteria-source]').selectOption('hybrid');
+  await expect(ids).toHaveCount(3);
+  await expect(ids.nth(0)).toHaveValue('first');
+  await expect(ids.nth(1)).toHaveValue('hidden-architect');
+  await expect(ids.nth(2)).toHaveValue('third');
+});
+
+test('typed reviewer file path survives reviewer options resolving and applies on change', async ({ page }) => {
+  const reviewers: ReviewerFixture = { ids: [], bots: [
+    { id: 'reviewer-a', name: 'Reviewer A', role: 'Reviewer', provider: 'codex', model: 'gpt-6', paused: false, available: true },
+    { id: 'reviewer-b', name: 'Reviewer B', role: 'Reviewer', provider: 'claude', model: 'sonnet', paused: false, available: true },
+  ] };
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.__hold = { architect_council_reviewer_options: new Promise<void>(resolve => { w.__releaseReviewers = resolve; }) };
+  });
+  await open(page, '/?council=fixing', {}, 0, '', {}, reviewers);
+  await settleComposer(page);
+  await button(page).click();
+  await panel(page).getByRole('button', { name: 'Selected bots' }).click();
+  const list = panel(page).locator('.council-bots');
+  await expect(list.locator('[data-reviewer-options-status="loading"]')).toBeVisible();
+  await panel(page).getByRole('checkbox', { name: /Allow one exact native host action/ }).check();
+  const path = panel(page).getByRole('textbox', { name: 'Allowed reviewer file path' });
+  await expect(path).toBeVisible();
+  await path.focus();
+  await path.fill('src/from-input.ts');
+  await page.evaluate(() => (window as any).__releaseReviewers());
+  await expect(eligibleReviewers(page)).toHaveCount(2);
+  await expect(path).toHaveValue('src/from-input.ts');
+  await expect(path).toBeFocused();
+  await eligibleReviewers(page).nth(0).check();
+  await eligibleReviewers(page).nth(1).check();
+  await expect.poll(async () => (await calls(page)).length).toBe(1);
+  expect((await calls(page))[0].reviewPermissions?.grants?.[0]?.resource).toBe('src/from-input.ts');
+  await path.focus();
+  await path.fill('src/after-change.ts');
+  await path.blur();
+  await expect.poll(async () => (await calls(page)).length).toBe(2);
+  expect((await calls(page))[1].reviewPermissions?.grants?.[0]?.resource).toBe('src/after-change.ts');
 });
 
 test('optional selected-bot skill remains optional after Council configuration is reloaded', async ({ page }) => {

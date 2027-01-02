@@ -98,6 +98,11 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.
     "bots_list", "bot_activity", "bot_assign_task", "bot_create", "bot_delete", "bot_desktop_thread",
     "bot_detail", "bot_forget", "bot_project_ids", "bot_remember", "bot_reset", "bot_set_capabilities",
+    // Fresh context and shared-channel history preferences are SQLite flags only; Council
+    // reviewer options only read bot/model state and stat executable paths, never starting a
+    // process.
+    "bot_set_fresh_context", "bot_set_channel_history", "bot_set_shared_channel_history_override",
+    "architect_council_reviewer_options",
     "bot_task_brief", "bot_task_links", "bot_update", "bot_channel_configure", "bot_channel_remove",
     "bot_channel_test", "bot_pairing_decide", "bot_failover_pending", "bot_model_switches", "bot_rule_add",
     "bot_rule_delete", "bot_schedule_delete", "bot_message_markers", "bot_shared_channel_archive",

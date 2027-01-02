@@ -7,15 +7,17 @@ import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
  * a mocked WebSocket that records subscriptions and forwards host events.
  */
 /** `fail`: commands answered with this status and body instead (closing the socket with `closeFirst` before replying);
+ *  `replies`: commands answered with this JSON body instead of reaching the preview;
  *  `refuseSockets`: new event sockets are closed at once, so the tab stays offline. */
 type Controls = {
   fail: Map<string, { status: number; body: unknown; closeFirst?: number }>;
+  replies: Map<string, unknown>;
   refuseSockets: boolean;
   beforeReply?: (command: string, args: Record<string, unknown>) => Promise<void> | void;
 };
 type WebPage = { page: Page; subscriptions: Set<string>; commands: string[]; socket: () => WebSocketRoute; controls: Controls };
 
-async function openWebMode(page: Page, host = page): Promise<WebPage> {
+async function openWebMode(page: Page, host = page, path = '/'): Promise<WebPage> {
   await page.route(url => url.pathname === '/', async route => {
     const response = await route.fetch();
     const html = (await response.text()).replace('<head>', '<head><meta name="pandacode-web" content="1"/>');
@@ -23,7 +25,7 @@ async function openWebMode(page: Page, host = page): Promise<WebPage> {
   });
   await page.route('**/api/auth', route => route.fulfill({ status: 200, body: '' }));
   const commands: string[] = [];
-  const controls: Controls = { fail: new Map(), refuseSockets: false };
+  const controls: Controls = { fail: new Map(), replies: new Map(), refuseSockets: false };
   let current: WebSocketRoute | undefined;
   await page.route('**/api/invoke', async route => {
     const { command, args } = route.request().postDataJSON() as { command: string; args: Record<string, unknown> };
@@ -31,7 +33,12 @@ async function openWebMode(page: Page, host = page): Promise<WebPage> {
     const failure = controls.fail.get(command);
     if (failure) {
       if (failure.closeFirst) await current?.close({ code: failure.closeFirst, reason: 'Token rotated' });
+      await controls.beforeReply?.(command, args);
       await route.fulfill({ status: failure.status, contentType: 'application/json', body: JSON.stringify(failure.body) });
+      return;
+    }
+    if (controls.replies.has(command)) {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(controls.replies.get(command)) });
       return;
     }
     const reply = await host.evaluate(async ([name, values]) => {
@@ -54,7 +61,7 @@ async function openWebMode(page: Page, host = page): Promise<WebPage> {
       else if (frame.type === 'unsubscribe' && frame.event) subscriptions.delete(frame.event);
     });
   });
-  await page.goto('/#token=test-token');
+  await page.goto(`${path}#token=test-token`);
   await page.locator('#navigation .task-item').first().waitFor();
   // Once the app has subscribed to the session list, the startup subscriptions are in.
   await expect.poll(() => subscriptions.has('sessions-changed')).toBe(true);
@@ -947,6 +954,233 @@ test.describe('web mode', () => {
     const labels = await projectMenuItems(page);
     expect(labels.some(label => /New task/.test(label))).toBe(true);
     expect(labels.some(label => /Reveal in Finder|Show in Explorer|Open folder/.test(label))).toBe(false);
+  });
+
+  test('bot settings save fresh context, guide desktop skill import, and keep capability profile desktop-only', async ({ page }) => {
+    const web = await openWebMode(page, page, '/?bots=sample');
+    const sidebar = page.getByRole('region', { name: 'Bots', exact: true });
+    await page.locator('.sidebar-bots-bar').click();
+    await expect(sidebar).toBeVisible();
+    await expect(sidebar.getByRole('button', { name: 'Scout settings', exact: true })).toBeVisible();
+
+    const settings = page.getByRole('dialog', { name: 'Scout settings' });
+    const openSettings = async () => {
+      await sidebar.getByRole('button', { name: 'Scout settings', exact: true }).click();
+      await expect(settings).toBeVisible();
+    };
+    await openSettings();
+    const fresh = settings.getByRole('checkbox', { name: 'Fresh context each message' });
+    await fresh.check();
+    await expect(settings.locator('.bs-saved')).toHaveText('Saved');
+    await expect.poll(() => web.commands.includes('bot_set_fresh_context')).toBe(true);
+    await page.keyboard.press('Escape');
+    await openSettings();
+    await expect(settings.getByRole('checkbox', { name: 'Fresh context each message' })).toBeChecked();
+
+    web.controls.replies.set('skills_list', []);
+    await settings.getByRole('tab', { name: 'Skills', exact: false }).click();
+    const empty = settings.locator('[data-skills-empty]');
+    await expect(empty).toContainText('desktop app');
+    await expect(empty).toContainText('Settings → Tools → Skills → Add skill');
+    await expect(empty).toContainText('Install to Bot library');
+
+    await settings.getByRole('tab', { name: 'Capabilities', exact: false }).click();
+    const profile = settings.getByRole('region', { name: 'Capability profile' });
+    await expect(profile).toContainText('only available in the PandaCode desktop app');
+    await expect(profile).toContainText('Bots → Scout → Settings → Capabilities');
+    await expect(profile.getByRole('button', { name: 'Retry' })).toHaveCount(0);
+    expect(web.commands).not.toContain('bot_capability_profile');
+    expect(web.commands).not.toContain('bot_capability_question');
+    expect(web.commands).not.toContain('bot_capability_preferences_set');
+  });
+
+  test('bot shared-channel history default and overrides save and read back in web mode', async ({ page }) => {
+    const host = await page.context().newPage();
+    await host.goto('/?bots=sample');
+    await expect(host.locator('#prompt')).toBeVisible({ timeout: 30_000 });
+    const web = await openWebMode(page, host, '/?bots=sample');
+    const sidebar = page.getByRole('region', { name: 'Bots', exact: true });
+    await page.locator('.sidebar-bots-bar').click();
+    await expect(sidebar.getByRole('button', { name: 'Scout settings', exact: true })).toBeVisible();
+    const settings = page.getByRole('dialog', { name: 'Scout settings' });
+    const openSharedChannels = async () => {
+      await sidebar.getByRole('button', { name: 'Scout settings', exact: true }).click();
+      await expect(settings).toBeVisible();
+      await settings.getByRole('tab', { name: 'Shared Channels', exact: false }).click();
+    };
+
+    await openSharedChannels();
+    const history = settings.getByRole('checkbox', { name: 'Include channel history by default' });
+    const choice = settings.getByRole('combobox', { name: 'History for #launch' });
+    await expect(history).toBeChecked();
+    await expect(choice).toHaveValue('default');
+    await expect(settings.getByText('Included via bot default')).toBeVisible();
+    await history.uncheck();
+    await expect(settings.getByText('Excluded via bot default')).toBeVisible();
+    await expect(settings.locator('.bs-saved')).toHaveText('Saved');
+    await expect.poll(() => web.commands.includes('bot_set_channel_history')).toBe(true);
+    await choice.selectOption('exclude');
+    await expect(settings.getByText('Excluded via channel override')).toBeVisible();
+    await expect(settings.locator('.bs-saved')).toHaveText('Saved');
+    await expect.poll(() => web.commands.includes('bot_set_shared_channel_history_override')).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(settings).toBeHidden();
+
+    await openSharedChannels();
+    await expect(settings.getByRole('checkbox', { name: 'Include channel history by default' })).not.toBeChecked();
+    await expect(settings.getByRole('combobox', { name: 'History for #launch' })).toHaveValue('exclude');
+    await expect(settings.getByText('Excluded via channel override')).toBeVisible();
+    await settings.getByRole('combobox', { name: 'History for #launch' }).selectOption('default');
+    await expect(settings.getByText('Excluded via bot default')).toBeVisible();
+    await expect.poll(() => web.commands.filter(command => command === 'bot_set_shared_channel_history_override').length).toBe(2);
+    await page.keyboard.press('Escape');
+    await expect(settings).toBeHidden();
+
+    await openSharedChannels();
+    await expect(settings.getByRole('checkbox', { name: 'Include channel history by default' })).not.toBeChecked();
+    await expect(settings.getByRole('combobox', { name: 'History for #launch' })).toHaveValue('default');
+    await expect(settings.getByText('Excluded via bot default')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(settings).toBeHidden();
+
+    // Reload the browser client against the retained preview host state to prove durable readback.
+    await page.reload();
+    await expect(page.locator('.sidebar-bots-bar')).toBeVisible({ timeout: 30_000 });
+    if (await page.locator('.sidebar-bots-bar').getAttribute('aria-pressed') !== 'true') await page.locator('.sidebar-bots-bar').click();
+    const reloadedSidebar = page.getByRole('region', { name: 'Bots', exact: true });
+    await expect(reloadedSidebar.getByRole('button', { name: 'Scout settings', exact: true })).toBeVisible();
+    await reloadedSidebar.getByRole('button', { name: 'Scout settings', exact: true }).click();
+    const reloadedSettings = page.getByRole('dialog', { name: 'Scout settings' });
+    await expect(reloadedSettings).toBeVisible();
+    await reloadedSettings.getByRole('tab', { name: 'Shared Channels', exact: false }).click();
+    await expect(reloadedSettings.getByRole('checkbox', { name: 'Include channel history by default' })).not.toBeChecked();
+    await expect(reloadedSettings.getByRole('combobox', { name: 'History for #launch' })).toHaveValue('default');
+    await expect(reloadedSettings.getByText('Excluded via bot default')).toBeVisible();
+    await host.close();
+  });
+
+  test('bot shared-channel history failures show pending state and clear stale errors after retry', async ({ page }) => {
+    const web = await openWebMode(page, page, '/?bots=sample');
+    const sidebar = page.getByRole('region', { name: 'Bots', exact: true });
+    await page.locator('.sidebar-bots-bar').click();
+    await expect(sidebar.getByRole('button', { name: 'Scout settings', exact: true })).toBeVisible();
+    const settings = page.getByRole('dialog', { name: 'Scout settings' });
+    const openSharedChannels = async () => {
+      await sidebar.getByRole('button', { name: 'Scout settings', exact: true }).click();
+      await expect(settings).toBeVisible();
+      await settings.getByRole('tab', { name: 'Shared Channels', exact: false }).click();
+    };
+    const holdNext = (command: string, match: (args: Record<string, unknown>) => boolean) => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      web.controls.beforeReply = async (name, args) => {
+        if (name === command && match(args)) {
+          entered.resolve();
+          await release.promise;
+        }
+      };
+      return {
+        entered: entered.promise,
+        release: () => {
+          web.controls.beforeReply = undefined;
+          release.resolve();
+        },
+      };
+    };
+
+    await openSharedChannels();
+    const saved = settings.locator('.bs-saved');
+    const errorAlert = settings.locator('.bots-error-text');
+    const history = settings.getByRole('checkbox', { name: 'Include channel history by default' });
+    const choice = settings.getByRole('combobox', { name: 'History for #launch' });
+    await expect(history).toBeChecked();
+    await expect(choice).toHaveValue('default');
+
+    // Default toggle: a held failed request shows the pending disabled/Saving state, then Not saved.
+    web.controls.fail.set('bot_set_channel_history', { status: 400, body: { error: 'Could not save channel history.' } });
+    let hold = holdNext('bot_set_channel_history', args => args.enabled === false);
+    await history.uncheck();
+    await hold.entered;
+    await expect(history).toBeDisabled();
+    await expect(saved).toHaveText('Saving…');
+    await expect(saved).not.toHaveText('Saved');
+    hold.release();
+    await expect(errorAlert).toContainText('Could not save channel history.');
+    await expect(saved).toHaveText('Not saved');
+    await expect(saved).not.toHaveText('Saved');
+    await expect(history).toBeEnabled();
+    await expect(history).toBeChecked();
+    await expect(errorAlert).toBeVisible();
+
+    // Retry the default toggle: pending stays disabled/Saving, then success clears the stale alert.
+    web.controls.fail.delete('bot_set_channel_history');
+    hold = holdNext('bot_set_channel_history', args => args.enabled === false);
+    await history.uncheck();
+    await hold.entered;
+    await expect(history).toBeDisabled();
+    await expect(saved).toHaveText('Saving…');
+    hold.release();
+    await expect(saved).toHaveText('Saved');
+    await expect(errorAlert).toHaveCount(0);
+    await expect(history).toBeEnabled();
+    await expect(history).not.toBeChecked();
+    await expect(settings.getByText('Excluded via bot default')).toBeVisible();
+
+    // Per-channel override: a held failed request shows pending, then Not saved and reverts.
+    web.controls.fail.set('bot_set_shared_channel_history_override', { status: 400, body: { error: 'Could not save channel override.' } });
+    hold = holdNext('bot_set_shared_channel_history_override', args => args.mode === 'exclude');
+    await choice.selectOption('exclude');
+    await hold.entered;
+    await expect(choice).toBeDisabled();
+    await expect(saved).toHaveText('Saving…');
+    await expect(saved).not.toHaveText('Saved');
+    hold.release();
+    await expect(errorAlert).toContainText('Could not save channel override.');
+    await expect(saved).toHaveText('Not saved');
+    await expect(saved).not.toHaveText('Saved');
+    await expect(choice).toBeEnabled();
+    await expect(choice).toHaveValue('default');
+    await expect(settings.getByText('Excluded via bot default')).toBeVisible();
+
+    // Retry the override: pending stays disabled/Saving, then success clears the alert and persists.
+    web.controls.fail.delete('bot_set_shared_channel_history_override');
+    hold = holdNext('bot_set_shared_channel_history_override', args => args.mode === 'exclude');
+    await choice.selectOption('exclude');
+    await hold.entered;
+    await expect(choice).toBeDisabled();
+    await expect(saved).toHaveText('Saving…');
+    hold.release();
+    await expect(saved).toHaveText('Saved');
+    await expect(errorAlert).toHaveCount(0);
+    await expect(choice).toBeEnabled();
+    await expect(choice).toHaveValue('exclude');
+    await expect(settings.getByText('Excluded via channel override')).toBeVisible();
+
+    // Profile fresh-context save also clears a prior failure alert when it later succeeds.
+    await settings.getByRole('tab', { name: 'Profile', exact: false }).click();
+    const fresh = settings.getByRole('checkbox', { name: 'Fresh context each message' });
+    await expect(fresh).not.toBeChecked();
+    web.controls.fail.set('bot_set_fresh_context', { status: 400, body: { error: 'Could not save fresh context.' } });
+    await fresh.check();
+    await expect(errorAlert).toContainText('Could not save fresh context.');
+    await expect(saved).toHaveText('Not saved');
+    await expect(saved).not.toHaveText('Saved');
+    await expect(fresh).toBeEnabled();
+    await expect(fresh).not.toBeChecked();
+    web.controls.fail.delete('bot_set_fresh_context');
+    await fresh.check();
+    await expect(saved).toHaveText('Saved');
+    await expect(errorAlert).toHaveCount(0);
+    await expect(fresh).toBeEnabled();
+    await expect(fresh).toBeChecked();
+
+    // Close and reopen to confirm the successful retries persisted.
+    await page.keyboard.press('Escape');
+    await expect(settings).toBeHidden();
+    await openSharedChannels();
+    await expect(settings.getByRole('checkbox', { name: 'Include channel history by default' })).not.toBeChecked();
+    await expect(settings.getByRole('combobox', { name: 'History for #launch' })).toHaveValue('exclude');
+    await expect(settings.locator('.bots-error-text')).toHaveCount(0);
   });
 });
 

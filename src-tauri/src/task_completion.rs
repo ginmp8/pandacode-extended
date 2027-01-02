@@ -10,11 +10,28 @@
 //! receipt table; Slack-side deduplication is not assumed.
 //!
 //! Receipt states: `pending` -> `sending` -> `sent` | `failed` | `uncertain`.
-//! Only a valid Slack `ts` acknowledgement marks `sent`. Definite parsed Slack
-//! rejections may retry in-process up to `MAX_ATTEMPTS`; ambiguous outcomes
-//! become terminal `uncertain` and are never resent. Startup recovery is one
-//! pass: interrupted `sending` rows become `uncertain`, then `pending` rows
-//! resume. There is no polling loop and no claim of Slack-side deduplication.
+//! Only a valid Slack `ts` acknowledgement marks `sent`. A parsed Slack
+//! `ok:false` may retry in-process up to `MAX_ATTEMPTS` only for a known
+//! definite pre-post error code without success-acknowledgement fields;
+//! `internal_error`, `fatal_error`, unknown or malformed error codes and other
+//! ambiguous outcomes become terminal `uncertain` and are never resent.
+//! Contradictory responses (an `ok:false` carrying `ts`, `channel` or `message`,
+//! or an `ok:true` carrying a non-null explicit `error` field) are terminal
+//! `uncertain` and are never accepted or resent. Startup recovery is one
+//! pass: unowned interrupted `sending` rows become `uncertain`, then `pending`
+//! rows resume. While the app is open, durable `pending` receipts conditionally
+//! wake and sustain the existing native schedule loop (a change notification
+//! plus the bounded cadence, even with no armed schedules or while schedules
+//! are paused), and each production schedule tick starts a nonblocking
+//! pending-only reconciliation pass after schedule delivery. A shared in-process
+//! per-receipt ownership lease spans launch, startup recovery and periodic
+//! reconciliation so live delivery or backoff is skipped and a live `sending`
+//! row is never marked uncertain. The periodic pass never touches `sending`,
+//! `sent`, `failed` or `uncertain` rows; startup recovery remains the sole
+//! interrupted-`sending` handler, skipping owned rows. Completions lost before
+//! a durable receipt or run identity existed cannot be reconstructed or
+//! synthesized. There is no new loop/daemon and no claim of Slack-side
+//! deduplication.
 
 use crate::bots::channels::slack::{self, PostResult};
 use crate::{storage::Store, AppState, Result};
@@ -22,10 +39,10 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use tauri::{Emitter, Manager, State};
 
 const REF_HEX_LEN: usize = 12;
@@ -733,6 +750,7 @@ pub(crate) fn record_completion(
     if changed == 0 {
         return Ok(None);
     }
+    crate::schedules::notify_changed();
     read_receipt(store, &id)
 }
 
@@ -985,25 +1003,67 @@ enum DeliveryStep {
     },
 }
 
-async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
+/// In-process per-receipt ownership shared by launch, startup recovery and
+/// periodic reconciliation. Holding the lease guarantees only one delivery or
+/// backoff loop mutates that receipt at a time. Poisoning is recovered because
+/// the set is advisory ownership, not user data.
+static RECEIPT_OWNERS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct ReceiptLease {
+    id: String,
+}
+
+impl Drop for ReceiptLease {
+    fn drop(&mut self) {
+        receipt_owners().remove(&self.id);
+    }
+}
+
+fn receipt_owners() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    RECEIPT_OWNERS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn try_own_receipt(receipt_id: &str) -> Option<ReceiptLease> {
+    let mut owners = receipt_owners();
+    if !owners.insert(receipt_id.to_owned()) {
+        return None;
+    }
+    Some(ReceiptLease { id: receipt_id.to_owned() })
+}
+
+struct DeliveryOutcome {
+    receipt: Option<Receipt>,
+    /// True only when this owned call actually handled a `pending` row. Observing
+    /// an already-terminal or live `sending` row after another owner finished is
+    /// not new processing and must not emit a duplicate terminal event.
+    processed: bool,
+}
+
+async fn deliver_receipt_inner<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
     store: &Arc<Mutex<Store>>,
     receipt_id: &str,
     transport: &T,
     backoff: &B,
     shutdown: &S,
-) -> Result<Option<Receipt>> {
+) -> Result<DeliveryOutcome> {
+    let Some(_lease) = try_own_receipt(receipt_id) else {
+        return Ok(DeliveryOutcome { receipt: None, processed: false });
+    };
+    let mut processed = false;
     loop {
         if shutdown() {
             let store = store.lock().map_err(|_| "Task completion store is unavailable.".to_string())?;
-            return read_receipt(&store, receipt_id);
+            return Ok(DeliveryOutcome { receipt: read_receipt(&store, receipt_id)?, processed });
         }
         let step = {
             let store = store.lock().map_err(|_| "Task completion store is unavailable.".to_string())?;
             let Some(receipt) = read_receipt(&store, receipt_id)? else {
-                return Ok(None);
+                return Ok(DeliveryOutcome { receipt: None, processed });
             };
             match receipt.state.as_str() {
                 "pending" => {
+                    processed = true;
                     if let Err(error) = revalidate_receipt(&store, &receipt) {
                         mark_failed_visible(&store, &receipt.id, &error)?;
                         DeliveryStep::Terminal(read_receipt(&store, &receipt.id)?.map(Box::new))
@@ -1038,7 +1098,9 @@ async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
             }
         };
         let (id, channel_id, thread, text, attempt) = match step {
-            DeliveryStep::Terminal(receipt) => return Ok(receipt.map(|receipt| *receipt)),
+            DeliveryStep::Terminal(receipt) => {
+                return Ok(DeliveryOutcome { receipt: receipt.map(|receipt| *receipt), processed });
+            }
             DeliveryStep::Send { id, channel_id, thread, text, attempt } => {
                 (id, channel_id, thread, text, attempt)
             }
@@ -1051,7 +1113,7 @@ async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
         let after = {
             let store = store.lock().map_err(|_| "Task completion store is unavailable.".to_string())?;
             let Some(receipt) = read_receipt(&store, &id)? else {
-                return Ok(None);
+                return Ok(DeliveryOutcome { receipt: None, processed });
             };
             if receipt.state != "sending" {
                 After::Done(Some(Box::new(receipt)))
@@ -1102,7 +1164,9 @@ async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
             }
         };
         match after {
-            After::Done(receipt) => return Ok(receipt.map(|receipt| *receipt)),
+            After::Done(receipt) => {
+                return Ok(DeliveryOutcome { receipt: receipt.map(|receipt| *receipt), processed });
+            }
             After::Retry => {
                 backoff.wait(attempt).await;
             }
@@ -1110,62 +1174,137 @@ async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
     }
 }
 
-/// Reconciler-safe startup pass: rows interrupted while `sending` become
-/// terminal `uncertain` (never resent), then `pending` rows resume once. Retries
-/// for definite Slack rejections are bounded in-process; this function runs once
-/// at startup and there is no polling loop.
+/// Existing delivery entry point for direct callers and tests.
+async fn deliver_receipt<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
+    store: &Arc<Mutex<Store>>,
+    receipt_id: &str,
+    transport: &T,
+    backoff: &B,
+    shutdown: &S,
+) -> Result<Option<Receipt>> {
+    Ok(deliver_receipt_inner(store, receipt_id, transport, backoff, shutdown).await?.receipt)
+}
+
+/// Reconciler-safe startup pass: unowned rows interrupted while `sending`
+/// become terminal `uncertain` (never resent), then `pending` rows resume once.
+/// Retries for definite Slack rejections are bounded in-process.
 async fn recover_at_startup_with<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
     store: &Arc<Mutex<Store>>,
     transport: &T,
     backoff: &B,
     shutdown: &S,
 ) -> Result<Vec<Receipt>> {
-    let (mut terminal, pending) = {
+    let interrupted_ids = {
         let store = store.lock().map_err(|_| "Task completion store is unavailable.".to_string())?;
-        let mut statement = store
-            .db
-            .prepare(&format!(
-                "SELECT {RECEIPT_COLUMNS} FROM extended_task_completion_receipts
-                 WHERE state='sending' ORDER BY created_at,id"
-            ))
-            .map_err(|e| e.to_string())?;
-        let interrupted = statement
-            .query_map([], receipt_row)
-            .map_err(|e| e.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        let mut terminal = Vec::new();
-        for receipt in interrupted {
-            mark_uncertain_visible(&store, &receipt.id, INTERRUPTED_ERROR)?;
-            if let Some(uncertain) = read_receipt(&store, &receipt.id)? {
-                terminal.push(uncertain);
-            }
-        }
         let mut statement = store
             .db
             .prepare(
                 "SELECT id FROM extended_task_completion_receipts
-                 WHERE state='pending' ORDER BY created_at,id",
+                 WHERE state='sending' ORDER BY created_at,id",
             )
             .map_err(|e| e.to_string())?;
-        let pending = statement
+        let ids = statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
-        (terminal, pending)
+        ids
     };
+    let mut terminal = Vec::new();
+    for id in interrupted_ids {
+        // A live in-process delivery owns its row; only truly interrupted
+        // unowned sending rows are marked uncertain.
+        let Some(_lease) = try_own_receipt(&id) else {
+            continue;
+        };
+        let marked = {
+            let store = store.lock().map_err(|_| "Task completion store is unavailable.".to_string())?;
+            let still_sending = read_receipt(&store, &id)?
+                .is_some_and(|receipt| receipt.state == "sending");
+            if still_sending {
+                mark_uncertain_visible(&store, &id, INTERRUPTED_ERROR)?;
+                read_receipt(&store, &id)?
+            } else {
+                None
+            }
+        };
+        if let Some(receipt) = marked {
+            terminal.push(receipt);
+        }
+    }
+    let pending = pending_receipt_ids(store)?;
     for id in pending {
         if shutdown() {
             break;
         }
-        if let Some(receipt) = deliver_receipt(store, &id, transport, backoff, shutdown).await? {
-            if matches!(receipt.state.as_str(), "sent" | "failed" | "uncertain") {
-                terminal.push(receipt);
+        let outcome = deliver_receipt_inner(store, &id, transport, backoff, shutdown).await?;
+        if outcome.processed {
+            if let Some(receipt) = outcome.receipt {
+                if matches!(receipt.state.as_str(), "sent" | "failed" | "uncertain") {
+                    terminal.push(receipt);
+                }
             }
         }
     }
     Ok(terminal)
+}
+
+fn pending_receipt_ids(store: &Arc<Mutex<Store>>) -> Result<Vec<String>> {
+    let store = store.lock().map_err(|_| "Task completion store is unavailable.".to_string())?;
+    let mut statement = store
+        .db
+        .prepare(
+            "SELECT id FROM extended_task_completion_receipts
+             WHERE state='pending' ORDER BY created_at,id",
+        )
+        .map_err(|e| e.to_string())?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    Ok(ids)
+}
+
+/// Pending-only periodic reconciliation pass. It selects only `pending` rows and
+/// never mutates `sending`, `sent`, `failed` or `uncertain` rows; startup
+/// recovery remains the sole interrupted-`sending` handler. Rows already owned
+/// by launch, startup recovery or another pass are skipped through the shared
+/// receipt lease in [`deliver_receipt`].
+async fn reconcile_pending_with<T: Transport, B: Backoff, S: Fn() -> bool + Sync>(
+    store: &Arc<Mutex<Store>>,
+    transport: &T,
+    backoff: &B,
+    shutdown: &S,
+) -> Result<Vec<Receipt>> {
+    let mut terminal = Vec::new();
+    for id in pending_receipt_ids(store)? {
+        if shutdown() {
+            break;
+        }
+        let outcome = deliver_receipt_inner(store, &id, transport, backoff, shutdown).await?;
+        if outcome.processed {
+            if let Some(receipt) = outcome.receipt {
+                if matches!(receipt.state.as_str(), "sent" | "failed" | "uncertain") {
+                    terminal.push(receipt);
+                }
+            }
+        }
+    }
+    Ok(terminal)
+}
+
+/// Cheap eligibility check used by the existing native schedule loop's wait
+/// computation. True while any durable pending receipt remains.
+pub(crate) fn has_pending_receipts(store: &Store) -> Result<bool> {
+    store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM extended_task_completion_receipts WHERE state='pending')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
 }
 
 fn emit_delivery(app: &tauri::AppHandle, receipt: &Receipt) {
@@ -1257,9 +1396,13 @@ fn queue_and_deliver(
                 .load(std::sync::atomic::Ordering::SeqCst)
                 != 0
         };
-        match deliver_receipt(&store, &receipt.id, &transport, &RealBackoff, &shutdown).await {
-            Ok(Some(done)) if matches!(done.state.as_str(), "sent" | "failed" | "uncertain") => {
-                emit_delivery(&app, &done);
+        match deliver_receipt_inner(&store, &receipt.id, &transport, &RealBackoff, &shutdown).await {
+            Ok(outcome) if outcome.processed => {
+                if let Some(done) = outcome.receipt {
+                    if matches!(done.state.as_str(), "sent" | "failed" | "uncertain") {
+                        emit_delivery(&app, &done);
+                    }
+                }
             }
             Ok(_) => {}
             Err(error) => {
@@ -1291,6 +1434,56 @@ pub(crate) fn startup_recovery(app: &tauri::AppHandle) {
             }
             Err(error) => {
                 eprintln!("Task completion recovery failed: {}", sanitize_error(&error));
+            }
+        }
+    });
+}
+
+/// Called at the end of each production schedule tick. Cheaply checks for
+/// durable pending receipts and, when present, spawns the async pending-only
+/// reconciliation on the existing Tauri runtime and returns immediately so the
+/// schedule loop never awaits network or backoff.
+pub(crate) fn reconcile_after_tick(app: &tauri::AppHandle) {
+    let app = app.clone();
+    let pending = {
+        let state = app.state::<AppState>();
+        if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return;
+        }
+        let pending = match state.store.lock() {
+            Ok(store) => has_pending_receipts(&store).unwrap_or(false),
+            Err(_) => false,
+        };
+        pending
+    };
+    if !pending {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let store = {
+            let state = app.state::<AppState>();
+            if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                return;
+            }
+            state.store.clone()
+        };
+        let transport = AppTransport { store: store.clone() };
+        let shutdown_app = app.clone();
+        let shutdown = move || {
+            shutdown_app
+                .state::<AppState>()
+                .shutdown
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != 0
+        };
+        match reconcile_pending_with(&store, &transport, &RealBackoff, &shutdown).await {
+            Ok(receipts) => {
+                for receipt in receipts {
+                    emit_delivery(&app, &receipt);
+                }
+            }
+            Err(error) => {
+                eprintln!("Task completion reconciliation failed: {}", sanitize_error(&error));
             }
         }
     });
@@ -1359,6 +1552,8 @@ mod tests {
     const THREAD: &str = "C123|1700.1";
     const CHANNEL: &str = "slack-1";
     const MENTION: &str = "UOWNER123";
+    const AMBIGUOUS_POST_ERROR_TEXT: &str =
+        "Slack reported an ambiguous post result; delivery is uncertain and it was not resent.";
 
     #[derive(Clone, Debug, PartialEq)]
     struct Sent {
@@ -1418,6 +1613,24 @@ mod tests {
         })
     }
 
+    /// Scripts raw Slack JSON responses through the real `slack::classify_post_response`
+    /// classifier so delivery tests exercise the production response classification.
+    fn classified_json_transport(
+        responses: Vec<serde_json::Value>,
+    ) -> (FakeTransport, Arc<Mutex<Vec<Sent>>>) {
+        let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
+        fake_transport(move |_, sent| {
+            let response = responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| json!({"ok": true, "ts": "1700.99", "channel": "C123"}));
+            let expected_channel =
+                sent.thread.split_once('|').map_or(sent.thread.as_str(), |(channel, _)| channel);
+            slack::classify_post_response(&response, expected_channel)
+        })
+    }
+
     struct NoopBackoff {
         waits: Arc<Mutex<Vec<u32>>>,
     }
@@ -1434,6 +1647,133 @@ mod tests {
             self.waits.lock().unwrap().push(attempt);
             Box::pin(async {})
         }
+    }
+
+    struct GatedTransport {
+        sent: Arc<Mutex<Vec<Sent>>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        outcomes: Arc<Mutex<VecDeque<PostResult>>>,
+    }
+
+    impl GatedTransport {
+        fn new(
+            outcomes: Vec<PostResult>,
+        ) -> (
+            Self,
+            Arc<Mutex<Vec<Sent>>>,
+            Arc<tokio::sync::Notify>,
+            Arc<tokio::sync::Notify>,
+        ) {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            (
+                Self {
+                    sent: sent.clone(),
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    outcomes: Arc::new(Mutex::new(VecDeque::from(outcomes))),
+                },
+                sent,
+                entered,
+                release,
+            )
+        }
+    }
+
+    impl Transport for GatedTransport {
+        fn send<'a>(
+            &'a self,
+            channel_id: &'a str,
+            thread: &'a str,
+            text: &'a str,
+            client_msg_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = PostResult> + Send + 'a>> {
+            let item = Sent {
+                channel_id: channel_id.to_owned(),
+                thread: thread.to_owned(),
+                text: text.to_owned(),
+                client_msg_id: client_msg_id.to_owned(),
+            };
+            let sent = self.sent.clone();
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let outcomes = self.outcomes.clone();
+            Box::pin(async move {
+                sent.lock().unwrap().push(item);
+                entered.notify_one();
+                release.notified().await;
+                outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| PostResult::Accepted("1700.99".into()))
+            })
+        }
+    }
+
+    struct GatedBackoff {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        waits: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl GatedBackoff {
+        fn new() -> (
+            Self,
+            Arc<tokio::sync::Notify>,
+            Arc<tokio::sync::Notify>,
+            Arc<Mutex<Vec<u32>>>,
+        ) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let waits = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self { entered: entered.clone(), release: release.clone(), waits: waits.clone() },
+                entered,
+                release,
+                waits,
+            )
+        }
+    }
+
+    impl Backoff for GatedBackoff {
+        fn wait<'a>(&'a self, attempt: u32) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            self.waits.lock().unwrap().push(attempt);
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        }
+    }
+
+    fn app_state(fixture: &Fixture) -> crate::AppState {
+        crate::AppState {
+            store: fixture.store.clone(),
+            agents: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            terminals: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    async fn tick_core_with_reconcile<R, P>(
+        state: &crate::AppState,
+        now: i64,
+        reconcile: R,
+    ) -> bool
+    where
+        R: Future<Output = P>,
+    {
+        crate::schedules::tick_core_for_test(
+            state,
+            now,
+            |_| std::future::ready(crate::schedules::DeliverStatus::Settled),
+            reconcile,
+        )
+        .await
     }
 
     struct Fixture {
@@ -1992,9 +2332,436 @@ mod tests {
             &json!({"ok": false, "error": "channel_not_found", "ts": "1700.123"}),
             "C123",
         ) {
-            PostResult::Rejected(error) => assert!(error.contains("channel_not_found"), "{error}"),
-            other => panic!("expected rejected, got {other:?}"),
+            PostResult::Uncertain(error) => assert!(error.contains("uncertain"), "{error}"),
+            other => panic!("expected uncertain for contradictory ok:false with ts, got {other:?}"),
         }
+        match slack::classify_post_response(&json!({"ok": false, "error": "channel_not_found"}), "C123") {
+            PostResult::Rejected(error) => assert!(error.contains("channel_not_found"), "{error}"),
+            other => panic!("expected rejected for normal channel_not_found, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifier_allowlists_definite_pre_post_errors_and_defaults_ambiguous_to_uncertain() {
+        for code in [
+            "channel_not_found",
+            "invalid_auth",
+            "not_authed",
+            "account_inactive",
+            "token_revoked",
+            "missing_scope",
+            "not_allowed_token_type",
+            "no_permission",
+            "is_bot",
+            "not_in_channel",
+            "is_archived",
+            "msg_too_long",
+            "no_text",
+            "too_many_attachments",
+            "invalid_arg_name",
+            "invalid_array_arg",
+            "invalid_charset",
+            "invalid_form_data",
+            "invalid_post_type",
+            "missing_post_type",
+            "invalid_json",
+            "json_not_object",
+            "invalid_blocks",
+            "invalid_blocks_format",
+            "invalid_arguments",
+            "team_added_to_org",
+            "restricted_action",
+            "restricted_action_read_only_channel",
+            "restricted_action_thread_only_channel",
+            "restricted_action_non_threadable_channel",
+            "ratelimited",
+            "rate_limited",
+        ] {
+            match slack::classify_post_response(&json!({"ok": false, "error": code}), "C123") {
+                PostResult::Rejected(error) => {
+                    assert!(error.contains(code), "{code}: {error}");
+                }
+                other => panic!("expected rejected for allowlisted {code}, got {other:?}"),
+            }
+        }
+
+        for response in [
+            json!({"ok": false, "error": "internal_error"}),
+            json!({"ok": false, "error": "fatal_error"}),
+            json!({"ok": false, "error": "some_future_slack_error"}),
+            json!({"ok": false}),
+            json!({"ok": false, "error": ""}),
+            json!({"ok": false, "error": null}),
+            json!({"ok": false, "error": 42}),
+            json!({"ok": false, "error": ["internal_error"]}),
+            json!({"ok": false, "error": " internal_error"}),
+            json!({"ok": false, "error": "internal_error "}),
+            json!({"ok": false, "error": "internal_error\n"}),
+            json!({"ok": false, "error": "INTERNAL_ERROR"}),
+            json!({"ok": false, "error": "xoxb-SECRETTOKEN123"}),
+            json!({"ok": false, "error": "internal_error", "client_msg_id": "receipt-1"}),
+            json!({"ok": true}),
+            json!({"ok": true, "client_msg_id": "receipt-1"}),
+            json!({"ok": true, "ts": "bad", "client_msg_id": "receipt-1"}),
+            json!({"ok": true, "ts": "1700.123", "channel": "C999"}),
+            json!({"ok": true, "ts": "1700.123", "channel": 42}),
+            json!({"ok": "true", "ts": "1700.123", "client_msg_id": "receipt-1"}),
+            json!({"ok": false, "error": "internal_error", "ts": "1700.123", "channel": "C123"}),
+            json!({"ok": false, "error": "channel_not_found", "ts": "1700.123"}),
+            json!({"ok": false, "error": "invalid_auth", "channel": "C123"}),
+            json!({"ok": false, "error": "channel_not_found", "message": {"text": "xoxb-SECRETTOKEN123"}}),
+            json!({"ok": false, "error": "channel_not_found", "ts": null}),
+            json!({"ok": false, "error": "channel_not_found", "channel": null}),
+            json!({"ok": false, "error": "channel_not_found", "message": null}),
+            json!({"ok": true, "error": "internal_error", "ts": "1700.123", "channel": "C123"}),
+            json!({"ok": true, "error": "channel_not_found", "ts": "1700.123", "channel": "C123"}),
+            json!({"ok": true, "error": "", "ts": "1700.123", "channel": "C123"}),
+            json!({"ok": true, "error": " ", "ts": "1700.123", "channel": "C123"}),
+            json!({"ok": true, "error": 42, "ts": "1700.123", "channel": "C123"}),
+            json!({"ok": true, "error": false, "ts": "1700.123", "channel": "C123"}),
+            json!({"ok": true, "error": ["internal_error"], "ts": "1700.123", "channel": "C123"}),
+            json!({"ok": true, "error": {"code": "internal_error"}, "ts": "1700.123", "channel": "C123"}),
+        ] {
+            match slack::classify_post_response(&response, "C123") {
+                PostResult::Uncertain(error) => {
+                    assert!(!error.is_empty());
+                    assert!(error.len() <= MAX_ERROR, "{error}");
+                    assert!(!error.contains("SECRETTOKEN"), "{response}: {error}");
+                    assert!(!error.contains("xoxb-"), "{response}: {error}");
+                }
+                other => panic!("expected uncertain for {response}, got {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            slack::classify_post_response(
+                &json!({"ok": true, "ts": "1700.123", "channel": "C123", "client_msg_id": "receipt-1"}),
+                "C123"
+            ),
+            PostResult::Accepted("1700.123".into())
+        );
+        assert_eq!(
+            slack::classify_post_response(
+                &json!({"ok": true, "error": null, "ts": "1700.123", "channel": "C123"}),
+                "C123"
+            ),
+            PostResult::Accepted("1700.123".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_provider_errors_are_terminal_uncertain_without_retry_or_replay() {
+        for (index, code) in ["internal_error", "fatal_error"].into_iter().enumerate() {
+            let fixture = Fixture::new();
+            fixture.enable_global(None);
+            let receipt = {
+                let store = fixture.lock();
+                record_completion(&store, TASK, &format!("run-ambiguous-provider-{index}"), true, false, false)
+                    .unwrap()
+                    .unwrap()
+            };
+            let (transport, sent) = classified_json_transport(vec![json!({
+                "ok": false,
+                "error": code,
+                "token": "xoxb-SECRETTOKEN123",
+                "client_msg_id": "receipt-secret"
+            })]);
+            let (backoff, waits) = NoopBackoff::new();
+            let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.state, "uncertain", "{code}");
+            assert_eq!(done.attempts, 1, "{code}");
+            assert_eq!(done.slack_ts, "", "{code}");
+            assert!(done.last_error.len() <= MAX_ERROR, "{code}: {}", done.last_error);
+            assert!(!done.last_error.contains("SECRETTOKEN"), "{code}: {}", done.last_error);
+            assert!(!done.last_error.contains("xoxb-"), "{code}: {}", done.last_error);
+            assert_eq!(sent.lock().unwrap().len(), 1, "{code}");
+            assert!(waits.lock().unwrap().is_empty(), "{code}");
+            let activity = fixture.activity();
+            assert_eq!(activity.len(), 1, "{code}");
+            assert_eq!(activity[0].0, "error", "{code}");
+            assert!(activity[0].1.contains("uncertain"), "{code}: {}", activity[0].1);
+            assert!(!activity[0].1.contains("SECRETTOKEN"), "{code}: {}", activity[0].1);
+            assert!(activity[0].2.contains("\"state\":\"uncertain\""), "{code}: {}", activity[0].2);
+            assert!(!activity[0].2.contains("SECRETTOKEN"), "{code}: {}", activity[0].2);
+
+            let state = app_state(&fixture);
+            let (probe, probe_sent) = classified_json_transport(vec![]);
+            let (probe_backoff, _) = NoopBackoff::new();
+            let shutdown = || false;
+            let reconcile = reconcile_pending_with(&fixture.store, &probe, &probe_backoff, &shutdown);
+            let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+            assert!(!delivered, "{code}");
+            assert!(probe_sent.lock().unwrap().is_empty(), "{code}");
+            let recovered = recover_at_startup_with(&fixture.store, &probe, &probe_backoff, &|| false)
+                .await
+                .unwrap();
+            assert!(recovered.is_empty(), "{code}");
+            assert!(probe_sent.lock().unwrap().is_empty(), "{code}");
+            let after = fixture.receipt(&receipt.id);
+            assert_eq!((after.state.as_str(), after.attempts), ("uncertain", 1), "{code}");
+            assert_eq!(sent.lock().unwrap().len(), 1, "{code}");
+            assert_eq!(fixture.activity().len(), 1, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_missing_or_malformed_provider_error_codes_default_to_terminal_uncertain() {
+        let cases = [
+            ("unknown", json!({"ok": false, "error": "some_future_slack_error"})),
+            ("missing", json!({"ok": false})),
+            ("null", json!({"ok": false, "error": null})),
+            ("non_string", json!({"ok": false, "error": 42})),
+            ("array", json!({"ok": false, "error": ["internal_error"]})),
+            ("empty", json!({"ok": false, "error": ""})),
+            ("whitespace", json!({"ok": false, "error": " internal_error "})),
+            ("malformed_secret", json!({"ok": false, "error": "xoxb-SECRETTOKEN123"})),
+            ("malformed_control", json!({"ok": false, "error": "internal_error\n"})),
+        ];
+        for (index, (label, response)) in cases.into_iter().enumerate() {
+            let fixture = Fixture::new();
+            fixture.enable_global(None);
+            let receipt = {
+                let store = fixture.lock();
+                record_completion(&store, TASK, &format!("run-ambiguous-default-{index}"), true, false, false)
+                    .unwrap()
+                    .unwrap()
+            };
+            let (transport, sent) = classified_json_transport(vec![response]);
+            let (backoff, waits) = NoopBackoff::new();
+            let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.state, "uncertain", "{label}");
+            assert_eq!(done.attempts, 1, "{label}");
+            assert_eq!(done.slack_ts, "", "{label}");
+            assert!(done.last_error.len() <= MAX_ERROR, "{label}: {}", done.last_error);
+            assert!(!done.last_error.contains("SECRETTOKEN"), "{label}: {}", done.last_error);
+            assert!(!done.last_error.contains("xoxb-"), "{label}: {}", done.last_error);
+            assert_eq!(sent.lock().unwrap().len(), 1, "{label}");
+            assert!(waits.lock().unwrap().is_empty(), "{label}");
+            let activity = fixture.activity();
+            assert_eq!(activity.len(), 1, "{label}");
+            assert_eq!(activity[0].0, "error", "{label}");
+            assert!(activity[0].2.contains("\"state\":\"uncertain\""), "{label}: {}", activity[0].2);
+            assert!(!activity[0].1.contains("SECRETTOKEN"), "{label}: {}", activity[0].1);
+            assert!(!activity[0].2.contains("SECRETTOKEN"), "{label}: {}", activity[0].2);
+        }
+    }
+
+    #[tokio::test]
+    async fn contradictory_ok_false_with_ack_fields_is_terminal_uncertain_without_replay() {
+        let cases = [
+            (
+                "channel_not_found_ts",
+                json!({"ok": false, "error": "channel_not_found", "ts": "1700.123"}),
+            ),
+            (
+                "invalid_auth_channel",
+                json!({"ok": false, "error": "invalid_auth", "channel": "C123"}),
+            ),
+            (
+                "channel_not_found_message",
+                json!({
+                    "ok": false,
+                    "error": "channel_not_found",
+                    "message": {"text": "xoxb-SECRETTOKEN123"}
+                }),
+            ),
+            (
+                "channel_not_found_ts_null",
+                json!({"ok": false, "error": "channel_not_found", "ts": null}),
+            ),
+        ];
+        for (index, (label, response)) in cases.into_iter().enumerate() {
+            let fixture = Fixture::new();
+            fixture.enable_global(None);
+            let receipt = {
+                let store = fixture.lock();
+                record_completion(
+                    &store,
+                    TASK,
+                    &format!("run-contradictory-ok-false-{index}"),
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let (transport, sent) = classified_json_transport(vec![response]);
+            let (backoff, waits) = NoopBackoff::new();
+            let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.state, "uncertain", "{label}");
+            assert_eq!(done.attempts, 1, "{label}");
+            assert_eq!(done.slack_ts, "", "{label}");
+            assert_eq!(done.last_error, AMBIGUOUS_POST_ERROR_TEXT, "{label}");
+            assert!(!done.last_error.contains("SECRETTOKEN"), "{label}: {}", done.last_error);
+            assert_eq!(sent.lock().unwrap().len(), 1, "{label}");
+            assert!(waits.lock().unwrap().is_empty(), "{label}");
+            let activity = fixture.activity();
+            assert_eq!(activity.len(), 1, "{label}");
+            assert_eq!(activity[0].0, "error", "{label}");
+            assert!(activity[0].1.contains("uncertain"), "{label}: {}", activity[0].1);
+            assert!(activity[0].2.contains("\"state\":\"uncertain\""), "{label}: {}", activity[0].2);
+            assert!(!activity[0].1.contains("SECRETTOKEN"), "{label}: {}", activity[0].1);
+            assert!(!activity[0].2.contains("SECRETTOKEN"), "{label}: {}", activity[0].2);
+
+            let state = app_state(&fixture);
+            let (probe, probe_sent) = classified_json_transport(vec![]);
+            let (probe_backoff, _) = NoopBackoff::new();
+            let shutdown = || false;
+            let reconcile = reconcile_pending_with(&fixture.store, &probe, &probe_backoff, &shutdown);
+            let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+            assert!(!delivered, "{label}");
+            assert!(probe_sent.lock().unwrap().is_empty(), "{label}");
+            let recovered = recover_at_startup_with(&fixture.store, &probe, &probe_backoff, &|| false)
+                .await
+                .unwrap();
+            assert!(recovered.is_empty(), "{label}");
+            assert!(probe_sent.lock().unwrap().is_empty(), "{label}");
+            let after = fixture.receipt(&receipt.id);
+            assert_eq!((after.state.as_str(), after.attempts), ("uncertain", 1), "{label}");
+            assert_eq!(after.slack_ts, "", "{label}");
+            assert_eq!(after.last_error, AMBIGUOUS_POST_ERROR_TEXT, "{label}");
+            assert_eq!(sent.lock().unwrap().len(), 1, "{label}");
+            assert_eq!(fixture.activity().len(), 1, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn contradictory_ok_true_with_explicit_error_is_terminal_uncertain_without_replay() {
+        let cases = [
+            (
+                "string",
+                json!({"ok": true, "error": "internal_error", "ts": "1700.123", "channel": "C123"}),
+            ),
+            (
+                "allowlisted",
+                json!({"ok": true, "error": "channel_not_found", "ts": "1700.123", "channel": "C123"}),
+            ),
+            (
+                "empty",
+                json!({"ok": true, "error": "", "ts": "1700.123", "channel": "C123"}),
+            ),
+            (
+                "non_string",
+                json!({"ok": true, "error": 42, "ts": "1700.123", "channel": "C123"}),
+            ),
+            (
+                "array",
+                json!({"ok": true, "error": ["internal_error"], "ts": "1700.123", "channel": "C123"}),
+            ),
+        ];
+        for (index, (label, response)) in cases.into_iter().enumerate() {
+            let fixture = Fixture::new();
+            fixture.enable_global(None);
+            let receipt = {
+                let store = fixture.lock();
+                record_completion(
+                    &store,
+                    TASK,
+                    &format!("run-contradictory-ok-true-{index}"),
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let (transport, sent) = classified_json_transport(vec![response]);
+            let (backoff, waits) = NoopBackoff::new();
+            let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.state, "uncertain", "{label}");
+            assert_eq!(done.attempts, 1, "{label}");
+            assert_eq!(done.slack_ts, "", "{label}");
+            assert_eq!(done.last_error, AMBIGUOUS_POST_ERROR_TEXT, "{label}");
+            assert_eq!(sent.lock().unwrap().len(), 1, "{label}");
+            assert!(waits.lock().unwrap().is_empty(), "{label}");
+            let activity = fixture.activity();
+            assert_eq!(activity.len(), 1, "{label}");
+            assert_eq!(activity[0].0, "error", "{label}");
+            assert!(activity[0].1.contains("uncertain"), "{label}: {}", activity[0].1);
+            assert!(activity[0].2.contains("\"state\":\"uncertain\""), "{label}: {}", activity[0].2);
+
+            let state = app_state(&fixture);
+            let (probe, probe_sent) = classified_json_transport(vec![]);
+            let (probe_backoff, _) = NoopBackoff::new();
+            let shutdown = || false;
+            let reconcile = reconcile_pending_with(&fixture.store, &probe, &probe_backoff, &shutdown);
+            let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+            assert!(!delivered, "{label}");
+            assert!(probe_sent.lock().unwrap().is_empty(), "{label}");
+            let recovered = recover_at_startup_with(&fixture.store, &probe, &probe_backoff, &|| false)
+                .await
+                .unwrap();
+            assert!(recovered.is_empty(), "{label}");
+            assert!(probe_sent.lock().unwrap().is_empty(), "{label}");
+            let after = fixture.receipt(&receipt.id);
+            assert_eq!((after.state.as_str(), after.attempts), ("uncertain", 1), "{label}");
+            assert_eq!(after.slack_ts, "", "{label}");
+            assert_eq!(after.last_error, AMBIGUOUS_POST_ERROR_TEXT, "{label}");
+            assert_eq!(sent.lock().unwrap().len(), 1, "{label}");
+            assert_eq!(fixture.activity().len(), 1, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn classified_definite_pre_post_rejection_retries_then_valid_ack_marks_sent() {
+        for (index, code) in ["channel_not_found", "invalid_auth"].into_iter().enumerate() {
+            let fixture = Fixture::new();
+            fixture.enable_global(None);
+            let receipt = {
+                let store = fixture.lock();
+                record_completion(&store, TASK, &format!("run-definite-provider-{index}"), true, false, false)
+                    .unwrap()
+                    .unwrap()
+            };
+            let (transport, sent) = classified_json_transport(vec![
+                json!({"ok": false, "error": code}),
+                json!({"ok": true, "ts": "1700.88", "channel": "C123"}),
+            ]);
+            let (backoff, waits) = NoopBackoff::new();
+            let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.state, "sent", "{code}");
+            assert_eq!(done.attempts, 2, "{code}");
+            assert_eq!(done.slack_ts, "1700.88", "{code}");
+            assert_eq!(sent.lock().unwrap().len(), 2, "{code}");
+            assert_eq!(*waits.lock().unwrap(), vec![1], "{code}");
+            assert!(fixture.activity().is_empty(), "{code}");
+        }
+
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-definite-valid-ack", true, false, false).unwrap().unwrap()
+        };
+        let (transport, sent) =
+            classified_json_transport(vec![json!({"ok": true, "ts": "1700.89", "channel": "C123"})]);
+        let (backoff, waits) = NoopBackoff::new();
+        let done = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &|| false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, "sent");
+        assert_eq!(done.attempts, 1);
+        assert_eq!(done.slack_ts, "1700.89");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(waits.lock().unwrap().is_empty());
+        assert!(fixture.activity().is_empty());
     }
 
     #[tokio::test]
@@ -2710,6 +3477,613 @@ mod tests {
         assert_eq!(paused.state, "pending");
         assert_eq!(paused.attempts, 1);
         assert_eq!(mid_sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tick_reconciles_pending_receipt_once_without_launch() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-missed-dispatch", true, false, false)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(receipt.state, "pending");
+        let state = app_state(&fixture);
+        let now = crate::storage::now();
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.31".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, now, reconcile).await;
+        assert!(!delivered, "no task schedule was due");
+        let after = fixture.receipt(&receipt.id);
+        assert_eq!(after.state, "sent");
+        assert_eq!(after.slack_ts, "1700.31");
+        assert_eq!(after.attempts, 1);
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].client_msg_id, receipt.id);
+        }
+
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, now + 1, reconcile).await;
+        assert!(!delivered);
+        assert_eq!(sent.lock().unwrap().len(), 1, "a sent receipt is not resent on the next tick");
+        assert_eq!(fixture.receipt(&receipt.id).state, "sent");
+    }
+
+    #[tokio::test]
+    async fn paused_scheduler_keeps_due_task_schedule_unfired_while_pending_notice_reconciles() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let now = crate::storage::now();
+        let receipt = {
+            let store = fixture.lock();
+            crate::schedules::set_settings(
+                &store,
+                &crate::schedules::SchedulerSettings { paused: true, ..Default::default() },
+            )
+            .unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO task_schedules(id,session_id,title,prompt,kind,next_run_at,created_by,created_at,updated_at)
+                     VALUES('due-paused',?1,'Due','Check','once',1,'user',1,1)",
+                    [TASK],
+                )
+                .unwrap();
+            record_completion(&store, TASK, "run-paused-due", true, false, false).unwrap().unwrap()
+        };
+        let state = app_state(&fixture);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.32".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, now, reconcile).await;
+        assert!(!delivered, "paused scheduler must not fire due task schedules");
+        assert_eq!(fixture.receipt(&receipt.id).state, "sent");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let store = fixture.lock();
+        let (run_count, enabled, next_run_at): (i64, bool, Option<i64>) = store
+            .db
+            .query_row(
+                "SELECT run_count,enabled,next_run_at FROM task_schedules WHERE id='due-paused'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((run_count, enabled, next_run_at), (0, true, Some(1)));
+    }
+
+    #[tokio::test]
+    async fn live_sending_is_owned_so_startup_and_tick_skip_it() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-live-sending", true, false, false).unwrap().unwrap()
+        };
+        let (transport, sent, entered, release) =
+            GatedTransport::new(vec![PostResult::Accepted("1700.33".into())]);
+        let store_for_task = fixture.store.clone();
+        let receipt_id = receipt.id.clone();
+        let delivery = tokio::spawn(async move {
+            let backoff = NoopBackoff::new().0;
+            let shutdown = || false;
+            deliver_receipt(&store_for_task, &receipt_id, &transport, &backoff, &shutdown)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        entered.notified().await;
+        let live = fixture.receipt(&receipt.id);
+        assert_eq!((live.state.as_str(), live.attempts), ("sending", 1));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        let (probe, probe_sent) = scripted_transport(vec![PostResult::Accepted("1700.34".into())]);
+        let (probe_backoff, _) = NoopBackoff::new();
+        let recovered = recover_at_startup_with(&fixture.store, &probe, &probe_backoff, &|| false)
+            .await
+            .unwrap();
+        assert!(recovered.is_empty(), "startup recovery must skip live-owned sending rows");
+        assert!(probe_sent.lock().unwrap().is_empty());
+        assert_eq!(fixture.receipt(&receipt.id).state, "sending");
+
+        let state = app_state(&fixture);
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &probe, &probe_backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert!(probe_sent.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.receipt(&receipt.id).state,
+            "sending",
+            "periodic reconciliation never marks live sending uncertain"
+        );
+
+        release.notify_one();
+        let done = delivery.await.unwrap();
+        assert_eq!(done.state, "sent");
+        assert_eq!(done.slack_ts, "1700.33");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_backoff_pending_row_is_owned_so_startup_and_tick_skip_it() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-live-backoff", true, false, false).unwrap().unwrap()
+        };
+        let (transport, sent) = fake_transport(|index, _| {
+            if index == 1 {
+                PostResult::Rejected("temporary Slack rejection".into())
+            } else {
+                PostResult::Accepted("1700.35".into())
+            }
+        });
+        let (backoff, entered, release, waits) = GatedBackoff::new();
+        let store_for_task = fixture.store.clone();
+        let receipt_id = receipt.id.clone();
+        let delivery = tokio::spawn(async move {
+            let shutdown = || false;
+            deliver_receipt(&store_for_task, &receipt_id, &transport, &backoff, &shutdown)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        entered.notified().await;
+        let pending = fixture.receipt(&receipt.id);
+        assert_eq!((pending.state.as_str(), pending.attempts), ("pending", 1));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        let (probe, probe_sent) = scripted_transport(vec![PostResult::Accepted("1700.36".into())]);
+        let (probe_backoff, _) = NoopBackoff::new();
+        let recovered = recover_at_startup_with(&fixture.store, &probe, &probe_backoff, &|| false)
+            .await
+            .unwrap();
+        assert!(recovered.is_empty(), "startup recovery must skip an owned pending retry");
+        assert!(probe_sent.lock().unwrap().is_empty());
+        assert_eq!(fixture.receipt(&receipt.id).state, "pending");
+
+        let state = app_state(&fixture);
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &probe, &probe_backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert!(probe_sent.lock().unwrap().is_empty());
+        let still_pending = fixture.receipt(&receipt.id);
+        assert_eq!((still_pending.state.as_str(), still_pending.attempts), ("pending", 1));
+
+        release.notify_one();
+        let done = delivery.await.unwrap();
+        assert_eq!(done.state, "sent");
+        assert_eq!(done.attempts, 2);
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert_eq!(*waits.lock().unwrap(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_and_tick_reconcile_share_the_receipt_lease() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-startup-owned", true, false, false).unwrap().unwrap()
+        };
+        let (transport, sent) = fake_transport(|index, _| {
+            if index == 1 {
+                PostResult::Rejected("temporary rejection".into())
+            } else {
+                PostResult::Accepted("1700.41".into())
+            }
+        });
+        let (backoff, entered, release, waits) = GatedBackoff::new();
+        let store_for_task = fixture.store.clone();
+        let recovery = tokio::spawn(async move {
+            let shutdown = || false;
+            recover_at_startup_with(&store_for_task, &transport, &backoff, &shutdown)
+                .await
+                .unwrap()
+        });
+        entered.notified().await;
+        let pending = fixture.receipt(&receipt.id);
+        assert_eq!((pending.state.as_str(), pending.attempts), ("pending", 1));
+
+        let state = app_state(&fixture);
+        let (probe, probe_sent) = scripted_transport(vec![PostResult::Accepted("1700.42".into())]);
+        let (probe_backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &probe, &probe_backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert!(probe_sent.lock().unwrap().is_empty());
+        let still_pending = fixture.receipt(&receipt.id);
+        assert_eq!((still_pending.state.as_str(), still_pending.attempts), ("pending", 1));
+
+        release.notify_one();
+        let terminal = recovery.await.unwrap();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].state, "sent");
+        assert_eq!(fixture.receipt(&receipt.id).state, "sent");
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert_eq!(*waits.lock().unwrap(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn tick_reconcile_leaves_unowned_sending_for_startup_recovery_to_mark_uncertain() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let (pending, sending, sending_before) = {
+            let store = fixture.lock();
+            let pending = record_completion(&store, TASK, "run-unowned-pending", true, false, false)
+                .unwrap()
+                .unwrap();
+            let sending = record_completion(&store, TASK, "run-unowned-sending", true, false, false)
+                .unwrap()
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts
+                     SET state='sending',attempts=1,last_error='in flight before restart'
+                     WHERE id=?1",
+                    [&sending.id],
+                )
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET created_at=1,updated_at=1 WHERE id=?1",
+                    [&pending.id],
+                )
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET created_at=2,updated_at=2 WHERE id=?1",
+                    [&sending.id],
+                )
+                .unwrap();
+            let sending_before = read_receipt(&store, &sending.id).unwrap().unwrap();
+            (pending, sending, sending_before)
+        };
+        let state = app_state(&fixture);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.51".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert_eq!(fixture.receipt(&pending.id).state, "sent");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(sent.lock().unwrap()[0].client_msg_id, pending.id);
+        assert_eq!(
+            fixture.receipt(&sending.id),
+            sending_before,
+            "tick reconcile must not touch an unowned sending row"
+        );
+        assert_eq!(sending_before.state, "sending");
+
+        let (probe, probe_sent) = scripted_transport(vec![PostResult::Accepted("1700.52".into())]);
+        let (probe_backoff, _) = NoopBackoff::new();
+        let terminal = recover_at_startup_with(&fixture.store, &probe, &probe_backoff, &|| false)
+            .await
+            .unwrap();
+        assert!(probe_sent.lock().unwrap().is_empty());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].id, sending.id);
+        assert_eq!(terminal[0].state, "uncertain");
+        let after = fixture.receipt(&sending.id);
+        assert_eq!(after.state, "uncertain");
+        assert_eq!(after.attempts, 1);
+        assert_eq!(after.slack_ts, "");
+        assert!(after.last_error.contains("interrupted"), "{}", after.last_error);
+        assert_eq!(fixture.receipt(&pending.id).state, "sent");
+    }
+
+    #[tokio::test]
+    async fn second_delivery_call_on_terminal_receipt_is_not_processed_again() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-terminal-second-call", true, false, false)
+                .unwrap()
+                .unwrap()
+        };
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.53".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+        let first = deliver_receipt_inner(&fixture.store, &receipt.id, &transport, &backoff, &shutdown)
+            .await
+            .unwrap();
+        assert!(first.processed);
+        assert_eq!(first.receipt.unwrap().state, "sent");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        let second = deliver_receipt_inner(&fixture.store, &receipt.id, &transport, &backoff, &shutdown)
+            .await
+            .unwrap();
+        assert!(!second.processed, "an already-terminal row is not newly processed");
+        assert_eq!(second.receipt.unwrap().state, "sent");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        let direct = deliver_receipt(&fixture.store, &receipt.id, &transport, &backoff, &shutdown)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.state, "sent");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        let (probe, probe_sent) = scripted_transport(vec![PostResult::Accepted("1700.54".into())]);
+        let (probe_backoff, _) = NoopBackoff::new();
+        let recovered = recover_at_startup_with(&fixture.store, &probe, &probe_backoff, &|| false)
+            .await
+            .unwrap();
+        assert!(recovered.is_empty());
+        let reconciled = reconcile_pending_with(&fixture.store, &probe, &probe_backoff, &shutdown)
+            .await
+            .unwrap();
+        assert!(reconciled.is_empty());
+        assert!(probe_sent.lock().unwrap().is_empty());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_prevents_tick_reconcile_and_stops_pending_loop() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let first = {
+            let store = fixture.lock();
+            let receipt = record_completion(&store, TASK, "run-shutdown-tick", true, false, false)
+                .unwrap()
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET created_at=1,updated_at=1 WHERE id=?1",
+                    [&receipt.id],
+                )
+                .unwrap();
+            receipt
+        };
+        let state = app_state(&fixture);
+        state.shutdown.store(1, Ordering::SeqCst);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.37".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert!(sent.lock().unwrap().is_empty());
+        let untouched = fixture.receipt(&first.id);
+        assert_eq!((untouched.state.as_str(), untouched.attempts), ("pending", 0));
+
+        // Clearing shutdown lets tick reconcile run, but shutdown raised mid-loop stops the rest.
+        state.shutdown.store(0, Ordering::SeqCst);
+        let second = {
+            let store = fixture.lock();
+            let receipt =
+                record_completion(&store, TASK, "run-shutdown-loop", true, false, false).unwrap().unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET created_at=2,updated_at=2 WHERE id=?1",
+                    [&receipt.id],
+                )
+                .unwrap();
+            receipt
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (transport, sent) = fake_transport({
+            let stop = stop.clone();
+            move |index, _| {
+                if index == 1 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                PostResult::Accepted(format!("1700.{}", 37 + index).into())
+            }
+        });
+        let stop_for_closure = stop.clone();
+        let shutdown = move || stop_for_closure.load(Ordering::SeqCst);
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(fixture.receipt(&first.id).state, "sent");
+        let second_after = fixture.receipt(&second.id);
+        assert_eq!((second_after.state.as_str(), second_after.attempts), ("pending", 0));
+    }
+
+    #[tokio::test]
+    async fn opt_in_and_duplicate_negatives_through_tick() {
+        let fixture = Fixture::new();
+        {
+            let store = fixture.lock();
+            assert!(record_completion(&store, TASK, "run-no-setting", true, false, false).unwrap().is_none());
+        }
+        let state = app_state(&fixture);
+        let (transport, sent) = scripted_transport(vec![]);
+        let (backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(fixture.receipts(TASK).is_empty());
+
+        {
+            let store = fixture.lock();
+            set_setting(&store, "global", None, false, "", "", None).unwrap();
+            assert!(record_completion(&store, TASK, "run-explicit-off", true, false, false).unwrap().is_none());
+        }
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(fixture.receipts(TASK).is_empty());
+
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            let receipt = record_completion(&store, TASK, "run-duplicate-tick", true, false, false)
+                .unwrap()
+                .unwrap();
+            assert!(record_completion(&store, TASK, "run-duplicate-tick", true, false, false)
+                .unwrap()
+                .is_none());
+            receipt
+        };
+        assert_eq!(fixture.receipts(TASK).len(), 1);
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(fixture.receipt(&receipt.id).state, "sent");
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(fixture.receipts(TASK).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tick_reconcile_leaves_terminal_receipts_untouched() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let (sent_receipt, failed_receipt, uncertain_receipt) = {
+            let store = fixture.lock();
+            let sent = record_completion(&store, TASK, "run-terminal-sent", true, false, false)
+                .unwrap()
+                .unwrap();
+            let failed = record_completion(&store, TASK, "run-terminal-failed", true, false, false)
+                .unwrap()
+                .unwrap();
+            let uncertain = record_completion(&store, TASK, "run-terminal-uncertain", true, false, false)
+                .unwrap()
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET state='sent',attempts=1,slack_ts='1700.1' WHERE id=?1",
+                    [&sent.id],
+                )
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET state='failed',attempts=3,last_error='already failed' WHERE id=?1",
+                    [&failed.id],
+                )
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "UPDATE extended_task_completion_receipts SET state='uncertain',attempts=1,last_error='ambiguous' WHERE id=?1",
+                    [&uncertain.id],
+                )
+                .unwrap();
+            (sent, failed, uncertain)
+        };
+        let before = [
+            fixture.receipt(&sent_receipt.id),
+            fixture.receipt(&failed_receipt.id),
+            fixture.receipt(&uncertain_receipt.id),
+        ];
+        let state = app_state(&fixture);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.39".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert!(sent.lock().unwrap().is_empty());
+        let after = [
+            fixture.receipt(&sent_receipt.id),
+            fixture.receipt(&failed_receipt.id),
+            fixture.receipt(&uncertain_receipt.id),
+        ];
+        assert_eq!(before, after);
+        assert_eq!(
+            after.iter().map(|receipt| receipt.state.as_str()).collect::<Vec<_>>(),
+            vec!["sent", "failed", "uncertain"]
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_reconcile_fails_revoked_pending_without_sending() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            let receipt = record_completion(&store, TASK, "run-revoked-setting-tick", true, false, false)
+                .unwrap()
+                .unwrap();
+            set_setting(&store, "global", None, false, "", "", None).unwrap();
+            receipt
+        };
+        let state = app_state(&fixture);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.40".into())]);
+        let (backoff, _) = NoopBackoff::new();
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert!(sent.lock().unwrap().is_empty());
+        let failed = fixture.receipt(&receipt.id);
+        assert_eq!((failed.state.as_str(), failed.attempts), ("failed", 0));
+        assert!(failed.last_error.contains("enabled"), "{}", failed.last_error);
+
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            let receipt = record_completion(&store, TASK, "run-revoked-channel-tick", true, false, false)
+                .unwrap()
+                .unwrap();
+            store.db.execute("UPDATE bot_channels SET enabled=0 WHERE id=?1", [CHANNEL]).unwrap();
+            receipt
+        };
+        let state = app_state(&fixture);
+        let (transport, sent) = scripted_transport(vec![PostResult::Accepted("1700.43".into())]);
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert!(sent.lock().unwrap().is_empty());
+        let failed = fixture.receipt(&receipt.id);
+        assert_eq!(failed.state, "failed");
+        assert!(failed.last_error.contains("channel"), "{}", failed.last_error);
+    }
+
+    #[tokio::test]
+    async fn tick_reconcile_bounds_definite_rejections_at_max_attempts() {
+        let fixture = Fixture::new();
+        fixture.enable_global(None);
+        let receipt = {
+            let store = fixture.lock();
+            record_completion(&store, TASK, "run-max-attempts-tick", true, false, false)
+                .unwrap()
+                .unwrap()
+        };
+        let state = app_state(&fixture);
+        let (transport, sent) = fake_transport(|_, _| PostResult::Rejected("Slack rejected the message".into()));
+        let (backoff, waits) = NoopBackoff::new();
+        let shutdown = || false;
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        let delivered = tick_core_with_reconcile(&state, crate::storage::now(), reconcile).await;
+        assert!(!delivered);
+        assert_eq!(sent.lock().unwrap().len(), 3);
+        assert_eq!(*waits.lock().unwrap(), vec![1, 2]);
+        let failed = fixture.receipt(&receipt.id);
+        assert_eq!((failed.state.as_str(), failed.attempts), ("failed", 3));
+        let reconcile = reconcile_pending_with(&fixture.store, &transport, &backoff, &shutdown);
+        tick_core_with_reconcile(&state, crate::storage::now() + 1, reconcile).await;
+        assert_eq!(sent.lock().unwrap().len(), 3);
+        assert_eq!(fixture.receipt(&receipt.id).state, "failed");
     }
 
     #[test]

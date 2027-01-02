@@ -179,10 +179,59 @@ pub(crate) fn valid_slack_ts(ts: &str) -> bool {
     dots == 1 && before > 0 && after > 0
 }
 
+const AMBIGUOUS_POST_ERROR: &str =
+    "Slack reported an ambiguous post result; delivery is uncertain and it was not resent.";
+
+/// Conservative allowlist of Slack `chat.postMessage` error codes known to be
+/// definite pre-post refusals, so bounded retry cannot duplicate a message.
+/// Anything not listed here (including `internal_error`, `fatal_error` and
+/// unknown or malformed codes) is ambiguous and must stay terminal `Uncertain`.
+fn definite_pre_post_error(error: &str) -> bool {
+    matches!(
+        error,
+        "channel_not_found"
+            | "invalid_auth"
+            | "not_authed"
+            | "account_inactive"
+            | "token_revoked"
+            | "missing_scope"
+            | "not_allowed_token_type"
+            | "no_permission"
+            | "is_bot"
+            | "not_in_channel"
+            | "is_archived"
+            | "msg_too_long"
+            | "no_text"
+            | "too_many_attachments"
+            | "invalid_arg_name"
+            | "invalid_array_arg"
+            | "invalid_charset"
+            | "invalid_form_data"
+            | "invalid_post_type"
+            | "missing_post_type"
+            | "invalid_json"
+            | "json_not_object"
+            | "invalid_blocks"
+            | "invalid_blocks_format"
+            | "invalid_arguments"
+            | "team_added_to_org"
+            | "restricted_action"
+            | "restricted_action_read_only_channel"
+            | "restricted_action_thread_only_channel"
+            | "restricted_action_non_threadable_channel"
+            | "ratelimited"
+            | "rate_limited"
+    )
+}
+
 /// Structured outcome of `chat.postMessage`. Only `Accepted` carries a valid
 /// Slack `ts` and may mark a delivery sent. `Rejected` is a parsed Slack `ok:false`
-/// answer (definitely not posted, safe for bounded retry). `Uncertain` covers any
-/// ambiguous outcome where Slack may or may not have accepted the message; it must
+/// answer whose error is a known definite pre-post code from the conservative
+/// allowlist and which carries no success-acknowledgement fields (definitely not
+/// posted, safe for bounded retry). `Uncertain` covers any ambiguous outcome where
+/// Slack may or may not have accepted the message, including `internal_error`,
+/// `fatal_error`, unknown/missing/malformed error codes, contradictory
+/// `ok`/`error`/acknowledgement fields and malformed acknowledgements; it must
 /// never be retried automatically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PostResult {
@@ -191,19 +240,40 @@ pub(crate) enum PostResult {
     Uncertain(String),
 }
 
-/// Classifies a parsed `chat.postMessage` JSON response. Missing or malformed
-/// `ts`, unexpected `channel` and malformed `ok` are uncertain; only a parsed
-/// `ok:false` is a definite rejection.
+/// Classifies a parsed `chat.postMessage` JSON response. Contradictory responses
+/// default to terminal `Uncertain` with a fixed sanitized message: an `ok:false`
+/// carrying any success-acknowledgement field (`ts`, `channel` or `message`,
+/// including present null/malformed values) is never `Rejected`, and an `ok:true`
+/// carrying a non-null explicit `error` field (including empty or non-string
+/// values) is never `Accepted`. Otherwise only `ok:true` with a valid `ts` and an
+/// absent or matching `channel` is `Accepted`; `client_msg_id` can never imply
+/// acceptance. A parsed `ok:false` without success-acknowledgement fields is
+/// `Rejected` only when its error is a known definite pre-post Slack code;
+/// `internal_error`, `fatal_error`, unknown, missing, non-string, empty or
+/// malformed error codes default to terminal `Uncertain`. Missing or malformed
+/// `ts`, unexpected `channel` and malformed `ok` are uncertain.
 pub(crate) fn classify_post_response(value: &Value, expected_channel: &str) -> PostResult {
+    let success_ack_field = ["ts", "channel", "message"].iter().any(|field| value.get(*field).is_some());
+    let explicit_error = value.get("error").is_some_and(|error| !error.is_null());
     match value.get("ok").and_then(Value::as_bool) {
-        Some(true) => {}
+        Some(true) => {
+            if explicit_error {
+                return PostResult::Uncertain(AMBIGUOUS_POST_ERROR.to_owned());
+            }
+        }
         Some(false) => {
-            let error = value.get("error").and_then(Value::as_str).unwrap_or("request_failed");
-            return PostResult::Rejected(
-                error_text("chat.postMessage", error)
-                    .trim_start_matches("auth:")
-                    .to_owned(),
-            );
+            if success_ack_field {
+                return PostResult::Uncertain(AMBIGUOUS_POST_ERROR.to_owned());
+            }
+            let error = value.get("error").and_then(Value::as_str);
+            return match error {
+                Some(error) if definite_pre_post_error(error) => PostResult::Rejected(
+                    error_text("chat.postMessage", error)
+                        .trim_start_matches("auth:")
+                        .to_owned(),
+                ),
+                _ => PostResult::Uncertain(AMBIGUOUS_POST_ERROR.to_owned()),
+            };
         }
         None => {
             return PostResult::Uncertain(

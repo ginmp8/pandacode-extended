@@ -662,6 +662,16 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
             return Err("This sender is not paired with the bot.".into());
         }
         let kind = channel_kind(&store, &inbound.channel_id);
+        // A delayed callback or retry must never recreate a deleted Council-only thread.
+        if inbound.channel_id == super::DESKTOP {
+            if let Some(delivery_id) = inbound.thread.strip_prefix("channel-council:") {
+                let exists: bool = store.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE id=?1 AND bot_id=?2)",
+                    rusqlite::params![delivery_id, inbound.bot_id], |row| row.get(0),
+                ).map_err(|e| e.to_string())?;
+                if !exists { return Err("This Council delivery no longer exists.".into()); }
+            }
+        }
         let (session, created) = match crate::local_models::require_desktop_review(&bot.provider, Some(&bot.mode)) {
             Ok(()) => super::thread_session(&store, &bot, &inbound.channel_id, &inbound.thread, &format!("{} · {}", bot.name, inbound.sender_name))?,
             Err(error) => {

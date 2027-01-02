@@ -253,67 +253,163 @@ pub(crate) fn set_archived(store: &Store, id: &str, archived: bool) -> Result<()
     Ok(())
 }
 
+/// Direct bot work linked to a channel, including recursive delegates reached through the
+/// request parent chain. The scoped closure is computed before any deletion so active work
+/// rejects the whole operation without partial cleanup.
+const CHANNEL_DIRECT_CLOSURE_CTE: &str = "
+WITH RECURSIVE linked(message_id) AS (
+    SELECT r.message_id FROM extended_bot_direct_routes r
+    WHERE r.source_delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
+       OR r.parent_request_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)
+    UNION
+    SELECT child.message_id FROM extended_bot_direct_routes child
+    JOIN linked ON child.parent_request_id=linked.message_id
+)";
+
+fn direct_prompt_matches(content: &str, source_name: &str, text: &str) -> bool {
+    let Some((header, body)) = content.split_once("\n\n") else { return false };
+    if header != format!("Message from {source_name}:") { return false; }
+    body == text || body.strip_prefix(text).is_some_and(|suffix| suffix.starts_with("\n\n"))
+}
+
+/// Council-only sessions proven by an exact bot + channel-council:<delivery> thread,
+/// plus worker sessions under that isolated team, never shared by another delivery.
+const OWNED_COUNCIL_SESSIONS_CTE: &str = "
+WITH RECURSIVE owned(session_id) AS (
+    SELECT d.session_id
+    FROM bot_shared_channel_deliveries d
+    JOIN bot_threads t ON t.session_id=d.session_id AND t.bot_id=d.bot_id
+        AND t.channel_id='desktop' AND t.external_id='channel-council:' || d.id
+    WHERE d.channel_id=?1
+      AND NOT EXISTS (
+          SELECT 1 FROM bot_shared_channel_deliveries other
+          WHERE other.id<>d.id AND other.session_id=d.session_id
+      )
+    UNION
+    SELECT w.session_id
+    FROM architect_workers w JOIN owned o ON w.parent_session_id=o.session_id
+    WHERE NOT EXISTS (SELECT 1 FROM bot_threads t WHERE t.session_id=w.session_id)
+      AND NOT EXISTS (SELECT 1 FROM bot_tasks bt WHERE bt.session_id=w.session_id)
+      AND NOT EXISTS (SELECT 1 FROM bot_detached_threads t WHERE t.session_id=w.session_id)
+      AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries d WHERE d.session_id=w.session_id)
+)";
+
 /// Permanently deletes an already archived channel and every channel-owned record.
-/// Member bots, their sessions/conversations and other channels are untouched.
+/// Proven isolated Council-only sessions are removed with it; member bots, ordinary desktop
+/// and delegation conversations, and unrelated channels are untouched.
 pub(crate) fn delete_permanently(store: &Store, id: &str) -> Result<()> {
-    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let archived: Option<bool> = tx
-        .query_row("SELECT archived FROM bot_shared_channels WHERE id=?1", [id], |row| row.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
-    match archived {
-        None => return Err("This channel no longer exists.".into()),
-        Some(false) => return Err("Archive this channel before deleting it permanently.".into()),
-        Some(true) => {}
-    }
-    let pending: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries
-             WHERE channel_id=?1 AND status IN ('queued','in_progress'))",
-            [id],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if pending { return Err("Stop pending channel work before deleting it permanently.".into()); }
-    let cleanups = [
-        "DELETE FROM extended_bot_channel_actions
-         WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
-        "DELETE FROM extended_bot_channel_results
-         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
-        "DELETE FROM extended_bot_direct_routes
-         WHERE source_delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
-            OR parent_request_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
-        "DELETE FROM extended_channel_council_terminal_receipts
-         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
-            OR reply_message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
-        "DELETE FROM extended_channel_council_requests
-         WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
-        "DELETE FROM extended_channel_council_deliveries
-         WHERE channel_id=?1
-            OR delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
-            OR source_message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
-        "DELETE FROM extended_channel_council_acceptances
-         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
-        "DELETE FROM extended_channel_council_followups
-         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
-        "DELETE FROM extended_channel_council_required_posts
-         WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
-        "DELETE FROM extended_channel_council_required_deliveries
-         WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
-        "DELETE FROM extended_bot_channel_history_overrides WHERE channel_id=?1",
-        "DELETE FROM bot_shared_channel_deliveries WHERE channel_id=?1",
-        "DELETE FROM bot_shared_channel_messages WHERE channel_id=?1",
-        "DELETE FROM bot_shared_channel_members WHERE channel_id=?1",
-    ];
-    for sql in cleanups {
-        tx.execute(sql, [id]).map_err(|e| e.to_string())?;
-    }
-    let changed = tx
-        .execute("DELETE FROM bot_shared_channels WHERE id=?1 AND archived=1", [id])
-        .map_err(|e| e.to_string())?;
-    if changed != 1 { return Err("This channel no longer exists.".into()); }
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(())
+    store.in_transaction_immediate(|| {
+        let archived: Option<bool> = store.db
+            .query_row("SELECT archived FROM bot_shared_channels WHERE id=?1", [id], |row| row.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match archived {
+            None => return Err("This channel no longer exists.".into()),
+            Some(false) => return Err("Archive this channel before deleting it permanently.".into()),
+            Some(true) => {}
+        }
+        let pending: bool = store.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries
+                 WHERE channel_id=?1 AND status IN ('queued','in_progress'))",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if pending { return Err("Stop pending channel work before deleting it permanently.".into()); }
+        let active_direct: bool = store.db
+            .query_row(
+                &format!("{CHANNEL_DIRECT_CLOSURE_CTE}
+                 SELECT EXISTS(SELECT 1 FROM linked JOIN bot_messages m ON m.id=linked.message_id
+                 WHERE m.status IN ('queued','in_progress'))"),
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if active_direct { return Err("Stop pending channel work before deleting it permanently.".into()); }
+        let owned_sessions: Vec<(String, String)> = {
+            let mut statement = store.db
+                .prepare(&format!("{OWNED_COUNCIL_SESSIONS_CTE}
+                    SELECT o.session_id,s.status FROM owned o
+                    JOIN sessions s ON s.id=o.session_id ORDER BY o.session_id"))
+                .map_err(|e| e.to_string())?;
+            let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
+        if owned_sessions.iter().any(|(_, status)| matches!(status.as_str(), "running" | "waiting")) {
+            return Err("Stop pending channel work before deleting it permanently.".into());
+        }
+        let closed_direct: Vec<(String, String, String)> = {
+            let mut statement = store.db
+                .prepare(&format!("{CHANNEL_DIRECT_CLOSURE_CTE}
+                    SELECT m.target_session_id,m.text,b.name
+                    FROM linked JOIN bot_messages m ON m.id=linked.message_id
+                    JOIN bots b ON b.id=m.source_bot_id
+                    ORDER BY m.created_at,m.id"))
+                .map_err(|e| e.to_string())?;
+            let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
+        // Drop any stale queue entries owned by the settled closure before its routing metadata.
+        for (session_id, text, source_name) in &closed_direct {
+            let queued: Vec<(String, String)> = {
+                let mut statement = store.db
+                    .prepare_cached("SELECT id,text FROM queued_messages WHERE session_id=?1 ORDER BY position,created_at")
+                    .map_err(|e| e.to_string())?;
+                let rows = statement.query_map([session_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+            };
+            if let Some((queued_id, _)) = queued.into_iter().find(|(_, content)| direct_prompt_matches(content, source_name, text)) {
+                store.db.execute("DELETE FROM queued_messages WHERE id=?1", [queued_id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let direct_cleanup = format!("{CHANNEL_DIRECT_CLOSURE_CTE}
+            DELETE FROM extended_bot_direct_routes WHERE message_id IN (SELECT message_id FROM linked)");
+        let cleanups = [
+            "DELETE FROM extended_bot_channel_actions
+             WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+            "DELETE FROM extended_bot_channel_results
+             WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
+            direct_cleanup.as_str(),
+            "DELETE FROM extended_channel_council_terminal_receipts
+             WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
+                OR reply_message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+            "DELETE FROM extended_channel_council_requests
+             WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+            "DELETE FROM extended_channel_council_deliveries
+             WHERE channel_id=?1
+                OR delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)
+                OR source_message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+            "DELETE FROM extended_channel_council_acceptances
+             WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
+            "DELETE FROM extended_channel_council_followups
+             WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
+            "DELETE FROM extended_channel_council_required_posts
+             WHERE message_id IN (SELECT id FROM bot_shared_channel_messages WHERE channel_id=?1)",
+            "DELETE FROM extended_channel_council_required_deliveries
+             WHERE delivery_id IN (SELECT id FROM bot_shared_channel_deliveries WHERE channel_id=?1)",
+            "DELETE FROM extended_bot_channel_history_overrides WHERE channel_id=?1",
+            "DELETE FROM bot_shared_channel_deliveries WHERE channel_id=?1",
+            "DELETE FROM bot_shared_channel_messages WHERE channel_id=?1",
+            "DELETE FROM bot_shared_channel_members WHERE channel_id=?1",
+        ];
+        for sql in cleanups {
+            store.db.execute(sql, [id]).map_err(|e| e.to_string())?;
+        }
+        let changed = store.db
+            .execute("DELETE FROM bot_shared_channels WHERE id=?1 AND archived=1", [id])
+            .map_err(|e| e.to_string())?;
+        if changed != 1 { return Err("This channel no longer exists.".into()); }
+        for (session_id, _) in &owned_sessions {
+            store.db.execute("DELETE FROM sessions WHERE id=?1", [session_id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1040,6 +1136,8 @@ pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: 
         let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         provision_channel_delivery(&store, channel_id, message_id, bot_id, text, ChannelDeliveryAdmission { created_at, depth }, &delivery_id)?
     };
+    let handover_thread = thread.clone();
+    let channel_name = channel.name.clone();
     let inbound = gateway::Inbound { bot_id: bot.id.clone(), channel_id: DESKTOP.into(), thread, sender_id: format!("channel:{channel_id}"), sender_name: format!("#{}", channel.name), text: prompt, trusted: true, image_ids: None, moodboard_ids: None };
     if let Err(error) = gateway::deliver(app, inbound).await {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -1051,8 +1149,14 @@ pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: 
     // queue entry or run yet; stop what the hand-over just queued or started.
     // If the hand-over already launched the turn, stop that run directly: its queue entry is gone,
     // so re-queuing the row would let `stop_pending` miss the live session.
-    let stopped_session: Option<String> = state.store.lock().map_err(|e| e.to_string())
-        .and_then(|store| store.db.query_row("SELECT session_id FROM bot_shared_channel_deliveries WHERE id=?1 AND status='stopped'", [&delivery_id], |r| r.get(0)).optional().map_err(|e| e.to_string()))?;
+    let delivery_state: Option<(String, String)> = state.store.lock().map_err(|e| e.to_string())
+        .and_then(|store| store.db.query_row(
+            "SELECT status,session_id FROM bot_shared_channel_deliveries WHERE id=?1",
+            [&delivery_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(|e| e.to_string()))?;
+    let stopped_session = delivery_state.as_ref()
+        .filter(|(status, _)| status == "stopped")
+        .map(|(_, session_id)| session_id.clone());
     if let Some(session_id) = stopped_session {
         let running = state.agents.lock().map_err(|e| e.to_string())?.contains_key(&session_id);
         if running {
@@ -1062,8 +1166,56 @@ pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: 
                 .and_then(|store| store.db.execute("UPDATE bot_shared_channel_deliveries SET status='queued' WHERE id=?1 AND status='stopped'", [&delivery_id]).map_err(|e| e.to_string()))?;
             stop_pending(app, channel_id, Some(&[bot_id.to_owned()])).await?;
         }
+    } else if delivery_state.is_none() {
+        let session_id: Option<String> = state.store.lock().map_err(|e| e.to_string())
+            .and_then(|store| store.db.query_row(
+                "SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2 AND external_id=?3",
+                params![bot.id, DESKTOP, handover_thread], |r| r.get(0),
+            ).optional().map_err(|e| e.to_string()))?;
+        if let Some(session_id) = session_id {
+            cancel_channel_handover(app, &delivery_id, &session_id, &channel_name, text).await?;
+        }
     }
     let _ = app.emit("bot-shared-channel-changed", serde_json::json!({"channelId":channel_id}));
+    Ok(())
+}
+
+async fn cancel_channel_handover(
+    app: &tauri::AppHandle, delivery_id: &str, session_id: &str, channel_name: &str, text: &str,
+) -> Result<()> {
+    let state = app.state::<AppState>();
+    let prefix = format!("Work requested in #{channel_name}:");
+    let running = state.agents.lock().map_err(|e| e.to_string())?.contains_key(session_id);
+    let (stop_session, cancelled_hold) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let queued: Vec<(String, String)> = {
+            let mut statement = store.db
+                .prepare_cached("SELECT id,text FROM queued_messages WHERE session_id=?1 ORDER BY position,created_at")
+                .map_err(|e| e.to_string())?;
+            let rows = statement.query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
+        if let Some((queued_id, _)) = queued.into_iter().find(|(_, content)| prompt_matches(content, &prefix, text)) {
+            let _ = message_queue::remove_delivered(&store, &queued_id);
+        }
+        let latest: Option<String> = store.db
+            .query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1",
+                [session_id], |row| row.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        if latest.as_deref().is_some_and(|content| prompt_matches(content, &prefix, text)) {
+            if running {
+                (true, false)
+            } else {
+                forget(session_id, &Running::Delivery(delivery_id.to_owned()));
+                super::failover::cancel(session_id);
+                store.set_resume_at_reset(session_id, false)?;
+                (false, true)
+            }
+        } else { (false, false) }
+    };
+    if stop_session { let _ = crate::stop_session(app.clone(), app.state::<AppState>(), session_id.to_owned()).await; }
+    if cancelled_hold { let _ = app.emit("bot-messages-changed", ()); let _ = app.emit("sessions-changed", ()); }
     Ok(())
 }
 
@@ -1094,13 +1246,67 @@ pub(crate) async fn deliver_bot_message(app: &tauri::AppHandle, source: &Bot, so
     }
     let inbound = gateway::Inbound { bot_id: target.id.clone(), channel_id: DESKTOP.into(), thread: target_thread, sender_id: format!("bot:{}", source.id), sender_name: format!("Message from {}", source.name), text: format!("Message from {}:\n\n{}", source.name, text), trusted: true, image_ids: None, moodboard_ids: None };
     if let Err(error) = gateway::deliver(app, inbound).await {
-        if let Ok(store) = state.store.lock() { let _ = store.db.execute("UPDATE bot_messages SET status='failed',updated_at=?2 WHERE id=?1", params![id,crate::storage::now()]); }
+        if let Ok(store) = state.store.lock() {
+            let _ = store.db.execute(
+                "UPDATE bot_messages SET status='failed',updated_at=?2 WHERE id=?1 AND status IN ('queued','in_progress')",
+                params![id,crate::storage::now()],
+            );
+        }
         let _=app.emit("bot-messages-changed", ());
         return Err(error);
+    }
+    let handed_status: Option<String> = state.store.lock().ok().and_then(|store| {
+        store.db.query_row("SELECT status FROM bot_messages WHERE id=?1", [&id], |row| row.get(0))
+            .optional().ok().flatten()
+    });
+    // A Stop or permanent delete that landed during hand-over must invalidate what it queued
+    // or launched instead of leaving work that can continue through removed routing.
+    if handed_status.as_deref().is_none_or(|status| status == "stopped") {
+        cancel_direct_handover(&app, &id, &session_id, &source.name, text).await?;
     }
     let _ = app.emit("bot-messages-changed", ());
     let _ = app.emit("bots-changed", ());
     Ok(id)
+}
+
+/// A Stop or permanent delete that landed while a direct message was handed to the gateway
+/// invalidates what it queued or launched without touching unrelated direct work.
+async fn cancel_direct_handover(
+    app: &tauri::AppHandle, id: &str, session_id: &str, source_name: &str, text: &str,
+) -> Result<()> {
+    let state = app.state::<AppState>();
+    let running = state.agents.lock().map_err(|e| e.to_string())?.contains_key(session_id);
+    let (stop_session, cancelled_hold) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let queued: Vec<(String, String)> = {
+            let mut statement = store.db
+                .prepare_cached("SELECT id,text FROM queued_messages WHERE session_id=?1 ORDER BY position,created_at")
+                .map_err(|e| e.to_string())?;
+            let rows = statement.query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
+        if let Some((queued_id, _)) = queued.into_iter().find(|(_, content)| direct_prompt_matches(content, source_name, text)) {
+            let _ = message_queue::remove_delivered(&store, &queued_id);
+        }
+        let latest: Option<String> = store.db
+            .query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1",
+                [session_id], |row| row.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        if latest.as_deref().is_some_and(|content| direct_prompt_matches(content, source_name, text)) {
+            if running {
+                (true, false)
+            } else {
+                forget(session_id, &Running::Message(id.to_owned()));
+                super::failover::cancel(session_id);
+                store.set_resume_at_reset(session_id, false)?;
+                (false, true)
+            }
+        } else { (false, false) }
+    };
+    if stop_session { let _ = crate::stop_session(app.clone(), app.state::<AppState>(), session_id.to_owned()).await; }
+    if cancelled_hold { let _ = app.emit("bot-messages-changed", ()); let _ = app.emit("sessions-changed", ()); }
+    Ok(())
 }
 
 pub(crate) fn current_hop_depth(store: &Store, session_id: &str) -> Result<u8> {
@@ -1495,13 +1701,23 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         let result = if !successful { "I couldn't finish that message. Check PandaCode for details." } else if reply.trim().is_empty() { "The bot finished without a text reply." } else { reply.trim() };
         let source_bot = state.store.lock().ok().and_then(|store| super::get(&store,&source_bot_id).ok());
         let target_bot = state.store.lock().ok().and_then(|store| super::get(&store,&target_bot_id).ok());
-        if let Ok(store)=state.store.lock() {
+        let settled = if let Ok(store)=state.store.lock() {
             let status=if successful {"completed"} else {"failed"};
-            let _=store.db.execute("UPDATE bot_messages SET status=?2,result=?3,updated_at=?4 WHERE id=?1",params![id,status,result,crate::storage::now()]);
-        }
-        if let (Some(source),Some(target))=(source_bot,target_bot) {
-            let text=format!("Update from {}:\n\n{}",target.name,result);
-            let _=gateway::deliver(app,gateway::Inbound{bot_id:source.id,channel_id:source_channel_id,thread:source_external_id,sender_id:format!("bot-update:{id}"),sender_name:format!("Update from {}",target.name),text,trusted:true,image_ids:None,moodboard_ids:None}).await;
+            let changed=store.db.execute(
+                "UPDATE bot_messages SET status=?2,result=?3,updated_at=?4 WHERE id=?1 AND status='in_progress'",
+                params![id,status,result,crate::storage::now()],
+            ).unwrap_or(0);
+            let routed=store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM extended_bot_direct_routes WHERE message_id=?1)",
+                [&id], |row| row.get::<_,bool>(0),
+            ).unwrap_or(false);
+            changed == 1 && routed
+        } else { false };
+        if settled {
+            if let (Some(source),Some(target))=(source_bot,target_bot) {
+                let text=format!("Update from {}:\n\n{}",target.name,result);
+                let _=gateway::deliver(app,gateway::Inbound{bot_id:source.id,channel_id:source_channel_id,thread:source_external_id,sender_id:format!("bot-update:{id}"),sender_name:format!("Update from {}",target.name),text,trusted:true,image_ids:None,moodboard_ids:None}).await;
+            }
         }
         let _=app.emit("bot-messages-changed",());
     }
@@ -1664,6 +1880,7 @@ pub async fn bot_shared_channel_delete_permanently(app:tauri::AppHandle,state:St
         if !channel.archived { return Err("Archive this channel before deleting it permanently.".into()); }
     }
     stop_pending(&app, &channel_id, None).await?;
+    stop_channel_direct_work(&app, &channel_id).await?;
     {
         let store = state.store.lock().map_err(|e|e.to_string())?;
         let channel = shared_channel(&store, &channel_id)?;
@@ -1671,6 +1888,84 @@ pub async fn bot_shared_channel_delete_permanently(app:tauri::AppHandle,state:St
         delete_permanently(&store, &channel_id)?;
     }
     let _ = app.emit("bot-shared-channel-changed", serde_json::json!({"channelId": channel_id}));
+    Ok(())
+}
+
+/// Stops only direct bot work whose route closure belongs to this channel, including queued
+/// entries and failover holds, without touching unrelated direct work in shared sessions.
+fn stop_channel_direct_work_in_store(
+    store: &Store, channel_id: &str, running: &HashSet<String>,
+) -> Result<(HashSet<String>, bool, bool)> {
+    let rows: Vec<(String, String, String, String, String)> = {
+        let mut statement = store.db
+            .prepare(&format!("{CHANNEL_DIRECT_CLOSURE_CTE}
+                SELECT m.id,m.target_session_id,b.name,m.text,m.status
+                FROM linked JOIN bot_messages m ON m.id=linked.message_id
+                JOIN bots b ON b.id=m.source_bot_id
+                WHERE m.status IN ('queued','in_progress')
+                ORDER BY m.created_at,m.id"))
+            .map_err(|e| e.to_string())?;
+        let rows = statement.query_map([channel_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        }).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+    };
+    let mut stop_sessions = HashSet::new();
+    let mut cancelled_holds = false;
+    let mut stopped_any = false;
+    for (id, session_id, source_name, text, status) in rows {
+        if status == "queued" {
+            let queued: Vec<(String, String)> = {
+                let mut statement = store.db
+                    .prepare_cached("SELECT id,text FROM queued_messages WHERE session_id=?1 ORDER BY position,created_at")
+                    .map_err(|e| e.to_string())?;
+                let rows = statement.query_map([session_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+            };
+            if let Some((queued_id, _)) = queued.into_iter().find(|(_, content)| direct_prompt_matches(content, &source_name, &text)) {
+                let _ = message_queue::remove_delivered(store, &queued_id);
+            }
+        } else {
+            let latest: Option<String> = store.db
+                .query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1",
+                    [session_id.as_str()], |row| row.get(0))
+                .optional().map_err(|e| e.to_string())?;
+            if latest.as_deref().is_some_and(|content| direct_prompt_matches(content, &source_name, &text)) {
+                if running.contains(&session_id) {
+                    stop_sessions.insert(session_id.clone());
+                } else {
+                    forget(&session_id, &Running::Message(id.clone()));
+                    super::failover::cancel(&session_id);
+                    store.set_resume_at_reset(&session_id, false)?;
+                    cancelled_holds = true;
+                }
+            }
+        }
+        let changed = store.db.execute(
+            "UPDATE bot_messages SET status='stopped',updated_at=?2 WHERE id=?1 AND status IN ('queued','in_progress')",
+            params![id, crate::storage::now()],
+        ).map_err(|e| e.to_string())?;
+        if changed > 0 { stopped_any = true; }
+    }
+    Ok((stop_sessions, cancelled_holds, stopped_any))
+}
+
+async fn stop_channel_direct_work(app: &tauri::AppHandle, channel_id: &str) -> Result<()> {
+    let state = app.state::<AppState>();
+    let running: HashSet<String> = state.agents.lock().map_err(|e| e.to_string())?.keys().cloned().collect();
+    let (stop_sessions, cancelled_holds, stopped_any) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        stop_channel_direct_work_in_store(&store, channel_id, &running)?
+    };
+    for id in stop_sessions {
+        let _ = crate::stop_session(app.clone(), app.state::<AppState>(), id).await;
+    }
+    if cancelled_holds {
+        let _ = app.emit("bot-messages-changed", ());
+        let _ = app.emit("sessions-changed", ());
+    }
+    if stopped_any { let _ = app.emit("bot-messages-changed", ()); }
     Ok(())
 }
 

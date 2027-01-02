@@ -11754,6 +11754,14 @@ function syncChannelWorkingLabel(): void {
 }
 /** Channel history rows per page, as `HISTORY_PAGE` in `shared_channels.rs`. */
 const CHANNEL_PAGE = 100;
+function sharedChannelActionError(error: unknown): string {
+  const message = errorText(error);
+  if (/\bis paused\.?$|belongs to this channel|no longer exists|no longer a channel member/i.test(message)) {
+    return 'This channel member is paused or unavailable. Resume the member, then choose Continue.';
+  }
+  if (/^(?:This message is no longer stopped\.|Add a bot in channel settings to continue\.|Channel assignment failed\.)$/.test(message)) return message;
+  return 'The channel action could not be completed. Try again.';
+}
 async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<void> {
   // A completed action in a departed Channel must not invalidate the active detail request.
   if (!channelId || channelId !== state.sharedChannelId) return;
@@ -12416,7 +12424,7 @@ document.addEventListener('scroll', event => {
 }, { capture: true });
 document.addEventListener('click', event => {
   const button = (event.target as Element | null)?.closest<HTMLButtonElement>('[data-shared-action]');
-  if (!button || !state.sharedChannelId) return;
+  if (!button || button.disabled || !state.sharedChannelId) return;
   const action = button.dataset.sharedAction;
   if (action === 'reassign-toggle') { const menu = button.nextElementSibling as HTMLElement | null; if (menu) { menu.hidden = !menu.hidden; button.setAttribute('aria-expanded', String(!menu.hidden)); } return; }
   const channelId = state.sharedChannelId, messageId = button.dataset.message;
@@ -12428,9 +12436,23 @@ document.addEventListener('click', event => {
     run(refreshSharedChannel(channelId));
     return;
   }
-  if (action === 'stop') run(call('bot_shared_channel_stop', { channelId }).then(() => refreshSharedChannel(channelId)).catch(error => notify(String(error))));
-  else if (action === 'continue' && messageId) run(call('bot_shared_channel_continue', { channelId, messageId }).then(() => refreshSharedChannel(channelId)).catch(error => notify(String(error))));
-  else if (action === 'reassign' && messageId && button.dataset.bot) run(call('bot_shared_channel_reassign', { channelId, messageId, botId: button.dataset.bot }).then(() => refreshSharedChannel(channelId)).catch(error => notify(String(error))));
+  if (action === 'resume-member') {
+    const bot = sidebarBots.find(item => item.id === button.dataset.bot);
+    if (!bot) return;
+    run(setBotPaused(bot, false));
+    return;
+  }
+  const runSharedAction = (invoke: () => Promise<unknown>, onError: (error: unknown) => string) => {
+    if (button.disabled) return;
+    button.disabled = true;
+    run(invoke().then(() => refreshSharedChannel(channelId)).catch(error => {
+      if (button.isConnected) button.disabled = false;
+      notify(onError(error));
+    }));
+  };
+  if (action === 'stop') runSharedAction(() => call('bot_shared_channel_stop', { channelId }), error => String(error));
+  else if (action === 'continue' && messageId) runSharedAction(() => call('bot_shared_channel_continue', { channelId, messageId }), sharedChannelActionError);
+  else if (action === 'reassign' && messageId && button.dataset.bot) runSharedAction(() => call('bot_shared_channel_reassign', { channelId, messageId, botId: button.dataset.bot }), sharedChannelActionError);
 });
 document.addEventListener('click', event => { const target = event.target as Element; if (target.closest('.markdown,.streaming-content,.message-content') && !target.closest('.message-attachments')) return; const element = target.closest<HTMLElement>('[data-action]'); if (!element || element instanceof HTMLButtonElement && element.disabled) return; event.preventDefault(); run(action(element.dataset.action!, element)); });
 document.addEventListener('click', event => {
@@ -12830,7 +12852,7 @@ function listenAfterBoot(): void {
   run((subscribe as (name: string, callback: (event: { sessionId?: string } | null) => void) => Promise<() => void>)('progress-changed', event => progressPip?.refresh(event?.sessionId)).then(() => undefined));
   run((subscribe as (name: string, callback: typeof onColabRuntime) => Promise<() => void>)('colab-runtime', onColabRuntime).then(() => undefined));
   run(subscribe('simulator-changed', event => { if (!webMode && event?.show) openInspectorTab('simulator', false); void simulatorPanel?.refresh(); }).then(() => undefined));
-  run(subscribe('bots-changed', () => run((async () => { botProjectsLoad = reloadBotProjects(); await botProjectsLoad; botsView?.refresh(); })())).then(() => undefined));
+  run(subscribe('bots-changed', () => run((async () => { botProjectsLoad = reloadBotProjects(); await botProjectsLoad; botsView?.refresh(); if (state.sharedChannelId) await refreshSharedChannel(); })())).then(() => undefined));
   run(subscribe('bot-shared-channel-changed', event => { run(reloadBotProjects(false)); if (state.sharedChannelId && (!event?.channelId || event.channelId === state.sharedChannelId)) void refreshSharedChannel(); }).then(() => undefined));
   run(subscribe('bot-messages-changed', () => {
     botThreadMetaLoaded.clear();

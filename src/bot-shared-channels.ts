@@ -23,6 +23,10 @@ export interface SharedChannelMessage {
   text: string;
   status: 'Queued' | 'In progress' | 'Completed' | 'Failed' | 'Stopped' | null;
   createdAt: number;
+  /** Source user post for an assigned attempt. */
+  sourceMessageId?: string;
+  /** Safe failure classification, for example `paused`. */
+  failure?: string;
   council?: ChannelCouncilView;
 }
 export interface ChannelCouncilView {
@@ -106,9 +110,60 @@ export function openCreateChannel(options: SharedChannelUiOptions): void {
   dialog.querySelector('[data-shared-action="cancel"]')?.addEventListener('click', options.closeModal);
 }
 
-function messageHtml(message: SharedChannelMessage, bots: Bot[]): string {
+function isPausedFailure(message: SharedChannelMessage): boolean {
+  return message.kind === 'assigned' && message.status === 'Failed' && message.failure === 'paused';
+}
+
+type CurrentAttempts = Map<string, Map<string, SharedChannelMessage>>;
+
+/** The newest attempt wave for each user post; older attempts stay historical.
+ *  Native shares created_at across every delivery of one fan-out, while Continue or Reassign gets a newer created_at. */
+function latestAttemptsByPost(messages: SharedChannelMessage[]): CurrentAttempts {
+  const newestAt = new Map<string, number>();
+  for (const message of messages) {
+    if (message.kind !== 'assigned' || !message.sourceMessageId) continue;
+    const previous = newestAt.get(message.sourceMessageId);
+    if (previous === undefined || message.createdAt > previous) newestAt.set(message.sourceMessageId, message.createdAt);
+  }
+  const attempts: CurrentAttempts = new Map();
+  for (const message of messages) {
+    if (message.kind !== 'assigned' || !message.sourceMessageId) continue;
+    if (message.createdAt !== newestAt.get(message.sourceMessageId)) continue;
+    let byMember = attempts.get(message.sourceMessageId);
+    if (!byMember) { byMember = new Map(); attempts.set(message.sourceMessageId, byMember); }
+    byMember.set(message.authorBotId ?? '', message);
+  }
+  return attempts;
+}
+
+function currentPostAttempts(attempts: CurrentAttempts, postId: string): SharedChannelMessage[] {
+  return [...(attempts.get(postId)?.values() ?? [])];
+}
+
+function isPausedPost(postId: string, attempts: CurrentAttempts): boolean {
+  const current = currentPostAttempts(attempts, postId);
+  return current.some(isPausedFailure) && !current.some(message => message.status === 'Failed' && !isPausedFailure(message));
+}
+
+/** Mirrors native continue_target: lead in the newest attempt wave, else first member in it, else lead, else first member. */
+function continueTargetId(channel: SharedChannelDetail, messageId: string): string | undefined {
+  const attempts = channel.messages.filter(message => message.kind === 'assigned' && message.sourceMessageId === messageId);
+  const newest = new Set<string>();
+  if (attempts.length) {
+    const newestAt = Math.max(...attempts.map(message => message.createdAt));
+    for (const attempt of attempts) {
+      if (attempt.createdAt === newestAt && attempt.authorBotId) newest.add(attempt.authorBotId);
+    }
+  }
+  const lead = channel.leadBotId;
+  const leadInWave = lead && channel.memberIds.includes(lead) && newest.has(lead) ? lead : undefined;
+  return leadInWave ?? channel.memberIds.find(id => newest.has(id)) ?? lead ?? channel.memberIds[0];
+}
+
+function messageHtml(message: SharedChannelMessage, bots: Bot[], pausedPosts: ReadonlySet<string> = new Set()): string {
   if (message.kind === 'assigned' || message.kind === 'direct_delegation') {
     const bot = bots.find(item => item.id === message.authorBotId);
+    const pausedAttempt = isPausedFailure(message);
     const description = message.kind === "direct_delegation"
       ? `${bot?.name ?? "Bot"}: ${message.text}` : `Assigned to ${bot?.name ?? "bot"}`;
     const council = message.council;
@@ -130,17 +185,19 @@ function messageHtml(message: SharedChannelMessage, bots: Bot[]): string {
       return `${escape(reviewer.name)} (${escape(reviewer.lens ?? 'review')})${reviewer.score == null ? '' : ` ${reviewer.score.toFixed(1)}`}${skillNote}`;
     }).join(' · ') ?? '';
     const verdict = council ? `<span class="bc-council-summary" aria-label="Delivery Council status"><strong>Council: ${escape(council.state)}</strong>${council.round ? ` · round ${council.round}` : ''}${council.lowest != null ? ` · lowest ${council.lowest.toFixed(1)}/10` : ''}<span class="bc-council-reviewers">${reviewerSummary}</span>${council.notice ? `<span class="bc-council-notice">${escape(council.notice)}</span>` : ''}${council.acceptanceReason ? `<span class="bc-council-acceptance">Accepted by local user: ${escape(council.acceptanceReason)}</span>` : ''}${council.followupStatus ? `<span class="bc-council-followup">GitHub follow-up: ${escape(council.followupStatus)}${council.followupError ? ` · ${escape(council.followupError)}` : ''}${council.followupUrl?.startsWith('https://github.com/') ? ` · <a href="${escape(council.followupUrl)}" target="_blank" rel="noopener noreferrer">Open issue</a>` : ''}</span>` : ''}${council.sessionId ? `<button type="button" class="secondary-button bc-council-report" data-action="channel-council-report" data-delivery-id="${escape(message.id)}" data-cycle-id="${escape(council.cycleId)}" data-artifact-revision="${escape(council.artifactRevision)}" data-session-id="${escape(council.sessionId)}">View Council report</button>` : ''}${council.round > 0 && ['Limit reached', 'Needs correction', 'Inconclusive'].includes(council.state) && message.status !== 'Stopped' && message.status !== 'Failed' ? `<button type="button" class="secondary-button" data-action="channel-council-accept" data-delivery-id="${escape(message.id)}">Accept with reason</button>` : ''}</span>` : '';
-    return `<div class="bc-assigned" role="note" data-message-id="${escape(message.id)}"><span>${escape(description)}</span>${message.status ? `<small>${escape(message.status)}</small>` : ""}${verdict}</div>`;
+    return `<div class="bc-assigned" role="note" data-message-id="${escape(message.id)}"${pausedAttempt ? ' data-failure="paused"' : ''}><span>${escape(description)}</span>${message.status ? `<small>${escape(pausedAttempt ? 'Paused' : message.status)}</small>` : ""}${verdict}</div>`;
   }
   const bot = message.authorBotId ? bots.find(item => item.id === message.authorBotId) : undefined;
   const name = bot?.name ?? (message.kind === 'user' ? 'You' : 'Bot');
   const targets = (message.recipientIds ?? []).map(id => bots.find(item => item.id === id)?.name ?? 'Bot');
   const label = message.kind === 'bot_request' ? `Requested ${targets.join(' and ')}`
     : message.kind === 'bot_post' ? 'Channel update' : '';
+  const pausedPost = message.kind === 'user' && message.status === 'Failed' && pausedPosts.has(message.id);
   const marker = message.kind === 'bot_request' ? `<small class="bc-message-status">${escape([label, message.status].filter(Boolean).join(' · '))}</small>`
+    : pausedPost ? '<small class="bc-message-status">Paused</small>'
     : label ? `<small class="bc-message-status">${escape(label)}</small>`
     : message.status === 'Failed' || message.status === 'Stopped' ? `<small class="bc-message-status">${escape(message.status)}</small>` : '';
-  return `<article class="bc-message ${message.kind === 'user' ? 'from-user' : 'from-bot'}" data-message-id="${escape(message.id)}" ${bot?.color ? `style="--bot-color:${escape(bot.color)}"` : ''}>
+  return `<article class="bc-message ${message.kind === 'user' ? 'from-user' : 'from-bot'}" data-message-id="${escape(message.id)}"${pausedPost ? ' data-failure="paused"' : ''} ${bot?.color ? `style="--bot-color:${escape(bot.color)}"` : ''}>
     ${bot ? botAvatarHtml(bot.avatar, bot.name, 'bc-message-avatar', bot.color) : ''}<div class="bc-message-main"><header><strong>${escape(name)}</strong>${marker}</header><div class="bc-message-text markdown" data-message-id="${escape(message.id)}"></div></div></article>`;
 }
 
@@ -155,7 +212,11 @@ function workingHtml(channel: SharedChannelDetail, bots: Bot[]): string {
 export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[]): string {
   const members = channel.memberIds.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is Bot => Boolean(bot));
   const empty = channel.messages.length === 0;
-  const messages = channel.messages.map(message => messageHtml(message, bots)).join('');
+  const attempts = latestAttemptsByPost(channel.messages);
+  const pausedPosts = new Set(channel.messages
+    .filter(message => message.kind === 'user' && message.status === 'Failed' && isPausedPost(message.id, attempts))
+    .map(message => message.id));
+  const messages = channel.messages.map(message => messageHtml(message, bots, pausedPosts)).join('');
   return `<section class="bc-channel" data-channel-id="${escape(channel.id)}">
     <header class="bc-header"><span class="bc-title">${channelFaceCluster(channel.memberIds, bots)}<span class="bc-member-names">${escape(members.map(bot => bot.name).join(', ') || 'No members')}</span></span>${channel.archived ? '' : `<button type="button" class="icon-button bc-settings" data-action="shared-channel-settings" aria-label="Channel settings">${icon('settings')}</button>`}</header>
     ${channel.archived ? '<div class="bc-archived" role="status">Deleted channel. Preview only.</div>' : ''}
@@ -171,7 +232,30 @@ export function sharedChannelActionsHtml(channel: SharedChannelDetail, bots: Bot
   const queued = channel.messages.filter(message => message.kind === 'assigned' && message.status === 'Queued').map(message => message.authorBotId ?? '');
   const busy = [...new Set([...channel.activeBotIds, ...queued])].map(id => bots.find(bot => bot.id === id)?.name ?? 'bot');
   const stop = busy.length ? `<button type="button" class="secondary-button" data-shared-action="stop">${escape(`Stop ${busy.length > 1 ? `${busy.slice(0, -1).join(', ')} and ${busy.at(-1)}` : busy[0]}`)}</button>` : '';
-  const stoppedRow = stopped && members.length ? `<span>${stopped.status === 'Failed' ? 'This message failed.' : 'This message stopped.'}</span><button type="button" class="secondary-button" data-shared-action="continue" data-message="${escape(stopped.id)}">Continue</button><button type="button" class="secondary-button" data-shared-action="reassign-toggle" aria-expanded="false">Reassign ${icon('down')}</button><div class="bc-reassign-menu" hidden>${members.map(bot => `<button type="button" data-shared-action="reassign" data-message="${escape(stopped.id)}" data-bot="${escape(bot.id)}">${botAvatarHtml(bot.avatar, bot.name, 'bc-pick-face', bot.color)}${escape(bot.name)}</button>`).join('')}</div>` : '';
+  const stoppedRow = stopped && members.length ? (() => {
+    const currentAttempts = currentPostAttempts(latestAttemptsByPost(channel.messages), stopped.id);
+    const targetId = continueTargetId(channel, stopped.id);
+    const target = targetId ? members.find(bot => bot.id === targetId) : undefined;
+    const targetPaused = Boolean(target?.paused);
+    const targetPausedAttempt = currentAttempts.some(message => message.authorBotId === targetId && isPausedFailure(message));
+    const hasOtherFailure = currentAttempts.some(message => message.status === 'Failed' && !isPausedFailure(message))
+      || (!currentAttempts.length && stopped.status === 'Failed');
+    const name = target ? escape(target.name) : 'A channel member';
+    const failureCopy = stopped.status === 'Failed' ? 'This message failed.' : 'This message stopped.';
+    const copy = targetPaused
+      ? targetPausedAttempt && !hasOtherFailure
+        ? `${name} is paused, so this message wasn’t delivered. Resume ${name}, then choose Continue.`
+        : `${failureCopy} ${name} is paused; resume ${name}, then choose Continue.`
+      : targetPausedAttempt
+        ? hasOtherFailure
+          ? `This message failed. ${name} was paused when this message was sent. Continue to try it again.`
+          : `${name} was paused when this message was sent. Continue to try it again.`
+        : failureCopy;
+    const resume = targetPaused && target ? `<button type="button" class="secondary-button" data-shared-action="resume-member" data-bot="${escape(target.id)}">Resume ${escape(target.name)}</button>` : '';
+    const pausedGuard = targetPaused ? ' disabled title="Resume the paused member before continuing."' : !target ? ' disabled' : '';
+    const reassign = members.map(bot => `<button type="button" data-shared-action="reassign" data-message="${escape(stopped.id)}" data-bot="${escape(bot.id)}"${bot.paused ? ` disabled title="Resume ${escape(bot.name)} before reassigning."` : ''}>${botAvatarHtml(bot.avatar, bot.name, 'bc-pick-face', bot.color)}${escape(bot.name)}</button>`).join('');
+    return `<span>${copy}</span>${resume}<button type="button" class="secondary-button" data-shared-action="continue" data-message="${escape(stopped.id)}"${pausedGuard}>Continue</button><button type="button" class="secondary-button" data-shared-action="reassign-toggle" aria-expanded="false">Reassign ${icon('down')}</button><div class="bc-reassign-menu" hidden>${reassign}</div>`;
+  })() : '';
   return stop || stoppedRow ? `<div class="bc-channel-actions" role="group" aria-label="Channel activity">${stop}${stoppedRow}</div>` : '';
 }
 

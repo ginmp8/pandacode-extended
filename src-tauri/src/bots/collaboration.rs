@@ -407,8 +407,8 @@ fn record_failed_delivery(store: &Store, channel_id: &str, message_id: &str,
     let (session, _) = super::thread_session(store, &target, DESKTOP, DESKTOP, &format!("{} · You",target.name))?;
     let id = crate::storage::id();
     store.db.execute(
-        "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,depth,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,'failed',?6,?7,?7)",
+        "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,failure_kind,depth,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,'failed','failed',?6,?7,?7)",
         params![id,channel_id,message_id,recipient,session,depth as i64,now],
     ).map_err(|e| e.to_string())?;
     Ok(id)

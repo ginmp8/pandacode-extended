@@ -113,6 +113,7 @@ test('settling a clean worktree task offers removal and reports a kept unmerged 
   await expect(page.locator('#toast')).toContainText('pandacode/cleanup-me was kept');
   expect((await calls(page, 'remove_worktree')).at(-1).args).toMatchObject({ deleteBranch: true, attended: true });
   expect((await calls(page, 'set_task_stage')).at(-1).args).toMatchObject({ stage: 'completed' });
+  expect((await calls(page, 'set_task_stage')).at(-1).args).not.toHaveProperty('automatic');
   await expect(page.locator('.composer-area')).toContainText('This task is settled.');
 });
 

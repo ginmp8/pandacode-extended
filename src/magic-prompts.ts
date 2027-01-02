@@ -75,6 +75,9 @@ export const MAX_PROMPT_READ_CHARS = 128 * 1024;
 const MAX_CANDIDATE_FILES = 300;
 const MAX_PROMPT_COUNT = 100;
 const FRONTMATTER_KEYS = new Set(['name', 'description', 'category']);
+const MAGIC_PROMPTS_CONFIG_PATH = '.pandacode/magic-prompts.json';
+const MAX_CONFIG_CHARS = 16 * 1024;
+const MAX_CONFIG_DIRS = 20;
 
 function normalizeProjectRelative(input: unknown): string | null {
   if (typeof input !== 'string') return null;
@@ -98,6 +101,54 @@ export function sanitizePromptDir(dir: string): string | null {
 /** Same project-relative safety normalization for a file path returned inside a project. */
 export function normalizePromptPath(path: string): string | null {
   return normalizeProjectRelative(path);
+}
+
+/** Parse project-local `.pandacode/magic-prompts.json`. Content is data only: never executed or expanded. */
+export function parseMagicPromptsConfig(text: string): { extraDirs: string[]; warnings: MagicPromptWarning[] } {
+  const extraDirs: string[] = [];
+  const warnings: MagicPromptWarning[] = [];
+  const path = MAGIC_PROMPTS_CONFIG_PATH;
+  if (typeof text !== 'string') {
+    warnings.push({ path, message: `Ignored Magic Prompts config ${path}: content is not text.` });
+    return { extraDirs, warnings };
+  }
+  if (text.length > MAX_CONFIG_CHARS) {
+    warnings.push({ path, message: `Ignored Magic Prompts config ${path}: file is larger than ${MAX_CONFIG_CHARS} characters.` });
+    return { extraDirs, warnings };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    warnings.push({ path, message: `Ignored malformed Magic Prompts config ${path}: ${errorMessage(error)}` });
+    return { extraDirs, warnings };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    warnings.push({ path, message: `Ignored Magic Prompts config ${path}: expected a JSON object.` });
+    return { extraDirs, warnings };
+  }
+  const directories = (parsed as Record<string, unknown>).directories;
+  if (directories === undefined) return { extraDirs, warnings };
+  if (!Array.isArray(directories)) {
+    warnings.push({ path, message: `Ignored Magic Prompts config ${path}: "directories" must be an array.` });
+    return { extraDirs, warnings };
+  }
+  if (directories.length > MAX_CONFIG_DIRS) {
+    warnings.push({ path, message: `Ignored configured prompt directories beyond ${MAX_CONFIG_DIRS} in ${path}.` });
+  }
+  for (const entry of directories.slice(0, MAX_CONFIG_DIRS)) {
+    if (typeof entry !== 'string') {
+      warnings.push({ path, message: `Ignored non-string prompt directory in ${path}.` });
+      continue;
+    }
+    const dir = sanitizePromptDir(entry);
+    if (!dir) {
+      warnings.push({ path: entry, message: `Ignored unsafe prompt directory ${JSON.stringify(entry)}.` });
+      continue;
+    }
+    extraDirs.push(dir);
+  }
+  return { extraDirs, warnings };
 }
 
 /** True for instruction files that stay excluded unless the caller opts in to listing them. */
@@ -251,9 +302,20 @@ export interface MagicPromptDiscoveryOptions {
 /** Discover prompts from the fixed project-relative directories plus validated extra directories. */
 export async function discoverMagicPrompts(deps: MagicPromptDiscoveryDeps, options: MagicPromptDiscoveryOptions = {}): Promise<MagicPromptCatalog> {
   const warnings: MagicPromptWarning[] = [];
+  const configuredDirs: string[] = [];
+  try {
+    const config = await Promise.resolve().then(() => deps.read(MAGIC_PROMPTS_CONFIG_PATH));
+    if (typeof config === 'string') {
+      const parsed = parseMagicPromptsConfig(config);
+      warnings.push(...parsed.warnings);
+      configuredDirs.push(...parsed.extraDirs);
+    }
+  } catch {
+    // A missing or unreadable project config simply means no configured extra directories.
+  }
   const rules: PromptDirRule[] = [...DEFAULT_PROMPT_DIRS].map(rule => ({ ...rule }));
   const seenDirs = new Set(rules.map(rule => rule.dir));
-  for (const raw of options.extraDirs ?? []) {
+  for (const raw of [...configuredDirs, ...(options.extraDirs ?? [])]) {
     const label = typeof raw === 'string' ? raw : String(raw ?? '');
     const dir = sanitizePromptDir(label);
     if (!dir) {
@@ -349,14 +411,15 @@ export function insertMagicPrompt(draft: string, selectionStart: number, selecti
   return { value, selectionStart: caret, selectionEnd: caret, previous };
 }
 
-/** Restore the pre-insert snapshot only while the draft still matches the post-insert value; otherwise no-op. */
+/** Restore the pre-insert snapshot only in the same context while the draft still matches the post-insert value; otherwise no-op. */
 export function undoMagicPromptInsertion(
   insertion: MagicPromptInsertion,
   currentValue: string,
   currentSelectionStart: number,
   currentSelectionEnd: number,
+  sameContext = true,
 ): { applied: boolean; value: string; selectionStart: number; selectionEnd: number } {
-  if (currentValue === insertion.value) {
+  if (sameContext && currentValue === insertion.value) {
     return {
       applied: true,
       value: insertion.previous.value,
@@ -696,14 +759,17 @@ export function mountMagicPrompts(textarea: HTMLTextAreaElement, options: MagicP
   function insertSelected(): void {
     const prompt = selectedPrompt();
     if (!prompt) return;
+    const insertionContext = options.contextKey();
     const next = insertMagicPrompt(textarea.value, textarea.selectionStart, textarea.selectionEnd, prompt.content);
     textarea.value = next.value;
     textarea.setSelectionRange(next.selectionStart, next.selectionEnd);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
     options.onDraftChange?.();
     const undo = (): void => {
-      if (!textarea.isConnected) return;
-      const result = undoMagicPromptInsertion(next, textarea.value, textarea.selectionStart, textarea.selectionEnd);
+      if (disposed || !textarea.isConnected) return;
+      const sameContext = options.contextKey() === insertionContext;
+      if (!sameContext) return;
+      const result = undoMagicPromptInsertion(next, textarea.value, textarea.selectionStart, textarea.selectionEnd, sameContext);
       if (!result.applied) return;
       textarea.value = result.value;
       textarea.setSelectionRange(result.selectionStart, result.selectionEnd);

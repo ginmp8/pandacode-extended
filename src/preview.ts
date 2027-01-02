@@ -44,6 +44,8 @@ const previewMagicPrompts: Record<string, string> = {
   '.github/prompts/review.prompt.md': '---\nname: Review changes\ndescription: Review the current diff for correctness, regressions and missing tests.\ncategory: Code review\n---\n\nReview the current changes. Point out concrete bugs and missing tests.\n',
   'prompts/summarize.md': '---\ndescription: Summarize the current task in three concise bullets.\ncategory: Writing\n---\n\nSummarize the current task in three concise bullets.\n',
   '.claude/commands/fix.md': '---\nname: Fix failing test\ndescription: Trace and fix the failing test without changing unrelated behavior.\ncategory: Testing\n---\n\nFind the failing test and fix its root cause without changing unrelated behavior.\n',
+  '.pandacode/magic-prompts.json': '{"directories":["team-prompts"]}',
+  'team-prompts/release-notes.md': '---\nname: Release notes\ndescription: Draft release notes from the merged changes.\ncategory: Release\n---\n\nDraft release notes from the merged changes.\n',
 };
 const sampleTestOutput = 'PASS src/components/search.test.ts\n  ✓ filters results as the query changes\n  ✓ preserves keyboard selection\n\nTests: 12 passed, 12 total\nTime: 0.8s\nSample output — no command was executed.';
 function encodeTool(tool: ToolActivity): string { return JSON.stringify({ type: 'tool_activity', version: 1, ...tool }); }

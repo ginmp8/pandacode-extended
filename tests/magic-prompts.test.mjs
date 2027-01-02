@@ -10,6 +10,7 @@ import {
   insertMagicPrompt,
   isInstructionFile,
   normalizePromptPath,
+  parseMagicPromptsConfig,
   parsePromptFile,
   sanitizePromptDir,
   undoMagicPromptInsertion,
@@ -237,7 +238,7 @@ test('discovery bounds candidates and prompt count', async () => {
   const { deps, read } = fixtureDeps(files);
   const catalog = await discoverMagicPrompts(deps);
   assert.ok(catalog.prompts.length <= 100);
-  assert.ok(read.length <= 300);
+  assert.ok(read.filter(path => path !== '.pandacode/magic-prompts.json').length <= 300);
   assert.equal(new Set(catalog.prompts.map(prompt => prompt.id)).size, catalog.prompts.length);
 });
 
@@ -286,6 +287,122 @@ test('invalid extra directories and extra directory list failures warn instead o
   assert.deepEqual(catalog.prompts, []);
   assert.ok(catalog.warnings.some(item => item.path === '../bad' && /unsafe/i.test(item.message)));
   assert.ok(catalog.warnings.some(item => item.path === 'prompts-extra' && /could not list/i.test(item.message)));
+});
+
+test('project config adds validated custom prompt directories with sourceKind custom', async () => {
+  const { deps, listed } = fixtureDeps({
+    '.pandacode/magic-prompts.json': JSON.stringify({ directories: ['team-prompts', 'docs/prompts'] }),
+    'team-prompts/release-notes.md': '---\nname: Release Notes\ndescription: Draft notes\ncategory: Release\n---\n\nDraft release notes.',
+    'docs/prompts/check.md': 'Check the change.',
+  });
+  const catalog = await discoverMagicPrompts(deps);
+  assert.deepEqual(catalog.warnings, []);
+  assert.deepEqual(catalog.prompts.map(prompt => [prompt.title, prompt.sourceKind, prompt.sourcePath]), [
+    ['check', 'custom', 'docs/prompts/check.md'],
+    ['Release Notes', 'custom', 'team-prompts/release-notes.md'],
+  ]);
+  assert.ok(listed.includes('team-prompts'));
+  assert.ok(listed.includes('docs/prompts'));
+});
+
+test('project config accepts pretty JSON and ignores unknown keys', () => {
+  const parsed = parseMagicPromptsConfig(JSON.stringify({
+    version: 1,
+    directories: ['team-prompts'],
+    templates: { shell: '$(rm -rf)' },
+  }, null, 2));
+  assert.deepEqual(parsed, { extraDirs: ['team-prompts'], warnings: [] });
+});
+
+test('malformed, non-object, bad-type and oversized project configs warn instead of throwing', async () => {
+  const cases = [
+    ['{ not json', /malformed/i],
+    ['[]', /object/i],
+    ['"team-prompts"', /object/i],
+    ['null', /object/i],
+    ['{"directories":"team-prompts"}', /array/i],
+    ['{"directories":[42,null]}', /non-string/i],
+  ];
+  for (const [config, pattern] of cases) {
+    const parsed = parseMagicPromptsConfig(config);
+    assert.deepEqual(parsed.extraDirs, [], config);
+    assert.ok(parsed.warnings.length > 0, config);
+    assert.ok(parsed.warnings.every(warning => warning.path === '.pandacode/magic-prompts.json'), config);
+    assert.ok(parsed.warnings.some(warning => pattern.test(warning.message)), config);
+  }
+  const oversized = parseMagicPromptsConfig(JSON.stringify({ directories: ['team-prompts'], padding: 'x'.repeat(17 * 1024) }));
+  assert.deepEqual(oversized.extraDirs, []);
+  assert.match(oversized.warnings[0].message, /larger/i);
+
+  const { deps } = fixtureDeps({
+    '.pandacode/magic-prompts.json': '{ not json',
+    'prompts/ok.md': 'Still discovered.',
+  });
+  const catalog = await discoverMagicPrompts(deps);
+  assert.deepEqual(catalog.prompts.map(prompt => prompt.sourcePath), ['prompts/ok.md']);
+  assert.ok(catalog.warnings.some(item => item.path === '.pandacode/magic-prompts.json' && /malformed/i.test(item.message)));
+
+  const many = Array.from({ length: 25 }, (_, index) => `dir-${index}`);
+  const bounded = parseMagicPromptsConfig(JSON.stringify({ directories: many }));
+  assert.equal(bounded.extraDirs.length, 20);
+  assert.ok(bounded.warnings.some(warning => /beyond 20/i.test(warning.message)));
+});
+
+test('unsafe configured directories are rejected with warnings while safe ones load', async () => {
+  const { deps, listed } = fixtureDeps({
+    '.pandacode/magic-prompts.json': JSON.stringify({
+      directories: ['../up', '/abs', 'C:/x', 'a\\b', 'a\0b', '.git', 'node_modules', 'team-prompts'],
+    }),
+    'team-prompts/allowed.md': 'Allowed custom prompt.',
+  });
+  const catalog = await discoverMagicPrompts(deps);
+  assert.deepEqual(catalog.prompts.map(prompt => [prompt.sourceKind, prompt.sourcePath]), [['custom', 'team-prompts/allowed.md']]);
+  for (const bad of ['../up', '/abs', 'C:/x', 'a\\b', 'a\0b', '.git', 'node_modules']) {
+    assert.ok(catalog.warnings.some(item => item.path === bad && /unsafe/i.test(item.message)), bad);
+  }
+  assert.ok(!listed.some(dir => dir.includes('..') || dir.startsWith('/') || dir.includes('\\') || dir === '.git' || dir === 'node_modules'));
+});
+
+test('missing or non-text project config is silent and options.extraDirs still merge with dedupe', async () => {
+  const missing = fixtureDeps({ 'prompts/ok.md': 'Default prompt.' });
+  const missingCatalog = await discoverMagicPrompts(missing.deps);
+  assert.deepEqual(missingCatalog.warnings, []);
+  assert.deepEqual(missingCatalog.prompts.map(prompt => prompt.sourcePath), ['prompts/ok.md']);
+
+  const nonText = await discoverMagicPrompts({
+    async list() { return []; },
+    async read(path) { return path.endsWith('.json') ? 123 : ''; },
+  });
+  assert.deepEqual(nonText, { prompts: [], warnings: [] });
+
+  const { deps, listed } = fixtureDeps({
+    '.pandacode/magic-prompts.json': JSON.stringify({ directories: ['team-prompts', 'prompts'] }),
+    'team-prompts/one.md': 'Team one.',
+    'extra-prompts/two.md': 'Extra two.',
+  });
+  const catalog = await discoverMagicPrompts(deps, { extraDirs: ['team-prompts', 'extra-prompts'] });
+  assert.deepEqual(catalog.warnings, []);
+  assert.deepEqual(catalog.prompts.map(prompt => [prompt.sourceKind, prompt.sourcePath]), [
+    ['custom', 'team-prompts/one.md'],
+    ['custom', 'extra-prompts/two.md'],
+  ]);
+  assert.equal(listed.filter(dir => dir === 'team-prompts').length, 1);
+  assert.equal(listed.filter(dir => dir === 'extra-prompts').length, 1);
+  assert.equal(listed.filter(dir => dir === 'prompts').length, 1);
+});
+
+test('configured directory content is treated as literal data, never expanded', async () => {
+  const literalDir = 'dir-$(echo expanded)';
+  const { deps, listed } = fixtureDeps({
+    '.pandacode/magic-prompts.json': JSON.stringify({ directories: [literalDir], command: '$(touch /tmp/magic-prompts)' }),
+    [`${literalDir}/literal.md`]: 'Literal $(rm -rf) {{placeholder}} `uname` kept.',
+  });
+  const catalog = await discoverMagicPrompts(deps);
+  assert.deepEqual(catalog.warnings, []);
+  assert.ok(listed.includes(literalDir));
+  assert.equal(catalog.prompts.length, 1);
+  assert.equal(catalog.prompts[0].sourcePath, `${literalDir}/literal.md`);
+  assert.equal(catalog.prompts[0].content, 'Literal $(rm -rf) {{placeholder}} `uname` kept.');
 });
 
 test('insertMagicPrompt preserves surrounding text and selection, separates with single newlines, and places the caret', () => {
@@ -372,6 +489,19 @@ test('undoMagicPromptInsertion is a no-op after later draft edits preserve the e
   assert.deepEqual(
     undoMagicPromptInsertion(insertion, editedInside, insertion.selectionStart, insertion.selectionStart),
     { applied: false, value: editedInside, selectionStart: insertion.selectionStart, selectionEnd: insertion.selectionStart },
+  );
+});
+
+test('undoMagicPromptInsertion sameContext=false is a no-op even when the text matches the insertion', () => {
+  const insertion = insertMagicPrompt('Before', 6, 6, 'Prompt');
+  assert.deepEqual(
+    undoMagicPromptInsertion(insertion, insertion.value, insertion.selectionStart, insertion.selectionEnd, false),
+    { applied: false, value: insertion.value, selectionStart: insertion.selectionStart, selectionEnd: insertion.selectionEnd },
+  );
+  const edited = insertion.value + ' later';
+  assert.deepEqual(
+    undoMagicPromptInsertion(insertion, edited, 2, 4, false),
+    { applied: false, value: edited, selectionStart: 2, selectionEnd: 4 },
   );
 });
 

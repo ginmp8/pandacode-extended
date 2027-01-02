@@ -5820,7 +5820,7 @@ function renderComposer(): void {
       select: () => state.drafts.set(s.id, prompt.value),
     });
     magicPromptPicker = mountMagicPrompts(prompt, {
-      contextKey: () => `${s.projectId}:${s.id}:${workspacePath()}:${s.remoteDevice?.id ?? ''}`,
+      contextKey: () => `${s.projectId}:${state.sessionId}:${workspacePath()}:${s.remoteDevice?.id ?? ''}`,
       discover: (): Promise<MagicPromptCatalog> => {
         if (isPendingDraft(s.id)) return Promise.resolve({ prompts: [], warnings: [] });
         const mentionSessionId = s.remoteDevice || isPendingDraft(s.id) ? undefined : s.id;

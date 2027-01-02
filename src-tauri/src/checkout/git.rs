@@ -501,6 +501,14 @@ impl CheckoutDir {
             .then(|| self.token_for_head(Some(&head), Some(&registration)))
     }
 
+    /// Registration is independent of whether HEAD can be read.
+    pub(crate) fn registered_worktree_of(&self, project: &Path) -> Option<GitCheckout> {
+        let registration = resolve_git_checkout(self).filter(|git| git.linked)?;
+        let project_git = resolve_git_checkout(&open_checkout_dir(project).ok()?)?;
+        registration.common().identity().same_directory(&project_git.common().identity())
+            .then_some(registration)
+    }
+
     fn read_git_file(&self, name: &str) -> Option<Vec<u8>> {
         read_git_bytes(&self.open_git_file(name)?)
     }
@@ -528,7 +536,7 @@ impl CheckoutDir {
         }
     }
 
-    fn open_git_file(&self, name: &str) -> Option<std::fs::File> {
+    pub(crate) fn open_git_file(&self, name: &str) -> Option<std::fs::File> {
         #[cfg(unix)]
         let file = {
             use std::os::fd::{AsRawFd, FromRawFd};

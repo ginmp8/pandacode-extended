@@ -2180,6 +2180,11 @@ function workspacePath(task = session()): string {
   const parent = task ? state.projects.find(item => item.id === task.projectId) : project();
   return task?.worktreePath ?? (unreadableFields(parent).some(field => field === 'id' || field === 'path') ? '' : parent?.path ?? '');
 }
+function checkSelection() {
+  const task = session(), checkout = workspacePath(task);
+  if (!task || task.projectId !== state.projectId || task.remoteDevice || isPendingDraft(task.id) || !checkout) return;
+  return { projectId: task.projectId, sessionId: task.id, worktreePath: task.worktreePath ?? null, checkout };
+}
 setTracePath(() => workspacePath() || undefined);
 configureFileLinks({
   context: () => state.projectId ? workspaceContext() : undefined,
@@ -3259,6 +3264,7 @@ function responseAge(timestamp: number, now: number): string {
   return minutes < 1 ? 'now' : minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1440)}d`;
 }
 function renderHeader(keepComposerContext = false): void {
+  settingsView?.syncChecks();
   renderBoardView();
   syncProgressPip();
   syncColabPip();
@@ -10769,7 +10775,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       compact: document.body.classList.contains('compact'), wallpapers: wallpapers.preferences.enabled,
       theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending, listPending: providerListPending,
       projects: { list: userProjects, remove: removeProject, rename: renameProject, relocate: changeProjectFolder },
-      turnChecks: turnChecksEnabled(),
+      turnChecks: turnChecksEnabled(), checkSelection, generation: () => state.generation,
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
       teams: { loadModels, call },
       cloud: { call, listen: (name, callback) => subscribe(name, callback) },
@@ -12236,6 +12242,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'toggle-customize': await toggleCustomize(); break;
     case 'toggle-bots-view': if (customizeShown) closeCustomize(false); setSidebarView(sidebarView === 'bots' ? 'tasks' : 'bots'); break;
     case 'import-conversations': await showConversationImport(); break;
+    case 'preview-checks': await settingsView?.previewChecks(); break;
     case 'agent-updates': await agentUpdates.show(); break;
     case 'goal': case 'jobs': case 'usage': { const s = session(); if (s && !isPendingDraft(s.id)) await performSlashAction(name, '', s); break; }
     case 'harness-console': { const s = session(); if (s && !isPendingDraft(s.id)) await openHarnessConsole(s); break; }

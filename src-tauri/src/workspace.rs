@@ -2078,6 +2078,9 @@ fn run_bounded(
 /// How long a stopped process's streams get to deliver what it printed.
 const STOPPED_DRAIN: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+thread_local! { pub(crate) static BOUNDED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn run_bounded_keeping(
     mut command: Command,
     tool: &str,
@@ -2087,6 +2090,8 @@ fn run_bounded_keeping(
     input: Option<&[u8]>,
     graceful: Option<Graceful>,
 ) -> Result<GitOutput, Stopped> {
+    #[cfg(test)]
+    BOUNDED_CALLS.set(BOUNDED_CALLS.get() + 1);
     crate::child_env::sanitize(&mut command);
     #[cfg(unix)]
     command.process_group(0);

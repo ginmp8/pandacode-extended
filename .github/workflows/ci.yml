@@ -4,6 +4,11 @@ on:
   push:
     branches: [main, base/development]
   workflow_dispatch:
+    inputs:
+      macos:
+        description: 'Run the macOS jobs and Darwin matrix rows'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -629,6 +634,10 @@ jobs:
   router:
     # The arm64 profiler links ONNX Runtime. Exercise it through the same sibling
     # executable the desktop app launches, with the pinned assets below.
+    # macOS runners run on pushes to main (release qualification) and on manual
+    # workflow_dispatch with macos=true (any branch); PR and base/development
+    # pushes skip them.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.macos == true)
     name: Panda Router ONNX parity (macOS)
     runs-on: macos-latest
     # A cold Rust test build can exceed 45 minutes before running any tests.
@@ -669,8 +678,11 @@ jobs:
 
   computer:
     # Host computer use is macOS-only (its native module is not built elsewhere), so its tests and the
-    # turn-origin guards (which attended turns may hold computer tools) run here, on every change. Every
-    # test with a `cfg!(target_os = "macos")` isolation assertion must match a filter below.
+    # turn-origin guards (which attended turns may hold computer tools) run here. Every test with a
+    # `cfg!(target_os = "macos")` isolation assertion must match a filter below. macOS runners run
+    # on pushes to main (release qualification) and on manual workflow_dispatch with macos=true
+    # (any branch); PR and base/development pushes skip them.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.macos == true)
     name: Computer use tests (macOS)
     runs-on: macos-latest
     timeout-minutes: 90
@@ -690,6 +702,43 @@ jobs:
       - run: npm run engines:build
       - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian:: app_menu::tests::keep_editing_leaves_a_native_only_main_eligible_for_close tray::tests::deep_links_reopen_the_hidden_kept_editor_and_retry_only_once tray::tests::closing_before_first_frame_preserves_pending_native_draft deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload'
 
+  rust-platforms-matrix:
+    # PR and base/development push CI keeps the Windows and Linux arm64 release rows. The two
+    # Darwin rows are included for pushes to main (release qualification) and for a manual
+    # dispatch with macos=true on any branch; a skipped Darwin row is not macOS validation.
+    name: Rust platform matrix
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+    steps:
+      - id: matrix
+        shell: bash
+        env:
+          MACOS_OPT_IN: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.macos == true) }}
+        run: |
+          # Each row copies its release.yml build row: same runner and TRANSCRIBE_CMAKE_ARGS
+          # (an empty value adds no CMake arguments).
+          rows=(
+            # Apple silicon: the crate's build.rs already sets GGML_NATIVE=OFF on macOS.
+            '{"os":"macos-latest","target":"darwin-aarch64","transcribe_cmake":""}'
+            # Intel Mac on its native runner, with the x86_64 SSE4.2/AVX/F16C floor.
+            '{"os":"macos-15-intel","target":"darwin-x86_64","transcribe_cmake":"-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON"}'
+            # Windows x64 on the release runner, with the baseline SSE4.2/AVX/F16C floor.
+            '{"os":"windows-2022","target":"windows-x86_64","transcribe_cmake":"-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON"}'
+            # Windows arm64 builds native (ggml refuses GGML_NATIVE=OFF with MSVC on ARM), as in release.yml:
+            # dotprod/i8mm from the runner, SVE and SME pinned off (platform.rs checks neither).
+            '{"os":"windows-11-arm","target":"windows-aarch64","transcribe_cmake":"-DGGML_MACHINE_SUPPORTS_sve=OFF -DGGML_MACHINE_SUPPORTS_sme=OFF"}'
+            # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
+            '{"os":"ubuntu-24.04-arm","target":"linux-aarch64","transcribe_cmake":"-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a"}'
+          )
+          selected=()
+          for row in "${rows[@]}"; do
+            if [[ "$row" == *'"target":"darwin-'* && "$MACOS_OPT_IN" != "true" ]]; then continue; fi
+            selected+=("$row")
+          done
+          include=$(IFS=,; printf '%s' "${selected[*]}")
+          echo "include={\"include\":[$include]}" >> "$GITHUB_OUTPUT"
+
   rust-platforms:
     # Builds the Rust library (and transcribe-cpp, the native speech engine) on the release targets the
     # Linux job does not cover, so a platform-only break shows up in CI instead of first at release time.
@@ -698,22 +747,12 @@ jobs:
     # crates, including the x86_64 profiler stub. App tests stay on Linux, except a platform-specific
     # unit subset and the release-profile real-audio smoke (as in the Linux job) on macOS,
     # Windows x64 and Linux arm64. The Linux arm64 row installs the same native packages as the Linux job.
+    # The Darwin rows arrive only when rust-platforms-matrix selects macOS (main push or manual opt-in).
     name: Rust clippy (${{ matrix.target }})
+    needs: rust-platforms-matrix
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # Apple silicon: the crate's build.rs already sets GGML_NATIVE=OFF on macOS.
-          - { os: macos-latest, target: darwin-aarch64, transcribe_cmake: '' }
-          # Intel Mac on its native runner, with the x86_64 SSE4.2/AVX/F16C floor.
-          - { os: macos-15-intel, target: darwin-x86_64, transcribe_cmake: '-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON' }
-          # Windows x64 on the release runner, with the baseline SSE4.2/AVX/F16C floor.
-          - { os: windows-2022, target: windows-x86_64, transcribe_cmake: '-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON' }
-          # Windows arm64 builds native (ggml refuses GGML_NATIVE=OFF with MSVC on ARM), as in release.yml:
-          # dotprod/i8mm from the runner, SVE and SME pinned off (platform.rs checks neither).
-          - { os: windows-11-arm, target: windows-aarch64, transcribe_cmake: '-DGGML_MACHINE_SUPPORTS_sve=OFF -DGGML_MACHINE_SUPPORTS_sme=OFF' }
-          # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
-          - { os: ubuntu-24.04-arm, target: linux-aarch64, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
+      matrix: ${{ fromJSON(needs.rust-platforms-matrix.outputs.include) }}
     runs-on: ${{ matrix.os }}
     # Leave time for Clippy before the longer macOS release smoke; Intel Mac needs
     # about 18 minutes of setup, Clippy and engine tests on top of its 300-minute smoke limit.

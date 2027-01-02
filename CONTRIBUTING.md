@@ -99,9 +99,13 @@ writes framed WebP images to `docs/screenshots/`.
 CI (`.github/workflows/ci.yml`) runs the typecheck and bundle (`npm run build`),
 the Node unit tests, release-script tests and website build on Linux;
 `cargo test --locked --lib` and Clippy on Linux, plus the release-profile
-real-audio smoke; the Panda Router ONNX parity tests on macOS; and Clippy
-across Apple silicon, Intel Mac, Windows x64, Windows arm64 and Linux arm64.
-Extended also runs npm lockfile and RustSec audits and the mobile dependency,
+real-audio smoke; and Clippy across Windows x64, Windows arm64 and Linux arm64.
+The Panda Router ONNX parity tests, computer-use tests and Apple silicon/Intel
+Mac Clippy rows are macOS-only: pushes to `main` run them for release
+qualification, and a manual `ci.yml` dispatch with `macos=true` runs them on any
+branch. Pull request runs and pushes to `base/development` skip them, and a
+skipped macOS job is not macOS validation (use a push to `main`, a manual
+dispatch or `release-smoke.yml` when that evidence is needed). Extended also runs npm lockfile and RustSec audits and the mobile dependency,
 Expo compatibility, typecheck, lint and test checks. CI does not run the
 Playwright suite or build installers, so run browser tests yourself for UI changes.
 

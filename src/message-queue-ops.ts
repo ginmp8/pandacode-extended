@@ -1,4 +1,5 @@
 import { call, webMode } from './bridge';
+import { readLinks, writeLink, type BtwLink } from './btw';
 import { errorText } from './error-text';
 import { onQueueReorder, type HoldReason, type QueuedMessage } from './message-queue';
 import { remoteStart } from './remote-target';
@@ -58,6 +59,8 @@ export interface QueueDeps {
   stream(id: string): { lastPromptAt?: number; startedAt: number; status: string };
   deleteStream(id: string): void;
   projectFileText(s: Session, path: string): Promise<string>;
+  btwMainOf(sideId: string): { main: Session; link: BtwLink } | undefined;
+  btwContext(main: Session, link: BtwLink): Promise<{ text: string; link: BtwLink } | undefined>;
   attachments: { contextFor(items: PromptAttachment[]): string; imageIds(items: PromptAttachment[]): string[] };
   noteQueueHold?(sessionId: string): void;
 }
@@ -385,10 +388,11 @@ export function createQueueOps(d: QueueDeps) {
     let sent: Message | undefined;
     try {
       const files = await Promise.all(paths.map(async path => { const content = await d.projectFileText(task, path); return `\n\nFile context: ${path}\n\`\`\`\n${content.slice(0, 32768)}\n\`\`\``; }));
-      // Queued delivery appends only attachment-derived context bound to the native receipt;
-      // /btw main-thread context is not natively linked to a queued receipt, so it is only
-      // added by direct sends.
-      const content = entry.text + files.join('') + d.attachments.contextFor(promptItems);
+      // Ordinary user queue entries keep their `/btw` main-thread context. Native receipt
+      // validation allows only the bounded marker-shaped `/btw` block for queue entries with
+      // no bot/channel owner; channel-owned deliveries reject any client `/btw` enrichment.
+      const btw = d.btwMainOf(task.id), context = btw ? await d.btwContext(btw.main, btw.link) : undefined;
+      const content = entry.text + files.join('') + d.attachments.contextFor(promptItems) + (context?.text ?? '');
       const sentAt = Date.now();
       task.lastPromptAt = sentAt; task.draft = false; d.pendingPromptActivity.set(task.id, sentAt);
       // Published: text typed since the message was queued is the thread's own now, not its project's New task text.
@@ -401,6 +405,8 @@ export function createQueueOps(d: QueueDeps) {
       // queued attachments cannot carry a moodboard kind, so this stays empty. Native receipt
       // validation still binds and checks moodboard kinds/ids if a taken payload has them.
       await call(teams.get(task.id) && !task.remoteDevice ? 'architect_start' : 'send_message', { sessionId: task.id, text: content, imageIds: d.attachments.imageIds(promptItems), moodboardIds: [], ...(entry.id ? { queueEntryId: entry.id } : {}), ...(entry.takeDigest ? { queueEntryDigest: entry.takeDigest } : {}), ...origin });
+      // Recorded once the delivery succeeded, unless a New side thread replaced the link meanwhile.
+      if (btw && context && readLinks(localStorage)[btw.main.id]?.sideId === task.id) writeLink(localStorage, btw.main.id, { ...readLinks(localStorage)[btw.main.id], seenId: context.link.seenId });
     } catch (error) {
       // Put it back at the front and hold, so nothing is lost or sent out of order.
       setQueueHold(task.id, 'failed');

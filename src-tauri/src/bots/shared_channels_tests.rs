@@ -1678,6 +1678,35 @@ fn canonical_path_context_is_native_bound_and_rejects_altered_or_btw_enrichment(
 }
 
 #[test]
+fn ordinary_queue_entry_accepts_bounded_btw_context_without_promotion() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158sbtw-project','Project','/p158sbtw');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158sbtw-target','p158sbtw-project','Side','claude','default','ask','idle',1,1);
+    "#).unwrap();
+    let entry = message_queue::add(&store, "p158sbtw-target", "side follow-up", &serde_json::json!([])).unwrap();
+    let taken = message_queue::take(&store, &entry.id).unwrap();
+    let digest = crate::turn_origin::entry_digest(&taken.text, &taken.attachments);
+    let btw = concat!(
+        "\n\nMain thread context: \"Main\" (running). You are a side thread opened with /btw beside it; ",
+        "the main thread keeps working on its own, so answer here and leave its work alone unless asked.",
+        "\n\nNew in the main thread since your last message:\n\nUser: fresh news"
+    );
+    let delivered = format!("{}{}", taken.text, btw);
+    assert_eq!(
+        promote_webview_taken_entry(&store, "p158sbtw-target", &taken.id, &delivered, digest, &[], &[]).unwrap(),
+        None,
+    );
+    assert_eq!(message_queue::deliveries("p158sbtw-target"), 1);
+    assert_eq!(
+        store.db.query_row("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [taken.id.as_str()], |row| row.get::<_, i64>(0)).unwrap(),
+        0,
+    );
+    crate::turn_origin::forget_session("p158sbtw-target");
+}
+
+#[test]
 fn nested_stop_rollback_preserves_running_failover_and_delivery_count() {
     let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let target = format!("p158b-target-{}", crate::storage::id());

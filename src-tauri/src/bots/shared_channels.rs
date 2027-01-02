@@ -2473,8 +2473,14 @@ fn promote_queued_entry_with_receipt(
                 let root = root.as_ref()?;
                 crate::workspace::read_file(root, path.to_owned()).ok()
             };
-            crate::turn_origin::taken_receipt_matches_with_paths(
-                session_id, queue_message_id, digest, text, images, moodboards, &mut read_path_content,
+            let side_context = if owner.is_some() {
+                crate::turn_origin::QueuedSideContext::ChannelOwned
+            } else {
+                crate::turn_origin::QueuedSideContext::Ordinary
+            };
+            crate::turn_origin::taken_receipt_matches_with_context(
+                session_id, queue_message_id, digest, text, images, moodboards, side_context,
+                &mut read_path_content,
             )
         }
         None => crate::turn_origin::native_taken_receipt_matches(

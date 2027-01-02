@@ -560,6 +560,71 @@ export function createLazyFileMentions(report: (error: unknown) => void) {
   return { loadFileMentions, mountFileMentions: mount };
 }
 
+/* Magic Prompts picker (src/magic-prompts.ts): loads only when the composer's Prompts button is used.
+ * Mounting returns a lightweight handle until then; nothing is imported or attached until open/toggle. */
+type MagicPromptsModule = typeof import('./magic-prompts');
+type MagicPromptPicker = ReturnType<MagicPromptsModule['mountMagicPrompts']>;
+export function createLazyMagicPrompts(report: (error: unknown) => void) {
+  let mod: MagicPromptsModule | undefined;
+  const loadMagicPrompts = lazyModule(() => import('./magic-prompts').then(module => { mod = module; return module; }));
+  const discover = (...args: Parameters<MagicPromptsModule['discoverMagicPrompts']>): ReturnType<MagicPromptsModule['discoverMagicPrompts']> =>
+    loadMagicPrompts().then(module => module.discoverMagicPrompts(...args));
+  const mount = (
+    textarea: HTMLTextAreaElement,
+    options: Parameters<MagicPromptsModule['mountMagicPrompts']>[1],
+  ): MagicPromptPicker => {
+    if (mod) return mod.mountMagicPrompts(textarea, options);
+    let inner: MagicPromptPicker | undefined;
+    let disposed = false, wantOpen = false;
+    let pending: Promise<MagicPromptPicker | undefined> | undefined;
+    const ensure = (): Promise<MagicPromptPicker | undefined> => {
+      if (disposed || !textarea.isConnected) return Promise.resolve(undefined);
+      if (inner) return Promise.resolve(inner);
+      pending ??= loadMagicPrompts().then(module => {
+        pending = undefined;
+        if (disposed || !textarea.isConnected) return undefined;
+        inner = module.mountMagicPrompts(textarea, options);
+        return inner;
+      }, error => {
+        pending = undefined;
+        wantOpen = false;
+        report(error);
+        return undefined;
+      });
+      return pending;
+    };
+    const requestOpen = (): void => {
+      void ensure().then(picker => {
+        if (!picker || disposed) { if (!disposed) wantOpen = false; return; }
+        if (!wantOpen) return;
+        wantOpen = false;
+        picker.open();
+      });
+    };
+    return {
+      open: () => {
+        if (disposed) return;
+        if (inner) { inner.open(); return; }
+        if (pending) { wantOpen = true; return; }
+        wantOpen = true;
+        requestOpen();
+      },
+      close: () => { wantOpen = false; inner?.close(); },
+      toggle: () => {
+        if (disposed) return;
+        if (inner) { inner.toggle(); return; }
+        if (pending) { wantOpen = !wantOpen; return; }
+        wantOpen = !wantOpen;
+        if (wantOpen) requestOpen();
+      },
+      refresh: (force?: boolean) => { inner?.refresh(force); },
+      isOpen: () => inner?.isOpen() ?? false,
+      dispose: () => { disposed = true; wantOpen = false; inner?.dispose(); inner = undefined; },
+    };
+  };
+  return { loadMagicPrompts, mountMagicPrompts: mount, discoverMagicPrompts: discover };
+}
+
 /* Slash-command picker (src/slash-commands.ts): loads after first paint or on first `/` typed in a composer. */
 type SlashCommandsModule = typeof import('./slash-commands');
 type SlashPicker = ReturnType<SlashCommandsModule['mountSlashCommands']>;

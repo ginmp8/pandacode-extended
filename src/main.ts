@@ -175,6 +175,7 @@ import type { SlashCommand } from './slash-commands';
 /** Matches skill-manager-model.ts `SKILLS_CHANGED_EVENT` without pulling that module into startup. */
 const SKILLS_CHANGED_EVENT = 'pandacode:skill-manager-changed';
 import type { MentionEntry } from './file-mentions';
+import type { MagicPromptCatalog, MagicPromptsHandle } from './magic-prompts';
 import { useComputerTrace } from './tool-trace-summary';
 import { computerTraceReady } from './tool-trace-pandacode-catalog';
 import { holdsComputerCall } from './computer-calls';
@@ -228,7 +229,7 @@ import { applyRestoredDraft } from './composer-restore';
 import { errorText } from './error-text';
 import { escapeClosesToast, globalErrorText, isBenignGlobalError, nextToastCount, queueToast, shouldShowGlobalError, shouldToastLiveError, toastTitle, type ToastTone } from './toast-model';
 import { DISMISS_BATCH, dismissJournal, errorKey, errorText as errorRowText, foldErrorTurns, retryErrorId, hiddenRunErrors, parseDismissJournal, errorSummary, groupErrors, parseTurnFailure, savedErrorId, shouldAnnounce, stripErrorPrefix, turnFailureOfData, type ErrorGroup, type RunHide, type ShownTurn, type TurnFailure } from './thread-errors';
-import { createLazyAgentInput, createLazyBotThread, createLazyBtwPanel, createLazyCommandCenter, createLazyCouncil, createLazyCrashRecovery, createLazyDesignHost, createLazyDesignMode, createLazyFileMentions, createLazyFileTabs, createLazyGithub, createLazyOrchestration, createLazyPullView, createLazySearchPanel, createLazySlashCommands, createLazySubagents, createLazyTerminalPanel, createLazyTokenSaver, createLazyVoiceDictation, createLazyWakeups, createLazyWorktrees, featureUnavailable, lazyModule, lazySky, skyFailed } from './lazy-features';
+import { createLazyAgentInput, createLazyBotThread, createLazyBtwPanel, createLazyCommandCenter, createLazyCouncil, createLazyCrashRecovery, createLazyDesignHost, createLazyDesignMode, createLazyFileMentions, createLazyFileTabs, createLazyGithub, createLazyMagicPrompts, createLazyOrchestration, createLazyPullView, createLazySearchPanel, createLazySlashCommands, createLazySubagents, createLazyTerminalPanel, createLazyTokenSaver, createLazyVoiceDictation, createLazyWakeups, createLazyWorktrees, featureUnavailable, lazyModule, lazySky, skyFailed } from './lazy-features';
 
 bootMark('main-eval');
 const { loadOrchestration, decorateTranscript, syncOrchestration, lineageSource } = createLazyOrchestration();
@@ -332,6 +333,7 @@ const configuringSession = (id: string): boolean => taskBusyConfiguring(id) || p
 const modelCatalogs = new Map<ProviderId, { expires: number; pending: Promise<ProviderModel[]> }>();
 let slashPicker: ReturnType<typeof mountSlashCommands> | undefined;
 let fileMentionPicker: ReturnType<typeof mountFileMentions> | undefined;
+let magicPromptPicker: MagicPromptsHandle | undefined;
 let boardMentionPicker: ReturnType<typeof mountFileMentions> | undefined;
 let modelPickerCleanup: (ReturnType<typeof import('./model-picker').openModelPicker> & { taskId?: string }) | undefined;
 let projectPickerCleanup: (() => void) | undefined;
@@ -1120,6 +1122,7 @@ function parseDesignDocTabStamp(raw: unknown): { checkoutId: string; modified: n
 }
 const { loadSlashCommands, mountSlashCommands } = createLazySlashCommands(report);
 const { loadFileMentions, mountFileMentions } = createLazyFileMentions(report);
+const { mountMagicPrompts, discoverMagicPrompts } = createLazyMagicPrompts(report);
 const { createAgentInput, readAgentImageCheckout } = createLazyAgentInput(report);
 const fileTabs = createLazyFileTabs({
   call: async <T>(command: string, args?: Record<string, unknown>) => {
@@ -5550,7 +5553,7 @@ function composerToolbarHtml({ tools, context }: ComposerToolbar): string {
 }
 function composerToolbarContents(s: Session, modelLocked: boolean, modeLocked: boolean): ComposerToolbar {
   return {
-    tools: `<div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, modeLocked, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}${designModeAvailable(s) ? designMode.button(s.id) : ''}</div>`,
+    tools: `<div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, modeLocked, true)}${teamButton(s)}${button('magic-prompts', 'Magic Prompts', 'spark', '', 'type="button" aria-haspopup="dialog" aria-expanded="false"')}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}${designModeAvailable(s) ? designMode.button(s.id) : ''}</div>`,
     context: `${contextReadoutHtml(s)}${contextBarHtml(s, newTaskView())}`,
   };
 }
@@ -5633,6 +5636,7 @@ function renderComposer(): void {
   goalBanner.update(session()?.goalState ?? null);
   slashPicker?.dispose(); slashPicker = undefined;
   fileMentionPicker?.dispose(); fileMentionPicker = undefined;
+  magicPromptPicker?.dispose(); magicPromptPicker = undefined;
   closeContentMenus();
   if (bootPrompt.keepFor(session()?.id)) return;
   composerToolChanges.disconnect(); lastComposerTools = undefined;
@@ -5814,6 +5818,20 @@ function renderComposer(): void {
       },
       apps: () => computerUseHost && localTask(s),
       select: () => state.drafts.set(s.id, prompt.value),
+    });
+    magicPromptPicker = mountMagicPrompts(prompt, {
+      contextKey: () => `${s.projectId}:${state.sessionId}:${workspacePath()}:${s.remoteDevice?.id ?? ''}`,
+      discover: (): Promise<MagicPromptCatalog> => {
+        if (isPendingDraft(s.id)) return Promise.resolve({ prompts: [], warnings: [] });
+        const mentionSessionId = s.remoteDevice || isPendingDraft(s.id) ? undefined : s.id;
+        const route = { projectId: s.projectId, ...(mentionSessionId ? { sessionId: mentionSessionId } : {}) };
+        return discoverMagicPrompts({
+          list: dir => call<FileEntry[]>('list_files', { ...route, path: dir }),
+          read: path => call<string>('read_file', { ...route, path }),
+        });
+      },
+      notify: (message, undo) => notify(message, undo),
+      onDraftChange: () => state.drafts.set(s.id, prompt.value),
     });
   }
   if (voiceDetailsState) {
@@ -10047,6 +10065,7 @@ const pendingDrafts = createPendingDrafts({
   resetView: () => {
     slashPicker?.dispose(); slashPicker = undefined;
     fileMentionPicker?.dispose(); fileMentionPicker = undefined;
+    magicPromptPicker?.dispose(); magicPromptPicker = undefined;
     closeContentMenus();
     transcriptRows = undefined;
     releaseTranscriptHold(transcriptScroller, false);
@@ -12045,7 +12064,7 @@ async function toggleTerminal(): Promise<void> {
 }
 
 const draftHydrationActions = new Set([
-  'change-task-project', 'mode', 'team-menu', 'architect-setup', 'token-saver', 'council', 'design-mode',
+  'change-task-project', 'mode', 'team-menu', 'architect-setup', 'magic-prompts', 'token-saver', 'council', 'design-mode',
   'branch-menu', 'worktree', 'computer-menu', 'remote-choose-computer', 'bot-task-menu', 'task-menu', 'delete-task', 'wake-later',
 ]);
 async function action(name: string, element: HTMLElement): Promise<void> {
@@ -12267,6 +12286,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'tab-design': design.cancelColdOpen('switch'); openInspectorTab('design'); break;
     case 'deploy': await showDeploy(element); break;
     case 'tab-simulator': case 'simulator': if (name === 'simulator' && state.inspector && state.inspectorTab === 'simulator' && !inspectorSuppressed) { design.cancelColdOpen('switch'); state.inspectorTab = 'changes'; renderInspector(); } else openInspectorTab('simulator'); break;
+    case 'magic-prompts': magicPromptPicker?.toggle(); break;
     case 'token-saver': if (!isPendingDraft(state.sessionId)) tokenSaver.open(element, state.sessionId); break;
     case 'council': if (!isPendingDraft(state.sessionId) && element.getAttribute('aria-disabled') !== 'true') council.open(element, state.sessionId, element.dataset.councilFocus === 'target' || element.dataset.councilFocus === 'maxRounds' ? element.dataset.councilFocus : undefined); break;
     case 'council-keep-fixing': case 'council-accept': if (!isPendingDraft(state.sessionId) && element.closest<HTMLElement>('.council-strip')?.dataset.sessionId === state.sessionId) await council.act(state.sessionId, name === 'council-accept' ? 'accept' : 'keep', element); break;

@@ -115,6 +115,49 @@ fn read_bounded_objective(path: &std::path::Path) -> Result<String, String> {
     Ok(objective.to_owned())
 }
 
+/// What a `serve` startup plan allows: Connect hosting is only enabled by a Connect-only
+/// invocation, never by a web-only `--port` one.
+#[derive(Debug, PartialEq, Eq)]
+struct ServePlan {
+    enable_connect: bool,
+}
+
+/// Decides `serve` startup from the facts read before any state mutation. A web-only
+/// invocation never validates or changes Connect; it requires the hidden `main` webview.
+/// A Connect-only invocation keeps requiring configuration and sign-in.
+fn serve_plan(
+    web: bool,
+    main_webview_present: bool,
+    connect_configured: bool,
+    connect_signed_in: bool,
+    host_enabled: bool,
+    connection_enabled: bool,
+) -> Result<ServePlan, String> {
+    if web {
+        if !main_webview_present {
+            return Err(
+                "The hidden main webview is missing, so the PandaCode web UI cannot start.".into(),
+            );
+        }
+        return Ok(ServePlan { enable_connect: false });
+    }
+    if !connect_configured {
+        return Err(
+            "Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).".into(),
+        );
+    }
+    if !connect_signed_in {
+        return Err(
+            "This server is not signed in to PandaCode Connect. Run: pandacode serve --sign-in".into(),
+        );
+    }
+    Ok(ServePlan {
+        enable_connect: connect_configured
+            && connect_signed_in
+            && (!host_enabled || !connection_enabled),
+    })
+}
+
 // Reject unsupported commands before storage or provider initialization.
 fn validate_host_command(command: &Command) -> Result<(), String> {
     match command {
@@ -933,29 +976,42 @@ fn start(app: &tauri::AppHandle, dir: &std::path::Path, command: Command, import
             });
         }
         Command::Serve { web } => {
-            let connect = crate::remote::configured() && crate::remote::signed_in(dir);
-            if web.is_none() {
-                if !crate::remote::configured() {
-                    eprintln!("Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).");
+            // Decide everything before --import-bots or any other state mutation.
+            let plan = match serve_plan(
+                web.is_some(),
+                app.get_webview_window("main").is_some(),
+                crate::remote::configured(),
+                crate::remote::signed_in(dir),
+                crate::remote::host_enabled(dir),
+                crate::remote::connection_enabled(dir),
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    eprintln!("{error}");
                     std::process::exit(1)
                 }
-                if !crate::remote::signed_in(dir) {
-                    eprintln!("This server is not signed in to PandaCode Connect. Run: pandacode serve --sign-in");
-                    std::process::exit(1)
-                }
-            }
+            };
             if let Some(path) = import {
                 crate::headless_bots::run_import(app, &path);
             }
             if let Some(web) = web {
                 match crate::web_server::start_from_cli(app, web.port, web.host, &web.allowed_hosts) {
                     Ok(status) => crate::web_server::print_start_notice(&status, web.host),
-                    Err(error) => eprintln!("PandaCode web UI could not start: {error}"),
+                    Err(error) => {
+                        eprintln!("PandaCode web UI could not start: {error}");
+                        if let Some(server) = app.try_state::<crate::web_server::WebServer>() {
+                            server.shutdown();
+                        }
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.close();
+                        }
+                        std::process::exit(1)
+                    }
                 }
             }
-            // With Connect configured and signed in, serve flips the host switch if a saved
-            // sign-in left it off. A web-only invocation never requires or changes Connect.
-            if connect && (!crate::remote::host_enabled(dir) || !crate::remote::connection_enabled(dir)) {
+            // With Connect configured and signed in, a Connect-only serve flips the host switch
+            // if a saved sign-in left it off. A web-only invocation never changes Connect.
+            if plan.enable_connect {
                 if let Err(error) = crate::remote::headless_set_host_enabled(dir, true) {
                     eprintln!("Could not enable hosting: {error}");
                     std::process::exit(1)
@@ -2327,6 +2383,50 @@ mod tests {
     /// The command half of a parse, for tests that don't care about the import path.
     fn parsed(flags: &str) -> Result<Command, String> {
         parse(&argv(flags)).map(|(command, _)| command)
+    }
+
+    #[test]
+    fn serve_plan_web_only_never_enables_or_requires_connect() {
+        assert_eq!(
+            serve_plan(true, true, true, true, false, false),
+            Ok(ServePlan { enable_connect: false }),
+        );
+        assert_eq!(
+            serve_plan(true, true, false, false, false, false),
+            Ok(ServePlan { enable_connect: false }),
+        );
+    }
+
+    #[test]
+    fn serve_plan_web_only_requires_hidden_main_webview() {
+        let error = serve_plan(true, false, false, false, false, false).unwrap_err();
+        assert!(error.contains("main webview"), "{error}");
+    }
+
+    #[test]
+    fn serve_plan_connect_only_enables_hosting_only_when_needed() {
+        for (host_enabled, connection_enabled) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(
+                serve_plan(false, false, true, true, host_enabled, connection_enabled),
+                Ok(ServePlan { enable_connect: true }),
+            );
+        }
+        assert_eq!(
+            serve_plan(false, false, true, true, true, true),
+            Ok(ServePlan { enable_connect: false }),
+        );
+    }
+
+    #[test]
+    fn serve_plan_connect_only_keeps_configuration_and_sign_in_errors() {
+        assert_eq!(
+            serve_plan(false, false, false, false, false, false),
+            Err("Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).".into()),
+        );
+        assert_eq!(
+            serve_plan(false, false, true, false, false, false),
+            Err("This server is not signed in to PandaCode Connect. Run: pandacode serve --sign-in".into()),
+        );
     }
 
     #[test]

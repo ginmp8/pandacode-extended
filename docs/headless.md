@@ -12,9 +12,13 @@ Nothing changes for the desktop app. `pandacode` with no arguments is the ordina
 `pandacode serve …` is the host. A host can serve Connect clients (when signed in), a local
 web UI in any browser (`--port`, see [Local web UI](#local-web-ui---port)), or both.
 
-When signed in, an explicit `serve` invocation enables Connect and hosting even if the
-saved desktop Connect switch was off. Web-only serving without a Connect sign-in remains
-available.
+When signed in, an explicit Connect-only `serve` invocation (without `--port`) enables
+Connect and hosting even if the saved desktop Connect switch was off. A web-only
+`serve --port` invocation never requires or changes PandaCode Connect hosting, even when
+Connect is configured and signed in. If the web listener cannot start or the hidden main
+webview is missing, serve fails closed: it prints a clear error, cleans up (stopping any
+web listener and closing the hidden webview), and exits nonzero — no leftover listener and
+no ghost Connect host.
 
 ## SuperAgent is desktop-only
 
@@ -215,9 +219,13 @@ http://127.0.0.1:8787/#token=<token>
 
 Open that URL in a browser to get the full PandaCode UI, driving the same tasks, queue and
 providers as the host. It works on its own, with no PandaCode Connect configuration or
-sign-in required. When Connect is configured and signed in, Connect hosting runs alongside
-it. On a headless host the `main` webview stays hidden and blank (`about:blank`) because the
-web API replays its commands through it; a plain `serve` still closes that window.
+sign-in required, and a web-only `serve --port` invocation never requires or changes
+PandaCode Connect hosting. When Connect hosting is already enabled and signed in, it runs
+alongside it. If the web listener cannot start or the hidden `main` webview is missing,
+serve fails closed with a clear error and a nonzero exit after cleanup (no leftover
+listener and no ghost host). On a headless host the `main` webview stays hidden and blank
+(`about:blank`) because the web API replays its commands through it; a plain `serve` still
+closes that window.
 
 - `--host <ADDR>` (or `--web-host <ADDR>`) picks the bind address (default `127.0.0.1`).
   The recommended way to reach a server's web UI from another machine is to keep the

@@ -1,0 +1,4 @@
+.cleanup-review { max-height: 45vh; overflow: auto; overflow-wrap: anywhere; }
+.cleanup-review details { margin: 4px; padding: 12px; }
+.cleanup-review summary { cursor: pointer; }
+.cleanup-review code { white-space: normal; }

@@ -942,6 +942,16 @@ test.describe('web mode', () => {
     await expect(page.locator('#swap-modal')).toContainText('Second modal');
   });
 
+  test('project cleanup is desktop only', async ({ page }) => {
+    const web = await openWebMode(page);
+    const labels = await projectMenuItems(page);
+    expect(labels.some(label => /Preview project cleanup/.test(label))).toBe(false);
+    await page.locator('.task-item.selected').click({ button: 'right' });
+    await expect(page.getByRole('menuitem', { name: /Rename/ })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: /Preview project cleanup/ })).toHaveCount(0);
+    expect(web.commands).not.toContain('worktree_cleanup_preview');
+  });
+
   test('the project menu has no Reveal in a browser tab', async ({ page }) => {
     await openWebMode(page);
     const labels = await projectMenuItems(page);
@@ -999,6 +1009,7 @@ test.describe('desktop (preview) control', () => {
     await page.goto('/');
     await page.locator('#navigation .task-item').first().waitFor();
     const labels = await projectMenuItems(page);
+    expect(labels.some(label => /Preview project cleanup/.test(label))).toBe(true);
     expect(labels.some(label => /Reveal in Finder|Show in Explorer|Open folder/.test(label))).toBe(true);
     const before = await selected(page).getAttribute('data-id');
     const other = await page.locator('#navigation .task-item').evaluateAll((rows, current) =>

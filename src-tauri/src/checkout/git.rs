@@ -143,6 +143,15 @@ impl GitCheckout {
         self.common.as_ref().unwrap_or(&self.dir)
     }
 
+    /// Inspect only this verified linked registration's lock marker, without
+    /// reading its description or probing any other worktree.
+    pub(crate) fn worktree_locked(&self) -> Option<bool> {
+        if !self.linked { return None; }
+        if self.dir.git_entry_missing("locked") { Some(false) }
+        else if self.dir.open_git_file("locked").is_some() { Some(true) }
+        else { None }
+    }
+
     /// Bind Git to the opened worktree and explicitly select the verified
     /// metadata directories. Git must never rediscover a repo via a gitfile
     /// or by walking up through the checkout's parents.

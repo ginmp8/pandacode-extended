@@ -1,4 +1,5 @@
 use serde::Serialize;
+pub(crate) mod cleanup;
 mod file_search;
 mod repo_engine;
 mod text_search;
@@ -1230,6 +1231,12 @@ impl Gate {
         untrusted_inspection_args(root).map(Gate::Closed)
     }
 
+    /// Strictly local read with a shared deadline for the cleanup preview, including config reads.
+    fn read_before(root: &Path, deadline: Instant) -> Result<Gate, String> {
+        let listings = local_config_listings_before(root, Some(deadline))?;
+        untrusted_inspection_args_from(&listings).map(Gate::Closed)
+    }
+
     /// For an operation that changes the checkout: [`refuse_untrusted_programs`] first (every
     /// local config key on the allowlist, no submodules), then submodules skipped.
     /// `action` names what the phone asked for in the refusal ("stage files", "push"…).
@@ -1433,12 +1440,34 @@ fn program_config_keys(listing: &[u8]) -> Vec<String> {
 /// The checkout's own config entries (repository and worktree files; includes are not
 /// followed, and any `include.*` key refuses anyway), as `git config --null --list` bytes.
 fn local_config_listings(root: &Path) -> Result<Vec<Vec<u8>>, String> {
+    local_config_listings_before(root, None)
+}
+
+fn remaining_inspection_time(deadline: Instant) -> Result<Duration, String> {
+    deadline.checked_duration_since(Instant::now()).filter(|time| !time.is_zero())
+        .map(|time| time.min(Duration::from_secs(30)))
+        .ok_or_else(|| "Inspection budget exhausted".into())
+}
+
+fn local_config_listings_before(root: &Path, deadline: Option<Instant>) -> Result<Vec<Vec<u8>>, String> {
     const LIMIT: usize = 256 * 1024;
     let mut listings = Vec::new();
     for scope in ["--local", "--worktree"] {
-        let output = run_git(root, &["config", scope, "--null", "--list"], LIMIT, false)?;
+        let output = match deadline {
+            Some(deadline) => run_git_with(root, &["config", scope, "--null", "--no-includes", "--list"], LIMIT, false, Untrusted::Local, remaining_inspection_time(deadline)?)?,
+            None => run_git(root, &["config", scope, "--null", "--list"], LIMIT, false)?,
+        };
         // --worktree fails without extensions.worktreeConfig in a linked worktree: nothing to read.
         // --local exits 1 with no entries only when the file is empty or missing.
+        if deadline.is_some() {
+            let absent_worktree_config = scope == "--worktree" && output.status.code() == Some(128)
+                && output.stderr.bytes.starts_with(b"fatal: --worktree cannot be used with multiple working trees unless");
+            if absent_worktree_config && !output.stderr.truncated && output.stdout.bytes.is_empty() { continue; }
+            if !output.status.success() || output.stdout.truncated || output.stderr.truncated || !output.stderr.bytes.is_empty()
+                || (!output.stdout.bytes.is_empty() && !output.stdout.bytes.ends_with(&[0]))
+                || std::str::from_utf8(&output.stdout.bytes).is_err()
+            { return Err("Incomplete config".into()); }
+        }
         if !output.status.success() {
             if scope == "--local" && !output.stdout.bytes.is_empty() {
                 return Err("Could not read this repository's git config.".into());
@@ -1486,6 +1515,10 @@ pub fn refuse_repo_config_programs_for(root: &Path, action: &str) -> Result<(), 
 /// Refuses a config that includes other files: their filters are not in the local listing.
 fn untrusted_inspection_args(root: &Path) -> Result<Vec<String>, String> {
     let listings = local_config_listings(root)?;
+    untrusted_inspection_args_from(&listings)
+}
+
+fn untrusted_inspection_args_from(listings: &[Vec<u8>]) -> Result<Vec<String>, String> {
     let entries: Vec<String> = listings.iter().flat_map(|listing| String::from_utf8_lossy(listing).split('\0').map(str::to_owned).collect::<Vec<_>>()).collect();
     if entries.iter().any(|entry| config_entry_includes(entry)) {
         return Err(INCLUDES_REFUSED.into());
@@ -1774,39 +1807,44 @@ fn with_verified_git<T>(
     root: &Path,
     action: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    use crate::checkout::{in_checkout, open_checkout_dir, resolve_git_checkout, with_any_mount};
+    crate::checkout::with_any_mount(|| with_verified_git_in_scope(root, action))
+}
 
-    with_any_mount(|| {
-        // A folder without its own `.git` is not a repository root, whatever Git would
-        // discover above it: say so before the checkout pin can report anything else.
-        if fs::symlink_metadata(root.join(".git")).is_err() {
-            return Err(NOT_REPOSITORY_ROOT.into());
+/// Same verified binding without widening the caller's mount policy.
+fn with_verified_git_in_scope<T>(
+    root: &Path,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    use crate::checkout::{in_checkout, open_checkout_dir, resolve_git_checkout};
+    // A folder without its own `.git` is not a repository root, whatever Git would
+    // discover above it: say so before the checkout pin can report anything else.
+    if fs::symlink_metadata(root.join(".git")).is_err() {
+        return Err(NOT_REPOSITORY_ROOT.into());
+    }
+    let execution = in_checkout(root, |locked| {
+        let checkout = open_checkout_dir(root).map_err(|_| GIT_CHECKOUT_CHANGED)?;
+        if !checkout.identity().same_directory(&locked.identity()) {
+            return Err(GIT_CHECKOUT_CHANGED.into());
         }
-        let execution = in_checkout(root, |locked| {
-            let checkout = open_checkout_dir(root).map_err(|_| GIT_CHECKOUT_CHANGED)?;
-            if !checkout.identity().same_directory(&locked.identity()) {
-                return Err(GIT_CHECKOUT_CHANGED.into());
-            }
-            let git = resolve_git_checkout(&checkout).ok_or(GIT_CHECKOUT_CHANGED)?;
-            Ok(GitExecution {
-                root: root.to_owned(),
-                #[cfg(unix)]
-                program: verified_git_program()?,
-                checkout,
-                git,
-            })
+        let git = resolve_git_checkout(&checkout).ok_or(GIT_CHECKOUT_CHANGED)?;
+        Ok(GitExecution {
+            root: root.to_owned(),
+            #[cfg(unix)]
+            program: verified_git_program()?,
+            checkout,
+            git,
         })
-        .map_err(git_checkout_error)?;
-        GIT_EXECUTIONS.with_borrow_mut(|stack| stack.push(execution));
-        struct Guard;
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                GIT_EXECUTIONS.with_borrow_mut(|stack| stack.pop());
-            }
-        }
-        let _guard = Guard;
-        action()
     })
+    .map_err(git_checkout_error)?;
+    GIT_EXECUTIONS.with_borrow_mut(|stack| stack.push(execution));
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            GIT_EXECUTIONS.with_borrow_mut(|stack| stack.pop());
+        }
+    }
+    let _guard = Guard;
+    action()
 }
 
 #[cfg(unix)]
@@ -7794,7 +7832,7 @@ mod tests {
 
     /// Runs `body` with `vars` added to every Git call `run_git_with` makes on this thread.
     #[cfg_attr(not(unix), allow(dead_code))] // used by the Unix-only lazy-fetch tests
-    fn with_test_env<T>(vars: &[(&str, &str)], body: impl FnOnce() -> T) -> T {
+    pub(super) fn with_test_env<T>(vars: &[(&str, &str)], body: impl FnOnce() -> T) -> T {
         TEST_ENV.with(|env| *env.borrow_mut() = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
         let result = body();
         TEST_ENV.with(|env| env.borrow_mut().clear());

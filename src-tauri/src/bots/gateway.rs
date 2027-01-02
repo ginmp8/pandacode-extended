@@ -1083,8 +1083,9 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
                     Err(lost) => eprintln!("bot {}: queued message lost after failed launch: {lost}", bot.id),
                 }
                 if let Some(request) = &delivery {
+                    let queue_binding = restored.then_some(entry.id.as_str());
                     if let Err(rollback) = super::shared_channels::rollback_promotion(
-                        &store, session_id, Some(&entry.id), request,
+                        &store, session_id, queue_binding, request,
                     ) {
                         eprintln!("bot {}: could not restore bot request after failed launch: {rollback}", bot.id);
                     }

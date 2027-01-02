@@ -313,11 +313,14 @@ fn forget_queue_owner(store: &Store, queue_message_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct QueuedOwnerId { id: String }
+
 /// Resolve queued entries by durable producer identity. Without an exact identity row a
 /// content match is ambiguous and must fail closed before any mutation.
 fn owned_queue_entry_ids(
     store: &Store, owner: &Running, session_id: &str, matches: impl Fn(&str) -> bool,
-) -> Result<Vec<String>> {
+) -> Result<Vec<QueuedOwnerId>> {
     let (kind, request_id) = owner.owner_identity();
     let queued: Vec<(String, String)> = {
         let mut statement = store.db
@@ -327,7 +330,7 @@ fn owned_queue_entry_ids(
             .map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
-    let owned: Vec<String> = {
+    let owned: Vec<QueuedOwnerId> = {
         let mut statement = store.db
             .prepare_cached(
                 "SELECT o.queue_message_id FROM extended_bot_queue_owners o
@@ -336,7 +339,9 @@ fn owned_queue_entry_ids(
                  ORDER BY q.position,q.created_at",
             )
             .map_err(|e| e.to_string())?;
-        let rows = statement.query_map(params![kind, request_id, session_id], |row| row.get(0))
+        let rows = statement.query_map(params![kind, request_id, session_id], |row| {
+            Ok(QueuedOwnerId { id: row.get(0)? })
+        })
             .map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
     };
@@ -539,9 +544,9 @@ pub(crate) fn delete_permanently(store: &Store, id: &str) -> Result<()> {
             )?;
             owned_queue.extend(ids);
         }
-        for queued_id in &owned_queue {
-            forget_queue_owner(store, queued_id)?;
-            store.db.execute("DELETE FROM queued_messages WHERE id=?1", [queued_id])
+        for queued in &owned_queue {
+            forget_queue_owner(store, &queued.id)?;
+            store.db.execute("DELETE FROM queued_messages WHERE id=?1", [&queued.id])
                 .map_err(|e| e.to_string())?;
         }
         let direct_cleanup = format!("{CHANNEL_DIRECT_CLOSURE_CTE}
@@ -1394,9 +1399,9 @@ async fn cancel_channel_handover(
                 &store, &request, session_id,
                 |content| prompt_matches(content, &prefix, text),
             )?;
-            for queued_id in queued_ids {
-                forget_queue_owner(&store, &queued_id)?;
-                message_queue::remove_delivered(&store, &queued_id)?;
+            for queued in queued_ids {
+                forget_queue_owner(&store, &queued.id)?;
+                message_queue::remove_delivered(&store, &queued.id)?;
             }
             if request_is_active(session_id, &request, durable) {
                 if running {
@@ -1492,9 +1497,9 @@ async fn cancel_direct_handover(
                 &store, &request, session_id,
                 |content| direct_prompt_matches(content, source_name, text),
             )?;
-            for queued_id in queued_ids {
-                forget_queue_owner(&store, &queued_id)?;
-                message_queue::remove_delivered(&store, &queued_id)?;
+            for queued in queued_ids {
+                forget_queue_owner(&store, &queued.id)?;
+                message_queue::remove_delivered(&store, &queued.id)?;
             }
             if request_is_active(session_id, &request, durable) {
                 if running {
@@ -1892,6 +1897,29 @@ pub(super) async fn publish_post_acceptance_issue(app: &tauri::AppHandle, delive
     let _=app.emit("bot-shared-channel-changed",serde_json::json!({}));
 }
 
+/// Atomically settle one direct bot request only while that exact record is in progress.
+pub(super) fn settle_direct_message(
+    store: &Store, id: &str, successful: bool, reply: &str,
+) -> Result<(bool, String)> {
+    let result = if !successful {
+        "I couldn't finish that message. Check PandaCode for details.".to_owned()
+    } else if reply.trim().is_empty() {
+        "The bot finished without a text reply.".to_owned()
+    } else {
+        reply.trim().to_owned()
+    };
+    let status = if successful { "completed" } else { "failed" };
+    let changed = store.db.execute(
+        "UPDATE bot_messages SET status=?2,result=?3,updated_at=?4 WHERE id=?1 AND status='in_progress'",
+        params![id, status, result, crate::storage::now()],
+    ).map_err(|e| e.to_string())?;
+    let routed: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM extended_bot_direct_routes WHERE message_id=?1)",
+        [id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    Ok((changed == 1 && routed, result))
+}
+
 /// Finalize the assignment whose turn just ended, copy its result into the channel or sender
 /// thread, then promote the next queued collaboration request if the ordinary gateway started it.
 pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool, reply: &str) {
@@ -1908,22 +1936,19 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         store.db.query_row("SELECT id,channel_id,message_id,bot_id FROM bot_shared_channel_deliveries WHERE session_id=?1 AND status='in_progress' AND (?2 IS NULL OR id=?2) ORDER BY created_at,id LIMIT 1", params![session_id,delivery_id], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional().ok().flatten()
     };
     if let Some((id,source_bot_id,target_bot_id,source_channel_id,source_external_id)) = direct {
-        let result = if !successful { "I couldn't finish that message. Check PandaCode for details." } else if reply.trim().is_empty() { "The bot finished without a text reply." } else { reply.trim() };
-        let source_bot = state.store.lock().ok().and_then(|store| super::get(&store,&source_bot_id).ok());
-        let target_bot = state.store.lock().ok().and_then(|store| super::get(&store,&target_bot_id).ok());
-        let settled = if let Ok(store)=state.store.lock() {
-            let status=if successful {"completed"} else {"failed"};
-            let changed=store.db.execute(
-                "UPDATE bot_messages SET status=?2,result=?3,updated_at=?4 WHERE id=?1 AND status='in_progress'",
-                params![id,status,result,crate::storage::now()],
-            ).unwrap_or(0);
-            let routed=store.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM extended_bot_direct_routes WHERE message_id=?1)",
-                [&id], |row| row.get::<_,bool>(0),
-            ).unwrap_or(false);
-            changed == 1 && routed
-        } else { false };
-        if settled {
+        let settled_result = match state.store.lock() {
+            Ok(store) => match settle_direct_message(&store, &id, successful, reply) {
+                Ok((settled, result)) => Some((settled, result)),
+                Err(error) => {
+                    eprintln!("Direct bot settlement failed: {error}");
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+        if let Some((true, result)) = settled_result {
+            let source_bot = state.store.lock().ok().and_then(|store| super::get(&store,&source_bot_id).ok());
+            let target_bot = state.store.lock().ok().and_then(|store| super::get(&store,&target_bot_id).ok());
             if let (Some(source),Some(target))=(source_bot,target_bot) {
                 let text=format!("Update from {}:\n\n{}",target.name,result);
                 let _=gateway::deliver(app,gateway::Inbound{bot_id:source.id,channel_id:source_channel_id,thread:source_external_id,sender_id:format!("bot-update:{id}"),sender_name:format!("Update from {}",target.name),text,trusted:true,image_ids:None,moodboard_ids:None}).await;
@@ -2128,9 +2153,9 @@ fn stop_channel_direct_work_in_store(
         let mut cancelled_holds = false;
         let mut stopped_any = false;
         for (id, session_id, status, queued_ids) in planned {
-            for queued_id in queued_ids {
-                forget_queue_owner(store, &queued_id)?;
-                message_queue::remove_delivered(store, &queued_id)?;
+            for queued in queued_ids {
+                forget_queue_owner(store, &queued.id)?;
+                message_queue::remove_delivered(store, &queued.id)?;
             }
             if status != "queued" {
                 stop_matching_request(
@@ -2247,9 +2272,9 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
             let mut stopped_deliveries=Vec::new();
             let mut stopped_messages=HashSet::new();
             for (delivery_id,message_id,session_id,status,queued_ids) in planned {
-                for queued_id in queued_ids {
-                    forget_queue_owner(&store,&queued_id)?;
-                    message_queue::remove_delivered(&store,&queued_id)?;
+                for queued in queued_ids {
+                    forget_queue_owner(&store,&queued.id)?;
+                    message_queue::remove_delivered(&store,&queued.id)?;
                 }
                 if status == "in_progress" {
                     stop_matching_request(
@@ -2312,7 +2337,9 @@ fn tracked_request(session_id: &str, request: &Running) -> TrackedRequest {
     match running().lock() {
         Ok(map) => match map.get(session_id) {
             None => TrackedRequest::Absent,
-            Some(list) if list.contains(request) => TrackedRequest::Matching,
+            // The newest promotion is the turn that currently owns the session; older
+            // entries can await settlement without owning another live run.
+            Some(list) if list.last() == Some(request) => TrackedRequest::Matching,
             Some(_) => TrackedRequest::Other,
         },
         Err(_) => TrackedRequest::Other,
@@ -2417,20 +2444,17 @@ pub(crate) fn rollback_promotion(
     store: &Store, session_id: &str, queue_message_id: Option<&str>, request: &Running,
 ) -> Result<()> {
     store.in_transaction_immediate(|| {
-        if let Some(queue_message_id) = queue_message_id {
-            record_queue_owner(store, queue_message_id, request, session_id)?;
-        }
         let now = crate::storage::now();
-        match request {
+        let reset = match request {
             Running::Message(id) => {
                 store.db.execute(
                     "UPDATE bot_messages SET status='queued',updated_at=?3
                      WHERE id=?1 AND target_session_id=?2 AND status='in_progress'",
                     params![id, session_id, now],
-                ).map_err(|e| e.to_string())?;
+                ).map_err(|e| e.to_string())?
             }
             Running::Delivery(id) => {
-                store.db.execute(
+                let changed = store.db.execute(
                     "UPDATE bot_shared_channel_deliveries SET status='queued',updated_at=?3
                      WHERE id=?1 AND session_id=?2 AND status='in_progress'",
                     params![id, session_id, now],
@@ -2440,6 +2464,14 @@ pub(crate) fn rollback_promotion(
                     params![id, session_id], |r| r.get(0),
                 ).optional().map_err(|e| e.to_string())?;
                 if let Some(message_id) = message_id { update_message_status(store, &message_id)?; }
+                changed
+            }
+        };
+        if let Some(queue_message_id) = queue_message_id {
+            if reset == 1 {
+                record_queue_owner(store, queue_message_id, request, session_id)?;
+            } else {
+                forget_queue_owner(store, queue_message_id)?;
             }
         }
         Ok(())

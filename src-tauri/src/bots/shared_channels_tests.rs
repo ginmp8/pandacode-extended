@@ -1076,12 +1076,12 @@ fn reordered_identical_direct_requests_promote_settle_stop_and_rollback_by_exact
 
     // Result settlement consumes the exact promoted request, never the newer queue row.
     assert_eq!(take_running("p158x-target"), Some(Running::Message("p158x-b".into())));
-    let settled = store.db.execute(
-        "UPDATE bot_messages SET status='completed',result='B result',updated_at=3
-         WHERE id='p158x-b' AND target_session_id='p158x-target' AND status='in_progress'",
-        [],
-    ).unwrap();
-    assert_eq!(settled, 1);
+    assert_eq!(
+        settle_direct_message(&store, "p158x-b", true, "B result"),
+        Ok((true, "B result".to_owned())),
+    );
+    assert_eq!(status("p158x-b"), "completed");
+    assert_eq!(status("p158x-a"), "queued");
 
     message_queue::take(&store, "p158x-q-a").unwrap();
     assert_eq!(
@@ -1183,6 +1183,60 @@ fn ambiguous_legacy_queue_content_fails_closed_without_stopping_unrelated_work()
     assert_eq!(count("SELECT COUNT(*) FROM extended_bot_queue_owners"), 0);
     assert_eq!(tracked_request("p158y-target", &Running::Message("p158y-live".into())), TrackedRequest::Matching);
     assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+}
+
+#[test]
+fn stopping_unrelated_identical_work_never_stops_another_tracked_run() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158w-project','Project','/p158w');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158w-source','p158w-project','Source','claude','default','ask','idle',1,1),
+              ('p158w-target','p158w-project','Target','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158w-source-bot','Source','p158w-project','claude','default','ask',1,1),
+              ('p158w-target-bot','Target','p158w-project','claude','default','ask',1,1);
+        INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
+        VALUES('p158w-channel','doomed',0,1,1);
+        INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+        VALUES('p158w-channel','p158w-source-bot',0);
+        INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+        VALUES('p158w-post','p158w-channel','user','ship it','completed',1);
+        INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+        VALUES('p158w-delivery','p158w-channel','p158w-post','p158w-source-bot','p158w-source','completed',1,1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158w-a','p158w-source-bot','p158w-target-bot','p158w-source','p158w-target',
+               'desktop','desktop','same body','in_progress',1,1,1),
+              ('p158w-b','p158w-source-bot','p158w-target-bot','p158w-source','p158w-target',
+               'desktop','desktop','same body','queued',1,2,2);
+        INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,parent_request_id,route)
+        VALUES('p158w-a','p158w-delivery',NULL,'["p158w-source-bot","p158w-target-bot"]');
+        INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at)
+        VALUES('p158w-q-b','p158w-target',0,'Message from Source:' || char(10) || char(10) || 'same body','[]',10,10);
+        INSERT INTO extended_bot_queue_owners(queue_message_id,request_kind,request_id,session_id,created_at)
+        VALUES('p158w-q-b','message','p158w-b','p158w-target',10);
+    "#).unwrap();
+    let status = |id: &str| store.db.query_row(
+        "SELECT status FROM bot_messages WHERE id=?1", [id], |row| row.get::<_, String>(0),
+    ).unwrap();
+    message_queue::take(&store, "p158w-q-b").unwrap();
+    assert_eq!(
+        promote_queued_entry(&store, "p158w-target", "p158w-q-b"),
+        Ok(Some(Running::Message("p158w-b".into()))),
+    );
+    assert_eq!(status("p158w-b"), "in_progress");
+    assert_eq!(tracked_request("p158w-target", &Running::Message("p158w-b".into())), TrackedRequest::Matching);
+    let running: HashSet<String> = ["p158w-target".to_string()].into_iter().collect();
+    let (stop_sessions, cancelled_holds, stopped_any) =
+        stop_channel_direct_work_in_store(&store, "p158w-channel", &running).unwrap();
+    assert!(stop_sessions.is_empty(), "the tracked live request must not be stopped");
+    assert!(!cancelled_holds);
+    assert!(stopped_any);
+    assert_eq!(status("p158w-a"), "stopped");
+    assert_eq!(status("p158w-b"), "in_progress");
+    assert_eq!(tracked_request("p158w-target", &Running::Message("p158w-b".into())), TrackedRequest::Matching);
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[test]

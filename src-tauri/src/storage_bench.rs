@@ -206,7 +206,7 @@ fn read_cases(fx: &Fixture, table: &mut Table) {
     });
     let mut link_state = ["closed", "open"].into_iter().cycle();
     bench_with(table, "update_link_states_20", (3, 30), "store.update_link_states(project, 20 links), alternating open/closed states and title suffixes each sample",
-        || fx.link_states(link_state.next().unwrap()),
+        || fx.link_states(store, link_state.next().unwrap()),
         |states| store.update_link_states(project, states).unwrap());
     let listed = store.sessions().unwrap();
     let mut subset = listed.iter().filter(|s| !s.pinned).skip(5).step_by(37).take(10).map(|s| s.id.clone()).collect::<Vec<_>>();

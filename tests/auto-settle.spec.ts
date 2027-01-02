@@ -6,11 +6,18 @@ import { expect, test, type Page } from '@playwright/test';
 const calls = (page: Page): Promise<{ command: string; args: Record<string, unknown> }[]> =>
   page.evaluate(() => (window as any).__autoSettleCalls ?? []);
 
-async function open(page: Page, refuseSettle: boolean, failRemoval: string | false = false): Promise<void> {
+async function open(page: Page, refuseSettle: boolean, failRemoval: string | false = false, reply: 'origin' | 'upstream' | 'delayed' = 'origin'): Promise<void> {
   await page.addInitScript(() => {
     localStorage.setItem('pandacode.github', 'on');
     localStorage.setItem('pandacode.autoSettleMerged', 'true');
     localStorage.setItem('pandacode.autoSettleRemoveWorktree', 'true');
+  });
+  if (reply === 'delayed') await page.route('**/src/github.ts*', async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const marker = /function createGithub\(host\)\s*\{/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: source.replace(marker, '$& window.__refreshHost = host;') });
   });
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
@@ -24,7 +31,8 @@ async function open(page: Page, refuseSettle: boolean, failRemoval: string | fal
         Object.assign(sessions.find(task => task.id === 'session-1'), { worktreePath: '/Users/you/Projects/orbit-worktrees/merged', worktreeBranch: 'pandacode/merged', pullRequest: { kind: 'pull', number: 7, title: 'Cache the search index', state: 'open', url: 'https://github.com/orbit-labs/orbit/pull/7', checkedAt: 0 } });
       }
       if (['github_refresh_links', 'set_task_stage', 'worktree_status', 'remove_worktree'].includes(command)) (window.__autoSettleCalls ??= []).push({ command, args: structuredClone(args) });
-      if (command === 'github_refresh_links') return [{ sessionId: 'session-1', link: { kind: 'pull', number: 7, title: 'Cache the search index', state: 'merged', url: 'https://github.com/orbit-labs/orbit/pull/7', checkedAt: Date.now() } }];
+      if (command === 'github_refresh_links' && ${reply === 'delayed'}) await new Promise(resolve => { window.__finishRefresh = resolve; });
+      if (command === 'github_refresh_links') return [{ sessionId: 'session-1', link: { kind: 'pull', number: 7, title: 'Cache the search index', state: 'merged', url: 'https://github.com/${reply === 'upstream' ? 'upstream' : 'orbit-labs'}/orbit/pull/7', checkedAt: Date.now() } }];
       if (command === 'set_task_stage' && ${refuseSettle}) throw new Error('An agent team is still working on this task.');
       if (command === 'worktree_status') return { exists: true, branch: 'pandacode/merged', changes: 0, clean: true, hasUpstream: true, ahead: 0, merged: true };
       if (command === 'remove_worktree' && ${JSON.stringify(failRemoval)}) throw new Error(${JSON.stringify(failRemoval)});
@@ -92,4 +100,24 @@ test('Retry on the settle toast runs the same worktree removal again', async ({ 
   expect(second.args).toEqual(first.args);
   await expect(toast.locator('.toast-text')).toHaveText('Couldn’t remove the worktree: The worktree is locked.');
   await expect(toast.getByRole('button', { name: 'Retry' })).toBeVisible();
+});
+
+test('a same-number upstream merge leaves the fork task and worktree alone', async ({ page }) => {
+  await open(page, false, false, 'upstream');
+  await page.waitForTimeout(300);
+  expect((await calls(page)).filter(call => call.command !== 'github_refresh_links')).toEqual([]);
+  await expect(page.locator('#toast')).not.toContainText('task settled');
+});
+
+test('a delayed merge cannot settle a task relinked during refresh', async ({ page }) => {
+  await open(page, false, false, 'delayed');
+  await page.evaluate(() => {
+    const task = (window as any).__refreshHost.sessions().find((s: { id: string }) => s.id === 'session-1');
+    task.pullRequest = { ...task.pullRequest, title: 'Pinned again', checkedAt: Date.now() };
+    (window as any).__finishRefresh();
+  });
+  await page.waitForTimeout(300);
+  expect((await calls(page)).filter(call => call.command !== 'github_refresh_links')).toEqual([]);
+  expect(await page.evaluate(() => (window as any).__refreshHost.sessions().find((s: { id: string }) => s.id === 'session-1').pullRequest))
+    .toMatchObject({ title: 'Pinned again', state: 'open' });
 });

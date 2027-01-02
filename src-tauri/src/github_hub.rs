@@ -597,6 +597,13 @@ pub fn base_repo(root: &Path) -> Option<String> {
     base_of(&remotes(&checkout_config(root)?))
 }
 
+/// A gh-resolved default alone does not authorize a linked-state query.
+pub(crate) fn refresh_remotes(root: &Path) -> Vec<String> {
+    let Some(config) = checkout_config(root) else { return Vec::new() };
+    remotes(&config).iter().filter_map(|remote| remote.url.as_deref().and_then(repo_from_remote))
+        .map(|repo| repo.to_ascii_lowercase()).collect()
+}
+
 /// Every GitHub repository the checkout's remotes name, [`base_repo`]'s first, without
 /// repeats; read like [`base_repo`]. `task.pullDetect` accepts pull request links in any of them.
 pub fn github_remotes(root: &Path) -> Vec<String> {
@@ -1364,6 +1371,7 @@ mod tests {
         std::fs::write(base.join(".git/config"), "[remote \"mine\"]\n\turl = https://github.com/me/fork\n\tgh-resolved = up/stream\n[remote \"theirs\"]\n\turl = https://github.com/Up/Stream\n").unwrap();
         assert_eq!(base_remote(&base).as_deref(), Some("theirs"), "a gh-resolved owner/name maps to its remote");
         std::fs::write(base.join(".git/config"), "[remote \"mine\"]\n\turl = https://github.com/me/fork\n\tgh-resolved = other/repo\n").unwrap();
+        assert_eq!(refresh_remotes(&base), vec!["me/fork"]);
         assert_eq!(base_remote(&base), None, "no remote names that repository");
         std::fs::remove_dir_all(&base).ok();
     }

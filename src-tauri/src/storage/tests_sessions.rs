@@ -835,7 +835,7 @@ fn links_attach_to_one_task_and_to_a_listing() {
     assert_eq!(by_id(&other.id).issue.as_ref().unwrap().number, 9);
     assert!(by_id(&other.id).pull_request.is_none());
     assert_eq!(store.set_task_link("missing", "pull", Some(&link(1))).unwrap_err(), "Conversation not found.");
-    store.update_link_states(&task.project_id, &[("pull".into(), 7, "merged".into(), String::new())]).unwrap();
+    store.update_link_states(&task.project_id, &[(task.id.clone(), one.pull_request.unwrap(), "merged".into(), String::new())]).unwrap();
     let merged = store.session(&task.id).unwrap().pull_request.unwrap();
     assert_eq!((merged.state.as_str(), merged.title.as_str()), ("merged", "#7"));
 }
@@ -1030,4 +1030,44 @@ fn deadline_cleanup_only_discards_older_empty_drafts() {
     assert_eq!(store.discard_empty_drafts_before(2).unwrap(), 1);
     assert!(store.session(&old.id).is_err());
     assert!(store.session(&recent.id).is_ok());
+}
+
+#[test]
+fn refresh_only_updates_the_requested_repository_and_unchanged_task() {
+    let (store, origin) = empty_session();
+    let project = &origin.project_id;
+    let create = |id: &str| store.create_session(id, "claude", "sonnet", "auto").unwrap().id;
+    let upstream = create(project);
+    let other = create(&store.add_project(&std::env::current_dir().unwrap()).unwrap().id);
+    let pin = |id: &str, owner: &str| store.set_task_link(id, "pull", Some(&TaskLink {
+        kind: "pull".into(), number: 7, url: format!("https://github.com/{owner}/app/pull/7"),
+        state: "open".into(), title: "Pinned".into(), checked_at: 0,
+    })).unwrap().pull_request.unwrap();
+    let fork = pin(&origin.id, "fork");
+    let base = pin(&upstream, "Base");
+    let outside = pin(&other, "Base");
+    let links = store.project_links(project).unwrap();
+    let mut updates = crate::github::refresh_updates(links, &["fork/app".into(), "base/app".into()], |repo, numbers| {
+        assert_eq!(numbers, &[7]);
+        if repo == "fork/app" { return Err("unavailable".into()); }
+        Ok(crate::github::link_nodes(repo, numbers, &serde_json::json!({
+            "n7": {"number":7,"__typename":"PullRequest","url":"https://github.com/base/app/pull/7","state":"MERGED","title":"Merged"}
+        })))
+    });
+    assert_eq!(updates.len(), 1);
+    updates.push((other.clone(), outside.clone(), "merged".into(), String::new()));
+    let applied = store.update_link_states(project, &updates).unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].0, upstream);
+    assert_eq!(applied[0].1.url, base.url);
+    let read = |id: &str| store.session(id).unwrap().pull_request.unwrap();
+    assert_eq!(read(&upstream).state, "merged");
+    assert_eq!(read(&origin.id), fork);
+    assert_eq!(read(&other), outside);
+    assert!(store.update_link_states(project, &updates).unwrap().is_empty());
+    let replacement = pin(&upstream, "fork");
+    // Isolate URL identity even when the other snapshot fields coincide.
+    updates[0].1 = TaskLink { url: base.url, ..replacement.clone() };
+    assert!(store.update_link_states(project, &updates).unwrap().is_empty());
+    assert_eq!(read(&upstream), replacement);
 }

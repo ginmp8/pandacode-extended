@@ -196,7 +196,6 @@ pub(super) struct Fixture {
     pub(super) fork_last_message: i64,
     pub(super) active_teams: Vec<String>,
     pub(super) active_workers: Vec<String>,
-    links_to_refresh: Vec<(String, i64, String)>,
     pub(super) moodboard_id: String,
     pub(super) bots: [String; 2],
     pub(super) channel_id: String,
@@ -209,9 +208,10 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn heavy(&self) -> &str { &self.sessions[HEAVY] }
 
-    pub(super) fn link_states(&self, state: &str) -> Vec<(String, i64, String, String)> {
-        self.links_to_refresh.iter().map(|(kind, number, title)| {
-            (kind.clone(), *number, state.to_owned(), format!("{title} ({state})"))
+    pub(super) fn link_states(&self, store: &Store, state: &str) -> Vec<storage::LinkUpdate> {
+        store.project_links(&self.projects[HEAVY]).unwrap().into_iter().take(20).map(|(sid, link)| {
+            let title = format!("Linked {} {} ({state})", link.kind, link.number);
+            (sid, link, state.to_owned(), title)
         }).collect()
     }
 
@@ -438,16 +438,12 @@ pub(super) fn build_fixture() -> Fixture {
     }
 
     // Task links: an issue and a pull on 100 tasks (50 in the heavy task's project).
-    let mut links_to_refresh = Vec::new();
     for j in 0..LINKED_SESSIONS {
         let sid = &sessions[j * 5];
         for (kind, number) in [("issue", 1000 + j as i64), ("pull", 2000 + j as i64)] {
             let title = format!("Linked {kind} {number}");
             b.store.db.execute("INSERT INTO task_links(session_id,kind,number,url,title,state,checked_at) VALUES(?1,?2,?3,?4,?5,'open',?6)",
-                params![sid, kind, number, format!("https://github.com/example/app/{kind}s/{number}"), title, now - DAY_MS]).unwrap();
-            if j % 4 == 0 && links_to_refresh.len() < 20 {
-                links_to_refresh.push((kind.to_owned(), number, title));
-            }
+                params![sid, kind, number, format!("https://github.com/example/app/{}/{number}", if kind == "issue" { "issues" } else { "pull" }), title, now - DAY_MS]).unwrap();
         }
     }
 
@@ -562,7 +558,7 @@ pub(super) fn build_fixture() -> Fixture {
     // Reopen once, as a mature database has been, then leave the state a quit app leaves:
     // two working teams, a few running tasks and some empty drafts for the next startup.
     let store = Store::open(&pristine).unwrap();
-    let fixture = Fixture { root, pristine: pristine.clone(), copies: Cell::new(0), sessions, projects, corpus, import_resume_id, fork_last_message, active_teams, active_workers, links_to_refresh, moodboard_id, bots, channel_id: channels[0].clone(), delivery_session, scheduled_session: String::new(), summary: String::new() };
+    let fixture = Fixture { root, pristine: pristine.clone(), copies: Cell::new(0), sessions, projects, corpus, import_resume_id, fork_last_message, active_teams, active_workers, moodboard_id, bots, channel_id: channels[0].clone(), delivery_session, scheduled_session: String::new(), summary: String::new() };
     fixture.make_live(&store);
     for sid in fixture.sessions.iter().skip(60).take(3) {
         store.db.execute("UPDATE sessions SET status='running' WHERE id=?1", [sid]).unwrap();

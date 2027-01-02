@@ -15,6 +15,8 @@ import {
   receiptStateLabel,
   resolveSettingRows,
   scopeLabel,
+  taskCompletionSaveDisabled,
+  taskCompletionSavePayload,
   type ResolvedTaskCompletionSetting,
   type SlackDestination,
   type TaskCompletionReceipt,
@@ -206,7 +208,7 @@ export function mountTaskCompletionSettings(
           ? `Project override for ${escape(options.projectName || 'this project')} — tasks inherit it unless they have their own setting.`
           : `Task override for ${escape(options.taskTitle || 'this task')} — it overrides the project and global settings.`;
     const configDisabled = loading || saving;
-    const saveDisabled = configDisabled || destinationsLoading || Boolean(destinationsError);
+    const saveDisabled = taskCompletionSaveDisabled({ loading, saving, enabled, destinationsLoading, destinationsError });
     const channelOptions = [
       '<option value="">Choose a paired Slack channel…</option>',
       ...destinations.map(
@@ -395,16 +397,16 @@ export function mountTaskCompletionSettings(
     saveError = '';
     savedNote = '';
     draw(restoreFocus);
-    const payload: Record<string, unknown> = {
+    const payload = taskCompletionSavePayload({
       scope: options.scope,
+      scopeId: options.scopeId,
       enabled,
       channelId,
       thread,
       mention,
-    };
-    if (options.scope !== 'global') payload.scopeId = options.scopeId ?? '';
+    });
     try {
-      const saved = await call<TaskCompletionSetting>('task_completion_setting_set', payload);
+      const saved = await call<TaskCompletionSetting>('task_completion_setting_set', { ...payload });
       if (disposed) return;
       enabled = saved.enabled;
       channelId = saved.channelId;

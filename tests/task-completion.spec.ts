@@ -14,12 +14,12 @@ async function open(page: Page): Promise<void> {
   await expect(page.locator('.task-item.selected')).toHaveCount(1);
 }
 
-async function openNotifications(page: Page) {
+async function openNotifications(page: Page, destinationsAvailable = true) {
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await settingsTab(page, 'Notifications').click();
   const scope = settingsPanel(page, 'Notifications').locator('#task-completion-global');
   await expect(scope.locator('.tc-card')).toBeVisible();
-  await expect(scope.getByRole('combobox', { name: 'Slack channel' })).toBeEnabled();
+  if (destinationsAvailable) await expect(scope.getByRole('combobox', { name: 'Slack channel' })).toBeEnabled();
   return scope;
 }
 
@@ -28,14 +28,50 @@ async function chooseDestination(scope: Locator): Promise<void> {
   await scope.getByRole('combobox', { name: 'Slack thread' }).selectOption('C123|1700.1');
 }
 
-async function openTaskDialog(page: Page, name = 'Make search feel instant'): Promise<void> {
+async function openTaskDialog(page: Page, name = 'Make search feel instant', destinationsAvailable = true): Promise<void> {
   await page.locator('.task-item', { hasText: name }).click();
   await expect(page.locator('.task-item.selected .task-title')).toHaveText(name);
   await page.getByRole('button', { name: 'Task actions', exact: true }).click();
   await page.getByRole('dialog', { name: 'Task actions', exact: true }).getByRole('menuitem', { name: 'Task completion…', exact: true }).click();
   await expect(taskDialog(page)).toBeVisible();
   await expect(taskDialog(page).locator('.tc-card')).toBeVisible();
-  await expect(taskDialog(page).getByRole('combobox', { name: 'Slack channel' })).toBeEnabled();
+  if (destinationsAvailable) await expect(taskDialog(page).getByRole('combobox', { name: 'Slack channel' })).toBeEnabled();
+}
+
+async function settingGet(page: Page, args: Record<string, unknown>) {
+  return page.evaluate(async args => {
+    const { invoke } = await import('/src/preview.ts');
+    return invoke<any>('task_completion_setting_get', args);
+  }, args);
+}
+
+async function attemptSettingSet(page: Page, args: Record<string, unknown>): Promise<string | null> {
+  return page.evaluate(async args => {
+    const { invoke } = await import('/src/preview.ts');
+    try {
+      await invoke('task_completion_setting_set', args);
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }, args);
+}
+
+async function expectRecipientConstraintsClosed(page: Page, scopeArgs: Record<string, unknown>): Promise<void> {
+  const valid = { ...scopeArgs, channelId: 'preview-slack-ops', thread: 'C123|1700.1' };
+  expect(await attemptSettingSet(page, { ...scopeArgs, enabled: true, channelId: '', thread: '', mention: '' }))
+    .toBe('Choose a Slack channel.');
+  expect(await attemptSettingSet(page, { ...valid, enabled: true, mention: 'UOTHER123' }))
+    .toBe('The Slack mention is not an approved sender for this channel.');
+  expect(await attemptSettingSet(page, { ...valid, enabled: true, mention: '<@UOWNER123>' }))
+    .toBe('The Slack mention must be a short alphanumeric sender ID.');
+  await page.evaluate(async () => {
+    const { invoke } = await import('/src/preview.ts');
+    await invoke('bot_pairing_decide', { channelId: 'preview-slack-ops', senderId: 'UOWNER123', decision: 'blocked' });
+  });
+  expect(await attemptSettingSet(page, { ...valid, enabled: true, mention: 'UOWNER123' }))
+    .toBe('The Slack channel has no approved pairing.');
+  expect(await settingGet(page, scopeArgs)).toMatchObject({ enabled: false, channelId: '', thread: '', mention: '' });
 }
 
 test('global setting is off by default, only lists paired Slack destinations, saves and persists', async ({ page }) => {
@@ -304,6 +340,73 @@ for (const theme of ['light', 'dark'] as const) {
     await page.screenshot({ path: testInfo.outputPath(`task-completion-${theme}.png`), animations: 'disabled' });
   });
 }
+
+test('global setting saves explicit Off when destination discovery fails and keeps enabling fail-closed', async ({ page }) => {
+  await open(page);
+  const initial = await openNotifications(page);
+  await chooseDestination(initial);
+  await initial.getByRole('switch', { name: 'Enable task completion notices' }).check();
+  await initial.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(initial.locator('.tc-status')).toHaveText('Saved · On at Global scope.');
+  await page.getByRole('button', { name: 'Back to the workspace', exact: true }).click();
+
+  await page.evaluate(() => {
+    (window as any).__taskCompletionDestinationsError = 'Paired Slack destinations are unavailable.';
+  });
+  const scope = await openNotifications(page, false);
+  await expect(scope.locator('.tc-card').getByRole('alert')).toHaveText('Paired Slack destinations are unavailable.');
+  const toggle = scope.getByRole('switch', { name: 'Enable task completion notices' });
+  const save = scope.getByRole('button', { name: 'Save', exact: true });
+  await expect(toggle).toBeChecked();
+  await expect(scope.getByRole('combobox', { name: 'Slack channel' })).toBeDisabled();
+  await expect(save).toBeDisabled();
+
+  await toggle.uncheck();
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(scope.locator('.tc-status')).toHaveText('Saved · Off at Global scope (explicit).');
+  await expect(scope.locator('.tc-effective')).toContainText('Off');
+  await expect(scope.locator('.tc-effective')).toContainText('Disabled at Global scope.');
+  expect(await settingGet(page, { scope: 'global' })).toMatchObject({
+    scope: 'global', scopeId: 'global', enabled: false, channelId: '', thread: '', mention: '',
+  });
+  await expectRecipientConstraintsClosed(page, { scope: 'global' });
+});
+
+test('task dialog saves explicit Off when destination discovery fails and keeps enabling fail-closed', async ({ page }) => {
+  await open(page);
+  await openTaskDialog(page);
+  const initial = taskDialog(page);
+  await chooseDestination(initial);
+  await initial.getByRole('switch', { name: 'Enable task completion notices' }).check();
+  await initial.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(initial.locator('.tc-status')).toHaveText('Saved · On at Task scope.');
+  await page.keyboard.press('Escape');
+  await expect(initial).toBeHidden();
+
+  await page.evaluate(() => {
+    (window as any).__taskCompletionDestinationsError = 'Paired Slack destinations are unavailable.';
+  });
+  await openTaskDialog(page, 'Make search feel instant', false);
+  const dialog = taskDialog(page);
+  await expect(dialog.locator('.tc-card').getByRole('alert')).toHaveText('Paired Slack destinations are unavailable.');
+  const toggle = dialog.getByRole('switch', { name: 'Enable task completion notices' });
+  const save = dialog.getByRole('button', { name: 'Save', exact: true });
+  await expect(toggle).toBeChecked();
+  await expect(dialog.getByRole('combobox', { name: 'Slack channel' })).toBeDisabled();
+  await expect(save).toBeDisabled();
+
+  await toggle.uncheck();
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(dialog.locator('.tc-status')).toHaveText('Saved · Off at Task scope (explicit).');
+  await expect(dialog.locator('.tc-effective')).toContainText('Off');
+  await expect(dialog.locator('.tc-effective')).toContainText('Disabled at Task scope (overrides wider scopes).');
+  expect(await settingGet(page, { scope: 'task', scopeId: 'session-1' })).toMatchObject({
+    scope: 'task', scopeId: 'session-1', enabled: false, channelId: '', thread: '', mention: '',
+  });
+  await expectRecipientConstraintsClosed(page, { scope: 'task', scopeId: 'session-1' });
+});
 
 test('preview validation rejects unpaired or unknown destinations and never sends to Slack', async ({ page }) => {
   await open(page);

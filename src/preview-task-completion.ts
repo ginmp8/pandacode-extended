@@ -247,7 +247,8 @@ export async function invokeTaskCompletion<T>(
   args: Record<string, any>,
   host: PreviewTaskCompletionHost,
 ): Promise<T> {
-  await host.invoke('bots_list', {});
+  // Native setting commands do not depend on bot discovery; preview seeding is best effort.
+  await host.invoke('bots_list', {}).catch(() => undefined);
   loadSettings();
   switch (command) {
     case 'task_completion_setting_get': {

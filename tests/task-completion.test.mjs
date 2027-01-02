@@ -13,6 +13,8 @@ import {
   previewTaskCompletionMessage,
   receiptStateLabel,
   resolveSettingRows,
+  taskCompletionSaveDisabled,
+  taskCompletionSavePayload,
   validSlackMention,
 } from '../src/task-completion-model.ts';
 
@@ -79,6 +81,38 @@ test('scope resolution is task > project > global and explicit disabled rows sto
   assert.equal(resolveSettingRows(taskOff, projectOn, globalOn)?.enabled, false);
   assert.equal(resolveSettingRows(null, projectOff, globalOn)?.enabled, false);
   assert.equal(resolveSettingRows(taskOn, projectOff, globalOn)?.scope, 'task');
+});
+
+test('saving explicit Off ignores unavailable destinations and never submits a destination', () => {
+  const state = { loading: false, saving: false, enabled: false, destinationsLoading: false, destinationsError: '' };
+  assert.equal(taskCompletionSaveDisabled({ ...state, loading: true }), true);
+  assert.equal(taskCompletionSaveDisabled({ ...state, saving: true }), true);
+  assert.equal(taskCompletionSaveDisabled({ ...state, destinationsLoading: true }), false);
+  assert.equal(taskCompletionSaveDisabled({ ...state, destinationsError: 'unavailable' }), false);
+  assert.equal(taskCompletionSaveDisabled({ ...state, enabled: true, destinationsLoading: true }), true);
+  assert.equal(taskCompletionSaveDisabled({ ...state, enabled: true, destinationsError: 'unavailable' }), true);
+  assert.equal(taskCompletionSaveDisabled({ ...state, enabled: true }), false);
+
+  const disabled = { enabled: false, channelId: 'slack-ops', thread: 'C123|1700.1', mention: 'UOWNER123' };
+  assert.deepEqual(taskCompletionSavePayload({ scope: 'global', ...disabled }), {
+    scope: 'global', enabled: false, channelId: '', thread: '', mention: '',
+  });
+  assert.deepEqual(taskCompletionSavePayload({ scope: 'project', scopeId: 'project-1', ...disabled }), {
+    scope: 'project', scopeId: 'project-1', enabled: false, channelId: '', thread: '', mention: '',
+  });
+  assert.deepEqual(taskCompletionSavePayload({ scope: 'task', scopeId: 'session-1', ...disabled }), {
+    scope: 'task', scopeId: 'session-1', enabled: false, channelId: '', thread: '', mention: '',
+  });
+  assert.deepEqual(taskCompletionSavePayload({
+    scope: 'global', enabled: true, channelId: 'slack-ops', thread: 'C123|1700.1', mention: '',
+  }), {
+    scope: 'global', enabled: true, channelId: 'slack-ops', thread: 'C123|1700.1', mention: '',
+  });
+  assert.deepEqual(taskCompletionSavePayload({
+    scope: 'task', scopeId: 'session-1', enabled: true, channelId: 'slack-ops', thread: 'C123|1700.1', mention: 'UOWNER123',
+  }), {
+    scope: 'task', scopeId: 'session-1', enabled: true, channelId: 'slack-ops', thread: 'C123|1700.1', mention: 'UOWNER123',
+  });
 });
 
 test('effective descriptions name the source, inheritance and explicit overrides', () => {

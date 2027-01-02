@@ -190,6 +190,52 @@ export function resolveSettingRows(
   return null;
 }
 
+export interface TaskCompletionSaveState {
+  loading: boolean;
+  saving: boolean;
+  enabled: boolean;
+  destinationsLoading: boolean;
+  destinationsError: string;
+}
+
+/** Save stays blocked while the config loads or saves, and while notices are enabled without a
+ *  usable destination list. Turning notices Off never depends on destination discovery. */
+export function taskCompletionSaveDisabled(state: TaskCompletionSaveState): boolean {
+  if (state.loading || state.saving) return true;
+  return state.enabled && (state.destinationsLoading || Boolean(state.destinationsError));
+}
+
+export interface TaskCompletionSavePayload {
+  scope: TaskCompletionScope;
+  scopeId?: string;
+  enabled: boolean;
+  channelId: string;
+  thread: string;
+  mention: string;
+}
+
+/** An explicit Off row submits no destination, so a stale, revoked or unauthorized channel,
+ *  thread or mention is never authorized or stored while disabling notices. */
+export function taskCompletionSavePayload(input: {
+  scope: TaskCompletionScope;
+  scopeId?: string;
+  enabled: boolean;
+  channelId: string;
+  thread: string;
+  mention: string;
+}): TaskCompletionSavePayload {
+  const enabled = input.enabled === true;
+  const payload: TaskCompletionSavePayload = {
+    scope: input.scope,
+    enabled,
+    channelId: enabled ? input.channelId : '',
+    thread: enabled ? input.thread : '',
+    mention: enabled ? input.mention : '',
+  };
+  if (input.scope !== 'global') payload.scopeId = input.scopeId ?? '';
+  return payload;
+}
+
 export interface EffectiveDescription {
   state: 'on' | 'off-explicit' | 'off-default';
   label: 'On' | 'Off';

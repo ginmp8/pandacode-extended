@@ -67,6 +67,15 @@ export function previewSlackSources(): PreviewSlackSource[] {
     threads: entry.threads.filter(thread => thread.channelId !== 'desktop'),
   }));
 }
+/** Browser tests can make task-completion destination discovery unavailable without rewriting
+ *  Vite modules: `window.__taskCompletionDestinationsError` fails `bots_list` until cleared. */
+function failTaskCompletionDestinations(): void {
+  const w = window as Window & { __taskCompletionDestinationsError?: string | boolean };
+  if (!w.__taskCompletionDestinationsError) return;
+  throw new Error(typeof w.__taskCompletionDestinationsError === 'string'
+    ? w.__taskCompletionDestinationsError
+    : 'Paired Slack destinations are unavailable.');
+}
 function channelOf(id: string): [Store, Channel] {
   for (const entry of bots.values()) { const channel = entry.channels.find(item => item.id === id); if (channel) return [entry, channel]; }
   throw new Error('This channel no longer exists.');
@@ -213,7 +222,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
   const changed = () => host.emit('bots-changed', null);
   let result: unknown = null;
   switch (command) {
-    case 'bots_list': await seedSamples(host); if (params.has('botsDelay')) await new Promise(done => window.setTimeout(done, Number(params.get('botsDelay')) || 0)); result = await Promise.all([...bots.values()].map(async entry => {
+    case 'bots_list': await seedSamples(host); failTaskCompletionDestinations(); if (params.has('botsDelay')) await new Promise(done => window.setTimeout(done, Number(params.get('botsDelay')) || 0)); result = await Promise.all([...bots.values()].map(async entry => {
       const desktopSession = entry.threads.find(thread => thread.channelId === 'desktop')?.sessionId ?? null;
       return { ...structuredClone(entry.bot), desktopSession, lastMessage: desktopSession ? await lastMessage(host, desktopSession) : null };
     })); break;

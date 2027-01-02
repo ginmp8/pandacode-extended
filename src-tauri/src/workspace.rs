@@ -3473,6 +3473,23 @@ pub fn pull_request_reference(reference: &str) -> Result<(u64, Option<String>), 
     Ok((number, Some(format!("{owner}/{repo}"))))
 }
 
+/// Resolve a pull request reference against this project's GitHub origin, rejecting a URL
+/// naming another repository before any GitHub request is made.
+pub fn worktree_pull_request_target(root: &Path, reference: &str) -> Result<(u64, String), String> {
+    let (number, named) = pull_request_reference(reference)?;
+    let repo = crate::github_hub::project_repo(root)
+        .filter(|repo| !repo.is_empty())
+        .ok_or_else(|| "This project's origin remote is not a GitHub repository.".to_string())?;
+    if let Some(named) = named {
+        if !named.eq_ignore_ascii_case(&repo) {
+            return Err(format!(
+                "Pull request {named} is from a different repository than this project's origin ({repo})."
+            ));
+        }
+    }
+    Ok((number, repo))
+}
+
 /// Fetch only origin's `refs/pull/{number}/head` into a PandaCode cache ref, leaving the main
 /// checkout, HEAD, index, branches and working tree untouched.
 ///
@@ -7464,6 +7481,101 @@ mod tests {
             "{missing_error}"
         );
         assert_eq!(worktrees(), 1, "a failed fetch creates no worktree");
+    }
+
+    fn worktree_pull_request_fixture() -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "pandacode-worktree-pr-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let main = base.join("main");
+        fs::create_dir_all(main.join(".git/worktrees/feature")).unwrap();
+        fs::write(
+            main.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/orbit-labs/orbit.git\n",
+        )
+        .unwrap();
+        let linked = base.join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main.join(".git/worktrees/feature").display()
+            ),
+        )
+        .unwrap();
+        fs::write(main.join(".git/worktrees/feature/commondir"), "../..\n").unwrap();
+        (base, main, linked)
+    }
+
+    #[test]
+    fn worktree_pull_request_target_accepts_checkout_and_linked_worktree_references() {
+        let (base, main, linked) = worktree_pull_request_fixture();
+        for root in [main.as_path(), linked.as_path()] {
+            for reference in [
+                "12",
+                "#12",
+                " https://github.com/orbit-labs/orbit/pull/12 ",
+                "https://github.com/Orbit-Labs/Orbit/pull/12/",
+                "https://github.com/orbit-labs/orbit/pull/12/?tab=files",
+                "https://github.com/orbit-labs/orbit/pull/12#discussion_r1",
+                "HTTP://GITHUB.COM/orbit-labs/orbit/pull/12",
+            ] {
+                assert_eq!(
+                    worktree_pull_request_target(root, reference),
+                    Ok((12, "orbit-labs/orbit".to_string())),
+                    "{reference}"
+                );
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn worktree_pull_request_target_rejects_foreign_missing_and_malformed_references() {
+        let (base, main, linked) = worktree_pull_request_fixture();
+        assert_eq!(
+            worktree_pull_request_target(&main, "https://github.com/other/repo/pull/12"),
+            Err(
+                "Pull request other/repo is from a different repository than this project's origin (orbit-labs/orbit)."
+                    .to_string()
+            )
+        );
+        for reference in [
+            "https://github.com/orbit-labs/orbit/pull/12/files",
+            "/pull/12/files",
+            "https://github.com/orbit-labs/orbit/issues/12",
+            "ftp://github.com/orbit-labs/orbit/pull/12",
+            "0",
+            "#0",
+            "https://github.com/orbit-labs/orbit/pulls/12",
+            "https://github.com/orbit-labs/orbit/pull/12/extra",
+            "https://github.com/orbit-labs/orbit/pull/12/13",
+            "https://github.com/orbit-labs/orbit/pull/",
+            "pulls/12",
+        ] {
+            assert_eq!(
+                worktree_pull_request_target(&main, reference),
+                Err(INVALID_PULL_REQUEST_REFERENCE.to_string()),
+                "{reference}"
+            );
+        }
+        fs::write(
+            main.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://gitlab.com/orbit-labs/orbit.git\n",
+        )
+        .unwrap();
+        assert_eq!(
+            worktree_pull_request_target(&main, "12"),
+            Err("This project's origin remote is not a GitHub repository.".to_string())
+        );
+        fs::remove_file(main.join(".git/config")).unwrap();
+        assert_eq!(
+            worktree_pull_request_target(&linked, "12"),
+            Err("This project's origin remote is not a GitHub repository.".to_string())
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

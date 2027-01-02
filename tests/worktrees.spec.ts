@@ -282,7 +282,7 @@ test('a merge that conflicts says so and leaves the worktree alone', async ({ pa
 
 test('starts a worktree task from an explicit GitHub pull request head and shows its confirmation', async ({ page }) => {
   await probe(page);
-  const url = 'https://github.com/orbit/pandacode/pull/12';
+  const url = 'https://github.com/orbit-labs/orbit/pull/12';
   const sha = 'ab'.repeat(20);
   await page.locator('.new-task-button').click();
   await expect(page.getByRole('heading', { name: /^What should we build in/ })).toBeVisible();
@@ -294,14 +294,14 @@ test('starts a worktree task from an explicit GitHub pull request head and shows
   const dialog = page.locator('#dialog');
   await expect(dialog.locator('#branch-pr')).toBeHidden();
   expect(await calls(page, 'resolve_worktree_pull_request')).toHaveLength(0);
-  await dialog.locator('#branch-base').selectOption('__pr__');
+  await dialog.locator('#branch-base').selectOption('@pr');
   await expect(dialog.locator('#branch-pr')).toBeVisible();
   await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-review');
   await dialog.locator('#branch-pr').fill('12');
   await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
   const status = dialog.locator('#pr-status');
   await expect(status).toContainText('Pull request #12');
-  await expect(status).toContainText('orbit/pandacode');
+  await expect(status).toContainText('orbit-labs/orbit');
   await expect(status).toContainText('feat/pr-review');
   await expect(status).toContainText(sha);
   expect((await calls(page, 'resolve_worktree_pull_request')).at(-1).args).toMatchObject({ sessionId: taskId, reference: '12', attended: true });
@@ -325,7 +325,7 @@ test('a moved pull request head is reported and requires reselection', async ({ 
   await chip(page).click();
   await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
   const dialog = page.locator('#dialog');
-  await dialog.locator('#branch-base').selectOption('__pr__');
+  await dialog.locator('#branch-base').selectOption('@pr');
   await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-moved');
   await dialog.locator('#branch-pr').fill('12');
   await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
@@ -350,11 +350,114 @@ test('a failed pull request fetch is reported without creating a worktree', asyn
   await chip(page).click();
   await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
   const dialog = page.locator('#dialog');
-  await dialog.locator('#branch-base').selectOption('__pr__');
+  await dialog.locator('#branch-base').selectOption('@pr');
   await dialog.locator('#branch-pr').fill('12');
   await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
   await expect(dialog.locator('.worktree-error')).toContainText("Couldn't fetch pull request #12 head from origin: fatal: couldn't find remote ref refs/pull/12/head");
   await expect(page.locator('.composer-local')).toHaveText('Local');
   expect(await calls(page, 'attach_worktree')).toHaveLength(0);
   expect(await calls(page, 'create_worktree')).toHaveLength(0);
+});
+
+test('a local branch named __pr__ stays a local start branch', async ({ page }) => {
+  await probe(page, `
+    if (command === 'git_branches' && !previewBranches.has('__pr__')) previewBranches.add('__pr__');
+  `);
+  await page.locator('.new-task-button').click();
+  await expect(page.getByRole('heading', { name: /^What should we build in/ })).toBeVisible();
+  const taskId = await page.locator('#prompt').getAttribute('data-session-id');
+  await chip(page).click();
+  await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+  const dialog = page.locator('#dialog');
+  await expect(dialog.locator('#branch-base option[value="__pr__"]')).toHaveCount(1);
+  await dialog.locator('#branch-base').selectOption('__pr__');
+  await expect(dialog.locator('.worktree-pr-row')).toBeHidden();
+  await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-literal');
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const attached = (await calls(page, 'attach_worktree')).at(-1);
+  expect(attached.args).toMatchObject({ sessionId: taskId, branch: 'pr-literal', base: '__pr__', existing: false });
+  expect(attached.args).not.toHaveProperty('pr');
+  expect(await calls(page, 'resolve_worktree_pull_request')).toHaveLength(0);
+});
+
+test('PR mode hides and unchecks the existing-branch row after a local collision', async ({ page }) => {
+  await probe(page);
+  await page.locator('.new-task-button').click();
+  await chip(page).click();
+  await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+  let dialog = page.locator('#dialog');
+  await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-collision');
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await page.locator('.new-task-button').click();
+  await chip(page).click();
+  await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+  dialog = page.locator('#dialog');
+  await dialog.getByRole('textbox', { name: 'Branch name', exact: true }).fill('pr-collision');
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog.locator('.worktree-error')).toContainText('already exists');
+  const existingRow = dialog.locator('.worktree-existing');
+  const existing = existingRow.locator('input');
+  await expect(existingRow).toBeVisible();
+  await existing.check();
+  await dialog.locator('#branch-base').selectOption('@pr');
+  await expect(existingRow).toBeHidden();
+  await expect(existing).not.toBeChecked();
+  await dialog.locator('#branch-pr').fill('12');
+  await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
+  await expect(dialog.locator('#pr-status')).toContainText('orbit-labs/orbit');
+  await dialog.getByRole('button', { name: 'Use a worktree', exact: true }).click();
+  await expect(dialog.locator('.worktree-error')).toContainText('already exists');
+  await expect(existingRow).toBeHidden();
+  await expect(existing).not.toBeChecked();
+  expect(await existing.evaluate(el => el === document.activeElement)).toBe(false);
+});
+
+for (const [reference, message] of [
+  ['https://github.com/orbit-labs/orbit/pull/12/files', 'Enter a GitHub pull request number or URL from this repository.'],
+  ['https://github.com/orbit-labs/orbit/pull/0', 'Enter a GitHub pull request number or URL from this repository.'],
+  ['https://github.com/other/repo/pull/12', "Pull request other/repo is from a different repository than this project's origin (orbit-labs/orbit)."],
+] as const) {
+  test(`preview rejects pull request reference ${reference}`, async ({ page }) => {
+    await probe(page);
+    await page.locator('.new-task-button').click();
+    await chip(page).click();
+    await menu(page).getByRole('menuitem', { name: /Work in a new worktree/ }).click();
+    const dialog = page.locator('#dialog');
+    await dialog.locator('#branch-base').selectOption('@pr');
+    await dialog.locator('#branch-pr').fill(reference);
+    await dialog.getByRole('button', { name: 'Fetch PR head', exact: true }).click();
+    await expect(dialog.locator('.worktree-error')).toHaveText(message);
+    await expect(dialog.locator('#pr-status')).toBeEmpty();
+    expect(await calls(page, 'attach_worktree')).toHaveLength(0);
+  });
+}
+
+test('the preview worktree rejects mixed PR start options and a malformed head SHA', async ({ page }) => {
+  await probe(page);
+  const errors = await page.evaluate(async () => {
+    const { invoke } = await import((window as any).__pandacodePreviewUrl);
+    const count = async () => (await invoke<any[]>('list_sessions', {})).length;
+    const before = await count();
+    const attempt = async (args: Record<string, unknown>) => {
+      try {
+        await invoke('create_worktree', { sessionId: 'session-1', branch: 'pr-invalid', attended: true, ...args });
+        return 'created';
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    };
+    const sha = 'ab'.repeat(20);
+    const base = await attempt({ pr: { number: 12, sha }, base: 'main' });
+    const existing = await attempt({ pr: { number: 12, sha }, existing: true });
+    const number = await attempt({ pr: { number: 0, sha } });
+    const badSha = await attempt({ pr: { number: 12, sha: 'abc' } });
+    return { base, existing, number, badSha, before, after: await count() };
+  });
+  expect(errors.base).toBe('Choose either a start branch or a pull request head.');
+  expect(errors.existing).toBe('Choose either a start branch or a pull request head.');
+  expect(errors.number).toBe('Enter a GitHub pull request number greater than zero.');
+  expect(errors.badSha).toBe('The pull request head must be a 40-character commit SHA. Refresh the selection and try again.');
+  expect(errors.after).toBe(errors.before);
 });

@@ -10438,18 +10438,7 @@ async fn resolve_worktree_pull_request(
     };
     tab_scoped(attended, async move {
         blocking(move || {
-            let (number, named) = workspace::pull_request_reference(&reference)?;
-            let repo = github_hub::project_repo(&root)
-                .ok_or_else(|| "This project's origin remote is not a GitHub repository.".to_string())?;
-            if let Some(named) = named {
-                if !named.eq_ignore_ascii_case(&repo) {
-                    return Err(format!(
-                        "Pull request {named} is from a different repository than this project's origin ({repo})."
-                    ));
-                }
-            } else if repo.is_empty() {
-                return Err("This project's origin remote is not a GitHub repository.".into());
-            }
+            let (number, repo) = workspace::worktree_pull_request_target(&root, &reference)?;
             let number_i64 = i64::try_from(number)
                 .map_err(|_| "Pull request number is too large.".to_string())?;
             let value = github::view_in_as(

@@ -578,23 +578,48 @@ function checkoutGit(sessionId: unknown): GitStatus {
   if (!checkout) throw new Error('Worktree folder is unavailable.');
   return checkout;
 }
-function previewPullRequestNumber(reference: unknown): number {
+function previewPullRequestReference(reference: unknown): { number: number; named: string | null } {
+  const invalid = () => new Error('Enter a GitHub pull request number or URL from this repository.');
+  const parseNumber = (text: string): number | null => {
+    if (!/^\d+$/.test(text)) return null;
+    const number = Number(text);
+    return Number.isSafeInteger(number) && number > 0 ? number : null;
+  };
   const value = String(reference ?? '').trim();
-  const bare = /^#?(\d+)$/.exec(value);
-  const url = /^https?:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)(?:[/?#].*)?$/i.exec(value);
-  const number = Number(bare?.[1] ?? url?.[1] ?? 0);
-  if (!Number.isSafeInteger(number) || number <= 0) throw new Error('Enter a GitHub pull request number or URL from this repository.');
-  return number;
+  if (value.startsWith('#')) {
+    const number = parseNumber(value.slice(1));
+    if (number == null) throw invalid();
+    return { number, named: null };
+  }
+  if (/^\d+$/.test(value)) {
+    const number = parseNumber(value);
+    if (number == null) throw invalid();
+    return { number, named: null };
+  }
+  const split = value.indexOf('://');
+  if (split < 0) throw invalid();
+  const scheme = value.slice(0, split);
+  if (scheme.toLowerCase() !== 'http' && scheme.toLowerCase() !== 'https') throw invalid();
+  const path = value.slice(split + 3).split(/[?#]/)[0].replace(/\/+$/, '');
+  const parts = path.split('/');
+  const [host = '', owner = '', repo = '', kind = '', numberText = ''] = parts;
+  const number = parseNumber(numberText);
+  if (host.toLowerCase() !== 'github.com' || !owner || !repo || kind !== 'pull' || parts.length !== 5 || number == null) throw invalid();
+  return { number, named: `${owner}/${repo}` };
 }
 /** Mirrors the native naming rules so the browser preview exercises the same paths. */
 function previewWorktree(source: Session, args: Record<string, any>): { path: string; branch: string } {
   const parent = projects.find(p => p.id === source.projectId)!;
+  const hasPr = args.pr != null;
+  if (hasPr && (args.base || args.existing)) throw new Error('Choose either a start branch or a pull request head.');
+  if (hasPr) {
+    const pr = args.pr;
+    if (typeof pr.number !== 'number' || !Number.isSafeInteger(pr.number) || pr.number <= 0) throw new Error('Enter a GitHub pull request number greater than zero.');
+    if (typeof pr.sha !== 'string' || !/^[0-9a-f]{40}$/i.test(pr.sha)) throw new Error('The pull request head must be a 40-character commit SHA. Refresh the selection and try again.');
+  }
   const name = String(args.branch ?? '').trim();
   if (!name || name.length > 120 || name.includes('..') || !/^[A-Za-z0-9_/-]+$/.test(name)) throw new Error('Use a branch name with letters, numbers, hyphens, underscores, and slashes');
   const branch = /^(codex|pandacode|kingcode)\//.test(name) ? name : 'pandacode/' + name;
-  const hasPr = args.pr != null;
-  const pr = args.pr;
-  if (hasPr && (typeof pr.number !== 'number' || !Number.isSafeInteger(pr.number) || pr.number <= 0 || typeof pr.sha !== 'string' || !/^[0-9a-f]{40}$/i.test(pr.sha))) throw new Error('Fetch the pull request head before creating the worktree.');
   const exists = previewBranches.has(branch);
   if (args.existing && !exists) throw new Error(`Branch ${branch} does not exist yet. Create it instead.`);
   if (!args.existing && exists) throw new Error(`Branch ${branch} already exists. Use the existing branch or choose another name.`);
@@ -2898,8 +2923,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       checkout.files = checkout.files.filter(file => file.index === ' ' || file.index === '?'); result = 'Preview commit created'; break;
     }
     case 'resolve_worktree_pull_request': {
-      const number = previewPullRequestNumber(args.reference);
-      result = { number, repo: 'orbit/pandacode', branch: 'feat/pr-review', sha: 'ab'.repeat(20), url: 'https://github.com/orbit/pandacode/pull/' + number };
+      const parsed = previewPullRequestReference(args.reference);
+      let projectId: string;
+      try { projectId = session(args.sessionId).projectId; } catch { throw new Error("This project's origin remote is not a GitHub repository."); }
+      const repo = previewGithub.status(projectId).repo?.nameWithOwner;
+      if (!repo) throw new Error("This project's origin remote is not a GitHub repository.");
+      if (parsed.named && parsed.named.toLowerCase() !== repo.toLowerCase()) throw new Error(`Pull request ${parsed.named} is from a different repository than this project's origin (${repo}).`);
+      result = { number: parsed.number, repo, branch: 'feat/pr-review', sha: 'ab'.repeat(20), url: `https://github.com/${repo}/pull/${parsed.number}` };
       break;
     }
     case 'create_worktree': {

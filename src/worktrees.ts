@@ -67,6 +67,7 @@ export function finalBranchName(name: string): string {
   return /^(pandacode|kingcode|codex)\//.test(trimmed) ? trimmed : trimmed ? `pandacode/${trimmed}` : '';
 }
 const BRANCH_PATTERN = /^(?!.*\.\.)[A-Za-z0-9_/-]+$/;
+const PR_BASE = '@pr';
 
 export function createWorktrees(host: WorktreeHost) {
   let cleanup: { resolve: (decision: CleanupDecision) => void; dialog: HTMLDialogElement } | undefined;
@@ -171,7 +172,7 @@ export function createWorktrees(host: WorktreeHost) {
     const description = mode === 'attach'
       ? `This task keeps its draft, harness, and model, and its changes stay in an isolated checkout beside ${escape(project?.name)}.`
       : `Start a new task in an isolated checkout of ${escape(project?.name)}. It inherits this task's harness and model.`;
-    const dialog = host.modal(mode === 'attach' ? 'Work in a new worktree' : 'New task in a worktree', `<form id="worktree-form" data-mode="${mode}" data-session-id="${escape(session.id)}"><p class="dialog-description">${description}</p><label class="field-label" for="branch-name">Branch name</label><input id="branch-name" name="branch" value="${escape(suggested)}" placeholder="my-feature" required pattern="[A-Za-z0-9_\\/\\-]+" maxlength="120" autocomplete="off" spellcheck="false"><p class="field-help worktree-preview" id="branch-preview" data-live></p><label class="field-label" for="branch-base">Start from</label><select id="branch-base" name="base" aria-describedby="branch-base-help"><option value="">${escape(git?.branch ? `Current branch (${git.branch})` : 'Current HEAD')}</option><option value="__pr__">GitHub pull request…</option></select><p class="field-help" id="branch-base-help">Local branches load from the ${session.worktreePath ? 'worktree' : 'project'} checkout.</p><div class="worktree-pr-row" hidden><label class="field-label" for="branch-pr">Pull request</label><div class="worktree-pr-fetch"><input id="branch-pr" type="text" placeholder="https://github.com/owner/repo/pull/123 or 123" maxlength="512" autocomplete="off" spellcheck="false"><button type="button" class="secondary-button" data-action="fetch-pr">Fetch PR head</button></div><p class="field-help worktree-pr-status" id="pr-status" role="status"></p></div><label class="worktree-existing" hidden><input type="checkbox" name="existing"><span>Use the existing branch instead of creating one</span></label><p class="worktree-error field-help" role="alert" hidden></p><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">${mode === 'attach' ? 'Use a worktree' : 'Create worktree task'}</button></div></form>`, 'compact-dialog worktree-dialog');
+    const dialog = host.modal(mode === 'attach' ? 'Work in a new worktree' : 'New task in a worktree', `<form id="worktree-form" data-mode="${mode}" data-session-id="${escape(session.id)}"><p class="dialog-description">${description}</p><label class="field-label" for="branch-name">Branch name</label><input id="branch-name" name="branch" value="${escape(suggested)}" placeholder="my-feature" required pattern="[A-Za-z0-9_\\/\\-]+" maxlength="120" autocomplete="off" spellcheck="false"><p class="field-help worktree-preview" id="branch-preview" data-live></p><label class="field-label" for="branch-base">Start from</label><select id="branch-base" name="base" aria-describedby="branch-base-help"><option value="">${escape(git?.branch ? `Current branch (${git.branch})` : 'Current HEAD')}</option><option value="${PR_BASE}">GitHub pull request…</option></select><p class="field-help" id="branch-base-help">Local branches load from the ${session.worktreePath ? 'worktree' : 'project'} checkout.</p><div class="worktree-pr-row" hidden><label class="field-label" for="branch-pr">Pull request</label><div class="worktree-pr-fetch"><input id="branch-pr" type="text" placeholder="https://github.com/owner/repo/pull/123 or 123" maxlength="512" autocomplete="off" spellcheck="false"><button type="button" class="secondary-button" data-action="fetch-pr">Fetch PR head</button></div><p class="field-help worktree-pr-status" id="pr-status" role="status"></p></div><label class="worktree-existing" hidden><input type="checkbox" name="existing"><span>Use the existing branch instead of creating one</span></label><p class="worktree-error field-help" role="alert" hidden></p><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">${mode === 'attach' ? 'Use a worktree' : 'Create worktree task'}</button></div></form>`, 'compact-dialog worktree-dialog');
     const input = dialog.querySelector<HTMLInputElement>('#branch-name')!, preview = dialog.querySelector<HTMLElement>('#branch-preview')!;
     const update = () => {
       const final = finalBranchName(input.value);
@@ -183,6 +184,7 @@ export function createWorktrees(host: WorktreeHost) {
     const select = dialog.querySelector<HTMLSelectElement>('#branch-base')!;
     const form = dialog.querySelector<HTMLFormElement>('#worktree-form')!;
     const prRow = dialog.querySelector<HTMLElement>('.worktree-pr-row')!, prInput = dialog.querySelector<HTMLInputElement>('#branch-pr')!, prStatus = dialog.querySelector<HTMLElement>('#pr-status')!, fetchPr = dialog.querySelector<HTMLButtonElement>('[data-action="fetch-pr"]')!;
+    const existingRow = dialog.querySelector<HTMLElement>('.worktree-existing')!, existingCheckbox = existingRow.querySelector<HTMLInputElement>('input')!;
     const error = dialog.querySelector<HTMLElement>('.worktree-error')!;
     let prRequest = 0;
     const clearPr = () => {
@@ -193,7 +195,9 @@ export function createWorktrees(host: WorktreeHost) {
     };
     select.addEventListener('change', () => {
       clearPr();
-      prRow.hidden = select.value !== '__pr__';
+      const prMode = select.value === PR_BASE;
+      prRow.hidden = !prMode;
+      if (prMode) { existingRow.hidden = true; existingCheckbox.checked = false; }
     });
     prInput.addEventListener('input', clearPr);
     fetchPr.addEventListener('click', async () => {
@@ -202,7 +206,7 @@ export function createWorktrees(host: WorktreeHost) {
       const reference = prInput.value.trim();
       try {
         const resolved = await host.call<WorktreePullRequest>('resolve_worktree_pull_request', { sessionId: session.id, reference, attended: true });
-        if (!form.isConnected || request !== prRequest || select.value !== '__pr__' || prInput.value.trim() !== reference) return;
+        if (!form.isConnected || request !== prRequest || select.value !== PR_BASE || prInput.value.trim() !== reference) return;
         prSelections.set(form, { number: resolved.number, sha: resolved.sha });
         prStatus.innerHTML = `Pull request #${resolved.number} in ${escape(resolved.repo)} · branch ${escape(resolved.branch)} · head <code>${escape(resolved.sha)}</code>`;
       } catch (cause) {
@@ -227,7 +231,7 @@ export function createWorktrees(host: WorktreeHost) {
     const mode = form.dataset.mode as 'attach' | 'new';
     if (!session || session.id !== form.dataset.sessionId) { host.closeModal(); return true; }
     const branch = String(data.get('branch') ?? '').trim(), base = String(data.get('base') ?? '').trim(), existing = data.get('existing') === 'on';
-    const prMode = base === '__pr__', pr = prSelections.get(form);
+    const prMode = base === PR_BASE, pr = prSelections.get(form);
     const error = form.querySelector<HTMLElement>('.worktree-error')!, existingRow = form.querySelector<HTMLElement>('.worktree-existing')!;
     if (!BRANCH_PATTERN.test(branch)) { error.textContent = 'Use letters, numbers, hyphens, underscores, and slashes.'; error.hidden = false; return true; }
     if (prMode && !pr) { error.textContent = 'Fetch the pull request head before creating the worktree.'; error.hidden = false; return true; }
@@ -245,7 +249,7 @@ export function createWorktrees(host: WorktreeHost) {
       const message = cause instanceof Error ? cause.message : String(cause);
       error.textContent = message; error.hidden = false;
       if (prMode && /moved/i.test(message)) { prSelections.delete(form); form.querySelector<HTMLElement>('#pr-status')?.replaceChildren(); }
-      if (/already exists/.test(message) && !existing) { existingRow.hidden = false; existingRow.querySelector('input')!.focus(); }
+      if (/already exists/.test(message) && !existing && !prMode) { existingRow.hidden = false; existingRow.querySelector('input')!.focus(); }
     }
     return true;
   }

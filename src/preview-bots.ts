@@ -253,10 +253,20 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       if (!recipients.length && channel.leadBotId) recipients.push(channel.leadBotId);
       const id = crypto.randomUUID(), now = Date.now();
       // Test hook: a post mentioning this fails to start, as when a bot's harness cannot launch.
-      const status = text.includes('[post-fails]') ? 'Failed' : 'In progress';
-      channel.messages.push({ id, kind: 'user', authorBotId: null, text, status: recipients.length ? status : null, createdAt: now });
-      for (const botId of recipients) channel.messages.push({ id: crypto.randomUUID(), kind: 'assigned', authorBotId: botId, text: `Assigned to ${store(botId).bot.name}`, status, createdAt: now });
-      channel.activeBotIds = status === 'Failed' ? [] : recipients; channel.updatedAt = now; result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
+      const fails = text.includes('[post-fails]');
+      const activeRecipients = fails ? [] : recipients.filter(botId => !store(botId).bot.paused);
+      const status = recipients.length ? (fails || !activeRecipients.length ? 'Failed' : 'In progress') : null;
+      channel.messages.push({ id, kind: 'user', authorBotId: null, text, status, createdAt: now });
+      for (const botId of recipients) {
+        const bot = store(botId).bot;
+        if (!fails && bot.paused) {
+          // Mirrors the native paused denial: no execution, one failed attempt linked to this post.
+          channel.messages.push({ id: crypto.randomUUID(), kind: 'assigned', authorBotId: botId, text: `Assigned to ${bot.name}`, status: 'Failed', createdAt: now, sourceMessageId: id, failure: 'paused' });
+        } else {
+          channel.messages.push({ id: crypto.randomUUID(), kind: 'assigned', authorBotId: botId, text: `Assigned to ${bot.name}`, status: fails ? 'Failed' : 'In progress', createdAt: now, ...(fails ? {} : { sourceMessageId: id }) });
+        }
+      }
+      channel.activeBotIds = activeRecipients; channel.updatedAt = now; result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
     }
     case 'bot_shared_channel_stop': {
       const channel = sharedChannels.get(String(args.channelId)); if (!channel) throw new Error('This channel no longer exists.');
@@ -268,8 +278,16 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       const target = channel.messages.find(item => item.id === String(args.messageId)); if (!target || (target.status !== 'Stopped' && target.status !== 'Failed')) throw new Error('This message is no longer stopped.');
       const botId = command === 'bot_shared_channel_reassign' ? String(args.botId ?? '') : channel.leadBotId ?? channel.memberIds[0];
       if (!botId || !channel.memberIds.includes(botId)) throw new Error('Choose a channel member.');
+      const bot = store(botId).bot;
+      // Mirror the native admission guard: reject before touching the post, attempts or active work.
+      if (bot.paused) throw new Error(`${bot.name} is paused.`);
+      if (target.text.includes('[retry-fails]')) {
+        target.status = 'Failed'; channel.activeBotIds = [];
+        channel.messages.push({ id: crypto.randomUUID(), kind: 'assigned', authorBotId: botId, text: `Assigned to ${bot.name}`, status: 'Failed', createdAt: Date.now(), sourceMessageId: target.id, failure: 'failed' });
+        result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
+      }
       target.status = 'In progress'; channel.activeBotIds = [botId];
-      channel.messages.push({ id: crypto.randomUUID(), kind: 'assigned', authorBotId: botId, text: `Assigned to ${store(botId).bot.name}`, status: 'In progress', createdAt: Date.now() });
+      channel.messages.push({ id: crypto.randomUUID(), kind: 'assigned', authorBotId: botId, text: `Assigned to ${bot.name}`, status: 'In progress', createdAt: Date.now(), sourceMessageId: target.id });
       result = structuredClone(channel); host.emit('bot-shared-channel-changed', { channelId: channel.id }); break;
     }
     case 'bot_message_markers': result = []; break;

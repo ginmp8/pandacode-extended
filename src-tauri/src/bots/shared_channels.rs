@@ -35,6 +35,10 @@ pub struct SharedChannelMessage {
     pub created_at: i64,
     pub recipient_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub council: Option<ChannelCouncilView>,
 }
 
@@ -539,7 +543,7 @@ fn council_view(store: &Store, delivery_id: &str, session_id: &str, delivery_sta
 }
 
 /// A channel's latest assignments, newest first (index `bot_shared_channel_deliveries_channel`).
-pub(crate) const CHANNEL_DELIVERIES_SQL: &str = "SELECT d.id,d.bot_id,b.name,d.status,d.created_at,d.session_id FROM bot_shared_channel_deliveries d JOIN bots b ON b.id=d.bot_id WHERE d.channel_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT ?2";
+pub(crate) const CHANNEL_DELIVERIES_SQL: &str = "SELECT d.id,d.bot_id,b.name,d.status,d.created_at,d.session_id,d.message_id,d.failure_kind FROM bot_shared_channel_deliveries d JOIN bots b ON b.id=d.bot_id WHERE d.channel_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT ?2";
 /// A post's deliveries, oldest first (index `bot_shared_channel_deliveries_message`).
 pub(crate) const MESSAGE_DELIVERIES_SQL: &str = "SELECT status,created_at,updated_at FROM bot_shared_channel_deliveries WHERE message_id=?1 ORDER BY created_at,id";
 /// Posts with unfinished work for a bot (index `bot_shared_channel_deliveries_bot_status`).
@@ -552,23 +556,29 @@ pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChan
     let mut messages = Vec::new();
     {
         let mut statement = store.db.prepare("SELECT m.id,CASE a.kind WHEN 'post' THEN 'bot_post' WHEN 'assignment' THEN 'bot_request' ELSE m.kind END,m.author_bot_id,m.text,m.status,m.created_at,COALESCE(a.recipients,'[]') FROM bot_shared_channel_messages m LEFT JOIN extended_bot_channel_actions a ON a.message_id=m.id WHERE m.channel_id=?1 ORDER BY m.created_at DESC,m.id DESC LIMIT ?2").map_err(|e| e.to_string())?;
-        let rows = statement.query_map(params![id,limit as i64+1], |r| Ok(SharedChannelMessage { id:r.get(0)?, kind:r.get(1)?, author_bot_id:r.get(2)?, text:r.get(3)?, status:r.get::<_,Option<String>>(4)?.map(status_label), created_at:r.get(5)?, recipient_ids:serde_json::from_str(&r.get::<_,String>(6)?).unwrap_or_default(), council:None })).map_err(|e| e.to_string())?;
+        let rows = statement.query_map(params![id,limit as i64+1], |r| Ok(SharedChannelMessage { id:r.get(0)?, kind:r.get(1)?, author_bot_id:r.get(2)?, text:r.get(3)?, status:r.get::<_,Option<String>>(4)?.map(status_label), created_at:r.get(5)?, recipient_ids:serde_json::from_str(&r.get::<_,String>(6)?).unwrap_or_default(), source_message_id:None, failure:None, council:None })).map_err(|e| e.to_string())?;
         messages.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?);
     }
     {
-        let mut statement = store.db.prepare_cached(CHANNEL_DELIVERIES_SQL).map_err(|e| e.to_string())?;
-        let rows = statement.query_map(params![id,limit as i64+1], |r| {
-            let bot_id: String = r.get(1)?; let bot_name: String = r.get(2)?;
-            let delivery_id: String = r.get(0)?;
-            Ok((delivery_id, bot_id, bot_name, r.get::<_,String>(3)?, r.get::<_,i64>(4)?, r.get::<_,String>(5)?))
-        }).map_err(|e| e.to_string())?;
-        for row in rows {
-            let (delivery_id, bot_id, bot_name, status, created_at, session_id) = row.map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String, String, String, i64, String, String, Option<String>)> = {
+            let mut statement = store.db.prepare_cached(CHANNEL_DELIVERIES_SQL).map_err(|e| e.to_string())?;
+            let rows = statement.query_map(params![id,limit as i64+1], |r| {
+                let bot_id: String = r.get(1)?; let bot_name: String = r.get(2)?;
+                let delivery_id: String = r.get(0)?;
+                Ok((delivery_id, bot_id, bot_name, r.get::<_,String>(3)?, r.get::<_,i64>(4)?, r.get::<_,String>(5)?, r.get::<_,String>(6)?, r.get::<_,Option<String>>(7)?))
+            }).map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
+        for (delivery_id, bot_id, bot_name, status, created_at, session_id, message_id, failure_kind) in rows {
+            let failure = if status == "failed" {
+                failure_kind.filter(|kind| matches!(kind.as_str(), "paused" | "failed"))
+            } else { None };
             messages.push(SharedChannelMessage {
                 council: council_view(store, &delivery_id, &session_id, &status)?,
                 id: delivery_id, kind: "assigned".into(), author_bot_id: Some(bot_id),
                 text: format!("Assigned to {bot_name}"), status: Some(status_label(status)),
                 created_at, recipient_ids: Vec::new(),
+                source_message_id: Some(message_id), failure,
             });
         }
     }
@@ -580,7 +590,7 @@ pub(crate) fn detail(store: &Store, id: &str, limit: usize) -> Result<SharedChan
             id:r.get(0)?, kind:"direct_delegation".into(), author_bot_id:Some(r.get(1)?),
             text:format!("Direct request to {}",r.get::<_,String>(2)?),
             status:Some(status_label(r.get(3)?)),created_at:r.get(4)?,
-            recipient_ids:vec![r.get(5)?], council:None,
+            recipient_ids:vec![r.get(5)?], source_message_id:None, failure:None, council:None,
         })).map_err(|e| e.to_string())?;
         messages.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?);
     }
@@ -747,7 +757,7 @@ fn reconcile_interrupted_deliveries(store: &Store) -> Result<Vec<String>> {
             }
         }
     }
-    store.db.execute("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?1
+    store.db.execute("UPDATE bot_shared_channel_deliveries SET status='failed',failure_kind='failed',updated_at=?1
          WHERE status='in_progress' AND id NOT IN (SELECT delivery_id FROM extended_channel_council_required_deliveries)", [crate::storage::now()]).map_err(|e| e.to_string())?;
     settle_recovery_posts(store, posts, errors)
 }
@@ -776,7 +786,7 @@ fn reconcile_queued_deliveries(store: &Store) -> Result<Vec<String>> {
         };
         let prefix = format!("Work requested in #{name}:");
         if !queue.iter().any(|item| prompt_matches(&item.text, &prefix, &text)) {
-            store.db.prepare_cached("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1").and_then(|mut statement| statement.execute(params![id,crate::storage::now()])).map_err(|e| e.to_string())?;
+            store.db.prepare_cached("UPDATE bot_shared_channel_deliveries SET status='failed',failure_kind='failed',updated_at=?2 WHERE id=?1").and_then(|mut statement| statement.execute(params![id,crate::storage::now()])).map_err(|e| e.to_string())?;
         }
     }
     let posts = recovery_posts(
@@ -966,6 +976,71 @@ pub(super) fn provision_channel_delivery(
         Ok((channel, bot, prompt, thread))
 }
 
+/// Structured, safe classification stored with each failed delivery attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryFailure { Paused, Failed }
+
+impl DeliveryFailure {
+    fn as_str(self) -> &'static str {
+        match self { Self::Paused => "paused", Self::Failed => "failed" }
+    }
+}
+
+fn is_paused_error(error: &str, bot: Option<&Bot>) -> bool {
+    error == "This bot is paused."
+        || bot.is_some_and(|bot| bot.paused && error == format!("{} is paused.", bot.name))
+}
+
+fn assignment_failure_summary(store: &Store, bot_id: &str, failure: DeliveryFailure) -> String {
+    match failure {
+        DeliveryFailure::Paused => {
+            let name = super::get(store, bot_id).map(|bot| bot.name).unwrap_or_else(|_| "This bot".into());
+            format!("Channel assignment failed: {name} is paused.")
+        }
+        DeliveryFailure::Failed => "Channel assignment failed.".to_owned(),
+    }
+}
+
+/// Persist one failed delivery attempt and its post status atomically without executing
+/// anything: a pre-insert admission error lazily creates the bot's desktop thread and failed
+/// row; a post-insert gateway error marks that same delivery id failed. A repeated report for
+/// the same delivery id is a no-op, so one attempt never creates duplicate failure rows.
+fn record_failed_attempt(
+    store: &Store, channel_id: &str, message_id: &str, bot_id: &str,
+    delivery_id: &str, created_at: i64, depth: u8, provisioned: bool, failure: DeliveryFailure,
+) -> Result<()> {
+    store.in_transaction_immediate(|| {
+        if provisioned {
+            store.db.execute(
+                "UPDATE bot_shared_channel_deliveries SET status='failed',failure_kind=?3,updated_at=?2
+                 WHERE id=?1 AND status IN ('queued','in_progress')",
+                params![delivery_id, crate::storage::now(), failure.as_str()],
+            ).map_err(|e| e.to_string())?;
+        } else {
+            let bot = super::get(store, bot_id)?;
+            let (session_id, _) = super::thread_session(store, &bot, DESKTOP, DESKTOP, &format!("{} · You", bot.name))?;
+            store.db.execute(
+                "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,failure_kind,depth,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,'failed',?6,?7,?8,?8)
+                 ON CONFLICT(id) DO UPDATE SET status='failed',failure_kind=excluded.failure_kind,updated_at=excluded.updated_at
+                 WHERE bot_shared_channel_deliveries.status IN ('queued','in_progress')",
+                params![delivery_id, channel_id, message_id, bot_id, session_id, failure.as_str(), depth as i64, created_at],
+            ).map_err(|e| e.to_string())?;
+        }
+        settle_post(store, message_id).map_err(|e| e.to_string())
+    })
+}
+
+fn record_assignment_failure(
+    app: &tauri::AppHandle, bot_id: &str, channel_id: &str, message_id: &str,
+    delivery_id: &str, failure: DeliveryFailure, summary: &str,
+) {
+    super::note(
+        app, bot_id, "error", summary,
+        serde_json::json!({"channelId": channel_id, "messageId": message_id, "deliveryId": delivery_id, "failure": failure.as_str()}),
+    );
+}
+
 /// `created_at` is shared by every delivery of one post or retry, so a failure early in a
 /// post's fan-out never counts as superseded by its sibling (see `message_status`).
 pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: &str, message_id: &str, bot_id: &str, text: &str, created_at: i64, depth: u8) -> Result<()> {
@@ -973,16 +1048,49 @@ pub(crate) async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: 
     // The delivery starts queued; the gateway marks it in progress when its turn launches
     // (`promote_taken`), so a finished run is credited only to the work it actually ran.
     let delivery_id = crate::storage::id();
-    let (channel, bot, prompt, thread) = {
+    let provisioned = {
         let store = crate::task_mode_gate::write_then_lock(&state.store)?;
-        provision_channel_delivery(&store, channel_id, message_id, bot_id, text, ChannelDeliveryAdmission { created_at, depth }, &delivery_id)?
+        match provision_channel_delivery(&store, channel_id, message_id, bot_id, text, ChannelDeliveryAdmission { created_at, depth }, &delivery_id) {
+            Ok(delivery) => Ok(delivery),
+            Err(error) => {
+                let bot = super::get(&store, bot_id).ok();
+                let failure = if is_paused_error(&error, bot.as_ref()) { DeliveryFailure::Paused } else { DeliveryFailure::Failed };
+                if let Err(record_error) = record_failed_attempt(&store, channel_id, message_id, bot_id, &delivery_id, created_at, depth, false, failure) {
+                    eprintln!("Could not record failed channel delivery {delivery_id}: {record_error}");
+                }
+                let summary = assignment_failure_summary(&store, bot_id, failure);
+                Err((error, failure, summary))
+            }
+        }
+    };
+    let (channel, bot, prompt, thread) = match provisioned {
+        Ok(delivery) => delivery,
+        Err((error, failure, summary)) => {
+            record_assignment_failure(app, bot_id, channel_id, message_id, &delivery_id, failure, &summary);
+            return Err(error);
+        }
     };
     let inbound = gateway::Inbound { bot_id: bot.id.clone(), channel_id: DESKTOP.into(), thread, sender_id: format!("channel:{channel_id}"), sender_name: format!("#{}", channel.name), text: prompt, trusted: true, image_ids: None, moodboard_ids: None };
     if let Err(error) = gateway::deliver(app, inbound).await {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        store.db.execute("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1 AND status IN ('queued','in_progress')", params![delivery_id,crate::storage::now()]).map_err(|e|e.to_string())?;
-        update_message_status(&store, message_id)?;
-        return Err(error);
+        let recorded = match state.store.lock() {
+            Ok(store) => {
+                let failure = if error == "This bot is paused." { DeliveryFailure::Paused } else { DeliveryFailure::Failed };
+                let recorded = record_failed_attempt(&store, channel_id, message_id, &bot.id, &delivery_id, created_at, depth, true, failure);
+                (recorded, failure, assignment_failure_summary(&store, &bot.id, failure))
+            }
+            Err(error) => (Err(error.to_string()), DeliveryFailure::Failed, "Channel assignment failed.".to_owned()),
+        };
+        let (recorded, failure, summary) = recorded;
+        if let Err(record_error) = recorded {
+            eprintln!("Could not record failed channel delivery {delivery_id}: {record_error}");
+        }
+        record_assignment_failure(app, &bot.id, channel_id, message_id, &delivery_id, failure, &summary);
+        // Never return or persist a raw provider error through the channel boundary.
+        let safe_error = match failure {
+            DeliveryFailure::Paused => format!("{} is paused.", bot.name),
+            DeliveryFailure::Failed => "Channel assignment failed.".to_owned(),
+        };
+        return Err(safe_error);
     }
     // A Stop, archive or member removal that landed while this was being handed over found no
     // queue entry or run yet; stop what the hand-over just queued or started.
@@ -1197,7 +1305,7 @@ pub(super) fn settle_channel_delivery(
     let denied = matches!(gate, super::ChannelCouncilOutcome::Denied(_));
     let approved = successful && !denied;
     let changed = store.db.execute(
-        "UPDATE bot_shared_channel_deliveries SET status=?2,updated_at=?3
+        "UPDATE bot_shared_channel_deliveries SET status=?2,failure_kind=CASE WHEN ?2='failed' THEN 'failed' ELSE NULL END,updated_at=?3
          WHERE id=?1 AND session_id=?4 AND status='in_progress'",
         params![delivery_id,if approved {"completed"} else {"failed"},crate::storage::now(),session_id],
     ).map_err(|e| e.to_string())?;
@@ -1607,7 +1715,7 @@ pub(crate) async fn post_with_check(
 ) -> Result<()> {
     let text=text.trim().to_owned();
     if text.is_empty() || text.chars().count()>MAX_TEXT { return Err("Write a channel message under 16,384 characters.".into()); }
-    let (channel,message_id,recipients)={
+    let (_channel,message_id,recipients)={
         let store=state.store.lock().map_err(|e|e.to_string())?;
         let channel=shared_channel(&store,&channel_id)?;
         if channel.archived { return Err("This channel is deleted.".into()); }
@@ -1627,14 +1735,8 @@ pub(crate) async fn post_with_check(
     };
     let posted_at=crate::storage::now();
     for bot_id in recipients {
-        if let Err(error)=send_channel_assignment(&app,&channel_id,&message_id,&bot_id,&text,posted_at,0).await {
-            if let Ok(store)=state.store.lock() {
-                // send_channel_assignment already recorded the failure once it had a delivery row.
-                let _=store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) SELECT ?1,?2,?3,?4,session_id,'failed',?5,?5 FROM bot_threads WHERE bot_id=?4 AND channel_id=?6 AND NOT EXISTS (SELECT 1 FROM bot_shared_channel_deliveries WHERE message_id=?3 AND bot_id=?4) LIMIT 1",params![crate::storage::id(),channel_id,message_id,bot_id,posted_at,DESKTOP]);
-                let _=update_message_status(&store,&message_id);
-            }
-            super::note(&app,&bot_id,"error",&format!("Channel assignment failed: {}",error.chars().take(160).collect::<String>()),serde_json::json!({"channelId":channel.id,"messageId":message_id}));
-        }
+        // send_channel_assignment records the failed attempt and activity receipt before returning.
+        let _=send_channel_assignment(&app,&channel_id,&message_id,&bot_id,&text,posted_at,0).await;
     }
     {
         let store=state.store.lock().map_err(|e|e.to_string())?;
@@ -1773,20 +1875,27 @@ pub async fn bot_shared_channel_stop(app:tauri::AppHandle,channel_id:String) -> 
     Ok(())
 }
 
+fn continue_target(store:&Store,channel_id:&str,message_id:&str,requested_bot:Option<&str>) -> Result<(SharedChannel,String,String)> {
+    let channel=shared_channel(store,channel_id)?;
+    if channel.archived { return Err("This channel is deleted.".into()); }
+    let (text,status):(String,String)=store.db.query_row("SELECT text,status FROM bot_shared_channel_messages WHERE id=?1 AND channel_id=?2 AND kind='user'",params![message_id,channel_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?.ok_or("This channel message no longer exists.")?;
+    if status!="stopped" && status!="failed" { return Err("This message is no longer stopped.".into()); }
+    let bot_id=requested_bot.map(str::to_owned).or(channel.lead_bot_id.clone()).or_else(||channel.member_ids.first().cloned()).ok_or("Add a bot in channel settings to continue.")?;
+    if !channel.member_ids.contains(&bot_id) { return Err("Choose a bot that belongs to this channel.".into()); }
+    let bot=super::get(store,&bot_id)?;
+    if bot.paused { return Err(format!("{} is paused.",bot.name)); }
+    Ok((channel,text,bot_id))
+}
+
 async fn continue_message(app:&tauri::AppHandle,state:&tauri::State<'_,AppState>,channel_id:&str,message_id:&str,requested_bot:Option<&str>) -> Result<()> {
     let (channel,text,bot_id)={
         let store=state.store.lock().map_err(|e|e.to_string())?;
-        let channel=shared_channel(&store,channel_id)?;
-        if channel.archived { return Err("This channel is deleted.".into()); }
-        let (text,status):(String,String)=store.db.query_row("SELECT text,status FROM bot_shared_channel_messages WHERE id=?1 AND channel_id=?2 AND kind='user'",params![message_id,channel_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?.ok_or("This channel message no longer exists.")?;
-        if status!="stopped" && status!="failed" { return Err("This message is no longer stopped.".into()); }
-        let bot_id=requested_bot.map(str::to_owned).or(channel.lead_bot_id.clone()).or_else(||channel.member_ids.first().cloned()).ok_or("Add a bot in channel settings to continue.")?;
-        if !channel.member_ids.contains(&bot_id) { return Err("Choose a bot that belongs to this channel.".into()); }
+        let (channel,text,bot_id)=continue_target(&store,channel_id,message_id,requested_bot)?;
         store.db.execute("UPDATE bot_shared_channel_messages SET status='in_progress' WHERE id=?1",[message_id]).map_err(|e|e.to_string())?;
         (channel,text,bot_id)
     };
     if let Err(error)=send_channel_assignment(app,channel_id,message_id,&bot_id,&text,crate::storage::now(),0).await {
-        // Recompute, so a retry that failed before its delivery existed keeps the post recoverable.
+        // send_channel_assignment already persisted the failed attempt; recompute defensively.
         if let Ok(store)=state.store.lock() { let _=update_message_status(&store,message_id); }
         let _=app.emit("bot-shared-channel-changed",serde_json::json!({"channelId":channel_id}));
         return Err(error);

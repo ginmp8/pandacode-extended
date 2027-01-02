@@ -161,6 +161,7 @@ CREATE TABLE IF NOT EXISTS bot_shared_channel_deliveries(
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   status TEXT NOT NULL CHECK(status IN ('queued','in_progress','completed','failed','stopped')),
+  failure_kind TEXT CHECK(failure_kind IS NULL OR failure_kind IN ('paused','failed')),
   depth INTEGER NOT NULL DEFAULT 0 CHECK(depth BETWEEN 0 AND 3),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
@@ -241,6 +242,15 @@ pub(crate) fn upgrade_schema(db: &rusqlite::Connection) -> Result<()> {
     // Bot databases at schema 27 already exist in the wild. Keep these tables idempotent
     // here instead of bumping the app-wide schema version for this bot-only feature.
     db.execute_batch(SCHEMA_TABLES).map_err(|e| e.to_string())?;
+    let has_delivery_failure: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_shared_channel_deliveries') WHERE name='failure_kind' COLLATE NOCASE)",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !has_delivery_failure {
+        db.execute_batch(
+            "ALTER TABLE bot_shared_channel_deliveries ADD COLUMN failure_kind TEXT CHECK(failure_kind IS NULL OR failure_kind IN ('paused','failed'));",
+        ).map_err(|e| e.to_string())?;
+    }
     for (name, definition) in ADDED_COLUMNS {
         if !has_bot_column(db, name)? {
             db.execute_batch(&format!("ALTER TABLE bots ADD COLUMN {name} {definition};"))

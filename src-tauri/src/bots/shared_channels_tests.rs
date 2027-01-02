@@ -156,6 +156,133 @@ fn corrupt_queue_preserves_other_sessions_queued_delivery_recovery() {
 }
 
 #[test]
+fn fresh_paused_attempt_persists_without_prior_desktop_thread() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(
+        "INSERT INTO projects(id,name,path) VALUES('project','Project','/project');
+         INSERT INTO bots(id,name,project_id,provider,model,mode,paused,created_at,updated_at)
+         VALUES('dozy','Dozy','project','claude','default','ask',1,1,1);
+         INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at)
+         VALUES('channel','launch','dozy',1,1);
+         INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES('channel','dozy',0);
+         INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('post','channel','user','Nightly check','in_progress',1);",
+    ).unwrap();
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM bot_threads WHERE bot_id='dozy'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    super::record_failed_attempt(&store, "channel", "post", "dozy", "delivery-1", 1_000, 0, false, DeliveryFailure::Paused).unwrap();
+    // The structured failure is stored on the delivery itself, never inferred from activity history.
+    let threads: i64 = store.db.query_row(
+        "SELECT COUNT(*) FROM bot_threads WHERE bot_id='dozy' AND channel_id='desktop' AND external_id='desktop'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(threads, 1);
+    let detail = detail(&store, "channel", 100).unwrap();
+    let message = detail.messages.iter().find(|item| item.id == "post").unwrap();
+    assert_eq!(message.status.as_deref(), Some("Failed"));
+    let attempt = detail.messages.iter().find(|item| item.id == "delivery-1").unwrap();
+    assert_eq!(attempt.kind, "assigned");
+    assert_eq!(attempt.status.as_deref(), Some("Failed"));
+    assert_eq!(attempt.source_message_id.as_deref(), Some("post"));
+    assert_eq!(attempt.failure.as_deref(), Some("paused"));
+    let stored: (String, Option<String>, i64, i64) = store.db.query_row(
+        "SELECT status,failure_kind,created_at,updated_at FROM bot_shared_channel_deliveries WHERE id='delivery-1'",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).unwrap();
+    assert_eq!(stored, ("failed".into(), Some("paused".into()), 1_000, 1_000));
+}
+
+#[test]
+fn old_paused_attempt_and_new_provider_failure_keep_distinct_stored_failures() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(
+        "INSERT INTO projects(id,name,path) VALUES('project','Project','/project');
+         INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+         VALUES('task','project','Task','claude','default','ask','idle',1,1);
+         INSERT INTO bots(id,name,project_id,provider,model,mode,paused,created_at,updated_at)
+         VALUES('dozy','Dozy','project','claude','default','ask',1,1,1);
+         INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at)
+         VALUES('channel','launch','dozy',1,1);
+         INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES('channel','dozy',0);
+         INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('post','channel','user','Retry check','failed',1);",
+    ).unwrap();
+    super::record_failed_attempt(&store, "channel", "post", "dozy", "paused-attempt", 1, 0, false, DeliveryFailure::Paused).unwrap();
+    super::record_failed_attempt(&store, "channel", "post", "dozy", "provider-attempt", 2, 0, false, DeliveryFailure::Failed).unwrap();
+    // Mutable activity history must not affect the per-attempt classification.
+    store.db.execute("DELETE FROM bot_activity", []).unwrap();
+    let detail = detail(&store, "channel", 100).unwrap();
+    let paused = detail.messages.iter().find(|item| item.id == "paused-attempt").unwrap();
+    assert_eq!(paused.source_message_id.as_deref(), Some("post"));
+    assert_eq!(paused.failure.as_deref(), Some("paused"));
+    let provider = detail.messages.iter().find(|item| item.id == "provider-attempt").unwrap();
+    assert_eq!(provider.source_message_id.as_deref(), Some("post"));
+    assert_eq!(provider.failure.as_deref(), Some("failed"));
+    let kinds: Vec<(String, Option<String>)> = store.db.prepare(
+        "SELECT id,failure_kind FROM bot_shared_channel_deliveries WHERE message_id='post' ORDER BY created_at,id",
+    ).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        .collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(kinds, vec![
+        ("paused-attempt".into(), Some("paused".into())),
+        ("provider-attempt".into(), Some("failed".into())),
+    ]);
+}
+
+#[test]
+fn failed_attempt_recording_is_atomic_and_duplicate_safe() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(
+        "INSERT INTO projects(id,name,path) VALUES('project','Project','/project');
+         INSERT INTO bots(id,name,project_id,provider,model,mode,paused,created_at,updated_at)
+         VALUES('dozy','Dozy','project','claude','default','ask',1,1,1);
+         INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at)
+         VALUES('channel','launch','dozy',1,1);
+         INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES('channel','dozy',0);
+         INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('post','channel','user','Once','in_progress',1),
+               ('rolled-back','channel','user','Atomic','in_progress',2);",
+    ).unwrap();
+    super::record_failed_attempt(&store, "channel", "post", "dozy", "delivery-1", 1_000, 0, false, DeliveryFailure::Paused).unwrap();
+    super::record_failed_attempt(&store, "channel", "post", "dozy", "delivery-1", 1_001, 0, false, DeliveryFailure::Failed).unwrap();
+    let (count, kind): (i64, Option<String>) = store.db.query_row(
+        "SELECT COUNT(*),MIN(failure_kind) FROM bot_shared_channel_deliveries WHERE message_id='post'",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!((count, kind), (1, Some("paused".into())));
+    assert_eq!(store.db.query_row("SELECT status FROM bot_shared_channel_messages WHERE id='post'", [], |r| r.get::<_, String>(0)).unwrap(), "failed");
+
+    store.db.execute_batch(
+        "CREATE TRIGGER refuse_failed_post BEFORE UPDATE OF status ON bot_shared_channel_messages
+         WHEN NEW.id='rolled-back' BEGIN SELECT RAISE(ABORT,'post status refused'); END;",
+    ).unwrap();
+    assert!(super::record_failed_attempt(&store, "channel", "rolled-back", "dozy", "delivery-2", 2_000, 0, false, DeliveryFailure::Failed).is_err());
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE message_id='rolled-back'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(store.db.query_row("SELECT status FROM bot_shared_channel_messages WHERE id='rolled-back'", [], |r| r.get::<_, String>(0)).unwrap(), "in_progress");
+}
+
+#[test]
+fn paused_continue_and_reassign_reject_before_creating_an_attempt() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(
+        "INSERT INTO projects(id,name,path) VALUES('project','Project','/project');
+         INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+         VALUES('task','project','Task','claude','default','ask','idle',1,1);
+         INSERT INTO bots(id,name,project_id,provider,model,mode,paused,created_at,updated_at)
+         VALUES('dozy','Dozy','project','claude','default','ask',1,1,1);
+         INSERT INTO bot_shared_channels(id,name,lead_bot_id,created_at,updated_at)
+         VALUES('channel','launch','dozy',1,1);
+         INSERT INTO bot_shared_channel_members(channel_id,bot_id,position) VALUES('channel','dozy',0);
+         INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+         VALUES('post','channel','user','Nightly check','failed',1);
+         INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,failure_kind,depth,created_at,updated_at)
+         VALUES('paused-attempt','channel','post','dozy','task','failed','paused',0,1,1);",
+    ).unwrap();
+    assert_eq!(super::continue_target(&store, "channel", "post", None).unwrap_err(), "Dozy is paused.");
+    assert_eq!(super::continue_target(&store, "channel", "post", Some("dozy")).unwrap_err(), "Dozy is paused.");
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM bot_shared_channel_deliveries WHERE message_id='post'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(store.db.query_row("SELECT status FROM bot_shared_channel_messages WHERE id='post'", [], |r| r.get::<_, String>(0)).unwrap(), "failed");
+}
+
+#[test]
 fn corrupt_delivery_preserves_other_posts_during_recovery() {
     for active in ["queued", "in_progress"] {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();

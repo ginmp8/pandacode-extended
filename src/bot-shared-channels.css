@@ -14,7 +14,33 @@
 .conversation-pane.channel-thread .bc-header { padding: 16px 32px; }
 .conversation-pane.channel-thread .bc-history { width: min(100%, 894px); align-self: center; padding: 20px 32px; }
 .conversation-pane.channel-thread .bc-message { max-width: min(88%, 760px); }
+.conversation-pane.channel-thread .bc-assigned { max-width: 100%; }
 .conversation-pane.channel-thread .bc-archived { width: min(calc(100% - 64px), var(--reading-width)); margin: 14px auto 0; }
+/* Reserve the floating dock's lane in channel history and the archived notice. The centred 894px
+ * column already clears a wide pane; narrower panes grow the lane just enough, while the base 32px
+ * stays once the lane fits outside it. Under the overlay inspector the dock moves left of the
+ * inspector, so the lane includes that offset instead of stacking another layer above the panel. */
+.conversation-pane.channel-thread .bc-channel {
+  --bc-dock-clear: calc(var(--dock-item) + 2 * var(--dock-pad) + 18px);
+}
+@media (max-width: 920px) and (min-width: 651px) {
+  .workspace:not(.inspector-closed) .conversation-pane.channel-thread .bc-channel {
+    --bc-dock-clear: min(
+      calc(var(--inspector-width, 300px) + var(--dock-item) + 2 * var(--dock-pad) + 18px),
+      calc(100% + 2 * var(--dock-pad) - 12px)
+    );
+  }
+}
+@media (min-width: 651px) {
+  .conversation-pane.channel-thread .bc-channel {
+    --bc-dock-lane: max(32px, calc(var(--bc-dock-clear) - max(0px, calc(50% - 447px))));
+  }
+  .conversation-pane.channel-thread .bc-history { padding-right: var(--bc-dock-lane); }
+  .conversation-pane.channel-thread .bc-archived {
+    width: min(var(--reading-width), calc(100% - var(--bc-dock-clear) - max(32px, calc(50% - 415px))));
+    margin: 14px auto 0 max(32px, calc(50% - 415px));
+  }
+}
 .conversation-pane.channel-thread #composer-area .bc-channel-actions { max-width: var(--reading-width); }
 .conversation-pane.channel-thread #composer-area .bc-composer { max-width: var(--reading-width); margin: 0 auto; }
 .channel-back { display: inline-grid !important; width: 24px; height: 24px; flex: none; place-items: center; border-radius: var(--ds-control-radius); color: var(--muted) !important; }

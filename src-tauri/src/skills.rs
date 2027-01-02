@@ -428,11 +428,66 @@ pub struct Library {
     home: PathBuf,
 }
 
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn invalid_revision_error() -> String {
+    "The expected skill revision is missing or invalid; the confirmation is stale. Refresh and review the current version before continuing.".into()
+}
+fn stale_revision_error() -> String {
+    "This skill changed since it was reviewed; the expected revision is stale. Refresh and review the current version before continuing.".into()
+}
+/// Consent and options transported from the UI for a checked activation.
+pub struct ActivationConsent<'a> {
+    pub acknowledge: bool,
+    pub replace_existing: bool,
+    pub expected_sha256: &'a str,
+    pub expected_acknowledged: Option<&'a str>,
+}
+
+/// A reviewed snapshot transported from the UI consent/confirmation flow.
+struct ReviewedRevision {
+    sha256: String,
+    acknowledged: Option<String>,
+}
+impl ReviewedRevision {
+    fn parse(sha256: &str, acknowledged: Option<&str>) -> Result<Self, String> {
+        if !valid_sha256(sha256) {
+            return Err(invalid_revision_error());
+        }
+        if let Some(hash) = acknowledged {
+            if !valid_sha256(hash) {
+                return Err(invalid_revision_error());
+            }
+        }
+        Ok(Self { sha256: sha256.to_owned(), acknowledged: acknowledged.map(str::to_owned) })
+    }
+    fn verify(&self, meta: &Meta) -> Result<(), String> {
+        if meta.sha256 != self.sha256 || meta.acknowledged.as_deref() != self.acknowledged.as_deref() {
+            return Err(stale_revision_error());
+        }
+        Ok(())
+    }
+}
+fn expected_acknowledged_from_command(value: &serde_json::Value) -> Result<Option<String>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(hash) if valid_sha256(hash) => Ok(Some(hash.clone())),
+        _ => Err(invalid_revision_error()),
+    }
+}
+
 /// An explicitly activated central-library skill; never a global auto-install.
 pub(crate) struct SlashSkill {
     pub id: String,
     pub description: String,
     pub path: PathBuf,
+}
+
+struct ActivationOptions {
+    acknowledge: bool,
+    replace_existing: bool,
+    expected: Option<ReviewedRevision>,
 }
 
 impl Library {
@@ -832,37 +887,71 @@ impl Library {
         self.activate_with_replacement(id, harness, scope, root, acknowledge, false)
     }
 
-    /// Only explicit consent allows replacement of an unmanaged skill directory.
+    /// Legacy trusted internal entry point (remote no-ack activation, internal callers and
+    /// tests). Web/native IPC uses `activate_checked` with the reviewed revision.
     pub fn activate_with_replacement(&self, id: &str, harness: &str, scope: Scope, root: Option<&Path>, acknowledge: bool, replace_existing: bool) -> Result<Change, String> {
+        self.activate_impl(id, harness, scope, root, ActivationOptions { acknowledge, replace_existing, expected: None })
+    }
+
+    /// Only explicit consent allows replacement of an unmanaged skill directory. The exact
+    /// reviewed content hash and acknowledgement state must still match inside LOCK before
+    /// any file, activation record or acknowledgement changes.
+    pub fn activate_checked(
+        &self, id: &str, harness: &str, scope: Scope, root: Option<&Path>,
+        consent: ActivationConsent<'_>,
+    ) -> Result<Change, String> {
+        let expected = ReviewedRevision::parse(consent.expected_sha256, consent.expected_acknowledged)?;
+        self.activate_impl(id, harness, scope, root, ActivationOptions {
+            acknowledge: consent.acknowledge,
+            replace_existing: consent.replace_existing,
+            expected: Some(expected),
+        })
+    }
+
+    fn activate_impl(
+        &self, id: &str, harness: &str, scope: Scope, root: Option<&Path>,
+        options: ActivationOptions,
+    ) -> Result<Change, String> {
+        let ActivationOptions { acknowledge, replace_existing, expected } = options;
         if !adapter::known(harness) {
             return Err("Unknown harness.".into());
         }
         let base = self.base(scope, root)?;
         let _guard = LOCK.lock().map_err(|e| e.to_string())?;
-        let item = self.item(self.load(id)?)?;
-        let meta = item.meta;
+        let meta = self.load(id)?;
+        if let Some(expected) = &expected {
+            expected.verify(&meta)?;
+        }
+        // Read the package once under LOCK and check the exact bytes against the reviewed
+        // metadata for both managed copies and linked sources. The same snapshot is scanned
+        // and written, so a direct edit can neither hide behind old metadata nor change
+        // between the safety scan and activation.
+        let files = self.files_for_meta(&meta)?;
+        if meta.is_linked() && files.is_empty() {
+            return Err(format!("The linked folder {} is missing or cannot be read.", meta.source.location));
+        }
+        if content_hash(&files) != meta.sha256 {
+            return Err(if meta.is_linked() {
+                format!("The linked folder {} changed since it was imported; re-import it to review the new content.", meta.source.location)
+            } else {
+                format!("The library copy of {} changed since it was imported; re-import it to review the new content.", meta.name)
+            });
+        }
         let kind = meta.kind;
         let missing = self.missing_required(&meta);
         if !missing.is_empty() {
             return Err(format!("Install required peer skills before activating {}: {}.", meta.name, missing.join(", ")));
         }
-        let files = self.files_for_meta(&meta)?;
-        if meta.is_linked() {
-            if files.is_empty() {
-                return Err(format!("The linked folder {} is missing or cannot be read.", meta.source.location));
-            }
-            // The imported hash is the reviewed content; a changed source waits for a
-            // re-import, which re-runs the safety scan, before any harness reads it.
-            if content_hash(&files) != meta.sha256 {
-                return Err(format!("The linked folder {} changed since it was imported; re-import it to review the new content.", meta.source.location));
-            }
-        }
-        let acknowledged = if item.findings.is_empty() || meta.acknowledged.as_deref() == Some(meta.sha256.as_str()) {
+        let findings: Vec<Finding> = files
+            .iter()
+            .flat_map(|(path, bytes)| safety::scan(path, &String::from_utf8_lossy(bytes)))
+            .collect();
+        let acknowledged = if findings.is_empty() || meta.acknowledged.as_deref() == Some(meta.sha256.as_str()) {
             meta.acknowledged.clone()
         } else if acknowledge {
             Some(meta.sha256.clone())
         } else {
-            return Err(format!("Review the {} safety finding(s) before activating {}.", item.findings.len(), meta.name));
+            return Err(format!("Review the {} safety finding(s) before activating {}.", findings.len(), meta.name));
         };
         let project = (scope == Scope::Project).then(|| base.to_string_lossy().into_owned());
         let matches = |a: &Activation| a.harness == harness && a.scope == scope && a.project == project;
@@ -1211,10 +1300,33 @@ impl Library {
     }
 
     /// Refuses while anything is active, so no harness keeps files the library forgot.
+    #[cfg(test)]
     pub fn remove(&self, id: &str) -> Result<Vec<Item>, String> {
+        self.remove_impl(id, None)
+    }
+
+    /// Removal from a reviewed snapshot: the exact content hash and acknowledgement state are
+    /// checked under LOCK before the package is touched.
+    pub fn remove_checked(&self, id: &str, expected_sha256: &str, expected_acknowledged: Option<&str>) -> Result<Vec<Item>, String> {
+        let expected = ReviewedRevision::parse(expected_sha256, expected_acknowledged)?;
+        self.remove_impl(id, Some(expected))
+    }
+
+    fn remove_impl(&self, id: &str, expected: Option<ReviewedRevision>) -> Result<Vec<Item>, String> {
         {
             let _guard = LOCK.lock().map_err(|e| e.to_string())?;
             let meta = self.load(id)?;
+            if let Some(expected) = &expected {
+                expected.verify(&meta)?;
+                // Removing a managed copy must remove the bytes the user reviewed, not a
+                // directly edited variant hiding behind the old metadata hash.
+                if !meta.is_linked() {
+                    let files = self.files_for_meta(&meta)?;
+                    if content_hash(&files) != meta.sha256 {
+                        return Err(format!("The library copy of {} changed since it was imported; re-import it to review the new content.", meta.name));
+                    }
+                }
+            }
             if !meta.activations.is_empty() {
                 return Err(format!("Turn {} off everywhere before removing it.", meta.name));
             }
@@ -1758,9 +1870,18 @@ pub async fn skills_import_github(
 }
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub async fn skills_activate(app: AppHandle, state: State<'_, AppState>, id: String, harness: String, scope: Scope, project_id: Option<String>, session_id: Option<String>, acknowledge: Option<bool>, replace_existing: Option<bool>) -> crate::Result<Change> {
+pub async fn skills_activate(app: AppHandle, state: State<'_, AppState>, id: String, harness: String, scope: Scope, project_id: Option<String>, session_id: Option<String>, acknowledge: Option<bool>, replace_existing: Option<bool>, expected_sha256: String, expected_acknowledged: serde_json::Value) -> crate::Result<Change> {
+    let expected_acknowledged = expected_acknowledged_from_command(&expected_acknowledged)?;
     let root = root(&state, project_id, session_id)?;
-    crate::blocking(move || library(&app)?.activate_with_replacement(&id, &harness, scope, root.as_deref(), acknowledge.unwrap_or(false), replace_existing.unwrap_or(false))).await
+    crate::blocking(move || {
+        let consent = ActivationConsent {
+            acknowledge: acknowledge.unwrap_or(false),
+            replace_existing: replace_existing.unwrap_or(false),
+            expected_sha256: &expected_sha256,
+            expected_acknowledged: expected_acknowledged.as_deref(),
+        };
+        library(&app)?.activate_checked(&id, &harness, scope, root.as_deref(), consent)
+    }).await
 }
 #[tauri::command]
 pub async fn skills_deactivate(
@@ -1805,8 +1926,9 @@ pub async fn skills_set_pinned(app: AppHandle, id: String, pinned: bool) -> crat
     crate::blocking(move || library(&app)?.set_pinned(&id, pinned)).await
 }
 #[tauri::command]
-pub async fn skills_remove(app: AppHandle, id: String) -> crate::Result<Vec<Item>> {
-    crate::blocking(move || library(&app)?.remove(&id)).await
+pub async fn skills_remove(app: AppHandle, id: String, expected_sha256: String, expected_acknowledged: serde_json::Value) -> crate::Result<Vec<Item>> {
+    let expected_acknowledged = expected_acknowledged_from_command(&expected_acknowledged)?;
+    crate::blocking(move || library(&app)?.remove_checked(&id, &expected_sha256, expected_acknowledged.as_deref())).await
 }
 
 #[tauri::command]

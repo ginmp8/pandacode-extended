@@ -5153,6 +5153,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_gate_refuses_customize_skill_source_and_file_commands_without_dispatch() {
+        let h = harness().await;
+        let commands = ["skills_source_list", "skills_preview_file", "skills_icons", "skills_sync_policy", "skills_sync_tracked", "skills_import_zip_tracked"];
+        let body = serde_json::json!({ "command": commands[0] }).to_string();
+        // Without a token, or with a wrong one, the gate answers 401 before looking at the command.
+        for headers in [vec![host(h.addr)], vec![host(h.addr), bearer("wrong")]] {
+            let reply = request(h.addr, "POST", "/api/invoke", &headers, &body).await;
+            assert_eq!(reply.status, 401);
+            assert_eq!(reply.text(), r#"{"error":"Invalid access token."}"#);
+        }
+        // With the token, the desktop-only skill commands are refused even though Fake does not
+        // enforce the allowlist, so web_blocked_command is what refuses them.
+        for command in commands {
+            let body = serde_json::json!({ "command": command }).to_string();
+            let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &body).await;
+            assert_eq!(reply.status, 403, "{command}");
+            assert_eq!(reply.text(), r#"{"error":"This command is only available in the desktop app."}"#, "{command}");
+        }
+        assert!(lock(&h.fake.invoked).is_empty(), "a refused command reached the backend");
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
     async fn a_client_signed_in_with_the_new_token_survives_the_rotation_signal() {
         let h = harness().await;
         let rotated = h.server.rotate().unwrap();

@@ -204,7 +204,11 @@ test('the import takes rules only; library skills are read-only with Install for
   await notes.getByRole('button', { name: 'Install Release notes for agents…', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as any).__adds)).toEqual([{ source: '/Users/you/Library/Application Support/PandaCode/skills/release-notes' }]);
   // One activated by an older build stays where it is: it says where it is in use and can't be removed here.
-  await page.evaluate(() => (window as any).__skills.activate('release-notes', 'claude', 'user', null, false));
+  await page.evaluate(() => {
+    const skills = (window as any).__skills;
+    const item = skills.list().find((entry: any) => entry.id === 'release-notes');
+    skills.activate('release-notes', 'claude', 'user', null, false, false, item.sha256, item.acknowledged);
+  });
   await page.getByRole('combobox', { name: 'Project scope' }).selectOption('orbit');
   await expect(notes.locator('.skills-note')).toHaveText('In use by Claude Code. Switch it in Skills, or turn it off everywhere to remove it.');
   await expect(notes.getByRole('button', { name: 'Remove Release notes' })).toHaveCount(0);
@@ -275,6 +279,35 @@ test('project-scope rules and safety findings need acknowledgement before activa
   await expect(toggle).not.toBeChecked();
   await item(page, 'setup').getByRole('button', { name: 'Activate anyway' }).click();
   await expect(page.getByRole('checkbox', { name: 'setup: Claude Code · User' })).toBeChecked();
+});
+
+test('stale two-client warning and removal reject without touching the newer revision', async ({ page }) => {
+  await open(page);
+  await page.getByRole('textbox', { name: 'File path' }).fill('/Users/you/rules/setup.md');
+  await page.getByRole('button', { name: 'Import' }).click();
+  await expect(item(page, 'setup')).toBeVisible();
+  const oldSetup = await page.evaluate(() => (window as any).__skills.list().find((entry: any) => entry.id === 'setup').sha256);
+  await item(page, 'setup').getByRole('checkbox', { name: 'setup: Claude Code · User' }).click();
+  await expect(item(page, 'setup').getByRole('button', { name: 'Activate anyway' })).toBeVisible();
+  const newSetup = await page.evaluate(() => (window as any).__skills.call('skills_import_github',
+    { repo: 'acme/reviewed', path: 'skills/setup', gitRef: null, kind: 'rule' }).sha256);
+  expect(newSetup).not.toBe(oldSetup);
+  await item(page, 'setup').getByRole('button', { name: 'Activate anyway' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: /stale|changed/i })).toBeVisible();
+  const setup = await page.evaluate(() => (window as any).__skills.list().find((entry: any) => entry.id === 'setup'));
+  expect(setup.sha256).toBe(newSetup);
+  expect(setup.acknowledged).toBeNull();
+  expect(setup.activations).toEqual([]);
+
+  const oldRelease = await page.evaluate(() => (window as any).__skills.list().find((entry: any) => entry.id === 'release-notes').sha256);
+  const newRelease = await page.evaluate(() => (window as any).__skills.call('skills_import_github',
+    { repo: 'acme/reviewed', path: 'skills/release-notes', gitRef: null, kind: 'skill' }).sha256);
+  expect(newRelease).not.toBe(oldRelease);
+  await item(page, 'Release notes').getByRole('button', { name: 'Remove Release notes' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: /stale|changed/i })).toBeVisible();
+  const release = await page.evaluate(() => (window as any).__skills.list().find((entry: any) => entry.id === 'release-notes'));
+  expect(release).toBeTruthy();
+  expect(release.sha256).toBe(newRelease);
 });
 
 test('GitHub import validates the repository and records the commit', async ({ page }) => {

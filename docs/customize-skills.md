@@ -22,6 +22,25 @@ Choose **Try in chat** to open a **new projectless chat** using one of the harne
 
 **Uninstall** requires a second confirmation and every activation must first be disabled, including project-scoped ones. This removes the central library package, not saved GitHub source configuration. Previously removed packages are not silently reinstalled by startup synchronization.
 
+## Capability matrix in bundled localhost web mode
+
+This capability matrix extends the #172 web-mode capability boundary (FR06/AC13). It applies when Customize → Skills is opened in a browser tab served by the authenticated bundled localhost web server; the desktop app keeps every capability.
+
+| Capability | Bundled localhost web mode |
+|---|---|
+| Installed list, search and summary counts | Allowed through `skills_list`, `skills_matrix` and `skill_manager_list`. |
+| Uninstall an installed skill | Allowed through `skills_remove`; the confirmation and prior-deactivation rules are unchanged. |
+| Enable/disable activation | Allowed only while the host's computer use is off. When host computer use is on, the existing Rust gate refuses `skills_activate` and `skills_deactivate` from browser tabs with `403` and asks the user to use the desktop app or turn computer use off. A refusal keeps the previous valid activation state and explains the denial; it is not reported as success. |
+| **Try in chat** | Not gated by host computer use. Available for an already-enabled skill once the harness matrix and Skills Manager state have loaded successfully; the UI has no computer-use condition for **Try in chat**. |
+| Add ZIP archive, GitHub scan/import, saved GitHub sources and synchronization | Desktop-only in Customize. The browser hides or disables these controls and shows an explicit desktop-only notice. |
+| Package file previews and package icons/thumbnails | Desktop-only in Customize; the browser shows the native-only notice instead of requesting the blocked preview or icon commands. |
+
+The server web allowlist and blocked commands are unchanged: browser hiding/disabling is not a widening of the server gate. Every web API call requires the session bearer token; a missing or invalid token receives `401` before dispatch, and an authenticated call refused by the web allowlist or gate receives `403` without dispatch.
+
+A failure loading the installed list, matrix or Skills Manager data is never turned into an empty-library or empty-harness claim, and a stale validated empty list is shown with stale/refreshing wording rather than as the current "No skills installed" state. **Refresh** atomically suspends list readiness and clears open confirmations at the start, including during overlapping or in-flight reads, so all list-backed controls and handlers (activation toggle and reactivation, replacement, uninstall, synchronization and source-sync, failed-sync **Retry failed**, and **Try in chat**) are disabled or rejected until resolution, and an overlapping serial stale response cannot restore readiness. A failed `skills_list` refresh marks the existing installed list stale/read-only with an explicit notice, disables all list-backed controls and handlers, and clears pending activation, replacement and uninstall confirmations/previews; on desktop, a failure of a required `skills_source_list` or `skills_sync_policy` read during refresh likewise marks the preserved list stale/read-only, clears pending confirmations and surfaces the error. Pending activation, replacement and uninstall confirmations are bound to the exact current skill ID and SHA-256 and acknowledgement state; a changed ID, hash or acknowledgement invalidates the confirmation, and confirmation errors identify the content hash, acknowledgement or state change. A matrix or Skills Manager failure preserves the last validated state or marks that data unavailable, surfaces the failure and recovery, and disables matrix- and manager-dependent actions — including activation and **Try in chat** — until a successful **Refresh**; a Skills Manager failure never leaves **Try in chat** implied as available. A successful **Refresh** recovers fresh list-ready controls and actions.
+
+The Customize web-mode Playwright tests use the browser preview harness with stubbed bridge calls; they verify these UI states and command sets but do not exercise a real **Try in chat** conversation end to end. Rust web-gate tests cover the `401` missing/invalid-token and `403` authenticated blocked-command refusals without dispatch.
+
 ## Add a ZIP skill
 
 Choose **Add → ZIP archive** and select one local archive with the system file picker. It must contain one skill package, optionally within one wrapper directory, with a valid `SKILL.md` declaring frontmatter `name` and `description`.

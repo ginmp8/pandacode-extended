@@ -6,6 +6,15 @@ pub(super) const INCOMPATIBLE: &str = "This profile uses the unified SuperAgent 
 const FAMILY: &str = "extended-superagent-council-v72";
 const PREVIOUS_FAMILY: &str = "extended-superagent-council-v71";
 
+fn has_python_runner_preference_schema(db: &Connection) -> Result<bool> {
+    Ok(has_columns(db, "sa_python_runner_preferences", &[
+        "worktree_fingerprint","scope_fingerprint","preference","qualifying_tasks","observed_at",
+    ])? && has_columns(db, "sa_python_runner_evidence", &[
+        "worktree_fingerprint","scope_fingerprint","task_fingerprint",
+        "default_missing_pytest","venv_pytest_passed","observed_at",
+    ])?)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lineage { Legacy, Official, OfficialRosterV47, Reconciled }
 
@@ -185,8 +194,11 @@ pub(super) fn classify(db: &Connection) -> Result<Lineage> {
             [if version==71 {PREVIOUS_FAMILY} else {FAMILY}], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
         let has_consent=has_columns(db,"sa_auto_source_grants",&["team_consent_sha256"])?;
+        let has_python=has_python_runner_preference_schema(db)?;
         if !valid || (version <= SCHEMA_VERSION && !canonical_shape(db)?)
-            || (version==71 && has_consent) || (version==72 && !has_consent) {
+            || (version==71 && has_consent) || (version==72 && !has_consent)
+            || (version>=73 && (!has_consent || !has_python))
+            || (version<73 && has_python) {
             return Err(INCOMPATIBLE.into());
         }
         return Ok(Lineage::Reconciled);
@@ -196,7 +208,7 @@ pub(super) fn classify(db: &Connection) -> Result<Lineage> {
         return Ok(Lineage::Legacy);
     }
     let collision: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN ('sa_team_versions','sa_team_version_members','sa_council_requests','sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts','sa_effect_grants','sa_team_roles','sa_check_run_results','sa_ticket_profiles','sa_ticket_team_snapshots','sa_source_repository_identity','sa_demand_plans','sa_work_items','sa_work_dependencies','sa_work_item_write_scopes','sa_demand_write_scopes','sa_work_item_evidence_receipts','sa_work_item_evidence_receipts_v66','sa_legacy_work_items_151','sa_auto_source_grants','sa_auto_intake','sa_auto_native_scopes','sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests','sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts','sa_native_worker_test_receipts','sa_demand_archives')
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN ('sa_team_versions','sa_team_version_members','sa_council_requests','sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts','sa_effect_grants','sa_team_roles','sa_check_run_results','sa_ticket_profiles','sa_ticket_team_snapshots','sa_source_repository_identity','sa_demand_plans','sa_work_items','sa_work_dependencies','sa_work_item_write_scopes','sa_demand_write_scopes','sa_work_item_evidence_receipts','sa_work_item_evidence_receipts_v66','sa_legacy_work_items_151','sa_auto_source_grants','sa_auto_intake','sa_auto_native_scopes','sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests','sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts','sa_native_worker_test_receipts','sa_demand_archives','sa_python_runner_preferences','sa_python_runner_evidence')
          AND (type<>'table' OR name<>lower(name)))
          OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sa_work_item_evidence_receipts_v66' COLLATE NOCASE)",
         [], |row| row.get(0),
@@ -213,16 +225,32 @@ pub(super) fn classify(db: &Connection) -> Result<Lineage> {
 /// migration transaction. Unknown/incomplete canonical shapes roll back.
 pub(super) fn stamp(db: &Connection) -> Result<()> {
     if db.is_autocommit() || !canonical_shape(db)?
-        || !has_columns(db,"sa_auto_source_grants",&["team_consent_sha256"])? {
+        || !has_columns(db,"sa_auto_source_grants",&["team_consent_sha256"])?
+        || !has_python_runner_preference_schema(db)? {
         return Err("Incomplete reconciled SuperAgent/Council schema.".into());
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS pandacode_reconciled_schema(
         id INTEGER PRIMARY KEY CHECK(id=1), family TEXT NOT NULL);")
         .map_err(|e| e.to_string())?;
-    let changed=db.execute("INSERT INTO pandacode_reconciled_schema(id,family) VALUES(1,?1)
-        ON CONFLICT(id) DO UPDATE SET family=excluded.family WHERE family=?2",
-        [FAMILY,PREVIOUS_FAMILY]).map_err(|e| e.to_string())?;
-    if changed!=1 {return Err("Unexpected reconciliation marker during upgrade.".into());}
+    let row: (i64,String) = db.query_row(
+        "SELECT count(*),COALESCE(MAX(family),'') FROM pandacode_reconciled_schema",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(|e| e.to_string())?;
+    match row {
+        (0,_) => {
+            let inserted=db.execute("INSERT INTO pandacode_reconciled_schema(id,family) VALUES(1,?1)",
+                [FAMILY]).map_err(|e| e.to_string())?;
+            if inserted!=1 {return Err("Unexpected reconciliation marker during upgrade.".into());}
+        }
+        (1,family) if family==FAMILY => {}
+        (1,family) if family==PREVIOUS_FAMILY => {
+            let changed=db.execute(
+                "UPDATE pandacode_reconciled_schema SET family=?1 WHERE id=1 AND family=?2",
+                [FAMILY,PREVIOUS_FAMILY]).map_err(|e| e.to_string())?;
+            if changed!=1 {return Err("Unexpected reconciliation marker during upgrade.".into());}
+        }
+        _ => return Err("Unexpected reconciliation marker during upgrade.".into()),
+    }
     Ok(())
 }
 
@@ -602,6 +630,8 @@ pub(super) fn upgrade_official(migration: &Connection, version: i64, roster_only
         // Per-bot, user-controlled disclosure: no change to task authority.
         crate::bots::discovery::upgrade(migration)?;
     }
+    migration.execute_batch(crate::superagent::scheduler::python_runner_preference::SCHEMA)
+        .map_err(|e| e.to_string())?;
 
     Ok(())
 }

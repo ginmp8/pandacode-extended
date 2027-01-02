@@ -297,7 +297,8 @@ pub(crate) use schema_v38::{
 /// Version 49 adds Shared Channel Council opt-in markers.
 /// Version 71 reconciles official SuperAgent v70 with upstream storage and #163 Council.
 /// Version 72 binds future GitHub Auto grants to exact native Team consent.
-pub const SCHEMA_VERSION: i64 = 72;
+/// Version 73 adds the default-off learned Python runner preference tables.
+pub const SCHEMA_VERSION: i64 = 73;
 
 // The legacy and unified SuperAgent histories reused migration versions.
 // Earlier write/effect grants and extended receipt fields are incompatible too,
@@ -317,7 +318,8 @@ fn contains_unified_superagent_markers(db: &Connection) -> Result<bool> {
                 'sa_auto_source_grants','sa_auto_intake','sa_auto_native_scopes',
                 'sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests',
                 'sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts',
-                'sa_native_worker_test_receipts','sa_demand_archives'))
+                'sa_native_worker_test_receipts','sa_demand_archives',
+                'sa_python_runner_preferences','sa_python_runner_evidence'))
                OR EXISTS(SELECT 1 FROM pragma_table_info('sa_effect_receipts')
                  WHERE name COLLATE NOCASE IN ('uncertainty_reason','readback_state',
                    'remote_comment_id','remote_comment_url','remote_author_login'))",
@@ -1216,8 +1218,11 @@ impl Store {
                     crate::bots::backfill_council_required_from_terminal_receipts(&migration)?;
                 }
                 superagent_schema::upgrade_auto_consent(&migration)?;
+                migration.execute_batch(
+                    crate::superagent::scheduler::python_runner_preference::SCHEMA,
+                ).map_err(|e| e.to_string())?;
                 superagent_schema::stamp(&migration)?;
-                migration.execute_batch("PRAGMA user_version=72;").map_err(|e| e.to_string())?;
+                migration.execute_batch("PRAGMA user_version=73;").map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
             if let Some(started) = upgrade_started {

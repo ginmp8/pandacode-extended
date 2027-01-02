@@ -1436,6 +1436,7 @@ mod design_approval_tests {
                 input: "rm -rf /".into(),
                 output: String::new(),
                 write_paths: None,
+            native_command: None,
             }),
         };
         assert!(!is_design_tool_approval(&structured_spoof));
@@ -1512,6 +1513,7 @@ mod design_approval_tests {
                     input: "{}".into(),
                     output: String::new(),
                     write_paths: None,
+                native_command: None,
                 }),
             };
             assert!(!is_design_tool_approval(&event), "unverified event.tool must fail: {spoof_tool}");

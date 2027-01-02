@@ -1501,6 +1501,7 @@ impl Context {
                 output: limited(output, TOOL_OUTPUT_LIMIT),
                 write_paths: None,
                 exit_code: None,
+            native_command: None,
             }),
         });
     }

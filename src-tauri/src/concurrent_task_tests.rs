@@ -619,6 +619,7 @@ fn four_concurrent_task_streams_persist_independent_responses_and_tool_results()
                             output: format!("{sid}:{}", "output ".repeat(512)),
                 write_paths: None,
                 exit_code: None,
+                        native_command: None,
                         });
                         let start = Instant::now();
                         save_agent_activity(

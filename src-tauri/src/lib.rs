@@ -1376,6 +1376,7 @@ mod task_agent_tests {
             output: "Project details".into(),
             write_paths: None,
             exit_code: None,
+        native_command: None,
         });
         save_agent_activity(&store, &assistant, &mut tool, None).unwrap();
         let mut boundary = event(&task.id, "message_start", "");
@@ -1438,6 +1439,7 @@ mod task_agent_tests {
             output: String::new(),
             write_paths: None,
             exit_code: None,
+        native_command: None,
         });
         save_agent_activity(&store, &assistant, &mut tool, None).unwrap();
         let mut boundary = event(&task.id, "message_start", "");
@@ -2672,6 +2674,7 @@ mod live_loom {
             input: "notes.txt".into(),
             output: String::new(),
             write_paths: Some(vec!["notes.txt".into()]),
+        native_command: None,
         });
         tracker.observe(&edit);
         std::fs::write(root.join("notes.txt"), "after\n").unwrap();
@@ -3111,6 +3114,7 @@ mod live_loom {
                 input: "notes.txt".into(),
                 output: String::new(),
                 write_paths: Some(vec!["notes.txt".into()]),
+            native_command: None,
             });
             tracker.observe(&edit);
             std::fs::write(root.join("notes.txt"), "after\n").unwrap();
@@ -3173,6 +3177,7 @@ mod live_loom {
                 input: "src/big.rs".into(),
                 output: body,
                 write_paths: Some(vec!["src/big.rs".into()]),
+            native_command: None,
             });
             activity
         };
@@ -3268,6 +3273,7 @@ mod live_loom {
                 input: String::new(),
                 output: "z".repeat(12 * 1024),
                 write_paths: None,
+            native_command: None,
             });
             t
         };
@@ -3413,6 +3419,7 @@ mod live_loom {
             input: String::new(),
             output: String::new(),
             write_paths: None,
+        native_command: None,
         }
     }
 
@@ -15009,6 +15016,9 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         agent_updates::update_agent,
         feature_controls::feature_controls_get,
         feature_controls::feature_controls_set,
+        superagent::scheduler::python_runner_preference::python_test_runner_hint,
+        superagent::scheduler::python_runner_preference::python_test_runner_clear,
+        superagent::scheduler::python_runner_preference::python_test_runner_clear_all,
         moodboards::list_moodboards,
         moodboards::create_moodboard,
         moodboards::read_moodboard,

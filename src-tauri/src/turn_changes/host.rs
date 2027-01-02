@@ -111,6 +111,7 @@ impl Tracker {
                 output: String::new(),
                 write_paths: Some(paths.clone()),
                 exit_code: None,
+            native_command: None,
             },
         );
         if action == "begin"
@@ -161,6 +162,7 @@ mod tests {
             input: String::new(),
             output: String::new(),
             write_paths: Some(vec!["src/ours.txt".into()]),
+        native_command: None,
         };
         tracker.observe_tool("edit", &tool);
     }
@@ -217,6 +219,7 @@ mod tests {
             input: String::new(),
             output: String::new(),
             write_paths: Some(vec!["src/ours.txt".into()]),
+        native_command: None,
         };
         tracker.observe_tool("edit-2", &late);
         tracker.observe_tool("edit-2", &ToolActivity { status: "completed".into(), ..late });
@@ -270,6 +273,7 @@ mod tests {
             output: String::new(),
             write_paths: Some(vec!["ours.txt".into()]),
             exit_code: None,
+        native_command: None,
         };
         tracker.lock().unwrap().observe_tool("native", &native);
         tracker.lock().unwrap().observe_tool(

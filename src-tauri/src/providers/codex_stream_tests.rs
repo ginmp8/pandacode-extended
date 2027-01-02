@@ -327,3 +327,161 @@ fn sleep_and_agent_items_keep_named_fields() {
     let unknown = tool_item(&mut p, "item/completed", json!({"type":"futureThing","id":"u1","payload":{"secret":"HIDDEN"}}));
     assert_eq!((unknown.name.as_str(), unknown.input.as_str(), unknown.output.as_str()), ("futureThing", "", ""));
 }
+
+
+#[cfg(unix)]
+#[test]
+fn python_runner_preference_uses_only_matched_native_command_pairs() {
+    use crate::superagent::scheduler::python_runner_preference as pref;
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("pandacode-codex-pref-{}", crate::storage::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join(".venv").join("bin")).unwrap();
+    fs::write(root.join("pyproject.toml"), "[project]\nname = \"fixture\"\n").unwrap();
+    fs::write(root.join(".venv").join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    fs::write(root.join(".venv").join("bin").join("python"), b"#!/bin/sh\nexit 0\n").unwrap();
+    let cwd = root.to_string_lossy().to_string();
+
+    fn items(p: &mut Protocol, method: &str, thread: &str, turn: &str, item: Value) -> Vec<ToolActivity> {
+        let step = p.receive(json!({
+            "method": method,
+            "params": {"threadId": thread, "turnId": turn, "item": item}
+        })).unwrap();
+        step.events.into_iter().filter_map(|event| event.tool).collect()
+    }
+    fn record(
+        db: &rusqlite::Connection, tool: &ToolActivity, task: &str, root: &std::path::Path,
+        authorized: bool, now: i64,
+    ) -> pref::ObserveOutcome {
+        let Some(obs) = pref::observation_from_tool(
+            tool, task, "assignment", "work-item", "native|fixture", root, authorized,
+        ) else { return pref::ObserveOutcome::Ignored; };
+        pref::observe(db, true, &obs, now).unwrap()
+    }
+    fn hint(db: &rusqlite::Connection, root: &std::path::Path) -> Option<pref::PythonRunnerHint> {
+        pref::current_hint(db, &pref::HintContext {
+            enabled: true, authorized: true, desktop: true,
+            authority: "native|fixture", worktree_root: root,
+        }).unwrap()
+    }
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(pref::SCHEMA).unwrap();
+    let mut task_a = protocol();
+    for (now, task, step) in [(10_i64, "task-a", 0), (20, "task-b", 1)] {
+        assert!(items(&mut task_a, "item/started", "main", "turn-main", json!({
+            "type":"commandExecution","id":format!("{task}-default"),
+            "command":"python -m pytest","cwd":cwd,"status":"inProgress"
+        })).iter().all(|tool| tool.status == "running"));
+        let completed = items(&mut task_a, "item/completed", "main", "turn-main", json!({
+            "type":"commandExecution","id":format!("{task}-default"),
+            "status":"completed","aggregatedOutput":"No module named pytest","exitCode":1
+        }));
+        let tool = completed.last().expect("sparse completion keeps the matched start");
+        let origin = tool.native_command.as_ref().expect("matched start classification");
+        assert_eq!(origin.class, crate::providers::NativeCommandClass::DefaultPythonPytest);
+        assert!(origin.matched_completion && origin.missing_pytest && !origin.truncated);
+        assert_eq!(record(&db, tool, task, &root, true, now), pref::ObserveOutcome::Recorded);
+        assert!(hint(&db, &root).is_none(), "one task is insufficient, step {step}");
+
+        assert!(items(&mut task_a, "item/started", "main", "turn-main", json!({
+            "type":"commandExecution","id":format!("{task}-venv"),
+            "command":".venv/bin/python -m pytest","cwd":cwd,"status":"inProgress"
+        })).iter().all(|tool| tool.status == "running"));
+        let completed = items(&mut task_a, "item/completed", "main", "turn-main", json!({
+            "type":"commandExecution","id":format!("{task}-venv"),
+            "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+        }));
+        let tool = completed.last().expect("sparse completion");
+        let origin = tool.native_command.as_ref().expect("matched venv start");
+        assert_eq!(origin.class, crate::providers::NativeCommandClass::VenvPythonPytest);
+        assert!(origin.matched_completion);
+        let outcome = record(&db, tool, task, &root, true, now + 1);
+        if task == "task-a" {
+            assert_eq!(outcome, pref::ObserveOutcome::Recorded);
+            assert!(hint(&db, &root).is_none());
+        } else {
+            assert_eq!(outcome, pref::ObserveOutcome::Promoted);
+            let hints: Vec<_> = (0..1).filter_map(|_| hint(&db, &root)).collect();
+            assert_eq!(hints.len(), 1);
+            assert_eq!(hints[0].preference, pref::PREFERENCE_VENV_PYTEST);
+        }
+    }
+
+    // Duplicate completion: no fresh matched pair and no additional evidence.
+    let duplicate = items(&mut task_a, "item/completed", "main", "turn-main", json!({
+        "type":"commandExecution","id":"task-b-venv",
+        "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+    }));
+    assert!(duplicate.iter().all(|tool| tool.native_command.as_ref().is_none_or(|origin| !origin.matched_completion)));
+    for tool in &duplicate {
+        assert_eq!(record(&db, tool, "task-b", &root, true, 30), pref::ObserveOutcome::Ignored);
+    }
+    let counts = |db: &rusqlite::Connection| -> (i64, i64) {
+        (
+            db.query_row("SELECT COUNT(*) FROM sa_python_runner_preferences", [], |r| r.get(0)).unwrap(),
+            db.query_row("SELECT COUNT(*) FROM sa_python_runner_evidence", [], |r| r.get(0)).unwrap(),
+        )
+    };
+    assert_eq!(counts(&db), (1, 0), "duplicate completion adds no evidence");
+
+    // Orphan completion without a matched start cannot teach a fact.
+    let mut orphan_protocol = protocol();
+    let orphan = items(&mut orphan_protocol, "item/completed", "main", "turn-main", json!({
+        "type":"commandExecution","id":"orphan",
+        "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+    }));
+    assert!(orphan.iter().all(|tool| tool.native_command.is_none()));
+    for tool in &orphan {
+        assert_eq!(record(&db, tool, "task-orphan", &root, true, 31), pref::ObserveOutcome::Ignored);
+    }
+
+    // Reusing an execution item id in a different turn cannot reuse the start.
+    let mut reuse = protocol();
+    let _ = items(&mut reuse, "item/started", "main", "turn-main", json!({
+        "type":"commandExecution","id":"reused",
+        "command":"python -m pytest","cwd":cwd,"status":"inProgress"
+    }));
+    reuse.turn_id = "turn-other".into();
+    let reused = items(&mut reuse, "item/completed", "main", "turn-other", json!({
+        "type":"commandExecution","id":"reused",
+        "status":"completed","aggregatedOutput":"No module named pytest","exitCode":1
+    }));
+    assert!(reused.iter().all(|tool| tool.native_command.as_ref().is_none_or(|origin| !origin.matched_completion)));
+    for tool in &reused {
+        assert_eq!(record(&db, tool, "task-reuse", &root, true, 32), pref::ObserveOutcome::Ignored);
+    }
+
+    // Missing authority records nothing (same worktree, never promoted).
+    let mut auth_protocol = protocol();
+    let _ = items(&mut auth_protocol, "item/started", "main", "turn-main", json!({
+        "type":"commandExecution","id":"auth-default",
+        "command":"python -m pytest","cwd":cwd,"status":"inProgress"
+    }));
+    let auth_done = items(&mut auth_protocol, "item/completed", "main", "turn-main", json!({
+        "type":"commandExecution","id":"auth-default",
+        "status":"completed","aggregatedOutput":"No module named pytest","exitCode":1
+    }));
+    let auth_tool = auth_done.last().expect("matched pair");
+    assert_eq!(record(&db, auth_tool, "task-c", &root, false, 33), pref::ObserveOutcome::Ignored);
+    assert_eq!(counts(&db), (1, 0));
+
+    // A generic test assertion failure contributes zero evidence.
+    let assertion_db = rusqlite::Connection::open_in_memory().unwrap();
+    assertion_db.execute_batch(pref::SCHEMA).unwrap();
+    let mut assertion = protocol();
+    let _ = items(&mut assertion, "item/started", "main", "turn-main", json!({
+        "type":"commandExecution","id":"assert-default",
+        "command":"python -m pytest","cwd":cwd,"status":"inProgress"
+    }));
+    let assertion_done = items(&mut assertion, "item/completed", "main", "turn-main", json!({
+        "type":"commandExecution","id":"assert-default",
+        "status":"completed","aggregatedOutput":"AssertionError: 1 != 2","exitCode":1
+    }));
+    let assertion_tool = assertion_done.last().expect("matched pair");
+    let origin = assertion_tool.native_command.as_ref().unwrap();
+    assert!(!origin.missing_pytest);
+    assert_eq!(record(&assertion_db, assertion_tool, "task-assert", &root, true, 34), pref::ObserveOutcome::Ignored);
+    assert_eq!(counts(&assertion_db), (0, 0));
+    let _ = fs::remove_dir_all(&root);
+}

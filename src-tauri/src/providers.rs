@@ -129,10 +129,10 @@ const CLOSE_ANSWER_LIMIT: usize = 64 * 1024;
 /// Under the app data dir: per-run `TEMP` folders of Antigravity on Windows.
 const AGENT_TEMP_DIR: &str = "agent-temp";
 const AGENT_TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-const TOOL_INPUT_LIMIT: usize = 4096;
-const TOOL_OUTPUT_LIMIT: usize = 8192;
+pub(crate) const TOOL_INPUT_LIMIT: usize = 4096;
+pub(crate) const TOOL_OUTPUT_LIMIT: usize = 8192;
 const TOOL_CACHE_LIMIT: usize = 64;
-const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
+pub(crate) const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
 
 /// A frame buffer grown past 1 MiB by one large message gives the memory back once drained.
 fn should_shrink(len: usize, capacity: usize) -> bool {
@@ -411,6 +411,25 @@ fn tool_write_paths(name: &str, input: &str) -> Option<Vec<String>> {
     serde_json::from_str(input).ok().and_then(|input| explicit_write_paths(name, &input))
 }
 
+/// Fixed command classification for the local Python runner preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeCommandClass { Other, DefaultPythonPytest, VenvPythonPytest }
+
+/// In-memory provenance from a matched native `item/started` and
+/// `item/completed` pair. Skipped on persistence: legacy stored tool cards
+/// remain renderable but can never teach a variable preference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NativeCommandOrigin {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub class: NativeCommandClass,
+    pub matched_completion: bool,
+    pub missing_pytest: bool,
+    pub truncated: bool,
+    pub cancelled: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolActivity {
@@ -427,6 +446,9 @@ pub struct ToolActivity {
     /// statuses must never be interpreted as an executed passing test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Matched native command identity, kept only in memory for observation.
+    #[serde(skip)]
+    pub(crate) native_command: Option<NativeCommandOrigin>,
 }
 
 // The serializer stops as soon as the preview fills: no multi-megabyte temporary
@@ -2769,6 +2791,19 @@ struct AcpToolContext {
     locations_truncated: bool,
 }
 
+#[derive(Clone)]
+struct NativeCommandStart {
+    command_hash: u64,
+    cwd_hash: u64,
+    class: NativeCommandClass,
+}
+
+#[derive(Clone)]
+enum NativeCommandState {
+    Pending(NativeCommandStart),
+    Completed,
+}
+
 struct Protocol {
     config: RunConfig,
     install: Option<crate::pandaos::InstallLedger>,
@@ -2803,6 +2838,8 @@ struct Protocol {
     // small frame until the response confirms which session owns it.
     early_kimi_commands: Option<Vec<u8>>,
     tools: HashMap<String, ToolActivity>,
+    native_command_states: HashMap<(String, String, String), NativeCommandState>,
+    native_command_order: VecDeque<(String, String, String)>,
     file_write_tools: HashSet<String>,
     /// Bounded rawInput + locations from recent ACP `tool_call` updates, used by `plan_reads`
     /// when a later `session/request_permission` omits them.
@@ -2994,6 +3031,8 @@ impl Protocol {
             zcode: zcode::State::default(),
             early_kimi_commands: None,
             tools: HashMap::new(),
+            native_command_states: HashMap::new(),
+            native_command_order: VecDeque::new(),
             file_write_tools: HashSet::new(),
             acp_tool_context: HashMap::new(),
             non_mcp_tools: HashSet::new(),
@@ -3251,6 +3290,7 @@ impl Protocol {
             output: String::new(),
             write_paths: None,
             exit_code: None,
+            native_command: None,
         });
         if let Some(name) = name.filter(|name| !name.is_empty()) {
             tool.name = limited(name, 256);
@@ -3329,7 +3369,133 @@ impl Protocol {
             step.events.push(event);
         }
     }
-    fn codex_tool(&mut self, item: &Value, completed: bool, step: &mut Step) {
+    fn classify_native_python_command(command: &str, cwd: &str) -> NativeCommandClass {
+        if cwd.is_empty() || cwd.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
+            || !Path::new(cwd).is_absolute()
+            || command.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
+            || command != command.trim()
+        {
+            return NativeCommandClass::Other;
+        }
+        if matches!(command, "python -m pytest" | "python3 -m pytest") {
+            return NativeCommandClass::DefaultPythonPytest;
+        }
+        if cfg!(windows) {
+            let win_abs = format!(
+                "{}\\.venv\\Scripts\\python.exe -m pytest",
+                cwd.trim_end_matches(['\\', '/'])
+            );
+            if matches!(command, ".venv\\Scripts\\python.exe -m pytest" | ".venv/Scripts/python.exe -m pytest")
+                || command == win_abs
+            {
+                return NativeCommandClass::VenvPythonPytest;
+            }
+        } else {
+            let unix_abs = format!(
+                "{}/.venv/bin/python -m pytest",
+                cwd.trim_end_matches('/')
+            );
+            if matches!(command, ".venv/bin/python -m pytest" | "./.venv/bin/python -m pytest")
+                || command == unix_abs
+            {
+                return NativeCommandClass::VenvPythonPytest;
+            }
+        }
+        NativeCommandClass::Other
+    }
+    fn text_fingerprint(value: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hash);
+        hash.finish()
+    }
+    fn native_command_origin(
+        &mut self,
+        id: &str,
+        item: &Value,
+        completed: bool,
+        routing: Option<&(String, String)>,
+    ) -> Option<NativeCommandOrigin> {
+        if id.is_empty() { return None; }
+        let (thread, turn) = routing?;
+        let key = (thread.clone(), turn.clone(), id.to_string());
+        let item_id = limited(id, 256);
+        if !completed {
+            if self.native_command_states.contains_key(&key) { return None; }
+            let command = item["command"].as_str()?;
+            let cwd = item["cwd"].as_str()?;
+            let class = Self::classify_native_python_command(command, cwd);
+            let command_hash = Self::text_fingerprint(command);
+            let cwd_hash = Self::text_fingerprint(cwd);
+            if self.native_command_order.len() >= 512 {
+                if let Some(old) = self.native_command_order.pop_front() {
+                    self.native_command_states.remove(&old);
+                }
+            }
+            self.native_command_order.push_back(key.clone());
+            self.native_command_states.insert(
+                key,
+                NativeCommandState::Pending(NativeCommandStart { command_hash, cwd_hash, class }),
+            );
+            return Some(NativeCommandOrigin {
+                thread_id: thread.clone(), turn_id: turn.clone(), item_id,
+                class, matched_completion: false, missing_pytest: false,
+                truncated: false, cancelled: false,
+            });
+        }
+        let start = match self.native_command_states.remove(&key) {
+            Some(NativeCommandState::Pending(start)) => start,
+            other => {
+                if let Some(other) = other { self.native_command_states.insert(key, other); }
+                return None;
+            }
+        };
+        self.native_command_states.insert(key, NativeCommandState::Completed);
+        if item["command"].as_str().is_some_and(|command|
+            Self::text_fingerprint(command) != start.command_hash)
+        {
+            return None;
+        }
+        if item["cwd"].as_str().is_some_and(|cwd|
+            Self::text_fingerprint(cwd) != start.cwd_hash)
+        {
+            return None;
+        }
+        let status = item["status"].as_str().unwrap_or("");
+        let cancelled = matches!(
+            status,
+            "cancelled" | "canceled" | "interrupted" | "declined" | "timed_out" | "timeout"
+        );
+        let raw_output = item["aggregatedOutput"].as_str().unwrap_or("");
+        let truncated = raw_output.len() > TOOL_OUTPUT_LIMIT
+            || raw_output.contains(PREVIEW_TRUNCATED);
+        let missing_pytest = item["exitCode"].as_i64().is_some_and(|code| code != 0)
+            && crate::superagent::scheduler::python_runner_preference::missing_pytest_signal(raw_output);
+        Some(NativeCommandOrigin {
+            thread_id: thread.clone(), turn_id: turn.clone(), item_id,
+            class: start.class, matched_completion: true,
+            missing_pytest, truncated, cancelled,
+        })
+    }
+    fn set_native_command(
+        &mut self, id: &str, origin: Option<NativeCommandOrigin>, step: &mut Step,
+    ) {
+        let id = limited(id, 256);
+        if let Some(tool) = self.tools.get_mut(&id) {
+            tool.native_command = origin.clone();
+        }
+        if let Some(event) = step.events.iter_mut().rev()
+            .find(|event| event.tool.as_ref().is_some_and(|value| value.id == id))
+        {
+            if let Some(tool) = event.tool.as_mut() {
+                tool.native_command = origin;
+            }
+        }
+    }
+    fn codex_tool(
+        &mut self, item: &Value, completed: bool,
+        routing: Option<(String, String)>, step: &mut Step,
+    ) {
         let id = field(item, "id");
         let status = if matches!(field(item, "status"), "failed" | "declined")
             || item["exitCode"].as_i64().is_some_and(|code| code != 0)
@@ -3354,6 +3520,7 @@ impl Protocol {
                 );
             }
             "commandExecution" => {
+                let origin = self.native_command_origin(id, item, completed, routing.as_ref());
                 let input = item["command"].as_str().map(|command| {
                     let mut preview = Preview::new(TOOL_INPUT_LIMIT);
                     preview.text(command);
@@ -3382,6 +3549,7 @@ impl Protocol {
                 self.tool_update(id, Some("Command"), Some(status), input, output, step);
                 self.tool_paths(id, Some(vec![]), step);
                 if completed { self.native_exit_code(id, item["exitCode"].as_i64(), step); }
+                self.set_native_command(id, origin, step);
             }
             "fileChange" => {
                 let (input, output) = if let Some(changes) = item["changes"].as_array() {
@@ -3944,7 +4112,14 @@ impl Protocol {
                     // Codex echoes a steer as a user message when the turn takes it.
                     if method=="item/started" { self.steers_consumed(&item["content"],&mut step); }
                 } else if kind!="reasoning" {
-                    self.codex_tool(item,method=="item/completed",&mut step);
+                    let thread = params["threadId"].as_str().unwrap_or("");
+                    let turn = params["turnId"].as_str()
+                        .or_else(|| params["turn"]["id"].as_str()).unwrap_or("");
+                    let routing = (!thread.is_empty() && !turn.is_empty()
+                        && thread == self.remote_id
+                        && (self.turn_id.is_empty() || turn == self.turn_id))
+                        .then(|| (thread.to_string(), turn.to_string()));
+                    self.codex_tool(item,method=="item/completed",routing,&mut step);
                 }
             },
             "item/commandExecution/requestApproval"|"item/fileChange/requestApproval"|"item/permissions/requestApproval" => {

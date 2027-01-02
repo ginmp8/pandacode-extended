@@ -1,6 +1,6 @@
 import { call } from './bridge';
 
-type Flag = 'agentUpdateChecks' | 'cloudCredentialTransfer' | 'agentCloudManagement' | 'externalMcpServers' | 'botsPaused';
+type Flag = 'agentUpdateChecks' | 'cloudCredentialTransfer' | 'agentCloudManagement' | 'externalMcpServers' | 'botsPaused' | 'localTestLearning';
 type Flags = Record<Flag, boolean>;
 type DirectRoutes = { directRoutes: boolean };
 
@@ -10,6 +10,7 @@ const CONTROLS: { id: Flag; title: string; detail: string }[] = [
   { id: 'agentCloudManagement', title: 'Allow agent VM and cloud management', detail: 'Off: agents may inspect existing machines but cannot control VMs or use deployment tools.' },
   { id: 'externalMcpServers', title: 'Allow external MCP servers in Claude and Codex', detail: 'Off: isolate MCP configuration in PandaCode-launched Claude and Codex runs. Other harnesses keep native settings.' },
   { id: 'botsPaused', title: 'Pause all bots and external channels', detail: 'Stop bot tasks and hold check-ins, schedules and external messaging without changing individual bot settings.' },
+  { id: 'localTestLearning', title: 'Remember verified Python test runners locally', detail: 'Off: never learn or show Python test runner preferences. On: remember one only after two authorized local desktop tasks confirm this worktree’s existing .venv runner. This is a local hint, not a permission or test result.' },
 ];
 
 export function mountFeatureControls(host: HTMLElement): () => void {
@@ -74,6 +75,22 @@ export function mountFeatureControls(host: HTMLElement): () => void {
       notice.textContent = error;
       group.append(notice);
     }
+    const clearRow = document.createElement('div');
+    clearRow.className = 'setting-row';
+    const clearSummary = document.createElement('div');
+    const clearTitle = document.createElement('strong');
+    clearTitle.textContent = 'Learned Python test runner hints';
+    const clearDetail = document.createElement('small');
+    clearDetail.textContent = 'Clear every remembered worktree hint and partial observation. Turning learning off above also stops new observations and hides hints.';
+    clearSummary.append(clearTitle, clearDetail);
+    const clearButton = document.createElement('button');
+    clearButton.type = 'button';
+    clearButton.className = 'secondary-button';
+    clearButton.dataset.clearPythonHints = '';
+    clearButton.textContent = 'Clear hints';
+    clearButton.disabled = pending;
+    clearRow.append(clearSummary, clearButton);
+    group.append(clearRow);
     host.append(group);
     if (focus) host.querySelector<HTMLInputElement>('input[data-feature="' + focus + '"],input[data-direct-routes]')?.focus({ preventScroll: true });
   };
@@ -114,8 +131,30 @@ export function mountFeatureControls(host: HTMLElement): () => void {
     }
   };
 
+  const click = async (event: Event): Promise<void> => {
+    const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('[data-clear-python-hints]') : null;
+    if (!button || pending) return;
+    pending = true;
+    error = '';
+    render();
+    try {
+      await call<number>('python_test_runner_clear_all');
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+    } finally {
+      pending = false;
+      render();
+    }
+  };
+
   host.addEventListener('change', change);
+  host.addEventListener('click', click);
   render();
   void reload();
-  return () => { disposed = true; host.removeEventListener('change', change); host.replaceChildren(); };
+  return () => {
+    disposed = true;
+    host.removeEventListener('change', change);
+    host.removeEventListener('click', click);
+    host.replaceChildren();
+  };
 }

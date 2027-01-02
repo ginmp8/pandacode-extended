@@ -48,12 +48,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Queue entries `message_queue::take` handed out, entry id → native receipt, until their
 /// delivery succeeds ([`delivered`]) or the entry goes back to its queue ([`take_back`]).
 static TAKEN: LazyLock<Mutex<HashMap<String, Taken>>> = LazyLock::new(Default::default());
-/// A taken entry's task, content digest, origin and whether one delivery already promoted it.
+/// A taken entry's task, content digest, origin, exact taken text and whether one delivery
+/// already promoted it.
 #[derive(Debug, Clone)]
 struct Taken {
     task: String,
     digest: Digest,
     origin: Origin,
+    text: Option<String>,
     promoted: bool,
 }
 
@@ -86,10 +88,15 @@ pub(crate) fn parse_digest_hex(value: &str) -> Option<Digest> {
 
 /// Whether `entry_id` has an exact native take receipt for this task and payload that has not
 /// already been promoted/delivered. Missing, replayed, restored or substituted receipts fail.
-pub(crate) fn taken_receipt_matches(session_id: &str, entry_id: &str, digest: Digest) -> bool {
-    lock(&TAKEN)
-        .get(entry_id)
-        .is_some_and(|receipt| !receipt.promoted && receipt.task == session_id && receipt.digest == digest)
+/// The exact digest binds the full taken payload; when the webview returns an opaque take token
+/// with enriched context, the delivered text must still begin with the exact taken text.
+pub(crate) fn taken_receipt_matches(session_id: &str, entry_id: &str, digest: Digest, text: &str) -> bool {
+    lock(&TAKEN).get(entry_id).is_some_and(|receipt| {
+        !receipt.promoted
+            && receipt.task == session_id
+            && receipt.digest == digest
+            && receipt.text.as_deref().is_none_or(|original| text == original || text.starts_with(original))
+    })
 }
 
 /// Marks a validated delivery as promoted, so replaying the same entry id cannot launch again.
@@ -132,6 +139,21 @@ pub(crate) fn mark_taken(entry_id: &str, session_id: &str, digest: Digest, origi
         task: session_id.to_owned(),
         digest,
         origin,
+        text: None,
+        promoted: false,
+    });
+}
+
+/// Records a taken queue entry with its exact native text, so promotion can reject a
+/// substituted payload even when the webview echoes its opaque take token.
+pub(crate) fn mark_taken_payload(
+    entry_id: &str, session_id: &str, digest: Digest, origin: Origin, text: &str,
+) {
+    lock(&TAKEN).insert(entry_id.to_owned(), Taken {
+        task: session_id.to_owned(),
+        digest,
+        origin,
+        text: Some(text.to_owned()),
         promoted: false,
     });
 }
@@ -442,6 +464,25 @@ mod tests {
         forget_session(&task);
         assert!(send_origin(&task, Some(&entry), None, None).is_unattended() && !steer_settled(&steer));
         assert!(follow_up_unattended(&task) && team_unattended(&task), "fails closed again");
+    }
+
+    #[test]
+    fn a_taken_receipt_is_exact_once_and_binds_the_taken_payload() {
+        let (task, entry) = (task(), task());
+        let digest = entry_digest("hi", &serde_json::json!([]));
+        mark_taken_payload(&entry, &task, digest, Origin::Attended, "hi");
+        assert!(taken_receipt_matches(&task, &entry, digest, "hi"));
+        assert!(taken_receipt_matches(&task, &entry, digest, "hi\n\nadded context"));
+        assert!(!taken_receipt_matches(&task, &entry, digest, "substituted"));
+        assert!(!taken_receipt_matches("other", &entry, digest, "hi"));
+        assert!(!taken_receipt_matches(&task, &entry, entry_digest("hi!", &serde_json::json!([])), "hi"));
+        mark_promoted(&entry);
+        assert!(!taken_receipt_matches(&task, &entry, digest, "hi"), "promoted once");
+        release_promoted(&entry);
+        assert!(taken_receipt_matches(&task, &entry, digest, "hi"));
+        delivered(Some(&entry));
+        assert!(!taken_receipt_matches(&task, &entry, digest, "hi"), "delivered receipts are gone");
+        forget_session(&task);
     }
 
     #[test]

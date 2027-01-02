@@ -1779,9 +1779,14 @@ fn failed_channel_posts_stay_failed_until_a_retry_and_queue_takes_promote_their_
     f.store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) VALUES('waiting',?1,'queued',?2,?3,'queued',40,40)", params![channel.id,writer.id,writer_session]).unwrap();
     f.store.db.execute("INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at) VALUES('queue-waiting',?1,0,'Work requested in #launch:' || char(10) || char(10) || 'draft it' || char(10) || char(10) || 'Brief','[]',40,40)", [&writer_session]).unwrap();
     f.store.db.execute("INSERT INTO extended_bot_queue_owners(queue_message_id,request_kind,request_id,session_id,created_at) VALUES('queue-waiting','delivery','waiting',?1,1)", [&writer_session]).unwrap();
-    crate::message_queue::take(&f.store, "queue-waiting").unwrap();
-    assert_eq!(shared_channels::promote_queued_entry(&f.store, &writer_session, "queue-missing"), Ok(None));
-    assert_eq!(shared_channels::promote_queued_entry(&f.store, &writer_session, "queue-waiting"), Ok(Some(Running::Delivery("waiting".into()))));
+    let waiting_queue = crate::message_queue::take(&f.store, "queue-waiting").unwrap();
+    let missing_digest = crate::turn_origin::entry_digest("", &json!([]));
+    assert!(shared_channels::promote_queued_entry(&f.store, &writer_session, "queue-missing", "", missing_digest).is_err());
+    let waiting_digest = crate::turn_origin::entry_digest(&waiting_queue.text, &waiting_queue.attachments);
+    assert_eq!(
+        shared_channels::promote_queued_entry(&f.store, &writer_session, &waiting_queue.id, &waiting_queue.text, waiting_digest),
+        Ok(Some(Running::Delivery("waiting".into()))),
+    );
     assert_eq!(f.store.db.query_row("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id='queue-waiting'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     let waiting = Running::Delivery("waiting".into());
     assert!(!shared_channels::delivery_stopped(&f.store, &waiting));
@@ -1802,8 +1807,12 @@ fn promoted_posts_recover_after_a_restart_and_launches_credit_their_own_request(
     f.store.db.execute("INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at) VALUES('queue-d',?1,0,'Work requested in #launch:' || char(10) || char(10) || 'draft it','[]',1,1)", [&writer_session]).unwrap();
     f.store.db.execute("INSERT INTO extended_bot_queue_owners(queue_message_id,request_kind,request_id,session_id,created_at) VALUES('queue-d','delivery','d',?1,1)", [&writer_session]).unwrap();
     // Promotion moves the post with its delivery, so a restart can settle it.
-    crate::message_queue::take(&f.store, "queue-d").unwrap();
-    assert_eq!(shared_channels::promote_queued_entry(&f.store, &writer_session, "queue-d"), Ok(Some(Running::Delivery("d".into()))));
+    let queue_d = crate::message_queue::take(&f.store, "queue-d").unwrap();
+    let queue_d_digest = crate::turn_origin::entry_digest(&queue_d.text, &queue_d.attachments);
+    assert_eq!(
+        shared_channels::promote_queued_entry(&f.store, &writer_session, &queue_d.id, &queue_d.text, queue_d_digest),
+        Ok(Some(Running::Delivery("d".into()))),
+    );
     assert_eq!(status("bot_shared_channel_messages", "post"), "in_progress");
     shared_channels::reconcile_in_progress(&f.store).unwrap();
     assert_eq!((status("bot_shared_channel_deliveries", "d"), status("bot_shared_channel_messages", "post")), ("failed".into(), "failed".into()));
@@ -1824,14 +1833,19 @@ fn promoted_posts_recover_after_a_restart_and_launches_credit_their_own_request(
     let first_queue = crate::message_queue::add(&f.store, &writer_session, "Message from Scout:\n\none", &json!([])).unwrap();
     let second_queue = crate::message_queue::add(&f.store, &writer_session, "Message from Scout:\n\ntwo", &json!([])).unwrap();
     f.store.db.execute("INSERT INTO extended_bot_queue_owners(queue_message_id,request_kind,request_id,session_id,created_at) VALUES(?1,'message','first',?3,1),(?2,'message','second',?3,1)", params![first_queue.id, second_queue.id, writer_session]).unwrap();
-    crate::message_queue::take(&f.store, &second_queue.id).unwrap();
-    assert_eq!(shared_channels::promote_queued_entry(&f.store, &writer_session, &second_queue.id), Ok(Some(Running::Message("second".into()))));
+    let second_taken = crate::message_queue::take(&f.store, &second_queue.id).unwrap();
+    let second_digest = crate::turn_origin::entry_digest(&second_taken.text, &second_taken.attachments);
+    assert_eq!(
+        shared_channels::promote_queued_entry(&f.store, &writer_session, &second_taken.id, &second_taken.text, second_digest),
+        Ok(Some(Running::Message("second".into()))),
+    );
     assert_eq!((status("bot_messages", "first"), status("bot_messages", "second")), ("queued".into(), "in_progress".into()));
     // A turn that fails to launch puts its request back to queued, with its post.
     shared_channels::launch_failed(&f.store, &writer_session, &Running::Message("second".into())).unwrap();
     assert_eq!(status("bot_messages", "second"), "queued");
-    crate::message_queue::take(&f.store, &kept_queue.id).unwrap();
-    let promoted = shared_channels::promote_queued_entry(&f.store, &writer_session, &kept_queue.id).unwrap().unwrap();
+    let kept_taken = crate::message_queue::take(&f.store, &kept_queue.id).unwrap();
+    let kept_digest = crate::turn_origin::entry_digest(&kept_taken.text, &kept_taken.attachments);
+    let promoted = shared_channels::promote_queued_entry(&f.store, &writer_session, &kept_taken.id, &kept_taken.text, kept_digest).unwrap().unwrap();
     assert_eq!((status("bot_shared_channel_deliveries", "k"), status("bot_shared_channel_messages", "kept")), ("in_progress".into(), "in_progress".into()));
     shared_channels::launch_failed(&f.store, &writer_session, &promoted).unwrap();
     assert_eq!((status("bot_shared_channel_deliveries", "k"), status("bot_shared_channel_messages", "kept")), ("queued".into(), "queued".into()));

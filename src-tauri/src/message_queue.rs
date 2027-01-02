@@ -260,7 +260,13 @@ pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
     let session = entry.session_id.clone();
     store.after_commit(move || record_deliveries(&session, 1));
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
-    turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
+    turn_origin::mark_taken_payload(
+        &entry.id,
+        &entry.session_id,
+        digest,
+        turn_origin::Origin::from_unattended(entry.unattended),
+        &entry.text,
+    );
     Ok(entry)
 }
 

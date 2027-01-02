@@ -1059,6 +1059,7 @@ fn reordered_identical_direct_requests_promote_settle_stop_and_rollback_by_exact
     ).unwrap();
     let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     let prompt = "Message from Source:\n\nsame body";
+    let digest = crate::turn_origin::entry_digest(prompt, &serde_json::json!([]));
     // Queue order is reversed relative to request ids; the owner sidecar selects the taken entry.
     assert_eq!(
         queue_entry_owner(&store, "p158x-target", "p158x-q-b", prompt),
@@ -1066,7 +1067,7 @@ fn reordered_identical_direct_requests_promote_settle_stop_and_rollback_by_exact
     );
     message_queue::take(&store, "p158x-q-b").unwrap();
     assert_eq!(
-        promote_queued_entry(&store, "p158x-target", "p158x-q-b"),
+        promote_queued_entry(&store, "p158x-target", "p158x-q-b", prompt, digest),
         Ok(Some(Running::Message("p158x-b".into()))),
     );
     assert_eq!((status("p158x-a"), status("p158x-b")), ("queued".into(), "in_progress".into()));
@@ -1085,7 +1086,7 @@ fn reordered_identical_direct_requests_promote_settle_stop_and_rollback_by_exact
 
     message_queue::take(&store, "p158x-q-a").unwrap();
     assert_eq!(
-        promote_queued_entry(&store, "p158x-target", "p158x-q-a"),
+        promote_queued_entry(&store, "p158x-target", "p158x-q-a", prompt, digest),
         Ok(Some(Running::Message("p158x-a".into()))),
     );
     assert_eq!(status("p158x-a"), "in_progress");
@@ -1108,7 +1109,7 @@ fn reordered_identical_direct_requests_promote_settle_stop_and_rollback_by_exact
     // Re-taking and promoting the restored entry then stopping keeps B's settled result intact.
     message_queue::take(&store, "p158x-q-a").unwrap();
     assert_eq!(
-        promote_queued_entry(&store, "p158x-target", "p158x-q-a"),
+        promote_queued_entry(&store, "p158x-target", "p158x-q-a", prompt, digest),
         Ok(Some(Running::Message("p158x-a".into()))),
     );
     let running: HashSet<String> = ["p158x-target".to_string()].into_iter().collect();
@@ -1161,11 +1162,15 @@ fn ambiguous_legacy_queue_content_fails_closed_without_stopping_unrelated_work()
     ).unwrap();
     let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
     let prompt = "Message from Source:\n\nsame body";
+    let digest = crate::turn_origin::entry_digest(prompt, &serde_json::json!([]));
     assert_eq!(
         queue_entry_owner(&store, "p158y-target", "p158y-legacy", prompt),
         Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()),
     );
-    assert_eq!(promote_queued_entry(&store, "p158y-target", "p158y-legacy"), Ok(None));
+    assert_eq!(
+        promote_queued_entry(&store, "p158y-target", "p158y-legacy", prompt, digest),
+        Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()),
+    );
     assert_eq!(status("p158y-a"), "queued");
     assert_eq!(status("p158y-live"), "in_progress");
     assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158y-legacy'"), 1);
@@ -1220,9 +1225,11 @@ fn stopping_unrelated_identical_work_never_stops_another_tracked_run() {
     let status = |id: &str| store.db.query_row(
         "SELECT status FROM bot_messages WHERE id=?1", [id], |row| row.get::<_, String>(0),
     ).unwrap();
+    let prompt = "Message from Source:\n\nsame body";
+    let digest = crate::turn_origin::entry_digest(prompt, &serde_json::json!([]));
     message_queue::take(&store, "p158w-q-b").unwrap();
     assert_eq!(
-        promote_queued_entry(&store, "p158w-target", "p158w-q-b"),
+        promote_queued_entry(&store, "p158w-target", "p158w-q-b", prompt, digest),
         Ok(Some(Running::Message("p158w-b".into()))),
     );
     assert_eq!(status("p158w-b"), "in_progress");
@@ -1237,6 +1244,193 @@ fn stopping_unrelated_identical_work_never_stops_another_tracked_run() {
     assert_eq!(status("p158w-b"), "in_progress");
     assert_eq!(tracked_request("p158w-target", &Running::Message("p158w-b".into())), TrackedRequest::Matching);
     assert_eq!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn promotion_requires_exact_taken_receipt_and_preserves_old_new_request_bindings() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158q-project','Project','/p158q');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158q-source','p158q-project','Source','claude','default','ask','idle',1,1),
+              ('p158q-target','p158q-project','Target','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158q-source-bot','Source','p158q-project','claude','default','ask',1,1),
+              ('p158q-target-bot','Target','p158q-project','claude','default','ask',1,1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158q-old','p158q-source-bot','p158q-target-bot','p158q-source','p158q-target',
+               'desktop','desktop','old','queued',1,1,1),
+              ('p158q-new','p158q-source-bot','p158q-target-bot','p158q-source','p158q-target',
+               'desktop','desktop','new','queued',1,2,2);
+    "#).unwrap();
+    let old_text = "Message from Source:\n\nold";
+    let new_text = "Message from Source:\n\nnew";
+    let old_entry = message_queue::add(&store, "p158q-target", old_text, &serde_json::json!([])).unwrap();
+    let new_entry = message_queue::add(&store, "p158q-target", new_text, &serde_json::json!([])).unwrap();
+    record_queue_owner(&store, &old_entry.id, &Running::Message("p158q-old".into()), "p158q-target").unwrap();
+    record_queue_owner(&store, &new_entry.id, &Running::Message("p158q-new".into()), "p158q-target").unwrap();
+    let status = |id: &str| store.db.query_row(
+        "SELECT status FROM bot_messages WHERE id=?1", [id], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let owners = |id: &str| store.db.query_row(
+        "SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [id], |row| row.get::<_, i64>(0),
+    ).unwrap();
+    let old_request = Running::Message("p158q-old".into());
+    let new_request = Running::Message("p158q-new".into());
+    let old_digest = crate::turn_origin::entry_digest(&old_entry.text, &old_entry.attachments);
+
+    // Still queued: reject before promoting or consuming the sidecar.
+    let error = promote_queued_entry(&store, "p158q-target", &old_entry.id, &old_entry.text, old_digest).unwrap_err();
+    assert!(error.contains("still in the queue"), "{error}");
+    assert_eq!((status("p158q-old"), status("p158q-new")), ("queued".into(), "queued".into()));
+    assert_eq!((owners(&old_entry.id), owners(&new_entry.id)), (1, 1));
+    assert_eq!(tracked_request("p158q-target", &old_request), TrackedRequest::Absent);
+    assert_eq!(message_queue::list(&store, Some("p158q-target")).unwrap().len(), 2);
+
+    let old_taken = message_queue::take(&store, &old_entry.id).unwrap();
+    assert_eq!(message_queue::deliveries("p158q-target"), 1);
+    // Substituted payload/hash and wrong session reject without mutating either request.
+    let error = promote_queued_entry(&store, "p158q-target", &old_taken.id, "substituted payload", old_digest).unwrap_err();
+    assert!(error.contains("take receipt"), "{error}");
+    let wrong_digest = crate::turn_origin::entry_digest(&old_taken.text, &serde_json::json!([{"path":"/other"}]));
+    let error = promote_queued_entry(&store, "p158q-target", &old_taken.id, &old_taken.text, wrong_digest).unwrap_err();
+    assert!(error.contains("take receipt"), "{error}");
+    assert_eq!(
+        promote_queued_entry(&store, "p158q-source", &old_taken.id, &old_taken.text, old_digest).unwrap_err(),
+        AMBIGUOUS_QUEUE_OWNERSHIP.to_owned(),
+    );
+    assert_eq!((status("p158q-old"), status("p158q-new")), ("queued".into(), "queued".into()));
+    assert_eq!((owners(&old_taken.id), owners(&new_entry.id)), (1, 1));
+    assert_eq!(tracked_request("p158q-target", &old_request), TrackedRequest::Absent);
+    assert_eq!(message_queue::deliveries("p158q-target"), 1);
+
+    // Exact receipt promotes only the bound old request.
+    assert_eq!(
+        promote_queued_entry(&store, "p158q-target", &old_taken.id, &old_taken.text, old_digest).unwrap(),
+        Some(old_request.clone()),
+    );
+    assert_eq!((status("p158q-old"), status("p158q-new")), ("in_progress".into(), "queued".into()));
+    assert_eq!((owners(&old_taken.id), owners(&new_entry.id)), (0, 1));
+    assert_eq!(tracked_request("p158q-target", &old_request), TrackedRequest::Matching);
+
+    // Replaying the same taken id cannot promote or launch a second time.
+    let error = promote_queued_entry(&store, "p158q-target", &old_taken.id, &old_taken.text, old_digest).unwrap_err();
+    assert!(error.contains("take receipt"), "{error}");
+    assert_eq!((status("p158q-old"), status("p158q-new")), ("in_progress".into(), "queued".into()));
+    assert_eq!((owners(&old_taken.id), owners(&new_entry.id)), (0, 1));
+    assert_eq!(tracked_request("p158q-target", &old_request), TrackedRequest::Matching);
+
+    // Failed launch rollback restores the exact old row, sidecar and queued status; new stays queued.
+    message_queue::restore(&store, &old_taken).unwrap();
+    assert_eq!(message_queue::deliveries("p158q-target"), 0);
+    rollback_promotion(&store, "p158q-target", Some(&old_taken.id), &old_request).unwrap();
+    assert_eq!((status("p158q-old"), status("p158q-new")), ("queued".into(), "queued".into()));
+    assert_eq!((owners(&old_taken.id), owners(&new_entry.id)), (1, 1));
+    assert_eq!(tracked_request("p158q-target", &old_request), TrackedRequest::Absent);
+    assert_eq!(message_queue::list(&store, Some("p158q-target")).unwrap().into_iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [old_entry.id.clone(), new_entry.id.clone()]);
+
+    // Taking/promoting the newer entry still credits exactly the newer request id.
+    let new_taken = message_queue::take(&store, &new_entry.id).unwrap();
+    let new_digest = crate::turn_origin::entry_digest(&new_taken.text, &new_taken.attachments);
+    assert_eq!(
+        promote_queued_entry(&store, "p158q-target", &new_taken.id, &new_taken.text, new_digest).unwrap(),
+        Some(new_request.clone()),
+    );
+    assert_eq!((status("p158q-old"), status("p158q-new")), ("queued".into(), "in_progress".into()));
+    assert_eq!((owners(&old_taken.id), owners(&new_taken.id)), (1, 0));
+    assert_eq!(tracked_request("p158q-target", &new_request), TrackedRequest::Matching);
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    forget("p158q-target", &new_request);
+    crate::turn_origin::forget_session("p158q-target");
+}
+
+#[test]
+fn ordinary_no_owner_delivery_uses_exact_receipt_and_restores_after_failure() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let target = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+    let entry = message_queue::insert(
+        &store, &target, "ordinary message", &serde_json::json!([]), crate::turn_origin::Origin::Attended,
+    ).unwrap();
+    let taken = message_queue::take(&store, &entry.id).unwrap();
+    let digest = crate::turn_origin::entry_digest(&taken.text, &taken.attachments);
+    let wrong = crate::turn_origin::entry_digest(&taken.text, &serde_json::json!(["other"]));
+    assert!(promote_queued_entry(&store, &target, &taken.id, &taken.text, wrong).is_err());
+    assert_eq!(promote_queued_entry(&store, &target, &taken.id, &taken.text, digest).unwrap(), None);
+    assert_eq!(message_queue::deliveries(&target), 1);
+    assert_eq!(store.db.query_row("SELECT COUNT(*) FROM extended_bot_queue_owners", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    // Failed launch restores the original attended origin before take_back consumes the receipt.
+    crate::turn_origin::release_promoted(&taken.id);
+    assert!(!crate::turn_origin::take_back(&taken.id, &target, digest), "an exact attended take restores attended");
+    message_queue::restore(&store, &taken).unwrap();
+    assert_eq!(message_queue::deliveries(&target), 0);
+    assert_eq!(message_queue::list(&store, Some(&target)).unwrap().len(), 1);
+    assert!(promote_queued_entry(&store, &target, &taken.id, &taken.text, digest).is_err(), "the restored row is still queued and the receipt is gone");
+    crate::turn_origin::forget_session(&target);
+}
+
+#[test]
+fn nested_promotion_rollback_defers_running_identity_and_delivery_count() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let target = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+    store.db.execute(
+        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+         VALUES('p158n-source-bot','Source',?1,'claude','default','ask',1,1),
+               ('p158n-target-bot','Target',?1,'claude','default','ask',1,1)",
+        rusqlite::params![project.id],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+         source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+         VALUES('p158n-request','p158n-source-bot','p158n-target-bot',?1,?1,
+         'desktop','desktop','nested work','queued',1,1,1)",
+        rusqlite::params![target],
+    ).unwrap();
+    let entry = message_queue::add(&store, &target, "Message from Source:\n\nnested work", &serde_json::json!([])).unwrap();
+    let request = Running::Message("p158n-request".into());
+    record_queue_owner(&store, &entry.id, &request, &target).unwrap();
+    let taken = message_queue::take(&store, &entry.id).unwrap();
+    assert_eq!(message_queue::deliveries(&target), 1);
+    let digest = crate::turn_origin::entry_digest(&taken.text, &taken.attachments);
+    let status = || store.db.query_row(
+        "SELECT status FROM bot_messages WHERE id='p158n-request'", [], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let owners = || store.db.query_row(
+        "SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [&taken.id], |row| row.get::<_, i64>(0),
+    ).unwrap();
+
+    let error = store.in_transaction_immediate(|| {
+        let promoted = promote_queued_entry(&store, &target, &taken.id, &taken.text, digest)?;
+        assert_eq!(promoted, Some(request.clone()));
+        assert!(!store.db.is_autocommit());
+        assert_eq!(tracked_request(&target, &request), TrackedRequest::Absent, "running identity waits for the outer commit");
+        Err::<(), String>("force outer rollback".into())
+    }).unwrap_err();
+    assert_eq!(error, "force outer rollback");
+    assert!(store.db.is_autocommit());
+    assert_eq!(status(), "queued");
+    assert_eq!(owners(), 1);
+    assert_eq!(tracked_request(&target, &request), TrackedRequest::Absent);
+    assert_eq!(message_queue::deliveries(&target), 1);
+
+    let promoted = store.in_transaction_immediate(|| {
+        let promoted = promote_queued_entry(&store, &target, &taken.id, &taken.text, digest)?;
+        assert_eq!(promoted, Some(request.clone()));
+        assert!(!store.db.is_autocommit());
+        assert_eq!(tracked_request(&target, &request), TrackedRequest::Absent, "running identity waits for the outer commit");
+        Ok(promoted)
+    }).unwrap();
+    assert_eq!(promoted, Some(request.clone()));
+    assert!(store.db.is_autocommit());
+    assert_eq!(status(), "in_progress");
+    assert_eq!(owners(), 0);
+    assert_eq!(tracked_request(&target, &request), TrackedRequest::Matching);
+    assert_eq!(message_queue::deliveries(&target), 1);
+    forget(&target, &request);
+    crate::turn_origin::forget_session(&target);
 }
 
 #[test]

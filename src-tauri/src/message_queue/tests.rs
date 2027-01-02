@@ -535,11 +535,15 @@ fn the_additive_unattended_column_marks_existing_entries_unattended() {
 
 #[test]
 fn native_drains_leave_no_origin_record() {
-    for (file, source) in [("headless", include_str!("../headless.rs")), ("gateway", include_str!("../bots/gateway.rs"))] {
-        let take = source.find("message_queue::take(&store, &entry.id)").unwrap();
-        let delivered = source.find("crate::turn_origin::delivered(Some(&entry.id));").unwrap();
-        assert!(take < delivered && delivered - take < 300, "{file} forgets the take straight after it");
-    }
+    let headless = include_str!("../headless.rs");
+    let take = headless.find("message_queue::take(&store, &entry.id)").unwrap();
+    let delivered = headless.find("crate::turn_origin::delivered(Some(&entry.id));").unwrap();
+    assert!(take < delivered && delivered - take < 300, "headless forgets the take straight after it");
+    let gateway = include_str!("../bots/gateway.rs");
+    let take = gateway.find("message_queue::take(&store, &entry.id)").unwrap();
+    let promote = gateway.find("promote_native_taken_entry(").unwrap();
+    let delivered = gateway.find("crate::turn_origin::delivered(Some(&entry.id));").unwrap();
+    assert!(take < promote && promote < delivered, "gateway validates the receipt before dropping its origin record");
     // The headless drain sends each entry with its own origin, never as attended.
     assert!(include_str!("../headless.rs").contains("crate::turn_origin::Origin::from_unattended(entry.unattended),"));
     let (store, task) = store();
@@ -689,5 +693,50 @@ fn rejected_take_commit_preserves_queue() {
     assert_eq!(get(&store, &entry.id).unwrap(), entry);
     assert!(result.is_err(), "take must report the rejected commit");
     assert_eq!(deliveries(&task), 0, "a rejected commit cannot count as delivery");
+}
+
+#[test]
+fn nested_take_and_restore_delivery_counts_wait_for_the_outer_transaction() {
+    let (store, task) = store();
+    let entry = add(&store, &task, "nested", &json!([])).unwrap();
+    let error = store.in_transaction_immediate(|| {
+        let taken = take(&store, &entry.id)?;
+        assert_eq!(taken.id, entry.id);
+        assert!(!store.db.is_autocommit());
+        assert_eq!(deliveries(&task), 0, "a nested take does not count before the outer commit");
+        Err::<(), String>("force outer rollback".into())
+    }).unwrap_err();
+    assert_eq!(error, "force outer rollback");
+    assert_eq!(get(&store, &entry.id).unwrap(), entry);
+    assert_eq!(deliveries(&task), 0, "a rolled-back nested take leaves no delivery count");
+
+    let taken = take(&store, &entry.id).unwrap();
+    assert_eq!(deliveries(&task), 1);
+    let error = store.in_transaction_immediate(|| {
+        restore(&store, &taken)?;
+        assert!(!store.db.is_autocommit());
+        assert_eq!(deliveries(&task), 1, "a nested restore does not decrement before the outer commit");
+        Err::<(), String>("force outer rollback".into())
+    }).unwrap_err();
+    assert_eq!(error, "force outer rollback");
+    assert!(get(&store, &entry.id).is_err(), "the rolled-back restore leaves the taken row out of the queue");
+    assert_eq!(deliveries(&task), 1);
+    restore(&store, &taken).unwrap();
+    assert_eq!(deliveries(&task), 0);
+    assert_eq!(get(&store, &entry.id).unwrap().text, "nested");
+}
+
+#[test]
+fn queue_take_response_exposes_its_opaque_receipt_digest_without_nesting_the_entry() {
+    let (store, task) = store();
+    let entry = insert(&store, &task, "hello", &json!([]), Origin::Attended).unwrap();
+    let value = serde_json::to_value(super::TakenQueuedMessage {
+        entry: entry.clone(),
+        take_digest: turn_origin::digest_hex(turn_origin::entry_digest(&entry.text, &entry.attachments)),
+    }).unwrap();
+    assert_eq!(value["id"], entry.id);
+    assert_eq!(value["text"], entry.text);
+    assert_eq!(value["takeDigest"], turn_origin::digest_hex(turn_origin::entry_digest(&entry.text, &entry.attachments)));
+    assert!(value.get("entry").is_none());
 }
 

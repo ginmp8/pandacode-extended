@@ -2447,7 +2447,7 @@ fn promote_queued_entry_in_tx(
         .and_then(|mut statement| statement.query_row([queue_message_id], |row| row.get(0)))
         .map_err(|e| e.to_string())?;
     if still_queued { return Err(STILL_QUEUED_ENTRY.into()); }
-    if !crate::turn_origin::taken_receipt_matches(session_id, queue_message_id, digest) {
+    if !crate::turn_origin::taken_receipt_matches(session_id, queue_message_id, digest, text) {
         return Err(MISSING_TAKEN_RECEIPT.into());
     }
     let Some(request) = owner else { return Ok(None); };
@@ -2473,6 +2473,11 @@ pub(crate) fn promote_queued_entry(
     })?;
     let id = queue_message_id.to_owned();
     store.after_commit(move || crate::turn_origin::mark_promoted(&id));
+    if let Some(request) = &promoted {
+        let session = session_id.to_owned();
+        let running = request.clone();
+        store.after_commit(move || remember_running(&session, &running));
+    }
     Ok(promoted)
 }
 

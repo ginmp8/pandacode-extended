@@ -65,8 +65,10 @@ pub(crate) mod send_command {
                     }
                 }
             }
-            if let Some(entry_id) = queue_entry_id.as_deref() {
-                crate::turn_origin::release_promoted(entry_id);
+            if promoted.is_none() {
+                if let Some(entry_id) = queue_entry_id.as_deref() {
+                    crate::turn_origin::release_promoted(entry_id);
+                }
             }
             return Err(error);
         }

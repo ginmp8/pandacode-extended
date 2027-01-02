@@ -6628,8 +6628,10 @@ pub async fn architect_start(
                 }
             }
         }
-        if let Some(entry_id) = queue_entry_id.as_deref() {
-            crate::turn_origin::release_promoted(entry_id);
+        if promoted.is_none() {
+            if let Some(entry_id) = queue_entry_id.as_deref() {
+                crate::turn_origin::release_promoted(entry_id);
+            }
         }
         return Err(error);
     }
@@ -13596,6 +13598,115 @@ mod lead_wake_origin_tests {
         let (prompt, left) = wake(Origin::Unattended);
         assert!(["typed here first", "from a phone", "typed here later"].iter().all(|text| prompt.contains(text)));
         assert!(left.is_empty());
+    }
+
+    #[test]
+    fn lead_wake_leaves_owned_bot_queue_rows_for_the_owner_aware_drain() {
+        COMPUTER_USE.with(|on| on.set(Some(false)));
+        let (store, mut team) = team();
+        let lead = team.session_id.clone();
+        let project = store.session(&lead).unwrap().project_id;
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('lead-owned-source','Source',?1,'claude','default','ask',1,1),
+                   ('lead-owned-target','Target',?1,'claude','default','ask',1,1)",
+            rusqlite::params![project],
+        ).unwrap();
+        let first = message_queue::add(&store, &lead, "ordinary first", &serde_json::json!([])).unwrap();
+        let owned_text = "Message from Source:\n\nbot owned marker";
+        let owned = message_queue::add(&store, &lead, owned_text, &serde_json::json!([])).unwrap();
+        store.db.execute(
+            "INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+             source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+             VALUES('lead-owned-request','lead-owned-source','lead-owned-target',?1,?1,
+             'desktop','desktop','bot owned marker','queued',1,1,1)",
+            rusqlite::params![lead],
+        ).unwrap();
+        let request = crate::bots::shared_channels::Running::Message("lead-owned-request".into());
+        crate::bots::shared_channels::record_queue_owner(&store, &owned.id, &request, &lead).unwrap();
+        let last = message_queue::add(&store, &lead, "ordinary last", &serde_json::json!([])).unwrap();
+
+        let scheduled = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::Continue, &mut |_| {}).unwrap().unwrap();
+        assert!(scheduled.queue_changed);
+        assert!(scheduled.launch.prompt.contains(first.text.as_str()));
+        assert!(!scheduled.launch.prompt.contains("bot owned marker"));
+        assert!(!scheduled.launch.prompt.contains(last.text.as_str()));
+        assert_eq!(
+            message_queue::list(&store, Some(&lead)).unwrap().into_iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [owned.id.clone(), last.id.clone()],
+            "the owned entry and everything after it stay queued in FIFO order",
+        );
+        assert_eq!(message_queue::deliveries(&lead), 1);
+        let status: String = store.db.query_row("SELECT status FROM bot_messages WHERE id='lead-owned-request'", [], |row| row.get(0)).unwrap();
+        assert_eq!(status, "queued");
+        let owners: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [&owned.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(owners, 1, "the owner sidecar is not consumed by the folded wake");
+
+        // The ordinary gateway owner-aware drain still promotes and removes the exact binding.
+        assert_eq!(
+            crate::bots::shared_channels::queue_entry_owner(&store, &lead, &owned.id, &owned.text).unwrap(),
+            Some(request.clone()),
+        );
+        let taken = message_queue::take(&store, &owned.id).unwrap();
+        let digest = crate::turn_origin::entry_digest(&taken.text, &taken.attachments);
+        assert_eq!(
+            crate::bots::shared_channels::promote_queued_entry(&store, &lead, &taken.id, &taken.text, digest).unwrap(),
+            Some(request),
+        );
+        let status: String = store.db.query_row("SELECT status FROM bot_messages WHERE id='lead-owned-request'", [], |row| row.get(0)).unwrap();
+        assert_eq!(status, "in_progress");
+        let owners: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [&owned.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(owners, 0);
+        assert_eq!(message_queue::list(&store, Some(&lead)).unwrap().into_iter().map(|entry| entry.id).collect::<Vec<_>>(), [last.id]);
+        crate::turn_origin::forget_session(&lead);
+        COMPUTER_USE.with(|on| on.set(None));
+    }
+
+    #[test]
+    fn lead_wake_leaves_legacy_ambiguous_bot_content_in_place() {
+        COMPUTER_USE.with(|on| on.set(Some(false)));
+        let (store, mut team) = team();
+        let lead = team.session_id.clone();
+        let project = store.session(&lead).unwrap().project_id;
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('lead-legacy-source','Source',?1,'claude','default','ask',1,1),
+                   ('lead-legacy-target','Target',?1,'claude','default','ask',1,1)",
+            rusqlite::params![project],
+        ).unwrap();
+        let first = message_queue::add(&store, &lead, "ordinary first", &serde_json::json!([])).unwrap();
+        let ambiguous_text = "Message from Source:\n\nlegacy marker";
+        let ambiguous = message_queue::add(&store, &lead, ambiguous_text, &serde_json::json!([])).unwrap();
+        store.db.execute(
+            "INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+             source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+             VALUES('lead-legacy-request','lead-legacy-source','lead-legacy-target',?1,?1,
+             'desktop','desktop','legacy marker','queued',1,1,1)",
+            rusqlite::params![lead],
+        ).unwrap();
+        let last = message_queue::add(&store, &lead, "ordinary last", &serde_json::json!([])).unwrap();
+
+        let scheduled = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::Continue, &mut |_| {}).unwrap().unwrap();
+        assert!(scheduled.queue_changed);
+        assert!(scheduled.launch.prompt.contains(first.text.as_str()));
+        assert!(!scheduled.launch.prompt.contains("legacy marker"));
+        assert!(!scheduled.launch.prompt.contains(last.text.as_str()));
+        assert_eq!(
+            message_queue::list(&store, Some(&lead)).unwrap().into_iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [ambiguous.id, last.id],
+            "legacy ambiguous content and everything after it stay queued",
+        );
+        assert_eq!(message_queue::deliveries(&lead), 1);
+        let status: String = store.db.query_row("SELECT status FROM bot_messages WHERE id='lead-legacy-request'", [], |row| row.get(0)).unwrap();
+        assert_eq!(status, "queued");
+        let owners: i64 = store.db.query_row("SELECT COUNT(*) FROM extended_bot_queue_owners", [], |row| row.get(0)).unwrap();
+        assert_eq!(owners, 0);
+        crate::turn_origin::forget_session(&lead);
+        COMPUTER_USE.with(|on| on.set(None));
     }
 }
 

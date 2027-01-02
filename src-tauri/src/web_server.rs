@@ -2122,7 +2122,6 @@ fn web_blocked_command(command: &str) -> bool {
         // SuperAgent, Council approvals, host configuration, or external skills by accident.
         "retry_last_turn",
         "architect_council_inspect",
-        "architect_council_reviewer_options",
         "architect_council_waive_finding",
         "bot_capability_preferences_set",
         "bot_capability_profile",
@@ -2135,10 +2134,7 @@ fn web_blocked_command(command: &str) -> bool {
         "bot_manifest_sources_list",
         "bot_manifest_sources_save",
         "bot_manifest_sources_sync",
-        "bot_set_channel_history",
-        "bot_set_fresh_context",
         "bot_set_mode",
-        "bot_set_shared_channel_history_override",
         "bot_shared_channel_council_accept",
         "feature_controls_get",
         "feature_controls_set",
@@ -2283,7 +2279,11 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     // Only caller-supplied Markdown/source. The bridge delivers raw replies as ArrayBuffer.
     "loom_compile_segment", "loom_compile_highlights",
     // PandaOS relay/install commands are intentionally unavailable in this desktop milestone.
-    "bot_set_capabilities", "bot_assign_task", "bot_task_links",
+    // Bot profile fresh-context and shared-channel history preferences are SQLite records only;
+    // Council reviewer options read bot/model state and executable paths without starting a
+    // process (gate.rs).
+    "bot_set_capabilities", "bot_set_fresh_context", "bot_set_channel_history",
+    "bot_set_shared_channel_history_override", "bot_assign_task", "bot_task_links",
     "voice_configuration", "voice_save_profile", "voice_select_profile", "voice_delete_profile",
     "voice_local_catalog", "voice_local_download", "voice_local_cancel_download", "voice_local_delete",
     "voice_local_select", "voice_local_test_model", "voice_preferences", "voice_update_preferences",
@@ -2335,6 +2335,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "provider_remove_alibaba_key", "provider_save_deepseek_key", "provider_remove_deepseek_key",
     "provider_save_commandcode_key", "provider_remove_commandcode_key", "provider_set_mimo_endpoint",
     "architect_profiles", "architect_set_lead_guidance", "architect_save_profile", "architect_delete_profile",
+    "architect_council_reviewer_options",
     "architect_get", "architect_configure", "architect_set_council", "architect_council_accept",
     "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept",
     "architect_start", "architect_control", "architect_worker_messages", "architect_team_messages", "task_goal",
@@ -3809,6 +3810,8 @@ mod tests {
             "send_message", "git_status", "start_terminal", "app_version", "list_sessions", "get_messages", "codex_command",
             "list_slash_commands", "list_provider_models", "provider_check_connection", "start_task", "bot_message", "schedule_run_now",
             "stop_session", "delete_session", "update_session", "architect_get",
+            "bot_set_fresh_context", "architect_council_reviewer_options",
+            "bot_set_channel_history", "bot_set_shared_channel_history_override",
         ] {
             assert!(!refused.contains(&command), "{command}");
         }
@@ -5708,6 +5711,59 @@ mod tests {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.text(), "[]");
         assert_eq!(*lock(&backend.0.invoked), ["list_sessions"]);
+        server.stop().await;
+    }
+
+    /// #255: the reviewed bot-context and reviewer-config commands reach the backend through the
+    /// default-deny allowlist with proper auth, while neighbouring desktop-only commands still
+    /// fail closed.
+    #[tokio::test]
+    async fn reviewer_config_web_commands_require_auth_and_origin_and_stay_allowlisted() {
+        let backend = Arc::new(Strict(Fake::default()));
+        let server = WebServer::new(temp_dir());
+        let status = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
+        let (addr, token) = (SocketAddr::new(LOCAL, status.port), token_of(&status));
+        let body = |command: &str| serde_json::json!({ "command": command, "args": {} }).to_string();
+        let reviewed = vec![
+            "bot_set_fresh_context", "bot_set_channel_history",
+            "bot_set_shared_channel_history_override", "architect_council_reviewer_options",
+        ];
+        for command in reviewed.iter().copied() {
+            assert!(web_allowed_command(command) && !web_blocked_command(command), "{command}");
+            assert!(WEB_ASYNC_NO_SPAWN.contains(&command), "{command} must be a reviewed no-spawn async command");
+            let reply = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], &body(command)).await;
+            // Strict answers Unknown for commands it does not implement: 404 proves the call
+            // cleared both the blocked list and the default-deny allowlist and reached it.
+            assert_eq!(reply.status, 404, "{command}: {}", reply.text());
+        }
+        assert_eq!(*lock(&backend.0.invoked), reviewed);
+        // Missing or wrong token is refused before dispatch for every reviewed command.
+        for command in reviewed.iter().copied() {
+            for headers in [vec![host(addr)], vec![host(addr), bearer("wrong")]] {
+                let reply = request(addr, "POST", "/api/invoke", &headers, &body(command)).await;
+                assert_eq!(reply.status, 401, "{command}");
+            }
+        }
+        // Cross-origin and forbidden Host are refused before dispatch for every reviewed command.
+        let cross_origin = ("Origin", "http://evil.com".to_owned());
+        let wrong_host = ("Host", "evil.com".to_owned());
+        for command in reviewed.iter().copied() {
+            let cross = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token), cross_origin.clone()], &body(command)).await;
+            assert_eq!(cross.status, 403, "{command}");
+            let host_refused = request(addr, "POST", "/api/invoke", &[wrong_host.clone(), bearer(&token)], &body(command)).await;
+            assert_eq!(host_refused.status, 403, "{command}");
+        }
+        // Unrelated desktop-only commands remain blocked even with a valid token.
+        for command in [
+            "bot_capability_profile", "bot_capability_question", "bot_capability_preferences_set",
+            "bot_set_mode", "bot_shared_channel_council_accept", "bot_manifest_export", "skills_import_zip",
+        ] {
+            assert!(web_blocked_command(command) && !web_allowed_command(command), "{command}");
+            let reply = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], &body(command)).await;
+            assert_eq!(reply.status, 403, "{command}");
+            assert_eq!(reply.text(), r#"{"error":"This command is only available in the desktop app."}"#, "{command}");
+        }
+        assert_eq!(*lock(&backend.0.invoked), reviewed, "refused requests never reached the backend");
         server.stop().await;
     }
 

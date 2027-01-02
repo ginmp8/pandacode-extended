@@ -797,6 +797,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
           detail.includeSharedChannelHistory = saved;
           detail.sharedChannelHistory = (detail.sharedChannelHistory ?? []).map(item =>
             item.mode === 'default' ? { ...item, effective: saved } : item);
+          error = '';
           setSaved('saved');
           render();
         }).catch(cause => {
@@ -814,6 +815,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
           if (detail?.bot.id !== botId) return;
           detail.sharedChannelHistory = (detail.sharedChannelHistory ?? []).map(item =>
             item.channelId === saved.channelId ? saved : item);
+          error = '';
           setSaved('saved');
           render();
         }).catch(cause => {
@@ -838,7 +840,10 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
           if (detail?.bot.id === botId) {
             if (isFresh) detail.freshContextEachMessage = saved;
             else detail.includeSharedChannelHistory = saved;
+            const hadError = Boolean(error);
+            error = '';
             setSaved('saved');
+            if (hadError) render();
           }
         }).catch(cause => {
           if (detail?.bot.id === botId) {

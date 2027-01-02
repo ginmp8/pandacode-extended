@@ -1,4 +1,5 @@
 import { escape, icon } from './dom';
+import { webMode } from './bridge';
 import { infoMark } from './tooltip';
 import { renderCapabilityPanel, capabilityClick, capabilitySubmit } from './bot-capability-panel';
 import type { Activity, BotDetail, Channel, Schedule } from './bots';
@@ -202,42 +203,140 @@ async function loadActivity(context: PanelContext, older: boolean): Promise<void
 }
 
 /** Library skills and configured MCP servers, read once per settings visit. Names only, never definitions. */
-let capabilities: { skills: { id: string; name: string; description: string }[]; mcp: { harness: string; name: string; source: string }[] } | null = null;
-let capabilitiesLoad: Promise<void> | null = null;
+type SkillOption = { id: string; name: string; description: string };
+type McpOption = { harness: string; name: string; source: string };
+type CapabilityLoad<T> = { status: 'loading' | 'ready' | 'error'; items: T[]; error?: string };
+let capabilitySkills: CapabilityLoad<SkillOption> | null = null;
+let capabilityMcp: CapabilityLoad<McpOption> | null = null;
+let skillsLoad: Promise<void> | null = null;
+let mcpLoad: Promise<void> | null = null;
+let skillsGeneration = 0;
+let mcpGeneration = 0;
 /** Harnesses that read skill folders; the rest get skills in the bot's brief. */
 const SKILL_FOLDERS = ['claude', 'codex'];
+type CapabilityFocus = 'retry-skills' | 'retry-mcp' | 'skills-loading' | 'mcp-loading';
 
-function loadCapabilities(context: PanelContext): void {
-  capabilitiesLoad ??= (async () => {
-    const [items, inventory] = await Promise.all([
-      context.call<{ id: string; name: string; kind: string; description: string }[]>('skills_list').catch(() => []),
-      context.call<{ entries: { harness: string; kind: string; name: string; source: string }[] }>('capabilities_inventory', { taskId: null }).catch(() => ({ entries: [] })),
-    ]);
-    capabilities = { skills: items.filter(item => item.kind === 'skill'), mcp: inventory.entries.filter(entry => entry.kind === 'mcp server') };
-    context.rerender();
-  })();
+function capabilityFocusKind(node: Element | null): CapabilityFocus | null {
+  if (!(node instanceof HTMLElement)) return null;
+  if (node.matches('[data-retry-skills]')) return 'retry-skills';
+  if (node.matches('[data-retry-mcp]')) return 'retry-mcp';
+  if (node.matches('[data-skills-loading]')) return 'skills-loading';
+  if (node.matches('[data-mcp-loading]')) return 'mcp-loading';
+  return null;
+}
+
+/** Keep keyboard focus in the settings panel while retry transitions loading/error/ready. */
+function focusCapabilityFallback(pane: HTMLElement | null, kind: CapabilityFocus): void {
+  if (!pane?.isConnected) return;
+  const selectors = kind === 'retry-skills' || kind === 'skills-loading'
+    ? ['[data-skills-loading]', '[data-bot-skill]:not(:disabled)', '[data-retry-skills]', '.bots-panel']
+    : ['[data-mcp-loading]', '[data-bot-mcp]:not(:disabled)', '[data-retry-mcp]', '.bots-panel'];
+  for (const selector of selectors) {
+    const target = pane.querySelector<HTMLElement>(selector);
+    if (!target) continue;
+    if (!target.matches('input,button,select,textarea,a[href],summary') && !target.hasAttribute('tabindex')) {
+      target.setAttribute('tabindex', '-1');
+    }
+    target.focus({ preventScroll: true });
+    if (document.activeElement === target) return;
+  }
+}
+
+function rerenderKeepingCapabilityFocus(context: PanelContext, active: Element | null): void {
+  const kind = capabilityFocusKind(active);
+  const pane = active instanceof HTMLElement ? active.closest<HTMLElement>('.bots-detail') : null;
+  context.rerender();
+  if (kind) focusCapabilityFallback(pane, kind);
+}
+
+function loadSkills(context: PanelContext, force = false): void {
+  if (skillsLoad && !force) return;
+  const generation = ++skillsGeneration;
+  capabilitySkills = { status: 'loading', items: [] };
+  skillsLoad = context.call<{ id: string; name: string; kind: string; description: string }[]>('skills_list').then(items => {
+    if (generation !== skillsGeneration) return;
+    capabilitySkills = { status: 'ready', items: items.filter(item => item.kind === 'skill') };
+  }).catch(cause => {
+    if (generation !== skillsGeneration) return;
+    capabilitySkills = { status: 'error', items: [], error: errorText(cause) };
+  }).finally(() => {
+    if (generation !== skillsGeneration) return;
+    skillsLoad = null;
+    rerenderKeepingCapabilityFocus(context, document.activeElement);
+  });
+}
+
+function loadMcp(context: PanelContext, force = false): void {
+  if (mcpLoad && !force) return;
+  const generation = ++mcpGeneration;
+  capabilityMcp = { status: 'loading', items: [] };
+  mcpLoad = context.call<{ entries: { harness: string; kind: string; name: string; source: string }[] }>('capabilities_inventory', { taskId: null }).then(inventory => {
+    if (generation !== mcpGeneration) return;
+    capabilityMcp = { status: 'ready', items: inventory.entries.filter(entry => entry.kind === 'mcp server') };
+  }).catch(cause => {
+    if (generation !== mcpGeneration) return;
+    capabilityMcp = { status: 'error', items: [], error: errorText(cause) };
+  }).finally(() => {
+    if (generation !== mcpGeneration) return;
+    mcpLoad = null;
+    rerenderKeepingCapabilityFocus(context, document.activeElement);
+  });
 }
 
 function skillsPanel(detail: BotDetail, context: PanelContext): string {
-  if (!capabilities) { loadCapabilities(context); return '<p class="dialog-loading" role="status">Loading skills…</p>'; }
+  if (!capabilitySkills) loadSkills(context);
+  if (!capabilityMcp) loadMcp(context);
   const bot = detail.bot;
   const delivery = SKILL_FOLDERS.includes(bot.provider) ? 'Files in the bot\'s workspace' : 'In the bot\'s brief';
-  const known = new Set(capabilities.skills.map(skill => skill.id));
-  const skills = [...capabilities.skills, ...bot.skills.filter(id => !known.has(id)).map(id => ({ id, name: id, description: '' }))];
-  const skillRow = (skill: { id: string; name: string; description: string }) => {
+  const skillsState = capabilitySkills ?? { status: 'loading', items: [] };
+  const mcpState = capabilityMcp ?? { status: 'loading', items: [] };
+  const known = new Set(skillsState.status === 'ready' ? skillsState.items.map(skill => skill.id) : []);
+  const skillRow = (skill: SkillOption, unavailable = false) => {
     const on = bot.skills.includes(skill.id), missing = !known.has(skill.id);
-    return `<li><span class="bots-item-main"><b>${escape(skill.name)}</b><small>${missing ? 'Not in the library' : on ? escape(delivery) : escape(skill.description)}</small></span><input type="checkbox" class="bots-switch" data-bot-skill="${escape(skill.id)}" ${on ? 'checked' : ''} aria-label="Use ${escape(skill.name)}"></li>`;
+    const note = unavailable ? 'Library unavailable' : missing ? 'Not in the library' : on ? delivery : skill.description;
+    return `<li><span class="bots-item-main"><b>${escape(skill.name)}</b><small>${escape(note)}</small></span><input type="checkbox" class="bots-switch" data-bot-skill="${escape(skill.id)}" ${on ? 'checked' : ''} ${unavailable ? 'disabled' : ''} aria-label="Use ${escape(skill.name)}"></li>`;
   };
-  const names = [...new Set([...capabilities.mcp.map(entry => entry.name), ...bot.mcp])];
-  const mcpRow = (name: string) => {
-    const own = capabilities!.mcp.find(entry => entry.name === name && entry.harness === bot.provider);
-    const status = own ? `From ${own.source}` : `Unsupported for this bot's harness`;
-    return `<li class="${own ? '' : 'off'}"><span class="bots-item-main"><b>${escape(name)}</b><small data-mcp-status>${escape(status)}</small></span><input type="checkbox" class="bots-switch" data-bot-mcp="${escape(name)}" ${bot.mcp.includes(name) ? 'checked' : ''} aria-label="Use MCP server ${escape(name)}"></li>`;
+  const mcpRow = (name: string, unavailable = false) => {
+    const own = mcpState.status === 'ready' ? mcpState.items.find(entry => entry.name === name && entry.harness === bot.provider) : undefined;
+    const status = unavailable ? 'Inventory unavailable' : own ? `From ${own.source}` : `Unsupported for this bot's harness`;
+    return `<li class="${own ? '' : 'off'}"><span class="bots-item-main"><b>${escape(name)}</b><small data-mcp-status>${escape(status)}</small></span><input type="checkbox" class="bots-switch" data-bot-mcp="${escape(name)}" ${bot.mcp.includes(name) ? 'checked' : ''} ${unavailable ? 'disabled' : ''} aria-label="Use MCP server ${escape(name)}"></li>`;
   };
+  let skillsMarkup: string;
+  if (skillsState.status === 'loading') {
+    const existing = bot.skills.map(id => skillRow({ id, name: id, description: '' }, true)).join('');
+    skillsMarkup = '<p class="dialog-loading" role="status" tabindex="-1" data-skills-loading>Loading skills…</p>' +
+      (existing ? `<ul class="bots-items bots-skills">${existing}</ul>` : '');
+  } else if (skillsState.status === 'error') {
+    const existing = bot.skills.map(id => skillRow({ id, name: id, description: '' }, true)).join('');
+    skillsMarkup = `<div class="bots-error" role="alert" data-skills-error><span>Cannot load skills: ${escape(skillsState.error ?? '')}</span> <button type="button" class="secondary-button" data-retry-skills>Retry</button></div>` +
+      (existing ? `<ul class="bots-items bots-skills">${existing}</ul>` : '');
+  } else {
+    const skills = [...skillsState.items, ...bot.skills.filter(id => !known.has(id)).map(id => ({ id, name: id, description: '' }))];
+    skillsMarkup = skills.length
+      ? `<ul class="bots-items bots-skills">${skills.map(skill => skillRow(skill)).join('')}</ul>`
+      : `<p class="bots-empty-note" data-skills-empty>${webMode
+        ? 'The skills library is empty. Add skills in Settings → Tools → Skills → Add skill, then choose Install to Bot library so they appear here. If adding skills is unavailable in this browser, use the PandaCode desktop app.'
+        : 'The skills library is empty. Add skills in Settings → Tools → Skills → Add skill, with Install to set to Bot library.'}</p>`;
+  }
+  let mcpMarkup: string;
+  if (mcpState.status === 'loading') {
+    const existing = bot.mcp.map(name => mcpRow(name, true)).join('');
+    mcpMarkup = '<p class="dialog-loading" role="status" tabindex="-1" data-mcp-loading>Loading MCP servers…</p>' +
+      (existing ? `<ul class="bots-items bots-mcp">${existing}</ul>` : '');
+  } else if (mcpState.status === 'error') {
+    const existing = bot.mcp.map(name => mcpRow(name, true)).join('');
+    mcpMarkup = `<div class="bots-error" role="alert" data-mcp-error><span>Cannot load MCP servers: ${escape(mcpState.error ?? '')}</span> <button type="button" class="secondary-button" data-retry-mcp>Retry</button></div>` +
+      (existing ? `<ul class="bots-items bots-mcp">${existing}</ul>` : '');
+  } else {
+    const names = [...new Set([...mcpState.items.map(entry => entry.name), ...bot.mcp])];
+    mcpMarkup = names.length
+      ? `<ul class="bots-items bots-mcp">${names.map(name => mcpRow(name)).join('')}</ul>`
+      : '<p class="bots-empty-note">No MCP servers are configured in your harnesses.</p>';
+  }
   return `<h4>Skills ${infoMark('Chosen skills are turned on only in this bot\'s workspace, or for a project task started with this bot, where they ride in its brief. Switches in Settings → Tools → Skills also apply to bots: a skill switched off there stays off here.', 'About bot skills')}</h4>
-    ${skills.length ? `<ul class="bots-items bots-skills">${skills.map(skillRow).join('')}</ul>` : '<p class="bots-empty-note">The skills library is empty. Add skills in Settings → Tools → Skills → Add skill, with Install to set to Bot library.</p>'}
+    ${skillsMarkup}
     <h4>MCP servers ${infoMark('Servers come from each harness\'s own configuration and keep their credentials there. PandaCode passes no server definitions per run, so a server is usable only when the bot\'s harness already has it; others show as unsupported.', 'About MCP servers')}</h4>
-    ${names.length ? `<ul class="bots-items bots-mcp">${names.map(mcpRow).join('')}</ul>` : '<p class="bots-empty-note">No MCP servers are configured in your harnesses.</p>'}`;
+    ${mcpMarkup}`;
 }
 
 /** Saves the checked skills and MCP servers. */
@@ -264,7 +363,14 @@ export function renderPanel(tab: Tab, detail: BotDetail, context: PanelContext):
 /** Fresh activity after any change, so the Activity tab never shows a stale page. */
 export function invalidateActivity(): void { activity = { botId: '', items: [], done: false, loading: false }; }
 /** Re-read the skills library and MCP inventory next time the Skills section opens. */
-export function invalidateCapabilities(): void { capabilities = null; capabilitiesLoad = null; }
+export function invalidateCapabilities(): void {
+  capabilitySkills = null;
+  capabilityMcp = null;
+  skillsLoad = null;
+  mcpLoad = null;
+  skillsGeneration++;
+  mcpGeneration++;
+}
 
 export function panelClick(target: HTMLElement, _tab: Tab, context: PanelContext): void {
   const detail = context.detail(); if (!detail) return;
@@ -272,7 +378,18 @@ export function panelClick(target: HTMLElement, _tab: Tab, context: PanelContext
   const data = target.dataset;
   const done = async (text: string) => { invalidateActivity(); context.notify(text); await context.reload(); };
   if (connectClick(target, context) || capabilityClick(target, context)) return;
-  if (data.openTask) context.openTask(data.openTask);
+  if (target.hasAttribute('data-retry-skills')) {
+    const pane = target.closest<HTMLElement>('.bots-detail');
+    loadSkills(context, true);
+    context.rerender();
+    focusCapabilityFallback(pane, 'retry-skills');
+  } else if (target.hasAttribute('data-retry-mcp')) {
+    const pane = target.closest<HTMLElement>('.bots-detail');
+    loadMcp(context, true);
+    context.rerender();
+    focusCapabilityFallback(pane, 'retry-mcp');
+  }
+  else if (data.openTask) context.openTask(data.openTask);
   else if (data.forget) void context.work(async () => { await context.call('bot_forget', { botId: bot.id, memoryId: data.forget }); await done('Forgotten'); });
   else if (data.runSchedule) void context.work(async () => { await context.call('bot_run_schedule_now', { scheduleId: data.runSchedule }); await done('Started'); });
   else if (data.deleteSchedule) void context.work(async () => { await context.call('bot_schedule_delete', { botId: bot.id, scheduleId: data.deleteSchedule }); await done('Schedule deleted'); });

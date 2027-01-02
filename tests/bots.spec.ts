@@ -56,6 +56,29 @@ async function openSettings(page: Page, section?: string, name = 'Scout'): Promi
   if (section) await tab(page, section).click();
 }
 
+/** Holds, fails or empties the preview's Skills library / MCP inventory deterministically. */
+async function mockSkillsCommands(page: Page): Promise<void> {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const marker = /if \(command === ['"]capabilities_inventory['"] \|\| command === ['"]cache_alignment['"]\)/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: source.replace(marker, match => `
+      if (command === 'skills_list') {
+        if (window.__skillsHold) await window.__skillsHold;
+        if (window.__skillsMode === 'error') throw new Error('Skills library could not be read.');
+        if (window.__skillsMode === 'empty') return [];
+      }
+      if (command === 'capabilities_inventory') {
+        if (window.__mcpHold) await window.__mcpHold;
+        if (window.__mcpMode === 'error') throw new Error('MCP inventory could not be read.');
+        if (window.__mcpMode === 'empty') return { entries: [] };
+      }
+      ${match}
+    `) });
+  });
+}
+
 test.describe('bots', () => {
   test('capability profile is informational and opt-out preference is editable', async ({ page }) => {
     await page.goto('/?bots=sample');
@@ -389,6 +412,137 @@ test.describe('bots', () => {
     await page.locator('#prompt').press('Enter');
     await expect(page.locator('#transcript .user-message').last()).toContainText('Plain task');
     expect(await page.evaluate(() => (window as any).__botTaskBriefs.filter((item: any) => item.brief).length)).toBe(1);
+  });
+
+  test('Bot Skills shows loading, loads independently, and persists assignments by reference', async ({ page }) => {
+    await mockSkillsCommands(page);
+    await newBot(page, 'Scout');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__skillsHold = new Promise<void>(resolve => { w.__releaseSkills = resolve; });
+      w.__mcpHold = new Promise<void>(resolve => { w.__releaseMcp = resolve; });
+    });
+    await openSettings(page, 'Skills');
+    const settings = panel(page);
+    await expect(settings.locator('[data-skills-loading]')).toHaveText('Loading skills…');
+    await expect(settings.locator('[data-mcp-loading]')).toHaveText('Loading MCP servers…');
+    await expect(settings.getByText('The skills library is empty', { exact: false })).toHaveCount(0);
+    await expect(settings.getByText('No MCP servers are configured in your harnesses.')).toHaveCount(0);
+
+    await page.evaluate(() => (window as any).__releaseSkills());
+    const skill = settings.getByRole('checkbox', { name: 'Use Release notes' });
+    await expect(skill).toBeVisible();
+    await expect(skill).toBeEnabled();
+    await expect(settings.locator('[data-mcp-loading]')).toBeVisible();
+
+    await page.evaluate(() => (window as any).__releaseMcp());
+    const mcp = settings.getByRole('checkbox', { name: 'Use MCP server Preview documentation' });
+    await expect(mcp).toBeVisible();
+    await expect(mcp).toBeEnabled();
+    await skill.check();
+    await expect(settings.locator('.bots-skills')).toContainText('Files in the bot\'s workspace');
+    await expect(page.locator('#bots-host')).not.toHaveAttribute('aria-busy', 'true');
+    await mcp.check();
+    await expect(page.locator('#toast')).toContainText('Saved');
+    await expect(page.locator('#bots-host')).not.toHaveAttribute('aria-busy', 'true');
+
+    await page.evaluate(() => { const w = window as any; delete w.__skillsHold; delete w.__mcpHold; });
+    await page.keyboard.press('Escape');
+    await openSettings(page, 'Skills');
+    await expect(panel(page).getByRole('checkbox', { name: 'Use Release notes' })).toBeChecked();
+    await expect(panel(page).getByRole('checkbox', { name: 'Use MCP server Preview documentation' })).toBeChecked();
+  });
+
+  test('Bot Skills and MCP errors are honest, keep references disabled, and retry recovers', async ({ page }) => {
+    await mockSkillsCommands(page);
+    await newBot(page, 'Scout');
+    const botId = await page.locator('#breadcrumb').getByRole('button', { name: 'Scout settings', exact: true }).getAttribute('data-bot');
+    await page.evaluate(async botId => {
+      const { call } = await import('/src/bridge.ts');
+      await call('bot_set_capabilities', { botId, skills: ['release-notes'], mcp: ['Preview documentation'] });
+    }, botId);
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__skillsMode = 'error';
+      w.__mcpMode = 'error';
+    });
+    await openSettings(page, 'Skills');
+    const settings = panel(page);
+    await expect(settings.locator('[data-skills-error]')).toContainText('Cannot load skills: Skills library could not be read.');
+    await expect(settings.locator('[data-mcp-error]')).toContainText('Cannot load MCP servers: MCP inventory could not be read.');
+    await expect(settings.getByText('The skills library is empty', { exact: false })).toHaveCount(0);
+    await expect(settings.getByText('No MCP servers are configured in your harnesses.')).toHaveCount(0);
+    const keptSkill = settings.locator('input[data-bot-skill="release-notes"]');
+    const keptMcp = settings.locator('input[data-bot-mcp="Preview documentation"]');
+    await expect(keptSkill).toBeChecked();
+    await expect(keptSkill).toBeDisabled();
+    await expect(keptMcp).toBeChecked();
+    await expect(keptMcp).toBeDisabled();
+
+    await page.evaluate(() => { const w = window as any; delete w.__skillsMode; delete w.__mcpMode; });
+    await settings.locator('[data-retry-skills]').click();
+    await expect(settings.getByRole('checkbox', { name: 'Use Release notes' })).toBeChecked();
+    await expect(settings.getByRole('checkbox', { name: 'Use Release notes' })).toBeEnabled();
+    await expect(settings.locator('[data-skills-error]')).toHaveCount(0);
+    await expect(settings.locator('[data-mcp-error]')).toContainText('Cannot load MCP servers: MCP inventory could not be read.');
+
+    await settings.locator('[data-retry-mcp]').click();
+    await expect(settings.getByRole('checkbox', { name: 'Use MCP server Preview documentation' })).toBeChecked();
+    await expect(settings.getByRole('checkbox', { name: 'Use MCP server Preview documentation' })).toBeEnabled();
+    await expect(settings.locator('[data-mcp-error]')).toHaveCount(0);
+  });
+
+  test('Skills and MCP retry keep keyboard focus through loading and ready', async ({ page }) => {
+    test.setTimeout(60_000);
+    await mockSkillsCommands(page);
+    await newBot(page, 'Scout');
+    await page.evaluate(() => {
+      const w = window as any;
+      w.__skillsMode = 'error';
+      w.__mcpMode = 'error';
+    });
+    await openSettings(page, 'Skills');
+    const settings = panel(page);
+    await expect(settings.locator('[data-skills-error]')).toBeVisible();
+    await expect(settings.locator('[data-mcp-error]')).toBeVisible();
+
+    await page.evaluate(() => {
+      const w = window as any;
+      delete w.__skillsMode;
+      w.__skillsHold = new Promise<void>(resolve => { w.__releaseSkills = resolve; });
+    });
+    const retrySkills = settings.locator('[data-retry-skills]');
+    await retrySkills.focus();
+    await expect(retrySkills).toBeFocused();
+    await page.keyboard.press('Enter');
+    const skillsLoading = settings.locator('[data-skills-loading]');
+    await expect(skillsLoading).toBeVisible();
+    await expect(skillsLoading).toBeFocused();
+    await expect(settings.locator('[data-skills-error]')).toHaveCount(0);
+    await page.evaluate(() => (window as any).__releaseSkills());
+    const skill = settings.getByRole('checkbox', { name: 'Use Release notes' });
+    await expect(skill).toBeVisible();
+    await expect(skill).toBeFocused();
+    await expect(settings.locator('[data-skills-error]')).toHaveCount(0);
+
+    await page.evaluate(() => {
+      const w = window as any;
+      delete w.__mcpMode;
+      w.__mcpHold = new Promise<void>(resolve => { w.__releaseMcp = resolve; });
+    });
+    const retryMcp = settings.locator('[data-retry-mcp]');
+    await retryMcp.focus();
+    await expect(retryMcp).toBeFocused();
+    await page.keyboard.press('Enter');
+    const mcpLoading = settings.locator('[data-mcp-loading]');
+    await expect(mcpLoading).toBeVisible();
+    await expect(mcpLoading).toBeFocused();
+    await expect(settings.locator('[data-mcp-error]')).toHaveCount(0);
+    await page.evaluate(() => (window as any).__releaseMcp());
+    const mcp = settings.getByRole('checkbox', { name: 'Use MCP server Preview documentation' });
+    await expect(mcp).toBeVisible();
+    await expect(mcp).toBeFocused();
+    await expect(settings.locator('[data-mcp-error]')).toHaveCount(0);
   });
 
   test('fresh context stays in Profile; shared history has its own settings', async ({ page }) => {

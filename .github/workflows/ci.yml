@@ -251,10 +251,25 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - name: Exercise Extended bot manifest, collaboration and history UI
+        id: bot_ui
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \
             npx playwright test tests/bot-manifests.spec.ts tests/bot-collaboration.spec.ts tests/bots.spec.ts tests/bots-channels.spec.ts \
             --grep "bot manifests|bot collaboration|bot actions menu aligns|switches directly from a shared channel to a bot conversation|resized bot settings textareas" --workers=1
+      - name: Collect channel capture health
+        id: channel_health
+        if: failure() && !cancelled() && steps.bot_ui.outcome == 'failure'
+        continue-on-error: true
+        run: node scripts/collect-channel-capture-health.mjs
+      - name: Upload channel capture health
+        if: failure() && !cancelled() && steps.bot_ui.outcome == 'failure' && steps.channel_health.outcome == 'success' && steps.channel_health.outputs.has_summaries == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: channel-capture-health
+          path: ${{ runner.temp }}/channel-capture-health
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Preserve GitHub Actions PR-head evidence
         run: |
           PANDACODE_TEST_CHROME="$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')" \

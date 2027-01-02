@@ -55,6 +55,7 @@ fn restore_legacy_fixture_lineage(db: &Connection) {
         DROP TABLE IF EXISTS sa_demand_test_grants;
         DROP TABLE IF EXISTS sa_native_worker_test_receipts;
         DROP TABLE IF EXISTS sa_demand_archives;
+        DROP TABLE IF EXISTS sa_python_runner_hint_deliveries;
         DROP TABLE IF EXISTS sa_python_runner_evidence;
         DROP TABLE IF EXISTS sa_python_runner_preferences;
         PRAGMA foreign_keys=ON;

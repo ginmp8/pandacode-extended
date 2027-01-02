@@ -7008,6 +7008,7 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   if (providersKnown && provider(details.provider)?.installed) void loadModels(details.provider).catch(() => { /* Keep the exact model ID if discovery is unavailable. */ });
   if (focusComposer && (!bindingDraft || document.activeElement === document.body)) focusPrompt();
   if (generation !== state.generation) return;
+  if (!placeholder && !details.draft && !details.remoteDevice) requestPythonRunnerHint(details, generation);
   // The inspector's refresh waits until the thread has painted; nothing waiting on the open (boot, say) waits for a frame.
   run((freshDraft ? afterNextPaint() : nextFrame()).then(async () => {
     if (generation !== state.generation) return;
@@ -7853,6 +7854,22 @@ function showComposerNote(s: Session, text: string): void {
   if (s.id !== state.sessionId) return;
   syncComposerNote(s); announce(text);
 }
+const pendingPythonRunnerHints = new Map<string, string>();
+function requestPythonRunnerHint(s: Session, generation: number): void {
+  if (s.remoteDevice) return;
+  const pending = pendingPythonRunnerHints.get(s.id);
+  if (pending !== undefined) {
+    pendingPythonRunnerHints.delete(s.id);
+    if (generation === state.generation && state.sessionId === s.id) showComposerNote(s, pending);
+    else pendingPythonRunnerHints.set(s.id, pending);
+    return;
+  }
+  void call<{ preference: string; text: string } | null>('python_test_runner_hint', { sessionId: s.id }).then(hint => {
+    if (!hint || hint.preference !== 'venv_python_pytest' || typeof hint.text !== 'string' || !hint.text.trim()) return;
+    if (generation !== state.generation || state.sessionId !== s.id) { pendingPythonRunnerHints.set(s.id, hint.text); return; }
+    showComposerNote(s, hint.text);
+  }).catch(() => undefined);
+}
 function clearComposerNote(s: Session): void { if (composerNotes.delete(s.id) && s.id === state.sessionId) syncComposerNote(s); }
 function syncComposerNote(s: Session): void {
   const composer = document.querySelector('#composer'), old = document.querySelector<HTMLElement>('#composer-area .composer-inline-note:not(.remote-missing-note)');
@@ -8140,6 +8157,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
       stickTranscript();
     } else renderNavigation();
     await sending;
+    if (wasDraft && !listed.remoteDevice) requestPythonRunnerHint(listed, state.generation);
   } catch (error) {
     pendingPromptActivity.delete(s.id); if (sent) dropMirrorPrompt(s.id, sent);
     s.status = 'idle'; setLiveStream(s.id);

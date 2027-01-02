@@ -29,6 +29,13 @@ CREATE TABLE IF NOT EXISTS sa_python_runner_evidence (
 );
 CREATE INDEX IF NOT EXISTS sa_python_runner_evidence_recent
  ON sa_python_runner_evidence(worktree_fingerprint,scope_fingerprint,observed_at DESC);
+CREATE TABLE IF NOT EXISTS sa_python_runner_hint_deliveries (
+    worktree_fingerprint TEXT NOT NULL CHECK(length(worktree_fingerprint)=64),
+    scope_fingerprint TEXT NOT NULL CHECK(length(scope_fingerprint)=64),
+    task_fingerprint TEXT NOT NULL CHECK(length(task_fingerprint)=64),
+    delivered_at INTEGER NOT NULL CHECK(delivered_at>0),
+    PRIMARY KEY(worktree_fingerprint,task_fingerprint)
+);
 "#;
 
 pub(crate) const PREFERENCE_VENV_PYTEST: &str = "venv_python_pytest";
@@ -58,10 +65,75 @@ pub(crate) fn missing_pytest_signal(output: &str) -> bool {
 fn digest_parts(parts: &[&[u8]]) -> String {
     let mut sha = Sha256::new();
     for part in parts {
-        sha.update((part.len() as u64).to_le_bytes());
-        sha.update(part);
+        feed_part(&mut sha, part);
     }
     format!("{:x}", sha.finalize())
+}
+
+fn feed_part(sha: &mut Sha256, part: &[u8]) {
+    sha.update((part.len() as u64).to_le_bytes());
+    sha.update(part);
+}
+
+fn feed_path(sha: &mut Sha256, path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        feed_part(sha, path.as_os_str().as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        feed_part(sha, path.to_string_lossy().as_bytes());
+    }
+}
+
+fn feed_metadata_identity(sha: &mut Sha256, metadata: &std::fs::Metadata) {
+    feed_part(sha, &metadata.len().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        feed_part(sha, &metadata.dev().to_le_bytes());
+        feed_part(sha, &metadata.ino().to_le_bytes());
+        feed_part(sha, &metadata.mtime().to_le_bytes());
+        feed_part(sha, &metadata.mtime_nsec().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        feed_part(sha, &modified.to_le_bytes());
+    }
+}
+
+fn feed_entry_identity(sha: &mut Sha256, path: &Path, message: &str) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| message.to_string())?;
+    let kind: &[u8] = if metadata.file_type().is_symlink() {
+        &b"symlink"[..]
+    } else if metadata.file_type().is_dir() {
+        &b"dir"[..]
+    } else if metadata.file_type().is_file() {
+        &b"file"[..]
+    } else {
+        &b"other"[..]
+    };
+    feed_part(sha, kind);
+    feed_metadata_identity(sha, &metadata);
+    if metadata.file_type().is_symlink() {
+        let target = std::fs::read_link(path).map_err(|_| message.to_string())?;
+        feed_path(sha, &target);
+    } else {
+        feed_part(sha, b"not-symlink");
+    }
+    Ok(())
+}
+
+fn canonical_existing_dir(path: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    canonical.is_dir().then_some(canonical)
 }
 
 fn worktree_fingerprint(root: &Path) -> Result<(PathBuf, String)> {
@@ -111,7 +183,13 @@ fn venv_interpreter_relative() -> &'static str {
     }
 }
 
-fn platform_interpreter(canonical: &Path) -> Result<PathBuf> {
+struct ResolvedInterpreter {
+    venv: PathBuf,
+    entry: PathBuf,
+    target: PathBuf,
+}
+
+fn platform_interpreter(canonical: &Path) -> Result<ResolvedInterpreter> {
     let relative = venv_interpreter_relative();
     // The virtual environment directory itself must stay inside the checkout.
     let venv = canonical
@@ -121,13 +199,13 @@ fn platform_interpreter(canonical: &Path) -> Result<PathBuf> {
     if !venv.starts_with(canonical) || !venv.is_dir() {
         return Err("The .venv directory escapes the checkout boundary.".into());
     }
-    let candidate = canonical.join(relative);
-    let metadata = std::fs::symlink_metadata(&candidate)
+    let entry = canonical.join(relative);
+    let metadata = std::fs::symlink_metadata(&entry)
         .map_err(|_| "The workspace-local .venv interpreter is unavailable.".to_string())?;
     if metadata.file_type().is_dir() {
         return Err("The workspace-local .venv interpreter is not a file.".into());
     }
-    let target = candidate
+    let target = entry
         .canonicalize()
         .map_err(|_| "The workspace-local .venv interpreter is unavailable.".to_string())?;
     let inside = target.starts_with(canonical);
@@ -148,7 +226,11 @@ fn platform_interpreter(canonical: &Path) -> Result<PathBuf> {
     if !metadata.is_file() {
         return Err("The workspace-local .venv interpreter is not a regular file.".into());
     }
-    Ok(target)
+    Ok(ResolvedInterpreter {
+        venv,
+        entry,
+        target,
+    })
 }
 
 /// Hash the worktree identity, its Python manifests/lockfiles, the resolved
@@ -161,10 +243,7 @@ pub(crate) fn scope_fingerprints(root: &Path, authority: &str) -> Result<(String
     let (canonical, worktree) = worktree_fingerprint(root)?;
     let interpreter = platform_interpreter(&canonical)?;
     let mut sha = Sha256::new();
-    let feed = |sha: &mut Sha256, part: &[u8]| {
-        sha.update((part.len() as u64).to_le_bytes());
-        sha.update(part);
-    };
+    let feed = |sha: &mut Sha256, part: &[u8]| feed_part(sha, part);
     feed(&mut sha, b"pandacode-python-runner-scope\0");
     feed(&mut sha, worktree.as_bytes());
     feed(&mut sha, authority.as_bytes());
@@ -202,21 +281,36 @@ pub(crate) fn scope_fingerprints(root: &Path, authority: &str) -> Result<(String
         }
     }
 
+    feed(&mut sha, b"venv");
+    feed_path(&mut sha, &interpreter.venv);
+    let venv_metadata = std::fs::metadata(&interpreter.venv)
+        .map_err(|_| "The workspace-local .venv interpreter is unavailable.".to_string())?;
+    if !venv_metadata.is_dir() {
+        return Err("The .venv directory escapes the checkout boundary.".into());
+    }
+    feed_metadata_identity(&mut sha, &venv_metadata);
+    feed_entry_identity(
+        &mut sha,
+        &canonical.join(".venv"),
+        "The workspace-local .venv interpreter is unavailable.",
+    )?;
+
     feed(&mut sha, b"interpreter");
     feed(&mut sha, venv_interpreter_relative().as_bytes());
-    let metadata = std::fs::metadata(&interpreter)
+    feed_entry_identity(
+        &mut sha,
+        &interpreter.entry,
+        "The workspace-local .venv interpreter is unavailable.",
+    )?;
+    feed_path(&mut sha, &interpreter.target);
+    let metadata = std::fs::metadata(&interpreter.target)
         .map_err(|_| "The workspace-local .venv interpreter is unavailable.".to_string())?;
-    feed(&mut sha, &metadata.len().to_le_bytes());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        feed(&mut sha, &metadata.dev().to_le_bytes());
-        feed(&mut sha, &metadata.ino().to_le_bytes());
-        feed(&mut sha, &metadata.mtime().to_le_bytes());
-        feed(&mut sha, &metadata.mtime_nsec().to_le_bytes());
+    if !metadata.is_file() {
+        return Err("The workspace-local .venv interpreter is not a regular file.".into());
     }
+    feed_metadata_identity(&mut sha, &metadata);
     let mut prefix = Vec::new();
-    std::fs::File::open(&interpreter)
+    std::fs::File::open(&interpreter.target)
         .map_err(|_| "The workspace-local .venv interpreter is unreadable.".to_string())?
         .take(MAX_INTERPRETER_PREFIX + 1)
         .read_to_end(&mut prefix)
@@ -262,12 +356,16 @@ pub(crate) struct TrustedCommandObservation<'a> {
     pub item_id: &'a str,
     pub authority: &'a str,
     pub worktree_root: &'a Path,
+    pub command_cwd: Option<&'a Path>,
     pub class: NativeCommandClass,
     pub exit_code: Option<i32>,
     pub missing_pytest: bool,
     pub truncated: bool,
     pub cancelled: bool,
     pub authorized: bool,
+    pub remote: bool,
+    pub headless: bool,
+    pub reviewer: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +378,9 @@ pub(crate) enum ObserveOutcome {
 
 fn valid_identity(obs: &TrustedCommandObservation<'_>) -> bool {
     obs.authorized
+        && !obs.remote
+        && !obs.headless
+        && !obs.reviewer
         && !obs.task_id.is_empty()
         && !obs.assignment_id.is_empty()
         && !obs.work_item_id.is_empty()
@@ -335,6 +436,30 @@ fn suppress_worktree(tx: &rusqlite::Connection, worktree: &str) -> Result<()> {
     Ok(())
 }
 
+fn ensure_delivery_table(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sa_python_runner_hint_deliveries (
+            worktree_fingerprint TEXT NOT NULL CHECK(length(worktree_fingerprint)=64),
+            scope_fingerprint TEXT NOT NULL CHECK(length(scope_fingerprint)=64),
+            task_fingerprint TEXT NOT NULL CHECK(length(task_fingerprint)=64),
+            delivered_at INTEGER NOT NULL CHECK(delivered_at>0),
+            PRIMARY KEY(worktree_fingerprint,task_fingerprint)
+        );",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn suppress_if_resolvable(db: &rusqlite::Connection, root: &Path) -> Result<()> {
+    let Ok((_, worktree)) = worktree_fingerprint(root) else {
+        return Ok(());
+    };
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    suppress_worktree(&tx, &worktree)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Observe one completed, parser-matched native command under a trusted task
 /// identity. The caller must already have checked desktop/local authorization.
 pub(crate) fn observe(
@@ -346,11 +471,27 @@ pub(crate) fn observe(
     if !enabled || !valid_identity(obs) || now <= 0 {
         return Ok(ObserveOutcome::Ignored);
     }
+    let Some(command_cwd) = obs.command_cwd else {
+        return Ok(ObserveOutcome::Ignored);
+    };
+    let Some(command_canonical) = canonical_existing_dir(command_cwd) else {
+        return Ok(ObserveOutcome::Ignored);
+    };
+    let Some(worktree_canonical) = canonical_existing_dir(obs.worktree_root) else {
+        return Ok(ObserveOutcome::Ignored);
+    };
+    if command_canonical != worktree_canonical {
+        return Ok(ObserveOutcome::Ignored);
+    }
     let Some(kind) = classify_observation(obs) else {
         return Ok(ObserveOutcome::Ignored);
     };
-    let Ok((worktree, scope)) = scope_fingerprints(obs.worktree_root, obs.authority) else {
-        return Ok(ObserveOutcome::Ignored);
+    let (worktree, scope) = match scope_fingerprints(obs.worktree_root, obs.authority) {
+        Ok(fingerprints) => fingerprints,
+        Err(_) => {
+            suppress_if_resolvable(db, obs.worktree_root)?;
+            return Ok(ObserveOutcome::Ignored);
+        }
     };
     if kind == ObservationKind::Contradiction {
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -483,6 +624,17 @@ pub(crate) struct HintContext<'a> {
     pub worktree_root: &'a Path,
 }
 
+pub(crate) struct HintEligibility<'a> {
+    pub enabled: bool,
+    pub authorized: bool,
+    pub desktop: bool,
+    pub remote: bool,
+    pub headless: bool,
+    pub reviewer: bool,
+    pub authority: &'a str,
+    pub worktree_root: &'a Path,
+}
+
 /// Read at most one typed hint for a fresh eligible task. This function never
 /// probes the interpreter or replays a command. A changed or unreadable
 /// fingerprint suppresses and drops stale state before any hint is returned.
@@ -490,11 +642,40 @@ pub(crate) fn current_hint(
     db: &rusqlite::Connection,
     ctx: &HintContext<'_>,
 ) -> Result<Option<PythonRunnerHint>> {
-    if !ctx.enabled || !ctx.authorized || !ctx.desktop {
+    current_hint_for(
+        db,
+        &HintEligibility {
+            enabled: ctx.enabled,
+            authorized: ctx.authorized,
+            desktop: ctx.desktop,
+            remote: false,
+            headless: false,
+            reviewer: false,
+            authority: ctx.authority,
+            worktree_root: ctx.worktree_root,
+        },
+    )
+}
+
+fn current_hint_with_scope(
+    db: &rusqlite::Connection,
+    ctx: &HintEligibility<'_>,
+) -> Result<Option<(PythonRunnerHint, String, String)>> {
+    if !ctx.enabled
+        || !ctx.authorized
+        || !ctx.desktop
+        || ctx.remote
+        || ctx.headless
+        || ctx.reviewer
+    {
         return Ok(None);
     }
-    let Ok((worktree, scope)) = scope_fingerprints(ctx.worktree_root, ctx.authority) else {
-        return Ok(None);
+    let (worktree, scope) = match scope_fingerprints(ctx.worktree_root, ctx.authority) {
+        Ok(fingerprints) => fingerprints,
+        Err(_) => {
+            suppress_if_resolvable(db, ctx.worktree_root)?;
+            return Ok(None);
+        }
     };
     let row: Option<(String, String, i64, i64)> = db
         .query_row(
@@ -516,19 +697,60 @@ pub(crate) fn current_hint(
         suppress_worktree(db, &worktree)?;
         return Ok(None);
     }
-    Ok(Some(PythonRunnerHint {
-        preference: PREFERENCE_VENV_PYTEST,
-        text: hint_text(),
-    }))
+    Ok(Some((
+        PythonRunnerHint {
+            preference: PREFERENCE_VENV_PYTEST,
+            text: hint_text(),
+        },
+        worktree,
+        scope,
+    )))
+}
+
+pub(crate) fn current_hint_for(
+    db: &rusqlite::Connection,
+    ctx: &HintEligibility<'_>,
+) -> Result<Option<PythonRunnerHint>> {
+    Ok(current_hint_with_scope(db, ctx)?.map(|(hint, _, _)| hint))
+}
+
+pub(crate) fn claim_hint_for(
+    db: &rusqlite::Connection,
+    ctx: &HintEligibility<'_>,
+    task_id: &str,
+    now: i64,
+) -> Result<Option<PythonRunnerHint>> {
+    let Some((hint, worktree, scope)) = current_hint_with_scope(db, ctx)? else {
+        return Ok(None);
+    };
+    if task_id.is_empty() || now <= 0 {
+        return Ok(None);
+    }
+    let task = task_fingerprint(task_id);
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    ensure_delivery_table(&tx)?;
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO sa_python_runner_hint_deliveries
+             (worktree_fingerprint,scope_fingerprint,task_fingerprint,delivered_at)
+             VALUES(?1,?2,?3,?4)",
+            params![worktree, scope, task, now],
+        )
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((inserted == 1).then_some(hint))
 }
 
 /// Clear the remembered preference and all partial evidence for a worktree.
 pub(crate) fn clear_all(db: &rusqlite::Connection) -> Result<usize> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    ensure_delivery_table(&tx)?;
     let changed = tx
         .execute("DELETE FROM sa_python_runner_preferences", [])
         .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM sa_python_runner_evidence", [])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM sa_python_runner_hint_deliveries", [])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(changed)
@@ -537,6 +759,7 @@ pub(crate) fn clear_all(db: &rusqlite::Connection) -> Result<usize> {
 pub(crate) fn clear(db: &rusqlite::Connection, root: &Path) -> Result<bool> {
     let (_, worktree) = worktree_fingerprint(root)?;
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    ensure_delivery_table(&tx)?;
     let changed = tx
         .execute(
             "DELETE FROM sa_python_runner_preferences WHERE worktree_fingerprint=?1",
@@ -545,6 +768,11 @@ pub(crate) fn clear(db: &rusqlite::Connection, root: &Path) -> Result<bool> {
         .map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM sa_python_runner_evidence WHERE worktree_fingerprint=?1",
+        [&worktree],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM sa_python_runner_hint_deliveries WHERE worktree_fingerprint=?1",
         [&worktree],
     )
     .map_err(|e| e.to_string())?;
@@ -578,6 +806,12 @@ pub(crate) fn observation_from_tool<'a>(
     if !origin.matched_completion {
         return None;
     }
+    let command_cwd = origin.cwd_canonical.as_deref()?;
+    let command_canonical = canonical_existing_dir(command_cwd)?;
+    let worktree_canonical = canonical_existing_dir(worktree_root)?;
+    if command_canonical != worktree_canonical {
+        return None;
+    }
     let exit_code = tool.exit_code;
     Some(TrustedCommandObservation {
         task_id,
@@ -588,12 +822,16 @@ pub(crate) fn observation_from_tool<'a>(
         item_id: &origin.item_id,
         authority,
         worktree_root,
+        command_cwd: Some(command_cwd),
         class: origin.class,
         exit_code,
         missing_pytest: origin.missing_pytest,
         truncated: origin.truncated,
         cancelled: origin.cancelled,
         authorized,
+        remote: false,
+        headless: false,
+        reviewer: false,
     })
 }
 
@@ -646,6 +884,13 @@ fn active_authorized_task(
            AND json_extract(snap.snapshot_json,'$.policy.autonomy') IN ('full','full_auto','approval')
            AND session.mode IN ('full','ask','auto')
            AND session.remote_device IS NULL AND session.cloud IS NULL
+           AND NOT EXISTS(
+             SELECT 1 FROM json_each(snap.snapshot_json,'$.roles') role
+             WHERE json_extract(role.value,'$.role')='reviewer'
+               AND json_extract(role.value,'$.botId')=a.bot_id)
+           AND NOT EXISTS(
+             SELECT 1 FROM json_each(snap.snapshot_json,'$.reviewerBotIds') reviewer
+             WHERE reviewer.value=a.bot_id)
            AND EXISTS(SELECT 1 FROM sa_audit mode
              WHERE mode.ticket_id=child.id AND mode.kind='native_worker_mode'
                AND mode.detail=session.id || ':' || session.mode)",
@@ -705,7 +950,8 @@ pub(crate) fn hint_for_active_task(
     store: &Store,
     session_id: &str,
 ) -> Result<Option<PythonRunnerHint>> {
-    if !learning_enabled() || !desktop_path_allowed() {
+    let desktop = desktop_path_allowed();
+    if !learning_enabled() || !desktop {
         return Ok(None);
     }
     let Some(task) = active_authorized_task(&store.db, session_id, storage::now())? else {
@@ -713,15 +959,20 @@ pub(crate) fn hint_for_active_task(
     };
     let worktree = store.workspace_root(&task.project_id, Some(session_id))?;
     let authority = authority_for(&task);
-    current_hint(
+    claim_hint_for(
         &store.db,
-        &HintContext {
+        &HintEligibility {
             enabled: true,
             authorized: true,
-            desktop: true,
+            desktop,
+            remote: false,
+            headless: crate::headless::active(),
+            reviewer: false,
             authority: &authority,
             worktree_root: &worktree,
         },
+        &task.ticket_id,
+        storage::now(),
     )
 }
 
@@ -792,10 +1043,14 @@ mod tests {
         }
     }
 
-    fn db() -> rusqlite::Connection {
+    fn fresh_db() -> rusqlite::Connection {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
         db
+    }
+
+    fn db() -> rusqlite::Connection {
+        fresh_db()
     }
 
     fn hint(
@@ -804,17 +1059,26 @@ mod tests {
         authority: &str,
         enabled: bool,
     ) -> Option<PythonRunnerHint> {
-        current_hint(
+        hint_checked(
             db,
-            &HintContext {
+            &HintEligibility {
                 enabled,
                 authorized: true,
                 desktop: true,
+                remote: false,
+                headless: false,
+                reviewer: false,
                 authority,
                 worktree_root: root,
             },
         )
-        .unwrap()
+    }
+
+    fn hint_checked(
+        db: &rusqlite::Connection,
+        ctx: &HintEligibility<'_>,
+    ) -> Option<PythonRunnerHint> {
+        current_hint_for(db, ctx).unwrap()
     }
 
     fn observe_one(
@@ -839,12 +1103,16 @@ mod tests {
                 item_id: "execution-item",
                 authority,
                 worktree_root: root,
+                command_cwd: Some(root),
                 class,
                 exit_code: exit,
                 missing_pytest: missing,
                 truncated: false,
                 cancelled: false,
                 authorized: true,
+                remote: false,
+                headless: false,
+                reviewer: false,
             },
             now,
         )
@@ -995,6 +1263,7 @@ mod tests {
             "warm hint must not probe"
         );
         assert_eq!(warm[0].preference, PREFERENCE_VENV_PYTEST);
+        assert_eq!(warm[0].text, hint_text());
         assert!(warm[0].text.contains("Optional hint"));
         assert!(
             !warm[0].text.contains("permission.") && warm[0].text.contains("not an instruction")
@@ -1004,7 +1273,11 @@ mod tests {
         // Persisted rows contain only the typed enum, hashes, counters and time.
         let dump = {
             let mut values = Vec::new();
-            for table in ["sa_python_runner_preferences", "sa_python_runner_evidence"] {
+            for table in [
+                "sa_python_runner_preferences",
+                "sa_python_runner_evidence",
+                "sa_python_runner_hint_deliveries",
+            ] {
                 let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
                 let cols = stmt.column_count();
                 let mut rows = stmt.query([]).unwrap();
@@ -1140,12 +1413,16 @@ mod tests {
             item_id: "item",
             authority,
             worktree_root: root,
+            command_cwd: Some(root),
             class: NativeCommandClass::DefaultPythonPytest,
             exit_code: Some(1),
             missing_pytest: true,
             truncated: false,
             cancelled: false,
             authorized: true,
+            remote: false,
+            headless: false,
+            reviewer: false,
         };
         assert_eq!(
             observe(&db, false, &base, 1).unwrap(),
@@ -1228,7 +1505,7 @@ mod tests {
 
         // A venv test assertion failure is not a success and does not add the
         // venv half of the pair.
-        let venv_assert = db();
+        let venv_assert = fresh_db();
         observe_one(
             &venv_assert,
             one.path(),
@@ -1260,5 +1537,893 @@ mod tests {
             "No module named pytest{}",
             crate::providers::PREVIEW_TRUNCATED
         )));
+    }
+
+    fn learned_fixture(name: &str) -> (Scratch, rusqlite::Connection, &'static str) {
+        let fixture = Scratch::new(name);
+        let db = db();
+        let authority = "native|fixture";
+        learn_two_tasks(&db, fixture.path(), authority, 10);
+        assert!(hint(&db, fixture.path(), authority, true).is_some());
+        assert_eq!(rows(&db), (1, 0));
+        (fixture, db, authority)
+    }
+
+    #[test]
+    fn replacing_interpreter_file_changes_scope_and_suppresses_before_next_task() {
+        let (fixture, db, authority) = learned_fixture("replace-interpreter");
+        let root = fixture.path();
+        let before = scope_fingerprints(root, authority).unwrap();
+        let original = fs::read(root.join(venv_interpreter_relative())).unwrap();
+        let old = root.join("old-interpreter");
+        fs::rename(root.join(venv_interpreter_relative()), &old).unwrap();
+        fs::write(root.join(venv_interpreter_relative()), &original).unwrap();
+        let after = scope_fingerprints(root, authority).unwrap();
+        assert_ne!(before.1, after.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+
+        fs::remove_file(root.join(venv_interpreter_relative())).unwrap();
+        fs::rename(&old, root.join(venv_interpreter_relative())).unwrap();
+        assert_eq!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert!(!root.join("interpreter-was-executed").exists());
+    }
+
+    #[test]
+    fn replacing_venv_directory_changes_scope_and_suppresses_before_next_task() {
+        let (fixture, db, authority) = learned_fixture("replace-venv");
+        let root = fixture.path();
+        let before = scope_fingerprints(root, authority).unwrap();
+        let cfg = fs::read(root.join(".venv").join("pyvenv.cfg")).unwrap();
+        let interpreter = fs::read(root.join(venv_interpreter_relative())).unwrap();
+        fs::rename(root.join(".venv"), root.join("old-venv")).unwrap();
+        fs::create_dir_all(
+            root.join(".venv").join(if cfg!(windows) { "Scripts" } else { "bin" }),
+        )
+        .unwrap();
+        fs::write(root.join(".venv").join("pyvenv.cfg"), &cfg).unwrap();
+        fs::write(root.join(venv_interpreter_relative()), &interpreter).unwrap();
+        let after = scope_fingerprints(root, authority).unwrap();
+        assert_ne!(before.1, after.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+    }
+
+    #[test]
+    fn manifest_and_lockfile_changes_suppress_without_resurrection() {
+        let (fixture, db, authority) = learned_fixture("manifests");
+        let root = fixture.path();
+        let original = fs::read(root.join("pyproject.toml")).unwrap();
+        let before = scope_fingerprints(root, authority).unwrap();
+        fs::write(root.join("pyproject.toml"), b"[project]\nname = \"changed\"\n").unwrap();
+        assert_ne!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+        fs::write(root.join("pyproject.toml"), &original).unwrap();
+        assert_eq!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+
+        learn_two_tasks(&db, root, authority, 30);
+        assert!(hint(&db, root, authority, true).is_some());
+        fs::write(root.join("uv.lock"), b"version = 1\n").unwrap();
+        assert_ne!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+        fs::remove_file(root.join("uv.lock")).unwrap();
+        assert_eq!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+    }
+
+    #[test]
+    fn unreadable_or_incomplete_fingerprint_suppresses_and_deletes_rows() {
+        let (fixture, db, authority) = learned_fixture("unreadable");
+        let root = fixture.path();
+        let manifest = root.join("pyproject.toml");
+        let original_manifest = fs::read(&manifest).unwrap();
+        fs::remove_file(&manifest).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        assert!(scope_fingerprints(root, authority).is_err());
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+        fs::remove_dir(&manifest).unwrap();
+        fs::write(&manifest, &original_manifest).unwrap();
+        assert!(hint(&db, root, authority, true).is_none());
+
+        learn_two_tasks(&db, root, authority, 20);
+        assert!(hint(&db, root, authority, true).is_some());
+        fs::remove_file(root.join(venv_interpreter_relative())).unwrap();
+        assert!(scope_fingerprints(root, authority).is_err());
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+
+        fs::write(root.join(venv_interpreter_relative()), b"#!/bin/sh\nexit 0\n").unwrap();
+        learn_two_tasks(&db, root, authority, 30);
+        assert!(hint(&db, root, authority, true).is_some());
+        assert_eq!(rows(&db), (1, 0));
+        fs::remove_file(root.join(venv_interpreter_relative())).unwrap();
+        assert_eq!(
+            observe_one(
+                &db,
+                root,
+                "task-unreadable",
+                authority,
+                NativeCommandClass::DefaultPythonPytest,
+                Some(1),
+                true,
+                40
+            ),
+            ObserveOutcome::Ignored
+        );
+        assert_eq!(rows(&db), (0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn venv_and_allowed_interpreter_symlink_identity_suppresses_hint() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Scratch::new("venv-symlink");
+        let root = fixture.path();
+        let db = db();
+        let authority = "native|fixture";
+        let cfg = fs::read(root.join(".venv").join("pyvenv.cfg")).unwrap();
+        let interpreter = fs::read(root.join(venv_interpreter_relative())).unwrap();
+        for name in ["one", "two"] {
+            let dir = root.join(".venvs").join(name);
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            fs::write(dir.join("pyvenv.cfg"), &cfg).unwrap();
+            fs::write(dir.join("bin").join("python"), &interpreter).unwrap();
+        }
+        fs::remove_dir_all(root.join(".venv")).unwrap();
+        symlink(Path::new(".venvs/one"), root.join(".venv")).unwrap();
+        learn_two_tasks(&db, root, authority, 10);
+        assert!(hint(&db, root, authority, true).is_some());
+        let before = scope_fingerprints(root, authority).unwrap();
+        fs::remove_file(root.join(".venv")).unwrap();
+        symlink(Path::new(".venvs/two"), root.join(".venv")).unwrap();
+        assert_ne!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+
+        learn_two_tasks(&db, root, authority, 20);
+        assert!(hint(&db, root, authority, true).is_some());
+        let before = scope_fingerprints(root, authority).unwrap();
+        fs::rename(root.join(".venv"), root.join("old-venv-link")).unwrap();
+        symlink(Path::new(".venvs/two"), root.join(".venv")).unwrap();
+        assert_ne!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+
+        let base = Scratch::new("interp-base");
+        let target_a = base.path().join("python-a");
+        let target_b = base.path().join("python-b");
+        fs::write(&target_a, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&target_b, b"#!/bin/sh\nexit 0\n").unwrap();
+        let fixture = Scratch::new("interp-symlink");
+        let root = fixture.path();
+        let db = fresh_db();
+        fs::remove_file(root.join(venv_interpreter_relative())).unwrap();
+        symlink(&target_a, root.join(venv_interpreter_relative())).unwrap();
+        learn_two_tasks(&db, root, authority, 30);
+        assert!(hint(&db, root, authority, true).is_some());
+        let before = scope_fingerprints(root, authority).unwrap();
+        fs::remove_file(root.join(venv_interpreter_relative())).unwrap();
+        symlink(&target_b, root.join(venv_interpreter_relative())).unwrap();
+        assert_ne!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+
+        learn_two_tasks(&db, root, authority, 40);
+        assert!(hint(&db, root, authority, true).is_some());
+        let before = scope_fingerprints(root, authority).unwrap();
+        fs::rename(
+            root.join(venv_interpreter_relative()),
+            root.join("old-interpreter-link"),
+        )
+        .unwrap();
+        symlink(&target_b, root.join(venv_interpreter_relative())).unwrap();
+        assert_ne!(scope_fingerprints(root, authority).unwrap().1, before.1);
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaping_and_unresolvable_symlinks_fail_closed_and_delete_rows() {
+        use std::os::unix::fs::symlink;
+
+        let base = Scratch::new("escape-base");
+        let external = base.path().join("python");
+        fs::write(&external, b"#!/bin/sh\nexit 0\n").unwrap();
+        let (fixture, db, authority) = learned_fixture("escaping");
+        let root = fixture.path();
+
+        fs::remove_file(root.join(".venv").join("pyvenv.cfg")).unwrap();
+        fs::remove_file(root.join(venv_interpreter_relative())).unwrap();
+        symlink(&external, root.join(venv_interpreter_relative())).unwrap();
+        assert!(scope_fingerprints(root, authority).is_err());
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+
+        fs::remove_file(root.join(venv_interpreter_relative())).unwrap();
+        fs::write(root.join(".venv").join("pyvenv.cfg"), b"home = /usr/bin\n").unwrap();
+        fs::write(root.join(venv_interpreter_relative()), b"#!/bin/sh\nexit 0\n").unwrap();
+        learn_two_tasks(&db, root, authority, 20);
+        assert!(hint(&db, root, authority, true).is_some());
+        fs::remove_file(root.join(venv_interpreter_relative())).unwrap();
+        symlink(root.join("missing-python"), root.join(venv_interpreter_relative())).unwrap();
+        assert!(scope_fingerprints(root, authority).is_err());
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+    }
+
+    #[test]
+    fn ineligible_contexts_and_observations_yield_no_hint_or_evidence() {
+        let (fixture, db, authority) = learned_fixture("ineligible");
+        let root = fixture.path();
+        for (label, enabled, authorized, desktop, remote, headless, reviewer) in [
+            ("disabled", false, true, true, false, false, false),
+            ("unauthorized", true, false, true, false, false, false),
+            ("non-desktop", true, true, false, false, false, false),
+            ("remote", true, true, true, true, false, false),
+            ("headless", true, true, true, false, true, false),
+            ("reviewer", true, true, true, false, false, true),
+        ] {
+            assert!(
+                hint_checked(
+                    &db,
+                    &HintEligibility {
+                        enabled,
+                        authorized,
+                        desktop,
+                        remote,
+                        headless,
+                        reviewer,
+                        authority,
+                        worktree_root: root,
+                    },
+                )
+                .is_none(),
+                "ineligible context returned a hint: {label}"
+            );
+            assert_eq!(rows(&db), (1, 0));
+        }
+
+        let fresh = fresh_db();
+        let base = TrustedCommandObservation {
+            task_id: "task",
+            assignment_id: "assignment",
+            work_item_id: "work-item",
+            thread_id: "thread",
+            turn_id: "turn",
+            item_id: "item",
+            authority,
+            worktree_root: root,
+            command_cwd: Some(root),
+            class: NativeCommandClass::DefaultPythonPytest,
+            exit_code: Some(1),
+            missing_pytest: true,
+            truncated: false,
+            cancelled: false,
+            authorized: true,
+            remote: false,
+            headless: false,
+            reviewer: false,
+        };
+        for (label, flag) in [
+            ("remote", 0),
+            ("headless", 1),
+            ("reviewer", 2),
+        ] {
+            let mut obs = base.clone();
+            match flag {
+                0 => obs.remote = true,
+                1 => obs.headless = true,
+                _ => obs.reviewer = true,
+            }
+            assert_eq!(
+                observe(&fresh, true, &obs, 1).unwrap(),
+                ObserveOutcome::Ignored,
+                "ineligible observation recorded evidence: {label}"
+            );
+            assert_eq!(rows(&fresh), (0, 0));
+        }
+        assert_eq!(observe(&fresh, true, &base, 2).unwrap(), ObserveOutcome::Recorded);
+        assert_eq!(rows(&fresh), (0, 1));
+    }
+
+    #[test]
+    fn venv_missing_pytest_contradiction_and_authorization_change_suppress() {
+        let (fixture, db, authority) = learned_fixture("contradiction-venv");
+        let root = fixture.path();
+        assert_eq!(
+            observe_one(
+                &db,
+                root,
+                "task-contradiction",
+                authority,
+                NativeCommandClass::VenvPythonPytest,
+                Some(1),
+                true,
+                30
+            ),
+            ObserveOutcome::Suppressed
+        );
+        assert!(hint(&db, root, authority, true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+
+        learn_two_tasks(&db, root, authority, 40);
+        assert!(hint(&db, root, authority, true).is_some());
+        assert!(hint(&db, root, "native|other-authority", true).is_none());
+        assert_eq!(rows(&db), (0, 0));
+    }
+
+    #[test]
+    fn active_task_query_excludes_reviewer_remote_cloud_and_nonlocal_tasks() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE sa_assignments(
+                 id TEXT, ticket_id TEXT, bot_id TEXT, session_id TEXT, state TEXT);
+               CREATE TABLE sa_tickets(
+                 id TEXT, orchestration_id TEXT, actor TEXT, project_id TEXT,
+                 worker_bot_id TEXT, policy_revision INTEGER, state TEXT,
+                 revision INTEGER, active_assignment_id TEXT);
+               CREATE TABLE sa_work_items(
+                 id TEXT, ticket_id TEXT, child_ticket_id TEXT, state TEXT);
+               CREATE TABLE sa_demand_plans(
+                 ticket_id TEXT, team_version INTEGER, policy_revision INTEGER,
+                 ticket_revision INTEGER, state TEXT);
+               CREATE TABLE sa_mandates(
+                 ticket_id TEXT, actor TEXT, project_id TEXT,
+                 policy_revision INTEGER, expires_at INTEGER, revoked INTEGER,
+                 allowed_tools TEXT, allowed_side_effects INTEGER);
+               CREATE TABLE sa_ticket_team_snapshots(
+                 ticket_id TEXT, source_kind TEXT, team_version INTEGER,
+                 policy_revision INTEGER, snapshot_json TEXT);
+               CREATE TABLE sa_orchestrations(
+                 id TEXT, enabled INTEGER, project_id TEXT, policy_revision INTEGER);
+               CREATE TABLE sessions(
+                 id TEXT, project_id TEXT, mode TEXT, remote_device TEXT, cloud TEXT);
+               CREATE TABLE sa_audit(ticket_id TEXT, kind TEXT, detail TEXT);
+               INSERT INTO sa_orchestrations VALUES('team',1,'project',1);
+               INSERT INTO sa_tickets VALUES(
+                 'root','team','local-user','project','worker-bot',1,'queued',1,NULL);
+               INSERT INTO sa_tickets VALUES(
+                 'child','team','local-user','project','worker-bot',1,'running',1,'assignment');
+               INSERT INTO sa_work_items VALUES('item','root','child','running');
+               INSERT INTO sa_demand_plans VALUES('root',1,1,1,'active');
+               INSERT INTO sa_mandates VALUES(
+                 'root','local-user','project',1,9999999999999,0,'[]',0);
+               INSERT INTO sa_ticket_team_snapshots VALUES(
+                 'root','native',1,1,
+                 '{"policy":{"autonomy":"full"},"reviewerBotIds":["reviewer-bot"],"roles":[{"role":"worker","ordinal":0,"botId":"worker-bot"},{"role":"reviewer","ordinal":0,"botId":"reviewer-bot"}]}');
+               INSERT INTO sa_assignments VALUES(
+                 'assignment','child','worker-bot','session','running');
+               INSERT INTO sessions VALUES('session','project','auto',NULL,NULL);
+               INSERT INTO sa_audit VALUES('child','native_worker_mode','session:auto');"#,
+        )
+        .unwrap();
+        assert!(active_authorized_task(&db, "session", 10).unwrap().is_some());
+
+        db.execute("UPDATE sa_assignments SET bot_id='reviewer-bot'", []).unwrap();
+        assert!(active_authorized_task(&db, "session", 10).unwrap().is_none());
+        db.execute(
+            "UPDATE sa_ticket_team_snapshots
+             SET snapshot_json='{\"policy\":{\"autonomy\":\"full\"},\"reviewerBotIds\":[\"reviewer-bot\"],\"roles\":[{\"role\":\"worker\",\"ordinal\":0,\"botId\":\"worker-bot\"}]}'",
+            [],
+        )
+        .unwrap();
+        assert!(active_authorized_task(&db, "session", 10).unwrap().is_none());
+        db.execute(
+            "UPDATE sa_ticket_team_snapshots
+             SET snapshot_json='{\"policy\":{\"autonomy\":\"full\"},\"reviewerBotIds\":[],\"roles\":[{\"role\":\"worker\",\"ordinal\":0,\"botId\":\"worker-bot\"},{\"role\":\"reviewer\",\"ordinal\":0,\"botId\":\"reviewer-bot\"}]}'",
+            [],
+        )
+        .unwrap();
+        assert!(active_authorized_task(&db, "session", 10).unwrap().is_none());
+
+        db.execute(
+            "UPDATE sa_ticket_team_snapshots
+             SET snapshot_json='{\"policy\":{\"autonomy\":\"full\"},\"reviewerBotIds\":[\"reviewer-bot\"],\"roles\":[{\"role\":\"worker\",\"ordinal\":0,\"botId\":\"worker-bot\"},{\"role\":\"reviewer\",\"ordinal\":0,\"botId\":\"reviewer-bot\"}]}'",
+            [],
+        )
+        .unwrap();
+        db.execute("UPDATE sa_assignments SET bot_id='worker-bot'", []).unwrap();
+        assert!(active_authorized_task(&db, "session", 10).unwrap().is_some());
+        db.execute("UPDATE sessions SET remote_device='device'", []).unwrap();
+        assert!(active_authorized_task(&db, "session", 10).unwrap().is_none());
+        db.execute("UPDATE sessions SET remote_device=NULL, cloud='cloud'", []).unwrap();
+        assert!(active_authorized_task(&db, "session", 10).unwrap().is_none());
+        db.execute("UPDATE sessions SET cloud=NULL", []).unwrap();
+        db.execute("UPDATE sa_mandates SET actor='other'", []).unwrap();
+        assert!(active_authorized_task(&db, "session", 10).unwrap().is_none());
+    }
+
+    #[test]
+    fn observation_command_cwd_binding_rejects_mismatch_and_unresolvable_without_rows() {
+        let fixture = Scratch::new("observe-cwd");
+        let other = Scratch::new("observe-cwd-other");
+        let root = fixture.path();
+        let db = fresh_db();
+        let authority = "native|fixture";
+        let base = TrustedCommandObservation {
+            task_id: "task",
+            assignment_id: "assignment",
+            work_item_id: "work-item",
+            thread_id: "thread",
+            turn_id: "turn",
+            item_id: "item",
+            authority,
+            worktree_root: root,
+            command_cwd: Some(root),
+            class: NativeCommandClass::DefaultPythonPytest,
+            exit_code: Some(1),
+            missing_pytest: true,
+            truncated: false,
+            cancelled: false,
+            authorized: true,
+            remote: false,
+            headless: false,
+            reviewer: false,
+        };
+
+        let mut missing = base.clone();
+        missing.command_cwd = None;
+        assert_eq!(observe(&db, true, &missing, 10).unwrap(), ObserveOutcome::Ignored);
+        assert_eq!(rows(&db), (0, 0));
+
+        let nonexistent = root.join("missing-cwd");
+        let mut unresolvable = base.clone();
+        unresolvable.command_cwd = Some(&nonexistent);
+        assert_eq!(
+            observe(&db, true, &unresolvable, 11).unwrap(),
+            ObserveOutcome::Ignored
+        );
+        assert_eq!(rows(&db), (0, 0));
+
+        let file_cwd = root.join("pyproject.toml");
+        let mut not_dir = base.clone();
+        not_dir.command_cwd = Some(&file_cwd);
+        assert_eq!(observe(&db, true, &not_dir, 12).unwrap(), ObserveOutcome::Ignored);
+        assert_eq!(rows(&db), (0, 0));
+
+        let mut mismatched = base.clone();
+        mismatched.command_cwd = Some(other.path());
+        assert_eq!(
+            observe(&db, true, &mismatched, 13).unwrap(),
+            ObserveOutcome::Ignored
+        );
+        assert_eq!(rows(&db), (0, 0));
+
+        assert_eq!(observe(&db, true, &base, 20).unwrap(), ObserveOutcome::Recorded);
+        assert_eq!(rows(&db), (0, 1));
+        clear_all(&db).unwrap();
+        learn_two_tasks(&db, root, authority, 30);
+        assert!(hint(&db, root, authority, true).is_some());
+
+        let mut contradiction = base.clone();
+        contradiction.task_id = "task-contradiction";
+        contradiction.class = NativeCommandClass::DefaultPythonPytest;
+        contradiction.exit_code = Some(0);
+        contradiction.missing_pytest = false;
+        contradiction.command_cwd = Some(other.path());
+        assert_eq!(
+            observe(&db, true, &contradiction, 40).unwrap(),
+            ObserveOutcome::Ignored
+        );
+        assert!(hint(&db, root, authority, true).is_some());
+        assert_eq!(rows(&db), (1, 0));
+
+        let mut contradiction_missing = contradiction.clone();
+        contradiction_missing.command_cwd = None;
+        assert_eq!(
+            observe(&db, true, &contradiction_missing, 41).unwrap(),
+            ObserveOutcome::Ignored
+        );
+        assert!(hint(&db, root, authority, true).is_some());
+        assert_eq!(rows(&db), (1, 0));
+
+        let mut contradiction_unresolvable = contradiction.clone();
+        contradiction_unresolvable.command_cwd = Some(&nonexistent);
+        assert_eq!(
+            observe(&db, true, &contradiction_unresolvable, 42).unwrap(),
+            ObserveOutcome::Ignored
+        );
+        assert!(hint(&db, root, authority, true).is_some());
+        assert_eq!(rows(&db), (1, 0));
+    }
+
+    #[test]
+    fn observation_from_tool_requires_canonical_cwd_matching_worktree() {
+        let fixture = Scratch::new("tool-cwd");
+        let other = Scratch::new("tool-cwd-other");
+        let root = fixture.path();
+        let canonical_root = fs::canonicalize(root).unwrap();
+        let canonical_other = fs::canonicalize(other.path()).unwrap();
+        let make_tool = |status: &str,
+                         matched: bool,
+                         cwd_canonical: Option<PathBuf>|
+         -> ToolActivity {
+            ToolActivity {
+                id: "tool".into(),
+                name: "Command".into(),
+                status: status.into(),
+                input: String::new(),
+                output: String::new(),
+                write_paths: None,
+                exit_code: Some(0),
+                native_command: Some(NativeCommandOrigin {
+                    thread_id: "thread".into(),
+                    turn_id: "turn".into(),
+                    item_id: "item".into(),
+                    class: NativeCommandClass::VenvPythonPytest,
+                    cwd_canonical,
+                    matched_completion: matched,
+                    missing_pytest: false,
+                    truncated: false,
+                    cancelled: false,
+                }),
+            }
+        };
+
+        let good = make_tool("completed", true, Some(canonical_root.clone()));
+        let obs = observation_from_tool(
+            &good,
+            "task",
+            "assignment",
+            "work-item",
+            "native|fixture",
+            root,
+            true,
+        )
+        .expect("matching canonical cwd builds observation");
+        assert_eq!(obs.command_cwd, Some(canonical_root.as_path()));
+
+        let no_cwd = make_tool("completed", true, None);
+        assert!(observation_from_tool(
+            &no_cwd,
+            "task",
+            "assignment",
+            "work-item",
+            "native|fixture",
+            root,
+            true
+        )
+        .is_none());
+
+        let unmatched = make_tool("completed", false, Some(canonical_root.clone()));
+        assert!(observation_from_tool(
+            &unmatched,
+            "task",
+            "assignment",
+            "work-item",
+            "native|fixture",
+            root,
+            true
+        )
+        .is_none());
+
+        let divergent = make_tool("failed", true, Some(canonical_other.clone()));
+        assert!(observation_from_tool(
+            &divergent,
+            "task",
+            "assignment",
+            "work-item",
+            "native|fixture",
+            root,
+            true
+        )
+        .is_none());
+
+        let missing_cwd = root.join("missing-cwd");
+        let broken_cwd = make_tool("completed", true, Some(missing_cwd));
+        assert!(observation_from_tool(
+            &broken_cwd,
+            "task",
+            "assignment",
+            "work-item",
+            "native|fixture",
+            root,
+            true
+        )
+        .is_none());
+
+        let missing_root = root.join("missing-worktree");
+        assert!(observation_from_tool(
+            &good,
+            "task",
+            "assignment",
+            "work-item",
+            "native|fixture",
+            &missing_root,
+            true
+        )
+        .is_none());
+        let file_root = root.join("pyproject.toml");
+        assert!(observation_from_tool(
+            &good,
+            "task",
+            "assignment",
+            "work-item",
+            "native|fixture",
+            &file_root,
+            true
+        )
+        .is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let alias = root.join("alias-other");
+            symlink(other.path(), &alias).unwrap();
+            let alias_tool = make_tool("completed", true, Some(alias));
+            assert!(observation_from_tool(
+                &alias_tool,
+                "task",
+                "assignment",
+                "work-item",
+                "native|fixture",
+                root,
+                true
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn eligible_desktop_hint_is_single_fixed_typed_without_replay() {
+        let fixture = Scratch::new("typed-hint");
+        let root = fixture.path();
+        let db = fresh_db();
+        let authority = "native|fixture";
+        learn_two_tasks(&db, root, authority, 10);
+        let ctx = HintEligibility {
+            enabled: true,
+            authorized: true,
+            desktop: true,
+            remote: false,
+            headless: false,
+            reviewer: false,
+            authority,
+            worktree_root: root,
+        };
+        let hints: Vec<_> = (0..1)
+            .filter_map(|_| current_hint_for(&db, &ctx).unwrap())
+            .collect();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].preference, PREFERENCE_VENV_PYTEST);
+        assert_eq!(hints[0].text, hint_text());
+        assert_eq!(current_hint_for(&db, &ctx).unwrap(), Some(hints[0].clone()));
+        assert!(
+            !root.join("interpreter-was-executed").exists(),
+            "eligible hint must not execute or replay the interpreter"
+        );
+        assert_eq!(rows(&db), (1, 0));
+    }
+
+    fn delivery_count(db: &rusqlite::Connection) -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM sa_python_runner_hint_deliveries",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn claim_eligible(
+        db: &rusqlite::Connection,
+        root: &Path,
+        authority: &str,
+        task_id: &str,
+        now: i64,
+    ) -> Option<PythonRunnerHint> {
+        claim_hint_for(
+            db,
+            &HintEligibility {
+                enabled: true,
+                authorized: true,
+                desktop: true,
+                remote: false,
+                headless: false,
+                reviewer: false,
+                authority,
+                worktree_root: root,
+            },
+            task_id,
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn hint_delivery_claims_once_per_task_and_per_worktree() {
+        let fixture = Scratch::new("delivery-once");
+        let root = fixture.path();
+        let db = fresh_db();
+        let authority = "native|fixture";
+        learn_two_tasks(&db, root, authority, 10);
+        let first = claim_eligible(&db, root, authority, "task-a", 20).expect("first claim");
+        assert_eq!(first.preference, PREFERENCE_VENV_PYTEST);
+        assert_eq!(first.text, hint_text());
+        assert!(claim_eligible(&db, root, authority, "task-a", 21).is_none());
+        assert!(claim_eligible(&db, root, authority, "task-b", 22).is_some());
+        assert!(claim_eligible(&db, root, authority, "task-b", 23).is_none());
+        assert_eq!(delivery_count(&db), 2);
+        assert!(current_hint_for(
+            &db,
+            &HintEligibility {
+                enabled: true,
+                authorized: true,
+                desktop: true,
+                remote: false,
+                headless: false,
+                reviewer: false,
+                authority,
+                worktree_root: root,
+            }
+        )
+        .unwrap()
+        .is_some());
+
+        let dump = {
+            let mut values = Vec::new();
+            let mut stmt = db
+                .prepare("SELECT * FROM sa_python_runner_hint_deliveries")
+                .unwrap();
+            let cols = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..cols {
+                    values.push(format!("{:?}", row.get_ref(i).unwrap()));
+                }
+            }
+            values.join("\n")
+        };
+        for forbidden in [root.to_string_lossy().as_ref(), "task-a", "task-b"] {
+            assert!(!dump.contains(forbidden), "raw delivery payload leaked: {forbidden}");
+        }
+        assert_eq!(rows(&db), (1, 0));
+    }
+
+    #[test]
+    fn hint_delivery_does_not_mark_cold_or_ineligible_contexts() {
+        let fixture = Scratch::new("delivery-ineligible");
+        let root = fixture.path();
+        let db = fresh_db();
+        let authority = "native|fixture";
+        assert!(claim_eligible(&db, root, authority, "task-a", 10).is_none());
+        assert_eq!(delivery_count(&db), 0);
+        learn_two_tasks(&db, root, authority, 20);
+        for (label, enabled, authorized, desktop, remote, headless, reviewer) in [
+            ("disabled", false, true, true, false, false, false),
+            ("unauthorized", true, false, true, false, false, false),
+            ("non-desktop", true, true, false, false, false, false),
+            ("remote", true, true, true, true, false, false),
+            ("headless", true, true, true, false, true, false),
+            ("reviewer", true, true, true, false, false, true),
+        ] {
+            let ctx = HintEligibility {
+                enabled,
+                authorized,
+                desktop,
+                remote,
+                headless,
+                reviewer,
+                authority,
+                worktree_root: root,
+            };
+            assert!(
+                claim_hint_for(&db, &ctx, "task-a", 30).unwrap().is_none(),
+                "ineligible context claimed a hint: {label}"
+            );
+            assert_eq!(delivery_count(&db), 0);
+        }
+        assert!(claim_eligible(&db, root, authority, "task-a", 40).is_some());
+        assert!(claim_eligible(&db, root, authority, "task-a", 41).is_none());
+        assert_eq!(delivery_count(&db), 1);
+    }
+
+    #[test]
+    fn clear_and_clear_all_remove_delivery_markers_and_create_table_lazily() {
+        let fixture = Scratch::new("delivery-clear");
+        let root = fixture.path();
+        let db = fresh_db();
+        let authority = "native|fixture";
+        db.execute("DROP TABLE sa_python_runner_hint_deliveries", [])
+            .unwrap();
+        learn_two_tasks(&db, root, authority, 10);
+        assert!(claim_eligible(&db, root, authority, "task-a", 20).is_some());
+        assert_eq!(delivery_count(&db), 1);
+        assert!(clear(&db, root).unwrap());
+        assert_eq!(delivery_count(&db), 0);
+        assert_eq!(rows(&db), (0, 0));
+        learn_two_tasks(&db, root, authority, 30);
+        assert!(claim_eligible(&db, root, authority, "task-a", 40).is_some());
+        assert_eq!(delivery_count(&db), 1);
+
+        db.execute("DROP TABLE sa_python_runner_hint_deliveries", [])
+            .unwrap();
+        clear_all(&db).unwrap();
+        assert_eq!(delivery_count(&db), 0);
+        assert_eq!(rows(&db), (0, 0));
+        learn_two_tasks(&db, root, authority, 50);
+        assert!(claim_eligible(&db, root, authority, "task-a", 60).is_some());
+    }
+
+    #[test]
+    fn delivery_markers_persist_through_suppression_and_relearn() {
+        let fixture = Scratch::new("delivery-suppressed");
+        let root = fixture.path();
+        let db = fresh_db();
+        let authority = "native|fixture";
+        learn_two_tasks(&db, root, authority, 10);
+        assert!(claim_eligible(&db, root, authority, "task-a", 20).is_some());
+        assert_eq!(
+            observe_one(
+                &db,
+                root,
+                "task-contradiction",
+                authority,
+                NativeCommandClass::DefaultPythonPytest,
+                Some(0),
+                false,
+                30
+            ),
+            ObserveOutcome::Suppressed
+        );
+        assert_eq!(rows(&db), (0, 0));
+        assert_eq!(delivery_count(&db), 1);
+        learn_two_tasks(&db, root, authority, 40);
+        assert!(current_hint_for(
+            &db,
+            &HintEligibility {
+                enabled: true,
+                authorized: true,
+                desktop: true,
+                remote: false,
+                headless: false,
+                reviewer: false,
+                authority,
+                worktree_root: root,
+            }
+        )
+        .unwrap()
+        .is_some());
+        assert!(claim_eligible(&db, root, authority, "task-a", 50).is_none());
+        assert!(claim_eligible(&db, root, authority, "task-c", 51).is_some());
+        assert_eq!(delivery_count(&db), 2);
+    }
+
+    #[test]
+    fn delivery_markers_persist_through_scope_invalidation_and_relearn() {
+        let fixture = Scratch::new("delivery-scope");
+        let root = fixture.path();
+        let db = fresh_db();
+        let authority = "native|fixture";
+        learn_two_tasks(&db, root, authority, 10);
+        assert!(claim_eligible(&db, root, authority, "task-a", 20).is_some());
+        let manifest = root.join("pyproject.toml");
+        let original = fs::read(&manifest).unwrap();
+        fs::write(&manifest, b"[project]\nname = \"changed\"\n").unwrap();
+        let ctx = HintEligibility {
+            enabled: true,
+            authorized: true,
+            desktop: true,
+            remote: false,
+            headless: false,
+            reviewer: false,
+            authority,
+            worktree_root: root,
+        };
+        assert!(current_hint_for(&db, &ctx).unwrap().is_none());
+        assert_eq!(rows(&db), (0, 0));
+        assert_eq!(delivery_count(&db), 1);
+        fs::write(&manifest, &original).unwrap();
+        learn_two_tasks(&db, root, authority, 30);
+        assert!(current_hint_for(&db, &ctx).unwrap().is_some());
+        assert!(claim_eligible(&db, root, authority, "task-a", 40).is_none());
+        assert!(claim_eligible(&db, root, authority, "task-c", 41).is_some());
+        assert_eq!(delivery_count(&db), 2);
     }
 }

@@ -12,6 +12,8 @@ fn has_python_runner_preference_schema(db: &Connection) -> Result<bool> {
     ])? && has_columns(db, "sa_python_runner_evidence", &[
         "worktree_fingerprint","scope_fingerprint","task_fingerprint",
         "default_missing_pytest","venv_pytest_passed","observed_at",
+    ])? && has_columns(db, "sa_python_runner_hint_deliveries", &[
+        "worktree_fingerprint","scope_fingerprint","task_fingerprint","delivered_at",
     ])?)
 }
 
@@ -208,7 +210,7 @@ pub(super) fn classify(db: &Connection) -> Result<Lineage> {
         return Ok(Lineage::Legacy);
     }
     let collision: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN ('sa_team_versions','sa_team_version_members','sa_council_requests','sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts','sa_effect_grants','sa_team_roles','sa_check_run_results','sa_ticket_profiles','sa_ticket_team_snapshots','sa_source_repository_identity','sa_demand_plans','sa_work_items','sa_work_dependencies','sa_work_item_write_scopes','sa_demand_write_scopes','sa_work_item_evidence_receipts','sa_work_item_evidence_receipts_v66','sa_legacy_work_items_151','sa_auto_source_grants','sa_auto_intake','sa_auto_native_scopes','sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests','sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts','sa_native_worker_test_receipts','sa_demand_archives','sa_python_runner_preferences','sa_python_runner_evidence')
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) IN ('sa_team_versions','sa_team_version_members','sa_council_requests','sa_council_finalizations','sa_worker_write_grants','sa_worker_write_receipts','sa_effect_grants','sa_team_roles','sa_check_run_results','sa_ticket_profiles','sa_ticket_team_snapshots','sa_source_repository_identity','sa_demand_plans','sa_work_items','sa_work_dependencies','sa_work_item_write_scopes','sa_demand_write_scopes','sa_work_item_evidence_receipts','sa_work_item_evidence_receipts_v66','sa_legacy_work_items_151','sa_auto_source_grants','sa_auto_intake','sa_auto_native_scopes','sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests','sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts','sa_native_worker_test_receipts','sa_demand_archives','sa_python_runner_preferences','sa_python_runner_evidence','sa_python_runner_hint_deliveries')
          AND (type<>'table' OR name<>lower(name)))
          OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name='sa_work_item_evidence_receipts_v66' COLLATE NOCASE)",
         [], |row| row.get(0),

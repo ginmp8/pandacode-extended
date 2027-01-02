@@ -319,7 +319,8 @@ fn contains_unified_superagent_markers(db: &Connection) -> Result<bool> {
                 'sa_subagent_policies','sa_subagent_nodes','sa_headless_retry_requests',
                 'sa_demand_test_grants','sa_demand_test_runs','sa_demand_test_attempts',
                 'sa_native_worker_test_receipts','sa_demand_archives',
-                'sa_python_runner_preferences','sa_python_runner_evidence'))
+                'sa_python_runner_preferences','sa_python_runner_evidence',
+                'sa_python_runner_hint_deliveries'))
                OR EXISTS(SELECT 1 FROM pragma_table_info('sa_effect_receipts')
                  WHERE name COLLATE NOCASE IN ('uncertainty_reason','readback_state',
                    'remote_comment_id','remote_comment_url','remote_author_login'))",

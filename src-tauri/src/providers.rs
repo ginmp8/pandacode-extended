@@ -424,6 +424,7 @@ pub(crate) struct NativeCommandOrigin {
     pub turn_id: String,
     pub item_id: String,
     pub class: NativeCommandClass,
+    pub cwd_canonical: Option<PathBuf>,
     pub matched_completion: bool,
     pub missing_pytest: bool,
     pub truncated: bool,
@@ -2795,6 +2796,7 @@ struct AcpToolContext {
 struct NativeCommandStart {
     command_hash: u64,
     cwd_hash: u64,
+    cwd_canonical: PathBuf,
     class: NativeCommandClass,
 }
 
@@ -3403,6 +3405,15 @@ impl Protocol {
         }
         NativeCommandClass::Other
     }
+    fn canonical_command_cwd(cwd: &str) -> Option<PathBuf> {
+        if cwd.is_empty() || cwd.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
+            || !Path::new(cwd).is_absolute()
+        {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(cwd).ok()?;
+        std::fs::metadata(&canonical).ok()?.is_dir().then_some(canonical)
+    }
     fn text_fingerprint(value: &str) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -3424,6 +3435,7 @@ impl Protocol {
             if self.native_command_states.contains_key(&key) { return None; }
             let command = item["command"].as_str()?;
             let cwd = item["cwd"].as_str()?;
+            let cwd_canonical = Self::canonical_command_cwd(cwd)?;
             let class = Self::classify_native_python_command(command, cwd);
             let command_hash = Self::text_fingerprint(command);
             let cwd_hash = Self::text_fingerprint(cwd);
@@ -3435,12 +3447,14 @@ impl Protocol {
             self.native_command_order.push_back(key.clone());
             self.native_command_states.insert(
                 key,
-                NativeCommandState::Pending(NativeCommandStart { command_hash, cwd_hash, class }),
+                NativeCommandState::Pending(NativeCommandStart {
+                    command_hash, cwd_hash, cwd_canonical: cwd_canonical.clone(), class,
+                }),
             );
             return Some(NativeCommandOrigin {
                 thread_id: thread.clone(), turn_id: turn.clone(), item_id,
-                class, matched_completion: false, missing_pytest: false,
-                truncated: false, cancelled: false,
+                class, cwd_canonical: Some(cwd_canonical), matched_completion: false,
+                missing_pytest: false, truncated: false, cancelled: false,
             });
         }
         let start = match self.native_command_states.remove(&key) {
@@ -3456,10 +3470,13 @@ impl Protocol {
         {
             return None;
         }
-        if item["cwd"].as_str().is_some_and(|cwd|
-            Self::text_fingerprint(cwd) != start.cwd_hash)
-        {
-            return None;
+        if let Some(cwd) = item["cwd"].as_str() {
+            if Self::text_fingerprint(cwd) != start.cwd_hash {
+                return None;
+            }
+            if Self::canonical_command_cwd(cwd)? != start.cwd_canonical {
+                return None;
+            }
         }
         let status = item["status"].as_str().unwrap_or("");
         let cancelled = matches!(
@@ -3473,8 +3490,8 @@ impl Protocol {
             && crate::superagent::scheduler::python_runner_preference::missing_pytest_signal(raw_output);
         Some(NativeCommandOrigin {
             thread_id: thread.clone(), turn_id: turn.clone(), item_id,
-            class: start.class, matched_completion: true,
-            missing_pytest, truncated, cancelled,
+            class: start.class, cwd_canonical: Some(start.cwd_canonical),
+            matched_completion: true, missing_pytest, truncated, cancelled,
         })
     }
     fn set_native_command(

@@ -485,3 +485,145 @@ fn python_runner_preference_uses_only_matched_native_command_pairs() {
     assert_eq!(counts(&assertion_db), (0, 0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn native_command_pairs_bind_the_canonical_start_cwd() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("pandacode-codex-cwd-{}", crate::storage::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let cwd = root.to_string_lossy().to_string();
+    let canonical = fs::canonicalize(&root).unwrap();
+
+    let mut p = protocol();
+    let started = tool_item(&mut p, "item/started", json!({
+        "type":"commandExecution","id":"matched","command":"python -m pytest",
+        "cwd":cwd,"status":"inProgress"
+    }));
+    let origin = started.native_command.as_ref().expect("start origin");
+    assert_eq!(origin.cwd_canonical.as_deref(), Some(canonical.as_path()));
+    assert!(!origin.matched_completion);
+
+    let completed = tool_item(&mut p, "item/completed", json!({
+        "type":"commandExecution","id":"matched","cwd":cwd,
+        "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+    }));
+    let origin = completed.native_command.as_ref().expect("matched origin");
+    assert_eq!(origin.cwd_canonical.as_deref(), Some(canonical.as_path()));
+    assert!(origin.matched_completion);
+    assert_eq!(origin.class, NativeCommandClass::DefaultPythonPytest);
+
+    let sparse = tool_item(&mut p, "item/started", json!({
+        "type":"commandExecution","id":"sparse","command":"python -m pytest",
+        "cwd":cwd,"status":"inProgress"
+    }));
+    assert!(sparse.native_command.is_some());
+    let sparse_done = tool_item(&mut p, "item/completed", json!({
+        "type":"commandExecution","id":"sparse",
+        "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+    }));
+    let origin = sparse_done.native_command.as_ref().expect("sparse completion keeps matched start");
+    assert!(origin.matched_completion);
+    assert_eq!(origin.class, NativeCommandClass::DefaultPythonPytest);
+    assert_eq!(origin.cwd_canonical.as_deref(), Some(canonical.as_path()));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_command_pairs_reject_unresolvable_cwds() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("pandacode-codex-cwd-{}", crate::storage::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let cwd = root.to_string_lossy().to_string();
+    let missing = root.join("missing").to_string_lossy().to_string();
+
+    let mut p = protocol();
+    for (id, start_cwd) in [
+        ("missing-start", missing.as_str()),
+        ("relative-start", "relative/worktree"),
+        ("control-start", "/tmp/bad\ncwd"),
+    ] {
+        let started = tool_item(&mut p, "item/started", json!({
+            "type":"commandExecution","id":id,"command":"python -m pytest",
+            "cwd":start_cwd,"status":"inProgress"
+        }));
+        assert!(started.native_command.is_none(), "invalid start cwd {start_cwd:?} must not match");
+        let completed = tool_item(&mut p, "item/completed", json!({
+            "type":"commandExecution","id":id,"status":"completed",
+            "aggregatedOutput":"1 passed","exitCode":0
+        }));
+        assert!(completed.native_command.is_none(), "failed start must not leave a pending match");
+    }
+
+    let _ = tool_item(&mut p, "item/started", json!({
+        "type":"commandExecution","id":"missing-completion","command":"python -m pytest",
+        "cwd":cwd,"status":"inProgress"
+    }));
+    let completed = tool_item(&mut p, "item/completed", json!({
+        "type":"commandExecution","id":"missing-completion","cwd":missing,
+        "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+    }));
+    assert!(completed.native_command.is_none(), "unresolvable completion cwd must be rejected");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_command_pairs_reject_changed_or_divergent_completion_cwds() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let base = std::env::temp_dir().join(format!("pandacode-codex-cwd-{}", crate::storage::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let other = base.join("other");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let cwd = root.to_string_lossy().to_string();
+    let other_cwd = other.to_string_lossy().to_string();
+
+    let mut raw = protocol();
+    let _ = tool_item(&mut raw, "item/started", json!({
+        "type":"commandExecution","id":"raw","command":"python -m pytest",
+        "cwd":cwd,"status":"inProgress"
+    }));
+    let changed = tool_item(&mut raw, "item/completed", json!({
+        "type":"commandExecution","id":"raw","cwd":format!("{cwd}/."),
+        "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+    }));
+    assert!(changed.native_command.is_none(), "changed raw cwd must be rejected");
+
+    let mut different = protocol();
+    let _ = tool_item(&mut different, "item/started", json!({
+        "type":"commandExecution","id":"different","command":"python -m pytest",
+        "cwd":cwd,"status":"inProgress"
+    }));
+    let divergent = tool_item(&mut different, "item/completed", json!({
+        "type":"commandExecution","id":"different","cwd":other_cwd,
+        "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+    }));
+    assert!(divergent.native_command.is_none(), "different canonical cwd must be rejected");
+
+    let link = base.join("link");
+    symlink(&root, &link).unwrap();
+    let link_cwd = link.to_string_lossy().to_string();
+    let mut retargeted = protocol();
+    let started = tool_item(&mut retargeted, "item/started", json!({
+        "type":"commandExecution","id":"retargeted","command":"python -m pytest",
+        "cwd":link_cwd,"status":"inProgress"
+    }));
+    assert_eq!(
+        started.native_command.as_ref().unwrap().cwd_canonical.as_deref(),
+        Some(fs::canonicalize(&root).unwrap().as_path())
+    );
+    fs::remove_file(&link).unwrap();
+    symlink(&other, &link).unwrap();
+    let swapped = tool_item(&mut retargeted, "item/completed", json!({
+        "type":"commandExecution","id":"retargeted","cwd":link_cwd,
+        "status":"completed","aggregatedOutput":"1 passed","exitCode":0
+    }));
+    assert!(swapped.native_command.is_none(), "canonical cwd divergence with same raw cwd must be rejected");
+    let _ = fs::remove_dir_all(&base);
+}

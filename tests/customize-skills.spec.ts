@@ -800,7 +800,7 @@ test('preview update shows static revision validation before applying an update'
   await expect(preview).toContainText('Resolved findings');
   await expect(preview).toContainText('Unchanged findings');
   await expect(preview).toContainText('Not evaluated');
-  await expect(preview).toContainText('Static package checks');
+  await expect(preview).toContainText('These are static package checks, not proof of compatibility or agent behavior. Previewing installs nothing, activates nothing, runs no package code, and uploads no content.');
   await expect(preview.getByRole('button',{name:'Close preview'})).toBeVisible();
   await preview.getByRole('button',{name:'Close preview'}).click();
   await expect(page.getByRole('heading',{name:'Update preview — Changelog'})).toHaveCount(0);

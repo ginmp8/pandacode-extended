@@ -156,6 +156,12 @@ pub struct TaskLink {
     pub title: String,
     pub state: String,
     pub checked_at: i64,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub head_repository: Option<String>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub head_branch: Option<String>,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,6 +264,8 @@ const READ_ONLY_PRAGMAS: &str = "PRAGMA cache_size=-4096; PRAGMA temp_store=MEMO
 mod display;
 mod helpers;
 mod messages;
+mod pull_links;
+pub(crate) use pull_links::PullSnapshot;
 pub(crate) mod model_audit;
 mod pandaos_lock;
 mod project_icons;
@@ -297,7 +305,8 @@ pub(crate) use schema_v38::{
 /// Version 49 adds Shared Channel Council opt-in markers.
 /// Version 71 reconciles official SuperAgent v70 with upstream storage and #163 Council.
 /// Version 72 binds future GitHub Auto grants to exact native Team consent.
-pub const SCHEMA_VERSION: i64 = 72;
+/// Version 73 records native PR selection and GitHub-reported head identity.
+pub const SCHEMA_VERSION: i64 = 73;
 
 // The legacy and unified SuperAgent histories reused migration versions.
 // Earlier write/effect grants and extended receipt fields are incompatible too,
@@ -1191,7 +1200,7 @@ impl Store {
                 superagent_schema::restore_early_council_target(&migration)?;
             }
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
-            if upgrade_started.is_some() {
+            if version < 72 {
                 if lineage != superagent_schema::Lineage::Reconciled {
                     if version < 45 || official {
                         upgrade_v38(&migration)?;
@@ -1218,6 +1227,22 @@ impl Store {
                 superagent_schema::upgrade_auto_consent(&migration)?;
                 superagent_schema::stamp(&migration)?;
                 migration.execute_batch("PRAGMA user_version=72;").map_err(|e| e.to_string())?;
+            }
+            if version < 73 {
+                // Keep the v72 consent lineage. NULL means no evidence, even for open PRs.
+                for column in ["origin", "head_repository", "head_branch"] {
+                    if !superagent_schema::has_columns(&migration, "task_links", &[column])? {
+                        migration.execute_batch(&format!("ALTER TABLE task_links ADD COLUMN {column} TEXT;"))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                // A v72 UPSERT names both identity columns even on an identical manual reselection.
+                migration.execute_batch("CREATE TRIGGER IF NOT EXISTS task_links_clear_evidence
+                    AFTER UPDATE OF number,url ON task_links BEGIN
+                        UPDATE task_links SET origin=NULL,head_repository=NULL,head_branch=NULL
+                        WHERE session_id=NEW.session_id AND kind=NEW.kind;
+                    END;
+                    PRAGMA user_version=73;").map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
             if let Some(started) = upgrade_started {

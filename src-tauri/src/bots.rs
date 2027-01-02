@@ -1925,13 +1925,14 @@ mod startup_tests {
         let path = TestDatabase(std::env::temp_dir().join(format!("pandacode-bots-{}.db", crate::storage::id())));
         let mut store = Store::open(&path.0).unwrap();
         let writer = rusqlite::Connection::open(&path.0).unwrap();
+        let newer = crate::storage::SCHEMA_VERSION + 1;
         writer.execute_batch(
             "PRAGMA foreign_keys=OFF;
              BEGIN IMMEDIATE;
              DROP TABLE bots;
-             CREATE TABLE bots(id TEXT PRIMARY KEY, project_id TEXT, future_profile BLOB);
-             PRAGMA user_version=73;",
+             CREATE TABLE bots(id TEXT PRIMARY KEY, project_id TEXT, future_profile BLOB);",
         ).unwrap();
+        writer.pragma_update(None, "user_version", newer).unwrap();
         MIGRATION.with(|migration| migration.replace(Some(writer)));
         // Commit on the first attempt to acquire the writer lock, then let SQLite retry.
         store.db.busy_handler(Some(|_| {
@@ -1948,7 +1949,7 @@ mod startup_tests {
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
-        assert_eq!((version, columns, has_project_index), (73, 3, false));
+        assert_eq!((version, columns, has_project_index), (newer, 3, false));
     }
 
     #[test]
@@ -1972,15 +1973,18 @@ mod startup_tests {
     #[test]
     fn startup_prepare_preserves_newer_schema_and_rolls_back_failed_upgrade() {
         let store = store_with_interrupted_delivery();
+        let newer = crate::storage::SCHEMA_VERSION + 1;
         store.db.execute_batch(
             "PRAGMA foreign_keys=OFF;
              DROP TABLE bots;
              CREATE TABLE bots(id TEXT PRIMARY KEY);
-             PRAGMA foreign_keys=ON;
-             PRAGMA user_version=73;",
+             PRAGMA foreign_keys=ON;",
         ).unwrap();
+        store.db.pragma_update(None, "user_version", newer).unwrap();
         assert_eq!(startup_prepare(&store), Ok(()));
         assert_delivery_reconciled(&store);
+        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, newer);
         let columns: i64 = store.db.query_row(
             "SELECT count(*) FROM pragma_table_info('bots')",
             [],

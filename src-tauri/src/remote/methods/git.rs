@@ -286,7 +286,7 @@ fn fit_lists(lists: [&mut Vec<Value>; 3]) -> bool {
 }
 
 fn link_json(link: &crate::storage::TaskLink) -> Value {
-    json!({"number": link.number, "url": link.url, "title": link.title, "state": link.state})
+    json!({"number": link.number, "url": link.url, "title": link.title, "state": link.state, "origin": link.origin, "headRepository": link.head_repository, "headBranch": link.head_branch})
 }
 
 // ---- git.status ----
@@ -1075,8 +1075,10 @@ async fn open_pull(ctx: Ctx<'_>, this: PullCreate) -> Result<Value> {
     let link = crate::blocking_as(true, move || crate::push_and_open_pull(&root, &title, &body, &base, draft, trust)).await?;
     let store = ctx.state().store.clone();
     let session_id = this.session_id;
-    let saved = link.clone();
-    crate::blocking(move || store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&saved)).map(|_| ())).await?;
+    let link = crate::blocking(move || {
+        store.lock().map_err(|e| e.to_string())?.save_created_pull(&session_id, &link)?
+            .pull_request.ok_or_else(|| "Pull request was not saved.".to_string())
+    }).await?;
     changed(&ctx);
     Ok(json!({"pull": link_json(&link), "note": null}))
 }

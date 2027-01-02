@@ -3659,7 +3659,21 @@ pub fn git_switch(root: &Path, branch: &str, trust: Trust) -> Result<BranchList,
     })
 }
 
+/// PR ownership requires the exact branch, even if a tag makes Git's short name ambiguous.
+/// Bypass inspection hints and reject detached, truncated or non-UTF-8 refs.
+pub(crate) fn pull_head_branch(root: &Path, trust: Trust) -> Option<String> {
+    let gate = Gate::read(root, trust).ok()?;
+    let output = gate.git(root, &["symbolic-ref", "--quiet", "HEAD"], 8192).ok()?;
+    if !output.status.success() || output.stdout.truncated {
+        return None;
+    }
+    let reference = std::str::from_utf8(&output.stdout.bytes).ok()?.trim_end_matches(['\r', '\n']);
+    let branch = reference.strip_prefix("refs/heads/")?;
+    (!branch.is_empty()).then(|| branch.to_owned())
+}
+
 /// The checked-out branch, empty when HEAD is detached; an untrusted phone's through [`Gate::read`].
+#[cfg(test)]
 pub(crate) fn current_branch(root: &Path, trust: Trust) -> Result<String, String> {
     let gate = Gate::read(root, trust)?;
     inspection_branch(&gate, root, trust)
@@ -5086,6 +5100,7 @@ mod tests {
         f.git(&["tag", "main"]);
         assert!(repo_engine::resolve(&f.root).is_none());
         assert_eq!(current_branch(&f.root, Trust::Desktop).unwrap(), "heads/main");
+        assert_eq!(pull_head_branch(&f.root, Trust::Desktop).as_deref(), Some("main"));
         f.git(&["tag", "-d", "main"]);
         f.git(&["config", "extensions.refStorage", "reftable"]);
         assert!(repo_engine::resolve(&f.root).is_none());

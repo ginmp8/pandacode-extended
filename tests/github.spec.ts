@@ -282,6 +282,49 @@ test('a pull request the agent opens is linked after the turn and opens as a vie
   await expect(chip).toHaveCount(0);
 });
 
+for (const scenario of [
+  { name: 'auto mismatch', origin: 'auto', headBranch: 'other/topic', notice: true },
+  { name: 'manual pin mismatch', origin: 'manual', headBranch: 'other/topic', notice: true },
+  { name: 'verified matching branch', origin: 'auto', headBranch: 'topic/actual', notice: false },
+  { name: 'legacy unknown', origin: undefined, headBranch: undefined, notice: false },
+  { name: 'detached HEAD', origin: 'auto', headBranch: 'other/topic', checkout: 'HEAD (no branch)', notice: false },
+]) {
+  test(`primary PR branch notice: ${scenario.name}`, async ({ page }) => {
+    const checkout = scenario.checkout ?? 'topic/actual';
+    await probe(page, `
+      window.__githubEmit ??= event => agent(event);
+      if (command === 'list_sessions') {
+        const s = session('session-1');
+        s.pullRequest = { kind: 'pull', number: 130, url: 'https://github.com/orbit-labs/orbit/pull/130', title: 'Pinned work', state: 'open', checkedAt: Date.now(), origin: ${JSON.stringify(scenario.origin)}, headRepository: ${JSON.stringify(scenario.headBranch ? 'orbit-labs/orbit' : undefined)}, headBranch: ${JSON.stringify(scenario.headBranch)} };
+      }
+      if (command === 'git_status' && args.sessionId === 'session-1') return { branch: ${JSON.stringify(checkout)}, isRepo: true, files: [] };
+      if (command === 'github_detect_pull_request') return null;
+    `);
+    await expect(page.locator('#branch-chip')).toHaveAccessibleName(`Branch ${checkout}`);
+    const row = page.locator('.task-item[data-id="session-1"]');
+    const badge = row.locator('.task-link');
+    const chip = page.locator('.composer-context .link-chip');
+    await expect(badge).toContainText('#130');
+    await expect(chip).toContainText('PR #130');
+    if (scenario.notice) {
+      await expect(row).toHaveAccessibleName(/PR head branch other\/topic differs from checkout branch topic\/actual/);
+      await expect(chip).toHaveAccessibleName(/PR head branch other\/topic differs from checkout branch topic\/actual/);
+      await expect(badge).toHaveClass(/link-branch-mismatch/);
+      await expect(chip).toHaveClass(/link-branch-mismatch/);
+    } else {
+      await expect(row).not.toHaveAccessibleName(/differs from checkout branch/);
+      await expect(chip).not.toHaveAccessibleName(/differs from checkout branch/);
+    }
+    if (scenario.origin === 'manual') {
+      await page.evaluate(() => (window as any).__githubEmit({ sessionId: 'session-1', kind: 'done', text: '' }));
+      await expect.poll(async () => (await calls(page, 'github_detect_pull_request')).length).toBe(1);
+      await expect(chip).toContainText('PR #130');
+      await chip.click();
+      await expect(page.locator('#inspector .pull-view')).toBeVisible();
+    }
+  });
+}
+
 test('link pull request picks an open PR or takes a URL, and refuses other repositories', async ({ page }) => {
   await probe(page);
   await page.locator('#branch-chip').click();

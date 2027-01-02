@@ -17,13 +17,11 @@ use crate::storage::TaskLink;
 use crate::workspace::Trust;
 
 const DETAIL_FIELDS: &str = "number,title,body,state,isDraft,url,author,baseRefName,headRefName,additions,deletions,changedFiles,createdAt,updatedAt,mergedAt,mergeable,reviewDecision,labels,statusCheckRollup,files,commits,comments,reviews";
-const LINK_FIELDS: &str = "number,title,state,url,isDraft,headRefName,createdAt";
+const LINK_FIELDS: &str = "number,title,state,url,isDraft,headRefName,headRepository,createdAt";
 const BODY_LIMIT: usize = 64 * 1024;
 const COMMENT_LIMIT: usize = 16 * 1024;
 const MAX_COMMENTS: usize = 60;
 const MAX_COMMITS: usize = 100;
-/// A PR created this long before the turn's prompt still counts as the turn's.
-const TURN_SLACK_MS: i64 = 60_000;
 const MAX_CANDIDATES: usize = 3;
 
 #[derive(Debug, Serialize, Clone, PartialEq)]
@@ -302,7 +300,12 @@ pub fn parse_reference(reference: &str, name_with_owner: &str) -> Result<i64, St
 }
 
 fn link_from(value: &serde_json::Value) -> Option<TaskLink> {
+    let repo = value.get("headRepository").map(|head| text(head, "nameWithOwner")).unwrap_or_default();
+    let branch = text(value, "headRefName");
     Some(TaskLink {
+        origin: None,
+        head_repository: crate::github_hub::valid_repo(&repo).ok(),
+        head_branch: (!branch.is_empty()).then_some(branch),
         kind: "pull".into(),
         number: value.get("number")?.as_i64()?,
         url: text(value, "url"),
@@ -312,27 +315,92 @@ fn link_from(value: &serde_json::Value) -> Option<TaskLink> {
     })
 }
 
-fn epoch_ms(timestamp: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(timestamp).ok().map(|time| time.timestamp_millis())
+/// Number of a `https://github.com/owner/name/pull/12` URL.
+fn pull_url_number(url: &str) -> Option<i64> {
+    let (_, rest) = url.trim().split_once("/pull/")?;
+    rest.split(['/', '#', '?']).next()?.parse().ok()
 }
 
-/// Whether a PR mentioned in a turn is the turn's own work rather than a reference.
-fn belongs_to_turn(value: &serde_json::Value, branch: &str, turn_started: i64) -> bool {
-    let same_branch = !branch.is_empty() && text(value, "headRefName") == branch;
-    let created_during_turn = epoch_ms(&text(value, "createdAt")).is_some_and(|at| at >= turn_started - TURN_SLACK_MS);
-    same_branch || created_during_turn
+/// Whether a PR mentioned in a turn is the turn's own work rather than a reference: its number
+/// and URL must be the requested number in `repo`, its head exactly the checkout's non-empty
+/// `branch`, and its head repository the checkout's push repository `head_repo`. A missing
+/// head repository on either side fails closed. Recency is never evidence.
+fn belongs_to_turn(value: &serde_json::Value, branch: &str, repo: &str, number: i64, head_repo: Option<&str>) -> bool {
+    let (repo, url) = (repo.trim(), text(value, "url"));
+    let actual_head = value.get("headRepository").map(|head| text(head, "nameWithOwner")).unwrap_or_default();
+    !branch.is_empty()
+        && !repo.is_empty()
+        && value.get("number").and_then(serde_json::Value::as_i64) == Some(number)
+        && pull_url_number(&url) == Some(number)
+        && text(value, "headRefName") == branch
+        && repo_of_pull_url(&url).is_some_and(|actual| actual.eq_ignore_ascii_case(repo))
+        && head_repo.is_some_and(|expected| !actual_head.is_empty() && actual_head.eq_ignore_ascii_case(expected.trim()))
 }
 
-/// The PR a turn opened: mentioned in its output (newest first), and either on the
-/// checkout's branch or created after the turn began.
+/// Only local Git reads. Sample again after all GitHub lookups, inside the write transaction.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Checkout {
+    pub branch: String,
+    pub push: String,
+    pub bases: Vec<String>,
+}
+
+impl Checkout {
+    pub fn read(root: &Path, trust: Trust) -> Option<Self> {
+        let branch = crate::workspace::pull_head_branch(root, trust)?;
+        let push = crate::github_hub::push_repo(root)?;
+        let bases = crate::github_hub::github_remotes(root);
+        (!bases.is_empty()).then_some(Self { branch, push, bases })
+    }
+
+    pub fn accepts(&self, link: &TaskLink) -> bool {
+        matches!(link.state.as_str(), "open" | "draft")
+            && !self.branch.is_empty() && link.number > 0 && pull_url_number(&link.url) == Some(link.number)
+            && repo_of_pull_url(&link.url).is_some_and(|base| self.bases.iter().any(|repo| repo.eq_ignore_ascii_case(&base)))
+            && link.head_branch.as_ref() == Some(&self.branch)
+            && link.head_repository.as_ref().is_some_and(|repo| repo.eq_ignore_ascii_case(&self.push))
+    }
+
+    /// A second GitHub read must still name this exact live PR; use its newer state.
+    pub fn confirm_detail(&self, link: &mut TaskLink, detail: &PullDetail) -> bool {
+        if detail.number != link.number || detail.url != link.url || detail.head != self.branch
+            || !matches!(detail.state.as_str(), "open" | "draft") {
+            return false;
+        }
+        link.state = detail.state.clone();
+        self.accepts(link)
+    }
+
+    pub fn may_replace(&self, old: Option<&TaskLink>) -> bool {
+        let Some(old) = old else { return true };
+        match old.state.as_str() {
+            "merged" | "closed" => matches!(old.origin.as_deref(), Some("auto" | "created")),
+            "open" | "draft" if old.origin.as_deref() == Some("auto") => {
+                let (Some(repo), Some(branch)) = (&old.head_repository, &old.head_branch) else { return false };
+                crate::github_hub::valid_repo(repo).is_ok_and(|valid| &valid == repo)
+                    && !branch.is_empty() && !branch.chars().any(char::is_whitespace)
+                    && !branch.chars().any(char::is_control) && !self.branch.is_empty() && !self.push.is_empty()
+                    && (branch != &self.branch || !repo.eq_ignore_ascii_case(&self.push))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The PR a turn opened: mentioned in its output (newest first), in this repository and on
+/// exactly the checkout's branch.
 pub fn detect(root: &Path, repo: &Repository, turn: &[String], branch: &str, turn_started: i64) -> Result<Option<TaskLink>, String> {
     detect_as(root, repo, None, turn, branch, turn_started, Trust::Desktop)
 }
 
 /// [`detect`] with the caller's trust; each candidate is viewed in repository `pinned`
 /// (required for a phone).
-pub(crate) fn detect_as(root: &Path, repo: &Repository, pinned: Option<&str>, turn: &[String], branch: &str, turn_started: i64, trust: Trust) -> Result<Option<TaskLink>, String> {
-    let pinned = pin(pinned, trust)?;
+pub(crate) fn detect_as(root: &Path, repo: &Repository, pinned: Option<&str>, turn: &[String], branch: &str, _turn_started: i64, trust: Trust) -> Result<Option<TaskLink>, String> {
+    // The desktop pins the repository too, so `gh` never resolves a different one.
+    let pinned = pin(pinned, trust)?.or_else(|| Some(repo.name_with_owner.trim()).filter(|name| !name.is_empty()));
+    if branch.is_empty() || !crate::github_hub::github_remotes(root).iter().any(|actual| actual.eq_ignore_ascii_case(&repo.name_with_owner)) {
+        return Ok(None);
+    }
     let mut candidates: Vec<i64> = Vec::new();
     for message in turn {
         for number in pull_numbers(message, &repo.name_with_owner).into_iter().rev() {
@@ -341,9 +409,10 @@ pub(crate) fn detect_as(root: &Path, repo: &Repository, pinned: Option<&str>, tu
             }
         }
     }
+    let head_repo = crate::github_hub::push_repo(root);
     for number in candidates.into_iter().take(MAX_CANDIDATES) {
         let Ok(value) = view_in_as(root, pinned, "pull", number, LINK_FIELDS, trust) else { continue };
-        if belongs_to_turn(&value, branch, turn_started) {
+        if belongs_to_turn(&value, branch, &repo.name_with_owner, number, head_repo.as_deref()) {
             return Ok(link_from(&value));
         }
     }
@@ -354,10 +423,11 @@ pub(crate) fn detect_as(root: &Path, repo: &Repository, pinned: Option<&str>, tu
 /// from [`crate::github_hub::github_remotes`]): a pull request link in any of them is a
 /// candidate, newest mention first, and each lookup is pinned to the repository in its URL.
 /// Refused with no repository (no phone path leaves `gh` to pick one).
-pub(crate) fn detect_in_as(root: &Path, repos: &[String], turn: &[String], branch: &str, turn_started: i64, trust: Trust) -> Result<Option<TaskLink>, String> {
+pub(crate) fn detect_in_as(root: &Path, repos: &[String], turn: &[String], branch: &str, _turn_started: i64, trust: Trust) -> Result<Option<TaskLink>, String> {
     if repos.iter().all(|repo| repo.trim().is_empty()) {
         return Err(NO_GITHUB_REMOTE.into());
     }
+    if branch.is_empty() { return Ok(None); }
     let mut candidates: Vec<(&str, i64)> = Vec::new();
     for message in turn {
         for (repo, number) in pull_refs(message, repos).into_iter().rev() {
@@ -366,9 +436,10 @@ pub(crate) fn detect_in_as(root: &Path, repos: &[String], turn: &[String], branc
             }
         }
     }
+    let head_repo = crate::github_hub::push_repo(root);
     for (repo, number) in candidates.into_iter().take(MAX_CANDIDATES) {
         let Ok(value) = view_in_as(root, pin(Some(repo), trust)?, "pull", number, LINK_FIELDS, trust) else { continue };
-        if belongs_to_turn(&value, branch, turn_started) {
+        if belongs_to_turn(&value, branch, repo, number, head_repo.as_deref()) {
             return Ok(link_from(&value));
         }
     }
@@ -398,8 +469,8 @@ fn pull_refs<'a>(text: &str, repos: &'a [String]) -> Vec<(&'a str, i64)> {
 }
 
 /// Look a pull request up so a manual link carries its real title and state.
-pub fn lookup(root: &Path, number: i64) -> Result<TaskLink, String> {
-    lookup_as(root, None, number, Trust::Desktop)
+pub fn lookup(root: &Path, repo: &str, number: i64) -> Result<TaskLink, String> {
+    lookup_as(root, Some(repo), number, Trust::Desktop)
 }
 
 /// [`lookup`] with the caller's trust, in repository `repo` (required for a phone).
@@ -407,7 +478,10 @@ pub(crate) fn lookup_as(root: &Path, repo: Option<&str>, number: i64, trust: Tru
     let args = pr_args("view", number, &["--json", LINK_FIELDS], pin(repo, trust)?);
     let value = gh_pr(root, &args, TIMEOUT, trust)
         .map_err(|error| if error.to_ascii_lowercase().contains("could not resolve") { format!("Pull request #{number} was not found.") } else { error })?;
-    link_from(&json(&value)?).ok_or_else(|| "GitHub returned an unexpected pull request.".into())
+    link_from(&json(&value)?).filter(|link| {
+        link.number == number && pull_url_number(&link.url) == Some(number)
+            && repo_of_pull_url(&link.url).is_some_and(|base| repo.is_none_or(|expected| base.eq_ignore_ascii_case(expected)))
+    }).ok_or_else(|| "GitHub returned an unexpected pull request.".into())
 }
 
 /// The `gh pr merge` flag for a merge method the user picked; anything else is refused.
@@ -573,10 +647,18 @@ mod tests {
         assert!(checked >= 3, "{checked}");
         // Round 22: `task.pullDetect` looks in every GitHub remote, each lookup pinned to its URL's repo.
         let detect = &code[code.find("github_pull::detect_in_as(").expect("task.pullDetect")..];
-        assert!(call_args(&detect["github_pull::detect_in_as(".len()..]).contains("&repos"));
-        assert!(code.contains("github_hub::github_remotes(&repo_root)"));
-        assert!(code.contains("github_pull::pinned_repo(&repo_root, prior_url.as_deref())"));
-        assert!(code.matches("github_pull::pinned_repo(").count() >= 3, "the repo comes from the link or origin");
+        assert!(call_args(&detect["github_pull::detect_in_as(".len()..]).contains("&checkout.bases"));
+        let candidate_scan = &code[code.find("async fn detect_pull(").expect("task.pullDetect entry")..code.find("github_pull::detect_in_as(").expect("task.pullDetect lookup")];
+        assert!(candidate_scan.contains("let Some(checkout) = crate::github_pull::Checkout::read(root, trust)"));
+        let source = include_str!("github_pull.rs").split("#[cfg(test)]").next().unwrap();
+        let source = source.split_once("impl Checkout {").unwrap().1.split_once("pub fn accepts").unwrap().0;
+        assert!(source.contains("workspace::pull_head_branch(root, trust)"));
+        assert!(source.contains("github_hub::push_repo(root)"));
+        assert!(source.contains("let bases = crate::github_hub::github_remotes(root)"));
+        assert!(!candidate_scan.contains("pinned_repo("), "auto-detection must not add a stale link's unrelated repository");
+        // Explicit linking and pinned detail continue to resolve the link's repository.
+        assert!(code.contains("github_pull::pinned_repo(&root, url.as_deref())"));
+        assert!(code.contains("github_pull::pinned_repo(root, Some(&link.url))"));
     }
 
     #[test]
@@ -611,6 +693,25 @@ mod tests {
     }
 
     #[test]
+    fn detection_detail_must_still_be_live_and_exact() {
+        let mut detail = parse_detail(&serde_json::from_str(RECORDED).unwrap()).unwrap();
+        let checkout = Checkout { branch: detail.head.clone(), push: "me/fork".into(), bases: vec![repo_of_pull_url(&detail.url).unwrap()] };
+        let initial = TaskLink { kind: "pull".into(), number: detail.number, url: detail.url.clone(), title: detail.title.clone(), state: "open".into(), checked_at: 0, origin: None, head_repository: Some("me/fork".into()), head_branch: Some(detail.head.clone()) };
+        for state in ["closed", "merged", "unknown"] {
+            detail.state = state.into();
+            let mut candidate = initial.clone();
+            assert!(!checkout.confirm_detail(&mut candidate, &detail));
+            assert_eq!(candidate, initial);
+        }
+        detail.state = "draft".into();
+        let mut candidate = initial.clone();
+        assert!(checkout.confirm_detail(&mut candidate, &detail));
+        assert_eq!(candidate.state, "draft");
+        detail.number += 1;
+        assert!(!checkout.confirm_detail(&mut candidate, &detail));
+    }
+
+    #[test]
     fn pull_urls_match_only_this_repository() {
         let text = "Opened https://github.com/O/R/pull/12 (see also github.com/o/r/pull/7, https://github.com/o/other/pull/9, https://notgithub.com/o/r/pull/3, and https://github.com/o/r/pull/12 again)";
         assert_eq!(pull_numbers(text, "o/r"), vec![12, 7]);
@@ -629,14 +730,100 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_owns_prs_on_its_branch_or_created_after_it_began() {
-        let pr = |head: &str, created: &str| serde_json::json!({"headRefName": head, "createdAt": created});
-        let start = epoch_ms("2026-10-14T10:00:00Z").unwrap();
-        assert!(belongs_to_turn(&pr("feat/x", "2020-01-01T00:00:00Z"), "feat/x", start));
-        assert!(belongs_to_turn(&pr("other", "2026-10-14T10:05:00Z"), "feat/x", start));
-        assert!(belongs_to_turn(&pr("other", "2026-10-14T09:59:30Z"), "feat/x", start));
-        assert!(!belongs_to_turn(&pr("other", "2026-10-13T10:00:00Z"), "feat/x", start));
-        assert!(!belongs_to_turn(&pr("", "not a date"), "", start));
+    fn only_complete_auto_heads_can_prove_a_checkout_mismatch() {
+        let checkout = Checkout { branch: "feature".into(), push: "me/fork".into(), bases: vec!["up/base".into()] };
+        let mut link = link_from(&serde_json::json!({
+            "number": 7, "url": "https://github.com/Up/Base/pull/7", "state": "OPEN", "isDraft": true,
+            "headRepository": {"nameWithOwner": "Me/Fork"}, "headRefName": "feature"
+        })).unwrap();
+        assert!(checkout.accepts(&link));
+        assert_eq!(link.state, "draft");
+        link.origin = Some("auto".into());
+        assert!(!checkout.may_replace(Some(&link)));
+        link.head_branch = Some("Feature".into());
+        assert!(checkout.may_replace(Some(&link)));
+        assert!(!checkout.accepts(&link));
+        link.head_branch = Some("feature".into());
+        link.head_repository = Some("other/fork".into());
+        assert!(checkout.may_replace(Some(&link)));
+        assert!(!checkout.accepts(&link));
+        for origin in [None, Some("created"), Some("manual"), Some("unknown")] {
+            link.origin = origin.map(String::from);
+            assert!(!checkout.may_replace(Some(&link)));
+            if origin != Some("created") {
+                for state in ["closed", "merged"] {
+                    link.state = state.into();
+                    assert!(!checkout.may_replace(Some(&link)));
+                }
+                link.state = "draft".into();
+            }
+        }
+        link.origin = Some("auto".into());
+        link.head_branch = None;
+        assert!(!checkout.may_replace(Some(&link)));
+        link.head_branch = Some("old".into());
+        link.head_repository = None;
+        assert!(!checkout.may_replace(Some(&link)));
+        link.head_repository = Some("me/fork".into());
+        link.head_branch = Some("feature".into());
+        link.url = "https://github.com/unrelated/repo/pull/7".into();
+        assert!(!checkout.accepts(&link));
+        link.url = "https://github.com/up/base/pull/8".into();
+        assert!(!checkout.accepts(&link));
+    }
+
+    #[test]
+    fn checkout_resamples_branch_push_url_and_actual_remotes() {
+        let dir = std::env::temp_dir().join(format!("pull-checkout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q", "-b", "topic"]).current_dir(&dir).status().unwrap().success());
+        let configure = |base: &str, push: &str| {
+            std::fs::write(dir.join(".git/config"), format!("[remote \"origin\"]\n url = https://github.com/{base}.git\n pushurl = https://github.com/{push}.git\n")).unwrap();
+        };
+        configure("up/base", "me/fork");
+        let read = || Checkout::read(&dir, Trust::Desktop).unwrap();
+        let initial = read();
+        assert_eq!(initial.branch, "topic");
+        assert_eq!(initial.push, "me/fork");
+        assert_eq!(initial.bases, vec!["up/base"]);
+        configure("up/base", "other/fork");
+        assert_ne!(initial, read());
+        configure("other/base", "me/fork");
+        assert_ne!(initial, read());
+        configure("up/base", "me/fork");
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/changed\n").unwrap();
+        assert_eq!(read().branch, "changed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_turn_owns_only_the_requested_pr_of_this_repo_on_exactly_its_branch_and_head_repo() {
+        let pr = |head: &str, url: &str, number: i64, head_repo: serde_json::Value| serde_json::json!({"headRefName": head, "url": url, "number": number, "headRepository": head_repo, "createdAt": "2099-01-01T00:00:00Z"});
+        let own = || serde_json::json!({"nameWithOwner": "O/R"});
+        let url = "https://github.com/o/r/pull/12";
+        let ok = |value: serde_json::Value, branch: &str, repo: &str, number: i64, head: Option<&str>| belongs_to_turn(&value, branch, repo, number, head);
+        // Same-repo PR on the checkout's branch; head repo matches case-insensitively.
+        assert!(ok(pr("branch-A", url, 12, own()), "branch-A", "o/r", 12, Some("o/r")));
+        assert!(ok(pr("branch-A", "https://github.com/O/R/pull/12", 12, own()), "branch-A", "o/r", 12, Some("o/r")));
+        // A fork of the checkout's push repository into the base repository is valid.
+        assert!(ok(pr("branch-A", url, 12, serde_json::json!({"nameWithOwner": "me/fork"})), "branch-A", "o/r", 12, Some("Me/Fork")));
+        // An unrelated fork with the same branch name is refused.
+        assert!(!ok(pr("branch-A", url, 12, serde_json::json!({"nameWithOwner": "x/r"})), "branch-A", "o/r", 12, Some("me/fork")));
+        // Missing head metadata or push repository fails closed.
+        assert!(!ok(pr("branch-A", url, 12, serde_json::Value::Null), "branch-A", "o/r", 12, Some("o/r")));
+        assert!(!ok(serde_json::json!({"headRefName": "branch-A", "url": url, "number": 12}), "branch-A", "o/r", 12, Some("o/r")));
+        assert!(!ok(pr("branch-A", url, 12, own()), "branch-A", "o/r", 12, None));
+        // A URL number that differs from the response and request is refused.
+        assert!(!ok(pr("branch-A", "https://github.com/o/r/pull/13", 12, own()), "branch-A", "o/r", 12, Some("o/r")));
+        // A recent PR on another branch is only a reference.
+        assert!(!ok(pr("branch-B", url, 12, own()), "branch-A", "o/r", 12, Some("o/r")));
+        // Another base repository, a different number, or an empty URL is refused.
+        assert!(!ok(pr("branch-A", "https://github.com/o/other/pull/12", 12, own()), "branch-A", "o/r", 12, Some("o/r")));
+        assert!(!ok(pr("branch-A", url, 13, own()), "branch-A", "o/r", 12, Some("o/r")));
+        assert!(!ok(pr("branch-A", "", 12, own()), "branch-A", "o/r", 12, Some("o/r")));
+        // No branch or no repository is never a match.
+        assert!(!ok(pr("", url, 12, own()), "", "o/r", 12, Some("o/r")));
+        assert!(!ok(pr("branch-A", url, 12, own()), "branch-A", "", 12, Some("o/r")));
     }
 
 

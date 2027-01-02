@@ -823,7 +823,7 @@ fn task_search_keeps_title_matches_order_excerpts_and_limit() {
 fn links_attach_to_one_task_and_to_a_listing() {
     let (store, task) = empty_session();
     let other = store.create_session(&task.project_id, "claude", "sonnet", "auto").unwrap();
-    let link = |number: i64| TaskLink { kind: String::new(), number, url: format!("https://github.com/o/r/pull/{number}"), title: format!("#{number}"), state: "open".into(), checked_at: 0 };
+    let link = |number: i64| TaskLink { kind: String::new(), number, url: format!("https://github.com/o/r/pull/{number}"), title: format!("#{number}"), state: "open".into(), origin: None, head_repository: None, head_branch: None, checked_at: 0 };
     store.set_task_link(&task.id, "pull", Some(&link(7))).unwrap();
     store.set_task_link(&task.id, "issue", Some(&link(3))).unwrap();
     store.set_task_link(&other.id, "issue", Some(&link(9))).unwrap();

@@ -15,7 +15,7 @@ impl Lineage {
     }
 }
 
-fn has_columns(db: &Connection, table: &str, columns: &[&str]) -> Result<bool> {
+pub(super) fn has_columns(db: &Connection, table: &str, columns: &[&str]) -> Result<bool> {
     let table_exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1 COLLATE BINARY)",
         [table], |row| row.get(0),
@@ -186,7 +186,7 @@ pub(super) fn classify(db: &Connection) -> Result<Lineage> {
         ).map_err(|e| e.to_string())?;
         let has_consent=has_columns(db,"sa_auto_source_grants",&["team_consent_sha256"])?;
         if !valid || (version <= SCHEMA_VERSION && !canonical_shape(db)?)
-            || (version==71 && has_consent) || (version==72 && !has_consent) {
+            || (version==71 && has_consent) || ((72..=SCHEMA_VERSION).contains(&version) && !has_consent) {
             return Err(INCOMPATIBLE.into());
         }
         return Ok(Lineage::Reconciled);

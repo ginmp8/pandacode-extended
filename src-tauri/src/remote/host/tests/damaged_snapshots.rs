@@ -62,6 +62,15 @@ fn routing_reads_distinguish_missing_rows_from_unreadable_destinations() {
     store.db.execute("INSERT INTO task_links(session_id,kind,number,url,state,checked_at)
         VALUES(?1,'pull',2,'https://github.com/org/repo/pull/2','open',X'FF')", [&task.id]).unwrap();
     assert_eq!(task_reads::pull(&store, &task.id).unwrap().unwrap().number, 2);
+    store.db.execute("UPDATE task_links SET origin='auto',head_repository='org/repo',head_branch='topic' WHERE session_id=?1", [&task.id]).unwrap();
+    let link = task_reads::pull(&store, &task.id).unwrap().unwrap();
+    assert_eq!(link.url, "https://github.com/org/repo/pull/2");
+    store.db.execute("UPDATE task_links SET state=X'FF' WHERE session_id=?1", [&task.id]).unwrap();
+    assert!(task_reads::pull(&store, &task.id).is_err());
+    store.db.execute("UPDATE task_links SET state='open' WHERE session_id=?1", [&task.id]).unwrap();
+    store.db.execute("UPDATE task_links SET head_branch=X'FF' WHERE session_id=?1", [&task.id]).unwrap();
+    assert!(task_reads::pull(&store, &task.id).is_err());
+    store.db.execute("UPDATE task_links SET head_branch=NULL WHERE session_id=?1", [&task.id]).unwrap();
     store.db.execute("UPDATE task_links SET url=X'FF' WHERE session_id=?1", [&task.id]).unwrap();
     assert!(task_reads::pull(&store, &task.id).is_err());
     assert!(!task_reads::team_active(&store, &task.id).unwrap());

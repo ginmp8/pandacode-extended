@@ -105,6 +105,7 @@
 .sidebar .pinned-group .task-pin{display:none}
 .sidebar .task-link{min-width:0;max-width:25%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--type-caption);line-height:var(--type-caption-leading);font-weight:var(--weight-medium);font-variant-numeric:tabular-nums;color:var(--muted)}
 .sidebar .task-link.issue{color:var(--ds-success)}
+.sidebar .task-link.link-branch-mismatch{color:var(--ds-danger)}
 .sidebar :is(.task-status,.task-age){flex:none;margin:0;white-space:nowrap;font-size:var(--type-meta);font-weight:var(--type-meta-weight);line-height:var(--type-meta-leading);font-variant-numeric:tabular-nums}
 .sidebar .task-age{min-width:16px;color:var(--muted);text-align:right}
 .sidebar .task-wake{margin-left:0}

@@ -7,7 +7,8 @@ use tauri::State;
 
 /// Digest for a webview-delivered queue entry: the opaque token from `queue_take` when the
 /// webview returns it, otherwise the digest of the payload the caller supplied. Promotion
-/// requires this to match the native take receipt exactly.
+/// requires this to match the native take receipt exactly and still validates the delivered
+/// text, image ids and attachment context against the exact taken payload.
 pub(crate) fn taken_delivery_digest(
     text: &str,
     image_ids: Option<&[String]>,
@@ -50,7 +51,9 @@ pub(crate) mod send_command {
         let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
         let promoted = if let (Some(entry_id), Some(digest)) = (queue_entry_id.as_deref(), delivery_digest) {
             let store = state.store.lock().map_err(|e| e.to_string())?;
-            crate::bots::shared_channels::promote_queued_entry(&store, &session_id, entry_id, &text, digest)?
+            crate::bots::shared_channels::promote_webview_taken_entry(
+                &store, &session_id, entry_id, &text, digest, image_ids.as_deref().unwrap_or(&[]),
+            )?
         } else { None };
         let rollback_store = state.store.clone();
         if let Err(error) = crate::send_message_from(

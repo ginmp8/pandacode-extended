@@ -1366,7 +1366,7 @@ fn ordinary_no_owner_delivery_uses_exact_receipt_and_restores_after_failure() {
     assert!(!crate::turn_origin::take_back(&taken.id, &target, digest), "an exact attended take restores attended");
     message_queue::restore(&store, &taken).unwrap();
     assert_eq!(message_queue::deliveries(&target), 0);
-    assert_eq!(message_queue::list(&store, Some(&target)).unwrap().len(), 1);
+    assert_eq!(message_queue::list(&store, Some(target.as_str())).unwrap().len(), 1);
     assert!(promote_queued_entry(&store, &target, &taken.id, &taken.text, digest).is_err(), "the restored row is still queued and the receipt is gone");
     crate::turn_origin::forget_session(&target);
 }
@@ -1399,7 +1399,7 @@ fn nested_promotion_rollback_defers_running_identity_and_delivery_count() {
         "SELECT status FROM bot_messages WHERE id='p158n-request'", [], |row| row.get::<_, String>(0),
     ).unwrap();
     let owners = || store.db.query_row(
-        "SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [&taken.id], |row| row.get::<_, i64>(0),
+        "SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [taken.id.as_str()], |row| row.get::<_, i64>(0),
     ).unwrap();
 
     let error = store.in_transaction_immediate(|| {
@@ -1430,6 +1430,146 @@ fn nested_promotion_rollback_defers_running_identity_and_delivery_count() {
     assert_eq!(tracked_request(&target, &request), TrackedRequest::Matching);
     assert_eq!(message_queue::deliveries(&target), 1);
     forget(&target, &request);
+    crate::turn_origin::forget_session(&target);
+}
+
+#[test]
+fn attachment_only_webview_delivery_requires_exact_taken_payload_before_promotion() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158a-project','Project','/p158a');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158a-source','p158a-project','Source','claude','default','ask','idle',1,1),
+              ('p158a-target','p158a-project','Target','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158a-source-bot','Source','p158a-project','claude','default','ask',1,1),
+              ('p158a-target-bot','Target','p158a-project','claude','default','ask',1,1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158a-request','p158a-source-bot','p158a-target-bot','p158a-source','p158a-target',
+               'desktop','desktop','attachment work','queued',1,1,1);
+    "#).unwrap();
+    let attachments = serde_json::json!([{
+        "kind": "image", "id": "img-1", "name": "shot.png", "width": 640, "height": 480
+    }]);
+    let entry = message_queue::add(&store, "p158a-target", "", &attachments).unwrap();
+    let request = Running::Message("p158a-request".into());
+    record_queue_owner(&store, &entry.id, &request, "p158a-target").unwrap();
+    let taken = message_queue::take(&store, &entry.id).unwrap();
+    let digest = crate::turn_origin::entry_digest(&taken.text, &taken.attachments);
+    let wrong_digest = crate::turn_origin::entry_digest("", &serde_json::json!([]));
+    let context = "\n\nAttached image: shot.png (640 × 480)\nImage ID: img-1";
+    let images = vec!["img-1".to_string()];
+    let status = || store.db.query_row(
+        "SELECT status FROM bot_messages WHERE id='p158a-request'", [], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let owners = || store.db.query_row(
+        "SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [&taken.id], |row| row.get::<_, i64>(0),
+    ).unwrap();
+
+    // An opaque token cannot drop or substitute the taken image payload, and a same-token
+    // delivery cannot replace the attachment-only rendered context with arbitrary text.
+    for (text, digest, images) in [
+        (context, wrong_digest, images.clone()),
+        (context, digest, Vec::new()),
+        (context, digest, vec!["img-2".to_string()]),
+        ("substituted payload", digest, images.clone()),
+    ] {
+        assert_eq!(
+            promote_webview_taken_entry(&store, "p158a-target", &taken.id, text, digest, &images).unwrap_err().as_str(),
+            MISSING_TAKEN_RECEIPT,
+        );
+        assert_eq!(status(), "queued");
+        assert_eq!(owners(), 1);
+        assert_eq!(tracked_request("p158a-target", &request), TrackedRequest::Absent);
+    }
+    assert_eq!(
+        promote_webview_taken_entry(&store, "p158a-target", &taken.id, context, digest, &images).unwrap(),
+        Some(request.clone()),
+    );
+    assert_eq!(status(), "in_progress");
+    assert_eq!(owners(), 0);
+    assert_eq!(tracked_request("p158a-target", &request), TrackedRequest::Matching);
+    assert!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
+    forget("p158a-target", &request);
+    crate::turn_origin::forget_session("p158a-target");
+}
+
+#[test]
+fn nested_stop_rollback_preserves_running_failover_and_delivery_count() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let target = format!("p158b-target-{}", crate::storage::id());
+    let request = Running::Message(format!("p158b-request-{}", crate::storage::id()));
+    let project = format!("p158b-project-{}", crate::storage::id());
+    store.db.execute("INSERT INTO projects(id,name,path) VALUES(?1,'Project','/p158b')", [project.as_str()]).unwrap();
+    store.db.execute(
+        "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+         VALUES(?1,?2,'Target','claude','default','ask','idle',1,1)",
+        rusqlite::params![target, project],
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+         VALUES(?1,'Source',?2,'claude','default','ask',1,1),
+               (?3,'Target',?2,'claude','default','ask',1,1)",
+        rusqlite::params![format!("p158b-source-bot-{}", crate::storage::id()), project, format!("p158b-target-bot-{}", crate::storage::id())],
+    ).unwrap();
+    let bots: (String, String) = store.db.query_row(
+        "SELECT id, (SELECT id FROM bots WHERE name='Target' AND project_id=?1) FROM bots WHERE name='Source' AND project_id=?1",
+        [project.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let request_id = match &request { Running::Message(id) | Running::Delivery(id) => id.clone() };
+    store.db.execute(
+        "INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+         source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?4,'desktop','desktop','nested stop work','queued',1,1,1)",
+        rusqlite::params![request_id, bots.0, bots.1, target],
+    ).unwrap();
+    promote_owned(&store, &target, &request).unwrap();
+    let queued = message_queue::insert(
+        &store, &target, "nested stop delivery", &serde_json::json!([]), crate::turn_origin::Origin::Attended,
+    ).unwrap();
+    super::super::failover::remember_images(&target, &["img-1".to_string()]);
+    let status = || store.db.query_row(
+        "SELECT status FROM bot_messages WHERE id=?1", [request_id.as_str()], |row| row.get::<_, String>(0),
+    ).unwrap();
+
+    assert_eq!(status(), "in_progress");
+    assert_eq!(tracked_request(&target, &request), TrackedRequest::Matching);
+    assert_eq!(super::super::failover::remembered_images(&target), Some(vec!["img-1".to_string()]));
+
+    let error = store.in_transaction_immediate(|| {
+        let mut stop_sessions = HashSet::new();
+        let mut cancelled_holds = false;
+        stop_matching_request(&store, &target, &request, true, &HashSet::new(), &mut stop_sessions, &mut cancelled_holds)?;
+        assert!(cancelled_holds && stop_sessions.is_empty());
+        store.db.execute("UPDATE bot_messages SET status='stopped' WHERE id=?1", [request_id.as_str()]).map_err(|e| e.to_string())?;
+        message_queue::remove_delivered(&store, &queued.id)?;
+        assert_eq!(tracked_request(&target, &request), TrackedRequest::Matching, "nested forget waits for the outer commit");
+        assert_eq!(super::super::failover::remembered_images(&target), Some(vec!["img-1".to_string()]), "nested failover cancel waits");
+        assert_eq!(message_queue::deliveries(&target), 0, "nested delivery count waits");
+        Err::<(), String>("force outer rollback".into())
+    }).unwrap_err();
+    assert_eq!(error, "force outer rollback");
+    assert_eq!(status(), "in_progress");
+    assert_eq!(message_queue::list(&store, Some(target.as_str())).unwrap().len(), 1);
+    assert_eq!(message_queue::deliveries(&target), 0);
+    assert_eq!(tracked_request(&target, &request), TrackedRequest::Matching);
+    assert_eq!(super::super::failover::remembered_images(&target), Some(vec!["img-1".to_string()]));
+
+    let (stop_sessions, cancelled_holds) = store.in_transaction_immediate(|| {
+        let mut stop_sessions = HashSet::new();
+        let mut cancelled_holds = false;
+        stop_matching_request(&store, &target, &request, true, &HashSet::new(), &mut stop_sessions, &mut cancelled_holds)?;
+        store.db.execute("UPDATE bot_messages SET status='stopped' WHERE id=?1", [request_id.as_str()]).map_err(|e| e.to_string())?;
+        message_queue::remove_delivered(&store, &queued.id)?;
+        Ok::<_, String>((stop_sessions, cancelled_holds))
+    }).unwrap();
+    assert!(cancelled_holds && stop_sessions.is_empty());
+    assert_eq!(status(), "stopped");
+    assert!(message_queue::list(&store, Some(target.as_str())).unwrap().is_empty());
+    assert_eq!(message_queue::deliveries(&target), 1);
+    assert_eq!(tracked_request(&target, &request), TrackedRequest::Absent);
+    assert_eq!(super::super::failover::remembered_images(&target), None);
     crate::turn_origin::forget_session(&target);
 }
 

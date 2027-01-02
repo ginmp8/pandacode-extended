@@ -260,13 +260,14 @@ pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
     let session = entry.session_id.clone();
     store.after_commit(move || record_deliveries(&session, 1));
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
-    turn_origin::mark_taken_payload(
-        &entry.id,
-        &entry.session_id,
-        digest,
-        turn_origin::Origin::from_unattended(entry.unattended),
-        &entry.text,
-    );
+    let origin = turn_origin::Origin::from_unattended(entry.unattended);
+    let (entry_id, entry_session, text, attachments) =
+        (entry.id.clone(), entry.session_id.clone(), entry.text.clone(), entry.attachments.clone());
+    // The receipt is an in-memory effect of the committed take: a rolled-back outer
+    // transaction must not leave a receipt for a row that is still queued.
+    store.after_commit(move || {
+        turn_origin::mark_taken_payload(&entry_id, &entry_session, digest, origin, &text, &attachments);
+    });
     Ok(entry)
 }
 

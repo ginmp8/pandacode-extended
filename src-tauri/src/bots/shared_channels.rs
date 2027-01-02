@@ -1431,8 +1431,7 @@ async fn cancel_channel_handover(
                     stop_session = true;
                 } else {
                     store.set_resume_at_reset(session_id, false)?;
-                    forget(session_id, &request);
-                    super::failover::cancel(session_id);
+                    forget_request_after_commit(&store, session_id, &request);
                     cancelled_hold = true;
                 }
             }
@@ -1529,8 +1528,7 @@ async fn cancel_direct_handover(
                     stop_session = true;
                 } else {
                     store.set_resume_at_reset(session_id, false)?;
-                    forget(session_id, &request);
-                    super::failover::cancel(session_id);
+                    forget_request_after_commit(&store, session_id, &request);
                     cancelled_hold = true;
                 }
             }
@@ -2379,6 +2377,14 @@ fn request_is_active(session_id: &str, request: &Running, durable_in_progress: b
     }
 }
 
+fn forget_request_after_commit(store: &Store, session_id: &str, request: &Running) {
+    let (session_id, request) = (session_id.to_owned(), request.clone());
+    store.after_commit(move || {
+        forget(&session_id, &request);
+        super::failover::cancel(&session_id);
+    });
+}
+
 fn stop_matching_request(
     store: &Store, session_id: &str, request: &Running, durable_in_progress: bool,
     running: &HashSet<String>, stop_sessions: &mut HashSet<String>, cancelled_holds: &mut bool,
@@ -2388,8 +2394,7 @@ fn stop_matching_request(
         stop_sessions.insert(session_id.to_owned());
     } else {
         store.set_resume_at_reset(session_id, false)?;
-        forget(session_id, request);
-        super::failover::cancel(session_id);
+        forget_request_after_commit(store, session_id, request);
         *cancelled_holds = true;
     }
     Ok(())
@@ -2432,12 +2437,13 @@ pub(crate) fn promote_owned(store: &Store, session_id: &str, request: &Running) 
     Ok(request.clone())
 }
 
-fn promote_queued_entry_in_tx(
+fn promote_queued_entry_with_receipt(
     store: &Store,
     session_id: &str,
     queue_message_id: &str,
     text: &str,
     digest: crate::turn_origin::Digest,
+    webview_images: Option<&[String]>,
 ) -> Result<Option<Running>> {
     // Validate the exact owner binding, absence from the live queue and native take receipt
     // before changing either the request row or its consumed sidecar.
@@ -2447,7 +2453,15 @@ fn promote_queued_entry_in_tx(
         .and_then(|mut statement| statement.query_row([queue_message_id], |row| row.get(0)))
         .map_err(|e| e.to_string())?;
     if still_queued { return Err(STILL_QUEUED_ENTRY.into()); }
-    if !crate::turn_origin::taken_receipt_matches(session_id, queue_message_id, digest, text) {
+    let receipt_matches = match webview_images {
+        Some(images) => crate::turn_origin::taken_receipt_matches(
+            session_id, queue_message_id, digest, text, images,
+        ),
+        None => crate::turn_origin::native_taken_receipt_matches(
+            session_id, queue_message_id, digest, text,
+        ),
+    };
+    if !receipt_matches {
         return Err(MISSING_TAKEN_RECEIPT.into());
     }
     let Some(request) = owner else { return Ok(None); };
@@ -2456,20 +2470,16 @@ fn promote_queued_entry_in_tx(
     Ok(Some(request))
 }
 
-/// Promote the exact request bound to a webview-delivered taken queue entry. The caller's
-/// payload digest must match the native `queue_take` receipt; still-queued, replayed,
-/// substituted and ambiguous entries fail without mutating the request or sidecar.
-/// Missing binding is not inferred from text: ordinary queue work validates its receipt and
-/// promotes nothing.
-pub(crate) fn promote_queued_entry(
+fn promote_with_receipt(
     store: &Store,
     session_id: &str,
     queue_message_id: &str,
     text: &str,
     digest: crate::turn_origin::Digest,
+    webview_images: Option<&[String]>,
 ) -> Result<Option<Running>> {
     let promoted = store.in_transaction_immediate(|| {
-        promote_queued_entry_in_tx(store, session_id, queue_message_id, text, digest)
+        promote_queued_entry_with_receipt(store, session_id, queue_message_id, text, digest, webview_images)
     })?;
     let id = queue_message_id.to_owned();
     store.after_commit(move || crate::turn_origin::mark_promoted(&id));
@@ -2481,16 +2491,44 @@ pub(crate) fn promote_queued_entry(
     Ok(promoted)
 }
 
+/// Promote the exact request bound to a webview-delivered taken queue entry. The caller's
+/// payload digest, delivered text and image ids must match the native `queue_take` receipt
+/// including its exact taken payload; still-queued, replayed, substituted and ambiguous entries
+/// fail without mutating the request or sidecar. Missing binding is not inferred from text:
+/// ordinary queue work validates its receipt and promotes nothing.
+pub(crate) fn promote_webview_taken_entry(
+    store: &Store,
+    session_id: &str,
+    queue_message_id: &str,
+    text: &str,
+    digest: crate::turn_origin::Digest,
+    image_ids: &[String],
+) -> Result<Option<Running>> {
+    promote_with_receipt(store, session_id, queue_message_id, text, digest, Some(image_ids))
+}
+
+/// No-image webview-fixture promotion helper kept for existing queue ownership tests.
+#[cfg(test)]
+pub(crate) fn promote_queued_entry(
+    store: &Store,
+    session_id: &str,
+    queue_message_id: &str,
+    text: &str,
+    digest: crate::turn_origin::Digest,
+) -> Result<Option<Running>> {
+    promote_with_receipt(store, session_id, queue_message_id, text, digest, Some(&[]))
+}
+
 /// Native gateway internal take: the caller owns the exact `QueuedMessage` returned by
 /// `message_queue::take`, so its payload digest is derived natively rather than supplied by
-/// the webview. It still requires the matching take receipt recorded by that take.
+/// the webview. It still requires the matching exact take receipt recorded by that take.
 pub(crate) fn promote_native_taken_entry(
     store: &Store,
     session_id: &str,
     entry: &message_queue::QueuedMessage,
 ) -> Result<Option<Running>> {
     let digest = crate::turn_origin::entry_digest(&entry.text, &entry.attachments);
-    promote_queued_entry(store, session_id, &entry.id, &entry.text, digest)
+    promote_with_receipt(store, session_id, &entry.id, &entry.text, digest, None)
 }
 
 /// Undo a promoted request that did not launch, restoring its queue owner row when the queue

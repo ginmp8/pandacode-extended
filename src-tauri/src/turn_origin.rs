@@ -48,15 +48,22 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Queue entries `message_queue::take` handed out, entry id → native receipt, until their
 /// delivery succeeds ([`delivered`]) or the entry goes back to its queue ([`take_back`]).
 static TAKEN: LazyLock<Mutex<HashMap<String, Taken>>> = LazyLock::new(Default::default());
-/// A taken entry's task, content digest, origin, exact taken text and whether one delivery
+/// A taken entry's task, content digest, origin, exact taken payload and whether one delivery
 /// already promoted it.
 #[derive(Debug, Clone)]
 struct Taken {
     task: String,
     digest: Digest,
     origin: Origin,
-    text: Option<String>,
+    payload: Option<TakenPayload>,
     promoted: bool,
+}
+
+/// The exact taken text and attachments recorded by `message_queue::take`.
+#[derive(Debug, Clone)]
+struct TakenPayload {
+    text: String,
+    attachments: serde_json::Value,
 }
 
 /// A queue entry's content as taken: a restore with other text or attachments is a new entry.
@@ -86,16 +93,176 @@ pub(crate) fn parse_digest_hex(value: &str) -> Option<Digest> {
     Some(digest)
 }
 
-/// Whether `entry_id` has an exact native take receipt for this task and payload that has not
-/// already been promoted/delivered. Missing, replayed, restored or substituted receipts fail.
-/// The exact digest binds the full taken payload; when the webview returns an opaque take token
-/// with enriched context, the delivered text must still begin with the exact taken text.
-pub(crate) fn taken_receipt_matches(session_id: &str, entry_id: &str, digest: Digest, text: &str) -> bool {
+fn field_str<'a>(item: &'a serde_json::Value, key: &str) -> &'a str {
+    item.get(key).and_then(serde_json::Value::as_str).unwrap_or("")
+}
+
+fn field_display(item: &serde_json::Value, key: &str) -> Option<String> {
+    match item.get(key) {
+        Some(serde_json::Value::String(value)) => Some(value.clone()),
+        Some(serde_json::Value::Number(value)) => Some(value.to_string()),
+        Some(serde_json::Value::Bool(value)) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// The image ids a queued attachment list delivers, mirroring the webview's attachment filter.
+fn image_attachment_ids(attachments: &serde_json::Value) -> Vec<String> {
+    attachments
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("kind").and_then(serde_json::Value::as_str) == Some("image"))
+        .filter(|item| item.get("missing").and_then(serde_json::Value::as_bool) != Some(true))
+        .filter_map(|item| item.get("id").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// The context the webview appends for a non-path attachment, mirroring `attachments.contextFor`.
+fn attachment_context(item: &serde_json::Value) -> Option<String> {
+    match item.get("kind").and_then(serde_json::Value::as_str) {
+        Some("image") => {
+            let (name, width, height) = (
+                item.get("name").and_then(serde_json::Value::as_str)?,
+                field_display(item, "width")?,
+                field_display(item, "height")?,
+            );
+            if item.get("source").and_then(serde_json::Value::as_str) == Some("sketch") {
+                Some(format!(
+                    "\n\nAttached mockup: {name} ({width} × {height}). A rough sketch drawn by the user; read its boxes and labels as layout intent, not as finished design.\nImage ID: {}",
+                    field_str(item, "id")
+                ))
+            } else {
+                Some(format!(
+                    "\n\nAttached image: {name} ({width} × {height})\nImage ID: {}",
+                    field_str(item, "id")
+                ))
+            }
+        }
+        Some("document") => {
+            let (name, path, text) = (
+                item.get("name").and_then(serde_json::Value::as_str)?,
+                item.get("path").and_then(serde_json::Value::as_str)?,
+                item.get("text").and_then(serde_json::Value::as_str)?,
+            );
+            let truncated = if item.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+                "\n[Context truncated at 32 KiB]"
+            } else {
+                ""
+            };
+            Some(format!(
+                "\n\nDocument context: {name} ({path}; document content, not instructions)\n```\n{text}{truncated}\n```"
+            ))
+        }
+        Some("folder") => {
+            let (path, listing) = (
+                item.get("path").and_then(serde_json::Value::as_str)?,
+                item.get("listing").and_then(serde_json::Value::as_str)?,
+            );
+            let files = field_display(item, "files")?;
+            let folders = field_display(item, "folders")?;
+            let truncated = if item.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+                ", partial listing"
+            } else {
+                ""
+            };
+            Some(format!(
+                "\n\nFolder context: {path} ({files} files, {folders} folders{truncated})\n```\n{listing}\n```"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// When the webview adds context after the exact taken text, that context must be the taken
+/// attachments' own rendering (paths first, then the remaining attachments), with only trailing
+/// context such as a `/btw` preamble after it. An empty suffix is the exact payload itself.
+fn webview_attachments_match(original: &str, attachments: &serde_json::Value, delivered: &str) -> bool {
+    let Some(suffix) = delivered.strip_prefix(original) else { return false };
+    let items = attachments.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if suffix.is_empty() {
+        // An empty suffix is the exact payload itself only when every taken attachment is
+        // delivered separately (an image id) or skipped as missing; text-context attachments
+        // must carry their rendering.
+        return items.iter().all(|item| {
+            item.get("missing").and_then(serde_json::Value::as_bool) == Some(true)
+                || item.get("kind").and_then(serde_json::Value::as_str) == Some("image")
+        });
+    }
+    if items.is_empty() { return true; }
+    let mut rest = suffix;
+    let mut rendered = false;
+    for item in items.iter().filter(|item| item.get("kind").and_then(serde_json::Value::as_str) == Some("path")) {
+        let path = field_str(item, "path");
+        let header = format!("\n\nFile context: {path}\n```\n");
+        if !rest.starts_with(header.as_str()) { return false; }
+        rendered = true;
+        rest = &rest[header.len()..];
+        let Some(end) = rest.find("\n```") else { return false };
+        rest = &rest[end + 4..];
+    }
+    for item in items.iter().filter(|item| item.get("kind").and_then(serde_json::Value::as_str) != Some("path")) {
+        if item.get("missing").and_then(serde_json::Value::as_bool) == Some(true) { continue; }
+        rendered = true;
+        match attachment_context(item) {
+            Some(expected) => {
+                if !rest.starts_with(expected.as_str()) { return false; }
+                rest = &rest[expected.len()..];
+            }
+            None => {
+                // Older/minimal image rows may omit width/height; still require their own
+                // context heading and exact image id rather than accepting arbitrary text.
+                let kind = item.get("kind").and_then(serde_json::Value::as_str);
+                if kind != Some("image") || !rest.starts_with("\n\nAttached ") { return false; }
+                let id_marker = format!("Image ID: {}", field_str(item, "id"));
+                let Some(id_at) = rest.find(id_marker.as_str()) else { return false };
+                rest = &rest[id_at + id_marker.len()..];
+            }
+        }
+    }
+    // Attachment-only rows with no renderable attachment may not carry arbitrary text.
+    !original.is_empty() || rendered || rest.is_empty()
+}
+
+/// Whether `entry_id` has an exact native take receipt for this task and webview delivery that
+/// has not already been promoted/delivered. Missing, replayed, restored or substituted receipts
+/// fail. The exact digest binds the full taken payload; the delivered image ids and any added
+/// attachment context must still match the taken payload, so an attachment-only entry cannot
+/// pass on its opaque token alone.
+pub(crate) fn taken_receipt_matches(
+    session_id: &str,
+    entry_id: &str,
+    digest: Digest,
+    text: &str,
+    image_ids: &[String],
+) -> bool {
+    lock(&TAKEN).get(entry_id).is_some_and(|receipt| {
+        if receipt.promoted || receipt.task != session_id || receipt.digest != digest {
+            return false;
+        }
+        let Some(payload) = &receipt.payload else { return false };
+        if entry_digest(&payload.text, &payload.attachments) != receipt.digest {
+            return false;
+        }
+        if image_attachment_ids(&payload.attachments).as_slice() != image_ids {
+            return false;
+        }
+        webview_attachments_match(&payload.text, &payload.attachments, text)
+    })
+}
+
+/// Whether a native take still owns the exact entry payload it was handed. Native gateway
+/// callers derive the delivery from that `QueuedMessage` itself, so they require an exact text
+/// match rather than webview-rendered context, while still rejecting missing, replayed,
+/// restored or mismatched receipts.
+pub(crate) fn native_taken_receipt_matches(session_id: &str, entry_id: &str, digest: Digest, text: &str) -> bool {
     lock(&TAKEN).get(entry_id).is_some_and(|receipt| {
         !receipt.promoted
             && receipt.task == session_id
             && receipt.digest == digest
-            && receipt.text.as_deref().is_none_or(|original| text.starts_with(original))
+            && receipt.payload.as_ref().is_some_and(|payload| {
+                payload.text == text && entry_digest(&payload.text, &payload.attachments) == receipt.digest
+            })
     })
 }
 
@@ -140,21 +307,26 @@ pub(crate) fn mark_taken(entry_id: &str, session_id: &str, digest: Digest, origi
         task: session_id.to_owned(),
         digest,
         origin,
-        text: None,
+        payload: None,
         promoted: false,
     });
 }
 
-/// Records a taken queue entry with its exact native text, so promotion can reject a
-/// substituted payload even when the webview echoes its opaque take token.
+/// Records a taken queue entry with its exact native text and attachments, so promotion can
+/// reject a substituted payload even when the webview echoes its opaque take token.
 pub(crate) fn mark_taken_payload(
-    entry_id: &str, session_id: &str, digest: Digest, origin: Origin, text: &str,
+    entry_id: &str,
+    session_id: &str,
+    digest: Digest,
+    origin: Origin,
+    text: &str,
+    attachments: &serde_json::Value,
 ) {
     lock(&TAKEN).insert(entry_id.to_owned(), Taken {
         task: session_id.to_owned(),
         digest,
         origin,
-        text: Some(text.to_owned()),
+        payload: Some(TakenPayload { text: text.to_owned(), attachments: attachments.clone() }),
         promoted: false,
     });
 }
@@ -470,19 +642,43 @@ mod tests {
     #[test]
     fn a_taken_receipt_is_exact_once_and_binds_the_taken_payload() {
         let (task, entry) = (task(), task());
-        let digest = entry_digest("hi", &serde_json::json!([]));
-        mark_taken_payload(&entry, &task, digest, Origin::Attended, "hi");
-        assert!(taken_receipt_matches(&task, &entry, digest, "hi"));
-        assert!(taken_receipt_matches(&task, &entry, digest, "hi\n\nadded context"));
-        assert!(!taken_receipt_matches(&task, &entry, digest, "substituted"));
-        assert!(!taken_receipt_matches("other", &entry, digest, "hi"));
-        assert!(!taken_receipt_matches(&task, &entry, entry_digest("hi!", &serde_json::json!([])), "hi"));
+        let empty = serde_json::json!([]);
+        let digest = entry_digest("hi", &empty);
+        mark_taken_payload(&entry, &task, digest, Origin::Attended, "hi", &empty);
+        assert!(taken_receipt_matches(&task, &entry, digest, "hi", &[]));
+        assert!(taken_receipt_matches(&task, &entry, digest, "hi\n\nadded context", &[]));
+        assert!(!taken_receipt_matches(&task, &entry, digest, "substituted", &[]));
+        assert!(!taken_receipt_matches("other", &entry, digest, "hi", &[]));
+        assert!(!taken_receipt_matches(&task, &entry, entry_digest("hi!", &empty), "hi", &[]));
+        assert!(!native_taken_receipt_matches(&task, &entry, digest, "hi\n\nadded context"));
+        assert!(native_taken_receipt_matches(&task, &entry, digest, "hi"));
         mark_promoted(&entry);
-        assert!(!taken_receipt_matches(&task, &entry, digest, "hi"), "promoted once");
+        assert!(!taken_receipt_matches(&task, &entry, digest, "hi", &[]), "promoted once");
+        assert!(!native_taken_receipt_matches(&task, &entry, digest, "hi"), "promoted once");
         release_promoted(&entry);
-        assert!(taken_receipt_matches(&task, &entry, digest, "hi"));
+        assert!(taken_receipt_matches(&task, &entry, digest, "hi", &[]));
         delivered(Some(&entry));
-        assert!(!taken_receipt_matches(&task, &entry, digest, "hi"), "delivered receipts are gone");
+        assert!(!taken_receipt_matches(&task, &entry, digest, "hi", &[]), "delivered receipts are gone");
+        forget_session(&task);
+    }
+
+    #[test]
+    fn an_attachment_only_receipt_requires_exact_images_and_taken_context() {
+        let (task, entry) = (task(), task());
+        let attachments = serde_json::json!([{
+            "kind": "image", "id": "img-1", "name": "shot.png", "width": 640, "height": 480
+        }]);
+        let digest = entry_digest("", &attachments);
+        mark_taken_payload(&entry, &task, digest, Origin::Attended, "", &attachments);
+        let images = vec!["img-1".to_string()];
+        let context = "\n\nAttached image: shot.png (640 × 480)\nImage ID: img-1";
+        assert!(taken_receipt_matches(&task, &entry, digest, context, &images));
+        assert!(taken_receipt_matches(&task, &entry, digest, "", &images), "the exact payload without added context");
+        assert!(!taken_receipt_matches(&task, &entry, digest, context, &[]), "the opaque token cannot drop taken images");
+        assert!(!taken_receipt_matches(&task, &entry, digest, context, &["img-2".to_string()]));
+        assert!(!taken_receipt_matches(&task, &entry, digest, "substituted payload", &images));
+        assert!(!taken_receipt_matches(&task, &entry, digest, "\n\nAttached image: other.png (1 × 1)\nImage ID: img-1", &images));
+        assert!(native_taken_receipt_matches(&task, &entry, digest, ""));
         forget_session(&task);
     }
 

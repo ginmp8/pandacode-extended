@@ -6613,7 +6613,9 @@ pub async fn architect_start(
     let origin = if from_task == Some(true) { Origin::Unattended } else { origin };
     let promoted = if let (Some(entry_id), Some(digest)) = (queue_entry_id.as_deref(), delivery_digest) {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        crate::bots::shared_channels::promote_queued_entry(&store, &session_id, entry_id, &text, digest)?
+        crate::bots::shared_channels::promote_webview_taken_entry(
+            &store, &session_id, entry_id, &text, digest, image_ids.as_deref().unwrap_or(&[]),
+        )?
     } else { None };
     let rollback_store = state.store.clone();
     if let Err(error) = architect_start_from(
@@ -10807,12 +10809,6 @@ fn wake_lead(
     // Folded text nobody here wrote (computer use off) keeps this turn unattended even if the
     // switch is on by the time it launches or the watchdog relaunches it.
     let unattended = entries.iter().any(|entry| entry.unattended);
-    if unattended {
-        // The folded text stays in the lead's transcript, so the whole team is unattended from
-        // here (workers it dispatches, later wakes, relaunches) until someone at this Mac gives
-        // it a new objective (`architect_start_from`).
-        crate::turn_origin::set_team(&team.session_id, Origin::Unattended);
-    }
     let prompt = if queue_changed {
         for entry in &entries {
             store.message(&team.session_id, "user", &entry.text)?;
@@ -10842,6 +10838,12 @@ fn wake_lead(
     };
     save(store, team)?;
     transaction.commit().map_err(|e| e.to_string())?;
+    if unattended {
+        // The folded text stays in the lead's transcript, so the whole team is unattended from
+        // here (workers it dispatches, later wakes, relaunches) until someone at this Mac gives
+        // it a new objective (`architect_start_from`).
+        crate::turn_origin::set_team(&team.session_id, Origin::Unattended);
+    }
     if queue_changed {
         message_queue::record_deliveries(&team.session_id, entries.len() as i64);
     }

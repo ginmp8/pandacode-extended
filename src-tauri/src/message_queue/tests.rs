@@ -709,8 +709,14 @@ fn nested_take_and_restore_delivery_counts_wait_for_the_outer_transaction() {
     assert_eq!(error, "force outer rollback");
     assert_eq!(get(&store, &entry.id).unwrap(), entry);
     assert_eq!(deliveries(&task), 0, "a rolled-back nested take leaves no delivery count");
+    let digest = crate::turn_origin::entry_digest(&entry.text, &entry.attachments);
+    assert!(
+        !crate::turn_origin::native_taken_receipt_matches(&task, &entry.id, digest, &entry.text),
+        "a rolled-back nested take leaves no native take receipt"
+    );
 
     let taken = take(&store, &entry.id).unwrap();
+    assert!(crate::turn_origin::native_taken_receipt_matches(&task, &taken.id, digest, &taken.text));
     assert_eq!(deliveries(&task), 1);
     let error = store.in_transaction_immediate(|| {
         restore(&store, &taken)?;

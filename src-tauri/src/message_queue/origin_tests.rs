@@ -207,27 +207,27 @@ fn webview_and_native_delivery_callers_validate_before_promote_and_launch() {
     let send = &launch[launch.find("pub(crate) async fn send_message(").unwrap()..];
     let send = &send[..send.find("\n    }\n}").unwrap()];
     let digest = send.find("taken_delivery_digest(").unwrap();
-    let promote = send.find("promote_queued_entry(").unwrap();
+    let promote = send.find("promote_webview_taken_entry(").unwrap();
     let launch_call = send.find("send_message_from(").unwrap();
     let rollback = send.find("rollback_promotion(").unwrap();
     let release = send.find("release_promoted(").unwrap();
     let delivered = send.find("crate::turn_origin::delivered(").unwrap();
     assert!(digest < promote && promote < launch_call && launch_call < rollback && rollback < release && release < delivered, "{send}");
-    assert!(send.contains("promote_queued_entry(&store, &session_id, entry_id, &text, digest)"));
+    assert!(send.contains("promote_webview_taken_entry(\n                &store, &session_id, entry_id, &text, digest, image_ids.as_deref().unwrap_or(&[]),\n            )"));
     assert!(!send.contains("promote_native_taken_entry"));
 
     let architect = include_str!("../architect.rs");
     let start = &architect[architect.find("pub async fn architect_start(").unwrap()..];
     let start = &start[..start.find("\n}\n").unwrap()];
     let digest = start.find("taken_delivery_digest(").unwrap();
-    let promote = start.find("promote_queued_entry(").unwrap();
+    let promote = start.find("promote_webview_taken_entry(").unwrap();
     let launch_call = start.find("architect_start_from(").unwrap();
     let rollback = start.find("rollback_promotion(").unwrap();
     let release = start.find("release_promoted(").unwrap();
     let delivered = start.find("crate::turn_origin::delivered(").unwrap();
     assert!(digest < promote && promote < launch_call && launch_call < rollback && rollback < release && release < delivered, "{start}");
     assert!(start.contains("queue_entry_digest: Option<String>"));
-    assert!(start.contains("promote_queued_entry(&store, &session_id, entry_id, &text, digest)"));
+    assert!(start.contains("promote_webview_taken_entry(\n            &store, &session_id, entry_id, &text, digest, image_ids.as_deref().unwrap_or(&[]),\n        )"));
     assert!(!start.contains("promote_native_taken_entry"));
 
     let gateway = include_str!("../bots/gateway.rs");
@@ -240,7 +240,7 @@ fn webview_and_native_delivery_callers_validate_before_promote_and_launch() {
     assert!(take < promote && promote < delivered && delivered < restore, "{taken}");
     assert!(!taken[..promote].contains("turn_origin::delivered"));
     assert!(gateway.contains("promote_native_taken_entry(&store, session_id, &entry)"));
-    assert!(!gateway.contains("shared_channels::promote_queued_entry("));
+    assert!(!gateway.contains("shared_channels::promote_queued_entry(") && !gateway.contains("promote_webview_taken_entry("));
 }
 
 /// With computer use off (the default, and in tests), admission marks no run: an unattended

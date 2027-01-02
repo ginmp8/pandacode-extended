@@ -73,6 +73,12 @@ pub(crate) fn upgrade(db: &rusqlite::Connection) -> Result<()> {
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queued_messages')",
         [], |row| row.get(0),
     ).map_err(|e| e.to_string())?;
+    db.execute(
+        "DELETE FROM extended_bot_queue_owners
+         WHERE (request_kind='message' AND request_id NOT IN (SELECT id FROM bot_messages))
+            OR (request_kind='delivery' AND request_id NOT IN (SELECT id FROM bot_shared_channel_deliveries))",
+        [],
+    ).map_err(|e| e.to_string())?;
     if has_queue {
         db.execute(
             "DELETE FROM extended_bot_queue_owners WHERE queue_message_id NOT IN

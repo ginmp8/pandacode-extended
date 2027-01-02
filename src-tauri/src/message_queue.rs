@@ -206,9 +206,28 @@ pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_js
     get(store, id)
 }
 
-pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
-    store.db.prepare_cached("DELETE FROM queued_messages WHERE id=?1").and_then(|mut delete| delete.execute([id])).map_err(|e| e.to_string())?;
+/// The bot ownership sidecar only exists after the bot schema upgrade; generic queue
+/// databases (and legacy rollouts) must keep working without it.
+fn prune_queue_owner(store: &Store, id: &str) -> Result<()> {
+    let present: bool = store.db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='extended_bot_queue_owners')")
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+        .map_err(|e| e.to_string())?;
+    if present {
+        store.db
+            .prepare_cached("DELETE FROM extended_bot_queue_owners WHERE queue_message_id=?1")
+            .and_then(|mut delete| delete.execute([id]))
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
+}
+
+pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
+    store.in_transaction_immediate(|| {
+        prune_queue_owner(store, id)?;
+        store.db.prepare_cached("DELETE FROM queued_messages WHERE id=?1").and_then(|mut delete| delete.execute([id])).map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 /// Reorders a task's queue to `ids`, which must name exactly its current entries.
@@ -312,6 +331,7 @@ pub(crate) fn withdraw(store: &Store, id: &str) -> Result<QueuedMessage> {
 /// [`take`] and this never both count.
 pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
     let session: Option<String> = store.in_transaction_immediate(|| {
+        prune_queue_owner(store, id)?;
         store
             .db
             .prepare_cached("DELETE FROM queued_messages WHERE id=?1 RETURNING session_id")

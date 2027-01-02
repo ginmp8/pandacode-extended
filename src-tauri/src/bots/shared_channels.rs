@@ -281,12 +281,23 @@ impl Running {
     }
 }
 
+const AMBIGUOUS_QUEUE_OWNERSHIP: &str =
+    "Queued bot work has ambiguous ownership and cannot be changed safely.";
+
+fn running_from_owner_columns(kind: &str, request_id: &str) -> Result<Running> {
+    match kind {
+        "message" => Ok(Running::Message(request_id.to_owned())),
+        "delivery" => Ok(Running::Delivery(request_id.to_owned())),
+        _ => Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()),
+    }
+}
+
 pub(crate) fn record_queue_owner(
     store: &Store, queue_message_id: &str, owner: &Running, session_id: &str,
 ) -> Result<()> {
     let (kind, request_id) = owner.owner_identity();
     store.db.execute(
-        "INSERT OR REPLACE INTO extended_bot_queue_owners
+        "INSERT INTO extended_bot_queue_owners
          (queue_message_id,request_kind,request_id,session_id,created_at)
          VALUES(?1,?2,?3,?4,?5)",
         params![queue_message_id, kind, request_id, session_id, crate::storage::now()],
@@ -294,11 +305,12 @@ pub(crate) fn record_queue_owner(
     Ok(())
 }
 
-fn forget_queue_owner(store: &Store, queue_message_id: &str) {
-    let _ = store.db.execute(
+fn forget_queue_owner(store: &Store, queue_message_id: &str) -> Result<()> {
+    store.db.execute(
         "DELETE FROM extended_bot_queue_owners WHERE queue_message_id=?1",
         [queue_message_id],
-    );
+    ).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Resolve queued entries by durable producer identity. Without an exact identity row a
@@ -330,9 +342,57 @@ fn owned_queue_entry_ids(
     };
     if !owned.is_empty() { return Ok(owned); }
     if queued.iter().any(|(_, content)| matches(content)) {
-        return Err("Queued bot work has ambiguous ownership and cannot be changed safely.".into());
+        return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into());
     }
     Ok(Vec::new())
+}
+
+/// Exact producer binding for one queue row. A missing binding is allowed only when the
+/// content cannot match any queued bot work; otherwise legacy ambiguity fails closed.
+pub(crate) fn queue_entry_owner(
+    store: &Store, session_id: &str, queue_message_id: &str, text: &str,
+) -> Result<Option<Running>> {
+    let row: Option<(String, String, String)> = store.db
+        .prepare_cached(
+            "SELECT request_kind,request_id,session_id FROM extended_bot_queue_owners
+             WHERE queue_message_id=?1",
+        )
+        .and_then(|mut statement| statement.query_row([queue_message_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        }).optional())
+        .map_err(|e| e.to_string())?;
+    if let Some((kind, request_id, owner_session)) = row {
+        if owner_session != session_id { return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()); }
+        return running_from_owner_columns(&kind, &request_id).map(Some);
+    }
+    let direct: Vec<(String, String)> = {
+        let mut statement = store.db
+            .prepare_cached("SELECT id,text FROM bot_messages WHERE target_session_id=?1 AND status='queued' ORDER BY created_at,id")
+            .map_err(|e| e.to_string())?;
+        let rows = statement.query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+    };
+    if direct.iter().any(|(_, body)| prompt_matches(text, "Message from ", body)) {
+        return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into());
+    }
+    let deliveries: Vec<(String, String, String)> = {
+        let mut statement = store.db
+            .prepare_cached(
+                "SELECT d.id,c.name,m.text FROM bot_shared_channel_deliveries d
+                 JOIN bot_shared_channel_messages m ON m.id=d.message_id
+                 JOIN bot_shared_channels c ON c.id=d.channel_id
+                 WHERE d.session_id=?1 AND d.status='queued' ORDER BY d.created_at,d.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = statement.query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+    };
+    if deliveries.iter().any(|(_, name, body)| prompt_matches(text, &format!("Work requested in #{name}:"), body)) {
+        return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into());
+    }
+    Ok(None)
 }
 
 const AMBIGUOUS_COUNCIL_SESSION: &str =
@@ -480,9 +540,9 @@ pub(crate) fn delete_permanently(store: &Store, id: &str) -> Result<()> {
             owned_queue.extend(ids);
         }
         for queued_id in &owned_queue {
+            forget_queue_owner(store, queued_id)?;
             store.db.execute("DELETE FROM queued_messages WHERE id=?1", [queued_id])
                 .map_err(|e| e.to_string())?;
-            forget_queue_owner(store, queued_id);
         }
         let direct_cleanup = format!("{CHANNEL_DIRECT_CLOSURE_CTE}
             DELETE FROM extended_bot_direct_routes WHERE message_id IN (SELECT message_id FROM linked)");
@@ -1038,20 +1098,37 @@ fn reconcile_queued_deliveries(store: &Store) -> Result<Vec<String>> {
         collect_recovery_rows(rows, &rollback, &mut session_errors)?
     };
     for (id, session_id, name, text) in queued {
-        let queue = match message_queue::list(store, Some(&session_id)) {
-            Ok(queue) => queue,
-            // list returns strings. Only rusqlite row-decoding errors are safe to skip.
-            Err(error) if !rollback.rolled_back()
-                && (error.starts_with("Invalid column type ")
-                    || error.starts_with("Conversion error from type ")) =>
-            {
-                session_errors.push(error);
-                continue;
-            }
-            Err(error) => return Err(error),
+        let bound: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM extended_bot_queue_owners
+             WHERE request_kind='delivery' AND request_id=?1 AND session_id=?2)",
+            params![id, session_id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        let present = if bound {
+            store.db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM extended_bot_queue_owners o
+                    JOIN queued_messages q ON q.id=o.queue_message_id AND q.session_id=o.session_id
+                    WHERE o.request_kind='delivery' AND o.request_id=?1 AND o.session_id=?2
+                )",
+                params![id, session_id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?
+        } else {
+            let queue = match message_queue::list(store, Some(&session_id)) {
+                Ok(queue) => queue,
+                // list returns strings. Only rusqlite row-decoding errors are safe to skip.
+                Err(error) if !rollback.rolled_back()
+                    && (error.starts_with("Invalid column type ")
+                        || error.starts_with("Conversion error from type ")) =>
+                {
+                    session_errors.push(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let prefix = format!("Work requested in #{name}:");
+            queue.iter().any(|item| prompt_matches(&item.text, &prefix, &text))
         };
-        let prefix = format!("Work requested in #{name}:");
-        if !queue.iter().any(|item| prompt_matches(&item.text, &prefix, &text)) {
+        if !present {
             store.db.prepare_cached("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1").and_then(|mut statement| statement.execute(params![id,crate::storage::now()])).map_err(|e| e.to_string())?;
         }
     }
@@ -1303,32 +1380,43 @@ async fn cancel_channel_handover(
     let state = app.state::<AppState>();
     let prefix = format!("Work requested in #{channel_name}:");
     let running = state.agents.lock().map_err(|e| e.to_string())?.contains_key(session_id);
+    let request = Running::Delivery(delivery_id.to_owned());
     let (stop_session, cancelled_hold) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let queued_ids = owned_queue_entry_ids(
-            &store, &Running::Delivery(delivery_id.to_owned()), session_id,
-            |content| prompt_matches(content, &prefix, text),
-        )?;
-        for queued_id in queued_ids {
-            let _ = message_queue::remove_delivered(&store, &queued_id);
-            forget_queue_owner(&store, &queued_id);
-        }
-        let latest: Option<String> = store.db
-            .query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1",
-                [session_id], |row| row.get(0))
-            .optional().map_err(|e| e.to_string())?;
-        if latest.as_deref().is_some_and(|content| prompt_matches(content, &prefix, text)) {
-            if running {
-                (true, false)
-            } else {
-                forget(session_id, &Running::Delivery(delivery_id.to_owned()));
-                super::failover::cancel(session_id);
-                store.set_resume_at_reset(session_id, false)?;
-                (false, true)
+        let (mut stop_session, mut cancelled_hold) = (false, false);
+        store.in_transaction_immediate(|| {
+            let durable: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries
+                 WHERE id=?1 AND session_id=?2 AND status='in_progress')",
+                params![delivery_id, session_id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            let queued_ids = owned_queue_entry_ids(
+                &store, &request, session_id,
+                |content| prompt_matches(content, &prefix, text),
+            )?;
+            for queued_id in queued_ids {
+                forget_queue_owner(&store, &queued_id)?;
+                message_queue::remove_delivered(&store, &queued_id)?;
             }
-        } else { (false, false) }
+            if request_is_active(session_id, &request, durable) {
+                if running {
+                    stop_session = true;
+                } else {
+                    store.set_resume_at_reset(session_id, false)?;
+                    forget(session_id, &request);
+                    super::failover::cancel(session_id);
+                    cancelled_hold = true;
+                }
+            }
+            Ok(())
+        })?;
+        (stop_session, cancelled_hold)
     };
-    if stop_session { let _ = crate::stop_session(app.clone(), app.state::<AppState>(), session_id.to_owned()).await; }
+    if stop_session {
+        if let Err(error) = crate::stop_session(app.clone(), app.state::<AppState>(), session_id.to_owned()).await {
+            eprintln!("Could not stop channel hand-over session {session_id}: {error}");
+        }
+    }
     if cancelled_hold { let _ = app.emit("bot-messages-changed", ()); let _ = app.emit("sessions-changed", ()); }
     Ok(())
 }
@@ -1390,32 +1478,43 @@ async fn cancel_direct_handover(
 ) -> Result<()> {
     let state = app.state::<AppState>();
     let running = state.agents.lock().map_err(|e| e.to_string())?.contains_key(session_id);
+    let request = Running::Message(id.to_owned());
     let (stop_session, cancelled_hold) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let queued_ids = owned_queue_entry_ids(
-            &store, &Running::Message(id.to_owned()), session_id,
-            |content| direct_prompt_matches(content, source_name, text),
-        )?;
-        for queued_id in queued_ids {
-            let _ = message_queue::remove_delivered(&store, &queued_id);
-            forget_queue_owner(&store, &queued_id);
-        }
-        let latest: Option<String> = store.db
-            .query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1",
-                [session_id], |row| row.get(0))
-            .optional().map_err(|e| e.to_string())?;
-        if latest.as_deref().is_some_and(|content| direct_prompt_matches(content, source_name, text)) {
-            if running {
-                (true, false)
-            } else {
-                forget(session_id, &Running::Message(id.to_owned()));
-                super::failover::cancel(session_id);
-                store.set_resume_at_reset(session_id, false)?;
-                (false, true)
+        let (mut stop_session, mut cancelled_hold) = (false, false);
+        store.in_transaction_immediate(|| {
+            let durable: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_messages
+                 WHERE id=?1 AND target_session_id=?2 AND status='in_progress')",
+                params![id, session_id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            let queued_ids = owned_queue_entry_ids(
+                &store, &request, session_id,
+                |content| direct_prompt_matches(content, source_name, text),
+            )?;
+            for queued_id in queued_ids {
+                forget_queue_owner(&store, &queued_id)?;
+                message_queue::remove_delivered(&store, &queued_id)?;
             }
-        } else { (false, false) }
+            if request_is_active(session_id, &request, durable) {
+                if running {
+                    stop_session = true;
+                } else {
+                    store.set_resume_at_reset(session_id, false)?;
+                    forget(session_id, &request);
+                    super::failover::cancel(session_id);
+                    cancelled_hold = true;
+                }
+            }
+            Ok(())
+        })?;
+        (stop_session, cancelled_hold)
     };
-    if stop_session { let _ = crate::stop_session(app.clone(), app.state::<AppState>(), session_id.to_owned()).await; }
+    if stop_session {
+        if let Err(error) = crate::stop_session(app.clone(), app.state::<AppState>(), session_id.to_owned()).await {
+            eprintln!("Could not stop direct hand-over session {session_id}: {error}");
+        }
+    }
     if cancelled_hold { let _ = app.emit("bot-messages-changed", ()); let _ = app.emit("sessions-changed", ()); }
     Ok(())
 }
@@ -1848,14 +1947,6 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         if callback { collaboration::finish_delivery(app, &delivery_id, reply).await; }
         publish_post_acceptance_issue(app, &delivery_id).await;
     }
-    // The window may have sent the next queued entry itself; credit it to its request.
-    let running=state.agents.lock().map(|agents|agents.contains_key(session_id)).unwrap_or(false);
-    if running {
-        if let Ok(store)=state.store.lock() {
-            let current:Option<String>=store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1",[session_id],|r|r.get(0)).optional().ok().flatten();
-            if let Some(current)=current { promote_taken(&store,session_id,&current); }
-        }
-    }
     let _=app.emit("bot-messages-changed",());
 }
 
@@ -2031,31 +2122,21 @@ fn stop_channel_direct_work_in_store(
                     |content| direct_prompt_matches(content, &source_name, &text),
                 )?
             } else { Vec::new() };
-            planned.push((id, session_id, source_name, text, status, queued_ids));
+            planned.push((id, session_id, status, queued_ids));
         }
         let mut stop_sessions = HashSet::new();
         let mut cancelled_holds = false;
         let mut stopped_any = false;
-        for (id, session_id, source_name, text, status, queued_ids) in planned {
+        for (id, session_id, status, queued_ids) in planned {
             for queued_id in queued_ids {
-                let _ = message_queue::remove_delivered(store, &queued_id);
-                forget_queue_owner(store, &queued_id);
+                forget_queue_owner(store, &queued_id)?;
+                message_queue::remove_delivered(store, &queued_id)?;
             }
             if status != "queued" {
-                let latest: Option<String> = store.db
-                    .query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1",
-                        [session_id.as_str()], |row| row.get(0))
-                    .optional().map_err(|e| e.to_string())?;
-                if latest.as_deref().is_some_and(|content| direct_prompt_matches(content, &source_name, &text)) {
-                    if running.contains(&session_id) {
-                        stop_sessions.insert(session_id.clone());
-                    } else {
-                        forget(&session_id, &Running::Message(id.clone()));
-                        super::failover::cancel(&session_id);
-                        store.set_resume_at_reset(&session_id, false)?;
-                        cancelled_holds = true;
-                    }
-                }
+                stop_matching_request(
+                    store, &session_id, &Running::Message(id.clone()),
+                    status == "in_progress", running, &mut stop_sessions, &mut cancelled_holds,
+                )?;
             }
             let changed = store.db.execute(
                 "UPDATE bot_messages SET status='stopped',updated_at=?2 WHERE id=?1 AND status IN ('queued','in_progress')",
@@ -2146,64 +2227,52 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
         let running: HashSet<String> = state.agents.lock().map_err(|e|e.to_string())?.keys().cloned().collect();
         let store=state.store.lock().map_err(|e|e.to_string())?;
         let channel=shared_channel(&store,channel_id)?;
-        let deliveries: Vec<(String,String,String,String,String,String)> = {
-            let mut statement=store.db.prepare("SELECT d.id,d.message_id,d.session_id,d.status,m.text,d.bot_id FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id WHERE d.channel_id=?1 AND d.status IN ('queued','in_progress') ORDER BY d.created_at,d.id").map_err(|e|e.to_string())?;
-            let rows=statement.query_map([channel_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|e|e.to_string())?;
-            rows.collect::<rusqlite::Result<_>>().map_err(|e|e.to_string())?
-        };
-        let assignment_prefix=format!("Work requested in #{}:",channel.name);
-        let mut planned=Vec::new();
-        for (delivery_id,message_id,session_id,status,text,bot_id) in deliveries {
-            if bots.is_some_and(|bots| !bots.contains(&bot_id)) { continue; }
-            let queued_ids = if status == "queued" {
-                owned_queue_entry_ids(&store,&Running::Delivery(delivery_id.clone()),&session_id,
-                    |content| prompt_matches(content,&assignment_prefix,&text))?
-            } else { Vec::new() };
-            planned.push((delivery_id,message_id,session_id,status,text,queued_ids));
-        }
-        let mut stop_sessions=HashSet::new();
-        let mut stopped_deliveries=Vec::new();
-        let mut stopped_messages=HashSet::new();
-        for (delivery_id,message_id,session_id,status,text,queued_ids) in planned {
-            for queued_id in queued_ids {
-                let _=message_queue::remove_delivered(&store,&queued_id);
-                forget_queue_owner(&store,&queued_id);
+        store.in_transaction_immediate(|| {
+            let deliveries: Vec<(String,String,String,String,String,String)> = {
+                let mut statement=store.db.prepare("SELECT d.id,d.message_id,d.session_id,d.status,m.text,d.bot_id FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id WHERE d.channel_id=?1 AND d.status IN ('queued','in_progress') ORDER BY d.created_at,d.id").map_err(|e|e.to_string())?;
+                let rows=statement.query_map([channel_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|e|e.to_string())?;
+                rows.collect::<rusqlite::Result<_>>().map_err(|e|e.to_string())?
+            };
+            let assignment_prefix=format!("Work requested in #{}:",channel.name);
+            let mut planned=Vec::new();
+            for (delivery_id,message_id,session_id,status,text,bot_id) in deliveries {
+                if bots.is_some_and(|bots| !bots.contains(&bot_id)) { continue; }
+                let queued_ids = if status == "queued" {
+                    owned_queue_entry_ids(&store,&Running::Delivery(delivery_id.clone()),&session_id,
+                        |content| prompt_matches(content,&assignment_prefix,&text))?
+                } else { Vec::new() };
+                planned.push((delivery_id,message_id,session_id,status,queued_ids));
             }
-            if status == "in_progress" {
-                let latest: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [&session_id], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
-                if latest.as_deref().is_some_and(|content| prompt_matches(content,&assignment_prefix,&text)) {
-                    if running.contains(&session_id) {
-                        stop_sessions.insert(session_id.clone());
-                    } else {
-                        // Held by failover: no run will end for it, so drop the hold and its card.
-                        forget(&session_id,&Running::Delivery(delivery_id.clone()));
-                        super::failover::cancel(&session_id);
-                        store.set_resume_at_reset(&session_id,false)?;
-                        cancelled_holds=true;
-                    }
+            let mut stop_sessions=HashSet::new();
+            let mut stopped_deliveries=Vec::new();
+            let mut stopped_messages=HashSet::new();
+            for (delivery_id,message_id,session_id,status,queued_ids) in planned {
+                for queued_id in queued_ids {
+                    forget_queue_owner(&store,&queued_id)?;
+                    message_queue::remove_delivered(&store,&queued_id)?;
                 }
+                if status == "in_progress" {
+                    stop_matching_request(
+                        &store, &session_id, &Running::Delivery(delivery_id.clone()),
+                        true, &running, &mut stop_sessions, &mut cancelled_holds,
+                    )?;
+                }
+                store.db.execute("UPDATE bot_shared_channel_deliveries SET status='stopped',updated_at=?2 WHERE id=?1",params![delivery_id,crate::storage::now()]).map_err(|e|e.to_string())?;
+                stopped_messages.insert(message_id);
+                stopped_deliveries.push(delivery_id);
             }
-            store.db.execute("UPDATE bot_shared_channel_deliveries SET status='stopped',updated_at=?2 WHERE id=?1",params![delivery_id,crate::storage::now()]).map_err(|e|e.to_string())?;
-            stopped_messages.insert(message_id);
-            stopped_deliveries.push(delivery_id);
-        }
-        for message_id in &stopped_messages { update_message_status(&store,message_id)?; }
-        (stop_sessions, stopped_deliveries)
+            for message_id in &stopped_messages { update_message_status(&store,message_id)?; }
+            Ok((stop_sessions, stopped_deliveries))
+        })
     };
-    for id in stop_sessions { let _=crate::stop_session(app.clone(),app.state::<AppState>(),id).await; }
+    for id in stop_sessions {
+        if let Err(error)=crate::stop_session(app.clone(),app.state::<AppState>(),id).await {
+            eprintln!("Could not stop channel delivery session: {error}");
+        }
+    }
     for id in stopped_deliveries { collaboration::finish_delivery(app, &id, "").await; }
     if cancelled_holds { let _=app.emit("bot-messages-changed",()); let _=app.emit("sessions-changed",()); }
     Ok(())
-}
-
-/// Marks the queued bot message or channel delivery a turn about to launch (or a just-taken queue
-/// entry) belongs to as in progress, in the same store lock as the launch or take, so Stop never
-/// sees it queued with no queue row and a finished run is credited to the work it ran. Returns
-/// the request, also recorded as the session's next running request for `run_finished`.
-pub(crate) fn promote_taken(store: &Store, session_id: &str, text: &str) -> Option<Running> {
-    let promoted = promote(store, session_id, text)?;
-    if let Ok(mut map) = running().lock() { map.entry(session_id.to_owned()).or_default().push(promoted.clone()); }
-    Some(promoted)
 }
 
 /// A bot request a turn carries: a `bot_messages` id or a channel delivery id.
@@ -2214,6 +2283,12 @@ pub(crate) enum Running { Message(String), Delivery(String) }
 fn running() -> &'static Mutex<HashMap<String, Vec<Running>>> {
     static RUNNING: std::sync::OnceLock<Mutex<HashMap<String, Vec<Running>>>> = std::sync::OnceLock::new();
     RUNNING.get_or_init(Default::default)
+}
+
+fn remember_running(session_id: &str, request: &Running) {
+    if let Ok(mut map) = running().lock() {
+        map.entry(session_id.to_owned()).or_default().push(request.clone());
+    }
 }
 
 fn forget(session_id: &str, request: &Running) {
@@ -2230,35 +2305,153 @@ fn take_running(session_id: &str) -> Option<Running> {
     first
 }
 
-/// A promoted request whose turn did not launch goes back to queued (its queue entry is
-/// restored or its sender settles it), so Stop finds it and no later run is credited with it.
-pub(crate) fn launch_failed(store: &Store, session_id: &str, request: &Running) {
-    forget(session_id, request);
-    let now = crate::storage::now();
-    match request {
-        Running::Message(id) => { let _ = store.db.execute("UPDATE bot_messages SET status='queued',updated_at=?2 WHERE id=?1 AND status='in_progress'", params![id,now]); }
-        Running::Delivery(id) => {
-            let _ = store.db.execute("UPDATE bot_shared_channel_deliveries SET status='queued',updated_at=?2 WHERE id=?1 AND status='in_progress'", params![id,now]);
-            let message_id: Option<String> = store.db.query_row("SELECT message_id FROM bot_shared_channel_deliveries WHERE id=?1",[id],|r|r.get(0)).ok();
-            if let Some(message_id) = message_id { let _ = update_message_status(store,&message_id); }
-        }
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TrackedRequest { Absent, Matching, Other }
+
+fn tracked_request(session_id: &str, request: &Running) -> TrackedRequest {
+    match running().lock() {
+        Ok(map) => match map.get(session_id) {
+            None => TrackedRequest::Absent,
+            Some(list) if list.contains(request) => TrackedRequest::Matching,
+            Some(_) => TrackedRequest::Other,
+        },
+        Err(_) => TrackedRequest::Other,
     }
 }
 
-fn promote(store: &Store, session_id: &str, text: &str) -> Option<Running> {
-    let direct: Vec<(String,String)> = store.db.prepare("SELECT id,text FROM bot_messages WHERE target_session_id=?1 AND status='queued' ORDER BY created_at,id").ok()
-        .and_then(|mut statement| statement.query_map([session_id],|r|Ok((r.get(0)?,r.get(1)?))).ok().and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())).unwrap_or_default();
-    if let Some(id) = direct.into_iter().find_map(|(id,body)| prompt_matches(text,"Message from ",&body).then_some(id)) {
-        let _ = store.db.execute("UPDATE bot_messages SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]);
-        return Some(Running::Message(id));
+/// Exact ownership for a stop: a tracked matching request always wins; a durable
+/// in-progress record is trusted only when no other tracked request owns the session.
+fn request_is_active(session_id: &str, request: &Running, durable_in_progress: bool) -> bool {
+    match tracked_request(session_id, request) {
+        TrackedRequest::Matching => true,
+        TrackedRequest::Absent => durable_in_progress,
+        TrackedRequest::Other => false,
     }
-    let rows: Vec<(String,String,String)> = store.db.prepare("SELECT d.id,c.name,m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status='queued' ORDER BY d.created_at,d.id").ok()
-        .and_then(|mut statement| statement.query_map([session_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok().and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())).unwrap_or_default();
-    let id = rows.into_iter().find_map(|(id,name,body)| prompt_matches(text,&format!("Work requested in #{name}:"),&body).then_some(id))?;
-    store.db.execute("UPDATE bot_shared_channel_deliveries SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]).ok()?;
-    let message_id: Option<String> = store.db.query_row("SELECT message_id FROM bot_shared_channel_deliveries WHERE id=?1",[&id],|r|r.get(0)).ok();
-    if let Some(message_id) = message_id { let _ = update_message_status(store,&message_id); }
-    Some(Running::Delivery(id))
+}
+
+fn stop_matching_request(
+    store: &Store, session_id: &str, request: &Running, durable_in_progress: bool,
+    running: &HashSet<String>, stop_sessions: &mut HashSet<String>, cancelled_holds: &mut bool,
+) -> Result<()> {
+    if !request_is_active(session_id, request, durable_in_progress) { return Ok(()); }
+    if running.contains(session_id) {
+        stop_sessions.insert(session_id.to_owned());
+    } else {
+        store.set_resume_at_reset(session_id, false)?;
+        forget(session_id, request);
+        super::failover::cancel(session_id);
+        *cancelled_holds = true;
+    }
+    Ok(())
+}
+
+fn promote_request_in_tx(store: &Store, session_id: &str, request: &Running) -> Result<()> {
+    let now = crate::storage::now();
+    match request {
+        Running::Message(id) => {
+            let changed = store.db.execute(
+                "UPDATE bot_messages SET status='in_progress',updated_at=?3
+                 WHERE id=?1 AND target_session_id=?2 AND status='queued'",
+                params![id, session_id, now],
+            ).map_err(|e| e.to_string())?;
+            if changed != 1 { return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()); }
+        }
+        Running::Delivery(id) => {
+            let changed = store.db.execute(
+                "UPDATE bot_shared_channel_deliveries SET status='in_progress',updated_at=?3
+                 WHERE id=?1 AND session_id=?2 AND status='queued'",
+                params![id, session_id, now],
+            ).map_err(|e| e.to_string())?;
+            if changed != 1 { return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()); }
+            let message_id: Option<String> = store.db.query_row(
+                "SELECT message_id FROM bot_shared_channel_deliveries WHERE id=?1 AND session_id=?2",
+                params![id, session_id], |r| r.get(0),
+            ).optional().map_err(|e| e.to_string())?;
+            if let Some(message_id) = message_id { update_message_status(store, &message_id)?; }
+        }
+    }
+    Ok(())
+}
+
+/// Exact request ownership supplied by an immediate bot launch (no queue row exists).
+pub(crate) fn promote_owned(store: &Store, session_id: &str, request: &Running) -> Result<Running> {
+    store.in_transaction_immediate(|| promote_request_in_tx(store, session_id, request))?;
+    remember_running(session_id, request);
+    Ok(request.clone())
+}
+
+fn queue_owner_row(store: &Store, queue_message_id: &str) -> Result<Option<(String, String, String)>> {
+    store.db
+        .prepare_cached(
+            "SELECT request_kind,request_id,session_id FROM extended_bot_queue_owners
+             WHERE queue_message_id=?1",
+        )
+        .and_then(|mut statement| statement.query_row([queue_message_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        }).optional())
+        .map_err(|e| e.to_string())
+}
+
+/// Promote the exact request bound to a taken queue entry and prune its consumed sidecar row.
+/// Missing binding is not inferred from text: it is ordinary queue work and promotes nothing.
+pub(crate) fn promote_queued_entry(
+    store: &Store, session_id: &str, queue_message_id: &str,
+) -> Result<Option<Running>> {
+    let promoted = store.in_transaction_immediate(|| {
+        let Some((kind, request_id, owner_session)) = queue_owner_row(store, queue_message_id)? else {
+            return Ok(None);
+        };
+        if owner_session != session_id { return Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()); }
+        let request = running_from_owner_columns(&kind, &request_id)?;
+        promote_request_in_tx(store, session_id, &request)?;
+        forget_queue_owner(store, queue_message_id)?;
+        Ok(Some(request))
+    })?;
+    if let Some(request) = &promoted { remember_running(session_id, request); }
+    Ok(promoted)
+}
+
+/// Undo a promoted request that did not launch, restoring its queue owner row when the queue
+/// entry is being put back, so Stop and the next drain keep the exact binding.
+pub(crate) fn rollback_promotion(
+    store: &Store, session_id: &str, queue_message_id: Option<&str>, request: &Running,
+) -> Result<()> {
+    store.in_transaction_immediate(|| {
+        if let Some(queue_message_id) = queue_message_id {
+            record_queue_owner(store, queue_message_id, request, session_id)?;
+        }
+        let now = crate::storage::now();
+        match request {
+            Running::Message(id) => {
+                store.db.execute(
+                    "UPDATE bot_messages SET status='queued',updated_at=?3
+                     WHERE id=?1 AND target_session_id=?2 AND status='in_progress'",
+                    params![id, session_id, now],
+                ).map_err(|e| e.to_string())?;
+            }
+            Running::Delivery(id) => {
+                store.db.execute(
+                    "UPDATE bot_shared_channel_deliveries SET status='queued',updated_at=?3
+                     WHERE id=?1 AND session_id=?2 AND status='in_progress'",
+                    params![id, session_id, now],
+                ).map_err(|e| e.to_string())?;
+                let message_id: Option<String> = store.db.query_row(
+                    "SELECT message_id FROM bot_shared_channel_deliveries WHERE id=?1 AND session_id=?2",
+                    params![id, session_id], |r| r.get(0),
+                ).optional().map_err(|e| e.to_string())?;
+                if let Some(message_id) = message_id { update_message_status(store, &message_id)?; }
+            }
+        }
+        Ok(())
+    })?;
+    forget(session_id, request);
+    Ok(())
+}
+
+/// A promoted request whose turn did not launch goes back to queued (its queue entry is
+/// restored or its sender settles it), so Stop finds it and no later run is credited with it.
+pub(crate) fn launch_failed(store: &Store, session_id: &str, request: &Running) -> Result<()> {
+    rollback_promotion(store, session_id, None, request)
 }
 
 /// Whether a channel delivery was stopped, e.g. between its queue entry being taken and its turn starting.

@@ -26,7 +26,25 @@ pub(crate) mod send_command {
         attended: Option<bool>,
     ) -> Result<()> {
         let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
-        crate::send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin).await?;
+        let promoted = if let Some(entry_id) = queue_entry_id.as_deref() {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            crate::bots::shared_channels::promote_queued_entry(&store, &session_id, entry_id)?
+        } else { None };
+        let rollback_store = state.store.clone();
+        if let Err(error) = crate::send_message_from(
+            app, state, session_id.clone(), text, image_ids, moodboard_ids, origin,
+        ).await {
+            if let Some(request) = &promoted {
+                if let Ok(store) = rollback_store.lock() {
+                    if let Err(rollback) = crate::bots::shared_channels::rollback_promotion(
+                        &store, &session_id, queue_entry_id.as_deref(), request,
+                    ) {
+                        eprintln!("Could not restore bot request after failed send: {rollback}");
+                    }
+                }
+            }
+            return Err(error);
+        }
         crate::turn_origin::delivered(queue_entry_id.as_deref());
         Ok(())
     }

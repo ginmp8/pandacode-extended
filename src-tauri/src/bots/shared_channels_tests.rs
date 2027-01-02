@@ -1020,6 +1020,172 @@ fn stop_channel_direct_work_uses_durable_identity_and_fails_closed_without_it() 
 }
 
 #[test]
+fn reordered_identical_direct_requests_promote_settle_stop_and_rollback_by_exact_owner() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158x-project','Project','/p158x');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158x-source','p158x-project','Source','claude','default','ask','idle',1,1),
+              ('p158x-target','p158x-project','Target','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158x-source-bot','Source','p158x-project','claude','default','ask',1,1),
+              ('p158x-target-bot','Target','p158x-project','claude','default','ask',1,1);
+        INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
+        VALUES('p158x-channel','doomed',0,1,1);
+        INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+        VALUES('p158x-channel','p158x-source-bot',0);
+        INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+        VALUES('p158x-post','p158x-channel','user','ship it','completed',1);
+        INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+        VALUES('p158x-delivery','p158x-channel','p158x-post','p158x-source-bot','p158x-source','completed',1,1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158x-a','p158x-source-bot','p158x-target-bot','p158x-source','p158x-target',
+               'desktop','desktop','same body','queued',1,1,1),
+              ('p158x-b','p158x-source-bot','p158x-target-bot','p158x-source','p158x-target',
+               'desktop','desktop','same body','queued',1,2,2);
+        INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,parent_request_id,route)
+        VALUES('p158x-a','p158x-delivery',NULL,'["p158x-source-bot","p158x-target-bot"]'),
+              ('p158x-b','p158x-delivery',NULL,'["p158x-source-bot","p158x-target-bot"]');
+        INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at)
+        VALUES('p158x-q-b','p158x-target',0,'Message from Source:' || char(10) || char(10) || 'same body','[]',10,10),
+              ('p158x-q-a','p158x-target',1,'Message from Source:' || char(10) || char(10) || 'same body','[]',11,11);
+        INSERT INTO extended_bot_queue_owners(queue_message_id,request_kind,request_id,session_id,created_at)
+        VALUES('p158x-q-b','message','p158x-b','p158x-target',10),
+              ('p158x-q-a','message','p158x-a','p158x-target',11);
+    "#).unwrap();
+    let status = |id: &str| store.db.query_row(
+        "SELECT status FROM bot_messages WHERE id=?1", [id], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    let prompt = "Message from Source:\n\nsame body";
+    // Queue order is reversed relative to request ids; the owner sidecar selects the taken entry.
+    assert_eq!(
+        queue_entry_owner(&store, "p158x-target", "p158x-q-b", prompt),
+        Ok(Some(Running::Message("p158x-b".into()))),
+    );
+    message_queue::take(&store, "p158x-q-b").unwrap();
+    assert_eq!(
+        promote_queued_entry(&store, "p158x-target", "p158x-q-b"),
+        Ok(Some(Running::Message("p158x-b".into()))),
+    );
+    assert_eq!((status("p158x-a"), status("p158x-b")), ("queued".into(), "in_progress".into()));
+    assert_eq!(tracked_request("p158x-target", &Running::Message("p158x-b".into())), TrackedRequest::Matching);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id='p158x-q-b'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id='p158x-q-a'"), 1);
+
+    // Result settlement consumes the exact promoted request, never the newer queue row.
+    assert_eq!(take_running("p158x-target"), Some(Running::Message("p158x-b".into())));
+    let settled = store.db.execute(
+        "UPDATE bot_messages SET status='completed',result='B result',updated_at=3
+         WHERE id='p158x-b' AND target_session_id='p158x-target' AND status='in_progress'",
+        [],
+    ).unwrap();
+    assert_eq!(settled, 1);
+
+    message_queue::take(&store, "p158x-q-a").unwrap();
+    assert_eq!(
+        promote_queued_entry(&store, "p158x-target", "p158x-q-a"),
+        Ok(Some(Running::Message("p158x-a".into()))),
+    );
+    assert_eq!(status("p158x-a"), "in_progress");
+    // Failure rollback restores the exact queue row, its owner binding, and queued status.
+    let restored_entry = message_queue::list(&store, Some("p158x-target")).unwrap();
+    assert!(restored_entry.is_empty());
+    message_queue::restore(&store, &message_queue::QueuedMessage {
+        id: "p158x-q-a".into(), session_id: "p158x-target".into(), position: 1,
+        text: prompt.into(), attachments: serde_json::json!([]), created_at: 11, updated_at: 11,
+        unattended: true,
+    }).unwrap();
+    rollback_promotion(
+        &store, "p158x-target", Some("p158x-q-a"), &Running::Message("p158x-a".into()),
+    ).unwrap();
+    assert_eq!(status("p158x-a"), "queued");
+    assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158x-q-a'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id='p158x-q-a'"), 1);
+    assert_eq!(tracked_request("p158x-target", &Running::Message("p158x-a".into())), TrackedRequest::Absent);
+
+    // Re-taking and promoting the restored entry then stopping keeps B's settled result intact.
+    message_queue::take(&store, "p158x-q-a").unwrap();
+    assert_eq!(
+        promote_queued_entry(&store, "p158x-target", "p158x-q-a"),
+        Ok(Some(Running::Message("p158x-a".into()))),
+    );
+    let running: HashSet<String> = ["p158x-target".to_string()].into_iter().collect();
+    let (stop_sessions, cancelled_holds, stopped_any) =
+        stop_channel_direct_work_in_store(&store, "p158x-channel", &running).unwrap();
+    assert!(stop_sessions.contains("p158x-target"));
+    assert!(!cancelled_holds);
+    assert!(stopped_any);
+    assert_eq!(status("p158x-a"), "stopped");
+    assert_eq!(status("p158x-b"), "completed");
+    assert_eq!(store.db.query_row(
+        "SELECT result FROM bot_messages WHERE id='p158x-b'", [], |row| row.get::<_, Option<String>>(0),
+    ).unwrap().as_deref(), Some("B result"));
+    assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+}
+
+#[test]
+fn ambiguous_legacy_queue_content_fails_closed_without_stopping_unrelated_work() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158y-project','Project','/p158y');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158y-source','p158y-project','Source','claude','default','ask','idle',1,1),
+              ('p158y-target','p158y-project','Target','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158y-source-bot','Source','p158y-project','claude','default','ask',1,1),
+              ('p158y-target-bot','Target','p158y-project','claude','default','ask',1,1);
+        INSERT INTO bot_shared_channels(id,name,archived,created_at,updated_at)
+        VALUES('p158y-channel','doomed',0,1,1);
+        INSERT INTO bot_shared_channel_members(channel_id,bot_id,position)
+        VALUES('p158y-channel','p158y-source-bot',0);
+        INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+        VALUES('p158y-post','p158y-channel','user','ship it','completed',1);
+        INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+        VALUES('p158y-delivery','p158y-channel','p158y-post','p158y-source-bot','p158y-source','completed',1,1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158y-a','p158y-source-bot','p158y-target-bot','p158y-source','p158y-target',
+               'desktop','desktop','same body','queued',1,1,1),
+              ('p158y-live','p158y-source-bot','p158y-target-bot','p158y-source','p158y-target',
+               'desktop','desktop','unrelated live work','queued',1,2,2);
+        INSERT INTO extended_bot_direct_routes(message_id,source_delivery_id,parent_request_id,route)
+        VALUES('p158y-a','p158y-delivery',NULL,'["p158y-source-bot","p158y-target-bot"]');
+        INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at)
+        VALUES('p158y-legacy','p158y-target',0,'Message from Source:' || char(10) || char(10) || 'same body','[]',10,10);
+    "#).unwrap();
+    promote_owned(&store, "p158y-target", &Running::Message("p158y-live".into())).unwrap();
+    let status = |id: &str| store.db.query_row(
+        "SELECT status FROM bot_messages WHERE id=?1", [id], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let count = |sql: &str| store.db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    let prompt = "Message from Source:\n\nsame body";
+    assert_eq!(
+        queue_entry_owner(&store, "p158y-target", "p158y-legacy", prompt),
+        Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()),
+    );
+    assert_eq!(promote_queued_entry(&store, "p158y-target", "p158y-legacy"), Ok(None));
+    assert_eq!(status("p158y-a"), "queued");
+    assert_eq!(status("p158y-live"), "in_progress");
+    assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158y-legacy'"), 1);
+    assert_eq!(tracked_request("p158y-target", &Running::Message("p158y-live".into())), TrackedRequest::Matching);
+
+    let running: HashSet<String> = ["p158y-target".to_string()].into_iter().collect();
+    assert_eq!(
+        stop_channel_direct_work_in_store(&store, "p158y-channel", &running),
+        Err(AMBIGUOUS_QUEUE_OWNERSHIP.into()),
+    );
+    assert!(store.db.is_autocommit());
+    assert_eq!(status("p158y-a"), "queued");
+    assert_eq!(status("p158y-live"), "in_progress");
+    assert_eq!(count("SELECT COUNT(*) FROM queued_messages WHERE id='p158y-legacy'"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM extended_bot_queue_owners"), 0);
+    assert_eq!(tracked_request("p158y-target", &Running::Message("p158y-live".into())), TrackedRequest::Matching);
+    assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+}
+
+#[test]
 fn gateway_stopped_status_is_never_overwritten_by_failed_callbacks() {
     let source = include_str!("shared_channels.rs");
     assert!(source.contains(

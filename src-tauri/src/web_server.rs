@@ -885,11 +885,11 @@ impl WebServer {
                 self.fail(error)
             })
         };
-        let listener = bind(ip, port).map_err(&failed)?;
+        let listener = bind(ip, port).map_err(failed)?;
         let bound_addr = listener.local_addr().map_err(|error| failed(error.to_string()))?;
         if persist {
             // On failure `listener` drops here and the old server (if still up) keeps running.
-            self.save(config.clone()).map_err(&failed)?;
+            self.save(config.clone()).map_err(failed)?;
         }
         // Commit point: the caller is checked and the old server retired under one lock.
         let taken = {

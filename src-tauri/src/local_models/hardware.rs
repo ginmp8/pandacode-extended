@@ -174,7 +174,11 @@ fn estimate_speed(model: &LocalCatalogModel, bandwidth: f64) -> Option<f64> {
     let fraction = model.active_params_billions
         .filter(|active| *active > 0.0 && *active <= model.params_billions)
         .map_or(1.0, |active| active / model.params_billions);
-    (model.download_bytes > 0).then(|| bandwidth * 1e9 * 0.55 / (model.download_bytes as f64 * fraction))
+    if model.download_bytes > 0 {
+        Some(bandwidth * 1e9 * 0.55 / (model.download_bytes as f64 * fraction))
+    } else {
+        None
+    }
 }
 
 pub(super) fn evaluate_compatibility(
@@ -778,4 +782,13 @@ fn mobile_and_unlisted_gpu_estimates_use_discrete_bandwidth() {
     assert!(laptop > unlisted && unlisted > undetected && undetected > cpu);
     assert_eq!(default_gpu_bandwidth(Some(24 * GIB)), 672.0);
     assert_eq!(discrete_gpu_bandwidth("AMD Radeon RX 7900M"), Some(576.0));
+}
+
+#[test]
+fn zero_download_bytes_has_no_speed_estimate() {
+    let mut model = super::catalog::matching(LocalRuntime::Ollama, "qwen3-coder:30b")
+        .unwrap()
+        .model.clone();
+    model.download_bytes = 0;
+    assert_eq!(estimate_speed(&model, 100.0), None);
 }

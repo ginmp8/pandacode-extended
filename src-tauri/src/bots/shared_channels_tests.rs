@@ -1503,6 +1503,7 @@ fn attachment_only_webview_delivery_requires_exact_taken_payload_before_promotio
         (format!("{image_context}{board_context}extra"), digest, images.clone(), boards.clone()),
         (format!("{}{board_context}", image_context.replace("shot.png", "evil.png")), digest, images.clone(), boards.clone()),
         (format!("{image_context}{}", board_context.replace("board-1", "board-9")), digest, images.clone(), boards.clone()),
+        (format!("{context}\n\nMain thread context: \"Main\" (idle). You are a side thread opened with /btw beside it; the main thread keeps working on its own, so answer here and leave its work alone unless asked."), digest, images.clone(), boards.clone()),
     ];
     for (text, digest, images, boards) in cases {
         assert_eq!(
@@ -1548,6 +1549,132 @@ fn attachment_only_webview_delivery_requires_exact_taken_payload_before_promotio
     assert!(store.db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
     forget("p158a-target", &request);
     crate::turn_origin::forget_session("p158a-target");
+}
+
+#[test]
+fn owner_check_uses_native_taken_text_not_client_enrichment() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(r#"
+        INSERT INTO projects(id,name,path) VALUES('p158o-project','Project','/p158o');
+        INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+        VALUES('p158o-source','p158o-project','Source','claude','default','ask','idle',1,1),
+              ('p158o-target','p158o-project','Target','claude','default','ask','idle',1,1);
+        INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+        VALUES('p158o-source-bot','Source','p158o-project','claude','default','ask',1,1),
+              ('p158o-target-bot','Target','p158o-project','claude','default','ask',1,1);
+        INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+                                 source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+        VALUES('p158o-legacy','p158o-source-bot','p158o-target-bot','p158o-source','p158o-target',
+               'desktop','desktop','native body' || char(10) || char(10) || 'Attached image: shot.png (640 × 480)' || char(10) || 'Image ID: img-1','queued',1,1,1);
+    "#).unwrap();
+    let attachments = serde_json::json!([{
+        "kind": "image", "id": "img-1", "name": "shot.png", "width": 640, "height": 480
+    }]);
+    let entry = message_queue::add(&store, "p158o-target", "Message from Source:\n\nnative body", &attachments).unwrap();
+    let taken = message_queue::take(&store, &entry.id).unwrap();
+    let digest = crate::turn_origin::entry_digest(&taken.text, &taken.attachments);
+    let delivered = format!("{}\n\nAttached image: shot.png (640 × 480)\nImage ID: img-1", taken.text);
+    let images = vec!["img-1".to_string()];
+    // The enriched text would match the queued bot body, but owner resolution reads the native
+    // taken text, so it stays an ordinary no-owner delivery and never promotes that request.
+    assert_eq!(
+        promote_webview_taken_entry(&store, "p158o-target", &taken.id, &delivered, digest, &images, &[]).unwrap(),
+        None,
+    );
+    let status: String = store.db.query_row("SELECT status FROM bot_messages WHERE id='p158o-legacy'", [], |row| row.get(0)).unwrap();
+    assert_eq!(status, "queued");
+    assert_eq!(
+        store.db.query_row("SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [taken.id.as_str()], |row| row.get::<_, i64>(0)).unwrap(),
+        0,
+    );
+    assert_eq!(message_queue::deliveries("p158o-target"), 1);
+    crate::turn_origin::forget_session("p158o-target");
+}
+
+#[test]
+fn canonical_path_context_is_native_bound_and_rejects_altered_or_btw_enrichment() {
+    let root = std::env::temp_dir().join(format!("pandacode-p158-path-{}", crate::storage::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("notes.txt"), "file body\n").unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&root).unwrap();
+    let target = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+    let request_id = format!("p158path-request-{}", crate::storage::id());
+    store.db.execute(
+        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+         VALUES(?1,'Source',?3,'claude','default','ask',1,1),
+               (?2,'Target',?3,'claude','default','ask',1,1)",
+        rusqlite::params![format!("p158path-source-bot-{}", crate::storage::id()), format!("p158path-target-bot-{}", crate::storage::id()), project.id],
+    ).unwrap();
+    let bots: (String, String) = store.db.query_row(
+        "SELECT id, (SELECT id FROM bots WHERE name='Target' AND project_id=?1) FROM bots WHERE name='Source' AND project_id=?1",
+        [project.id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    store.db.execute(
+        "INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,
+         source_channel_id,source_external_id,text,status,depth,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?4,'desktop','desktop','path work','queued',1,1,1)",
+        rusqlite::params![request_id, bots.0, bots.1, target],
+    ).unwrap();
+    let attachments = serde_json::json!([{"kind": "path", "path": "notes.txt"}]);
+    let entry = message_queue::add(&store, &target, "review notes", &attachments).unwrap();
+    let request = Running::Message(request_id.clone());
+    record_queue_owner(&store, &entry.id, &request, &target).unwrap();
+    let taken = message_queue::take(&store, &entry.id).unwrap();
+    let sentinel = message_queue::insert(
+        &store, &target, "unrelated queued message", &serde_json::json!([]),
+        crate::turn_origin::Origin::Attended,
+    ).unwrap();
+    let digest = crate::turn_origin::entry_digest(&taken.text, &taken.attachments);
+    let status = || store.db.query_row(
+        "SELECT status FROM bot_messages WHERE id=?1", [request_id.as_str()], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let owners = || store.db.query_row(
+        "SELECT COUNT(*) FROM extended_bot_queue_owners WHERE queue_message_id=?1", [taken.id.as_str()], |row| row.get::<_, i64>(0),
+    ).unwrap();
+    let queue_ids = || message_queue::list(&store, Some(target.as_str())).unwrap().into_iter().map(|entry| entry.id).collect::<Vec<_>>();
+    let canonical = format!("{}{}", taken.text, crate::turn_origin::render_path_context("notes.txt", "file body\n"));
+    assert_eq!(message_queue::deliveries(&target), 1);
+    assert_eq!(queue_ids(), [sentinel.id.clone()]);
+
+    let negatives = [
+        canonical.replace("file body", "tampered body"),
+        format!("{}{}", taken.text, "\n\nFile context: notes.txt\n```\nfile body\n```\n"),
+        format!("{canonical}\n\nadded context"),
+        format!("{canonical}\n\nMain thread context: \"Main\" (idle). You are a side thread opened with /btw beside it; the main thread keeps working on its own, so answer here and leave its work alone unless asked."),
+    ];
+    for text in negatives {
+        assert_eq!(
+            promote_webview_taken_entry(&store, &target, &taken.id, &text, digest, &[], &[]).unwrap_err().as_str(),
+            MISSING_TAKEN_RECEIPT,
+        );
+        assert_eq!(status(), "queued");
+        assert_eq!(owners(), 1);
+        assert_eq!(tracked_request(&target, &request), TrackedRequest::Absent);
+        assert_eq!(message_queue::deliveries(&target), 1);
+        assert_eq!(queue_ids(), [sentinel.id.clone()]);
+    }
+    // The native workspace read is authoritative: an edited file invalidates the old rendering.
+    std::fs::write(root.join("notes.txt"), "updated body\n").unwrap();
+    assert_eq!(
+        promote_webview_taken_entry(&store, &target, &taken.id, &canonical, digest, &[], &[]).unwrap_err().as_str(),
+        MISSING_TAKEN_RECEIPT,
+    );
+    assert_eq!(status(), "queued");
+    let current = format!("{}{}", taken.text, crate::turn_origin::render_path_context("notes.txt", "updated body\n"));
+    assert_eq!(
+        promote_webview_taken_entry(&store, &target, &taken.id, &current, digest, &[], &[]).unwrap(),
+        Some(request.clone()),
+    );
+    assert_eq!(status(), "in_progress");
+    assert_eq!(owners(), 0);
+    assert_eq!(tracked_request(&target, &request), TrackedRequest::Matching);
+    assert_eq!(message_queue::deliveries(&target), 1);
+    assert_eq!(queue_ids(), [sentinel.id.clone()]);
+    forget(&target, &request);
+    crate::turn_origin::forget_session(&target);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

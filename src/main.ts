@@ -7499,7 +7499,7 @@ const queueOps = createQueueOps({
   isBotProject: id => botProjects.has(id),
   ensureBotProjects, run, report, notify: text => notify(text), notifyError, render, renderComposer, renderTranscript, renderNavigation,
   sentPrompt, dropMirrorPrompt, restoreComposer, remoteRefusal, actionTask, isRunning: id => isRunning(id), threadLoading, configuringSession,
-  resetPrewarm, nextTransientId: () => transientId--, stream, deleteStream: setLiveStream, projectFileText, btwMainOf, btwContext,
+  resetPrewarm, nextTransientId: () => transientId--, stream, deleteStream: setLiveStream, projectFileText,
   noteQueueHold: id => { queueHoldVersion.set(id, ++queueClock); },
 });
 const { steeringQueued, notSteered, queueOf, setQueue, mutateQueue, addQueueEntry, refreshChangedQueue, setQueueHold, steers, steer, steerEvent, steerOrQueue, refreshComposer, queueAction, dispatchQueue, deliverQueued } = queueOps;

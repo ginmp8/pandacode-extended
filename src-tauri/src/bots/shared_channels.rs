@@ -2437,6 +2437,17 @@ pub(crate) fn promote_owned(store: &Store, session_id: &str, request: &Running) 
     Ok(request.clone())
 }
 
+fn native_queue_workspace_root(store: &Store, session_id: &str) -> Option<std::path::PathBuf> {
+    let session = store.session(session_id).ok()?;
+    let paths = if session.remote_device.is_some() {
+        // A mirrored task's files are read from this computer's project checkout.
+        store.workspace_paths(&session.project_id, None).ok()?
+    } else {
+        store.workspace_paths(&session.project_id, Some(session_id)).ok()?
+    };
+    Store::resolve_workspace_paths(paths).ok()
+}
+
 fn promote_queued_entry_with_receipt(
     store: &Store,
     session_id: &str,
@@ -2445,18 +2456,27 @@ fn promote_queued_entry_with_receipt(
     digest: crate::turn_origin::Digest,
     webview_payload: Option<(&[String], &[String])>,
 ) -> Result<Option<Running>> {
-    // Validate the exact owner binding, absence from the live queue and native take receipt
-    // before changing either the request row or its consumed sidecar.
-    let owner = queue_entry_owner(store, session_id, queue_message_id, text)?;
+    // Validate owner identity from the exact native taken payload, never from client-supplied
+    // delivery enrichment, before changing the request row or its consumed sidecar.
+    let native_text = crate::turn_origin::taken_payload_text(queue_message_id).unwrap_or_default();
+    let owner = queue_entry_owner(store, session_id, queue_message_id, &native_text)?;
     let still_queued: bool = store.db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM queued_messages WHERE id=?1)")
         .and_then(|mut statement| statement.query_row([queue_message_id], |row| row.get(0)))
         .map_err(|e| e.to_string())?;
     if still_queued { return Err(STILL_QUEUED_ENTRY.into()); }
     let receipt_matches = match webview_payload {
-        Some((images, moodboards)) => crate::turn_origin::taken_receipt_matches(
-            session_id, queue_message_id, digest, text, images, moodboards,
-        ),
+        Some((images, moodboards)) => {
+            let mut root: Option<Option<std::path::PathBuf>> = None;
+            let mut read_path_content = |path: &str| -> Option<String> {
+                let root = root.get_or_insert_with(|| native_queue_workspace_root(store, session_id));
+                let root = root.as_ref()?;
+                crate::workspace::read_file(root, path.to_owned()).ok()
+            };
+            crate::turn_origin::taken_receipt_matches_with_paths(
+                session_id, queue_message_id, digest, text, images, moodboards, &mut read_path_content,
+            )
+        }
         None => crate::turn_origin::native_taken_receipt_matches(
             session_id, queue_message_id, digest, text,
         ),

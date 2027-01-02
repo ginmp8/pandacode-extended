@@ -10148,6 +10148,7 @@ fn create_worktree_task_with_defaults(
         || {},
     )
 }
+#[allow(clippy::too_many_arguments)]
 fn create_worktree_task_with_hook(
     store: &Arc<Mutex<Store>>,
     session_id: &str,
@@ -10281,6 +10282,7 @@ fn attach_worktree_task(
 ) -> Result<Session> {
     attach_worktree_task_with_hook(store, agents, session_id, branch, base, existing, pr, || {})
 }
+#[allow(clippy::too_many_arguments)]
 fn attach_worktree_task_with_hook(
     store: &Arc<Mutex<Store>>,
     agents: &Agents,

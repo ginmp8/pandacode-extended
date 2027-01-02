@@ -233,9 +233,9 @@ export function createWorktrees(host: WorktreeHost) {
     if (prMode && !pr) { error.textContent = 'Fetch the pull request head before creating the worktree.'; error.hidden = false; return true; }
     try {
       const payload: Record<string, unknown> = prMode
-        ? { sessionId: session.id, branch, pr: { number: pr!.number, sha: pr!.sha }, existing: false, attended: true }
-        : { sessionId: session.id, branch, ...(base ? { base } : {}), existing, attended: true };
-      const saved = await host.call<Session>(mode === 'attach' ? 'attach_worktree' : 'create_worktree', payload);
+        ? { sessionId: session.id, branch, pr: { number: pr!.number, sha: pr!.sha }, existing: false }
+        : { sessionId: session.id, branch, ...(base ? { base } : {}), existing };
+      const saved = await host.call<Session>(mode === 'attach' ? 'attach_worktree' : 'create_worktree', { ...payload, attended: true });
       // A dialog dismissed meanwhile must not steal navigation or close whatever replaced it.
       const live = form.isConnected && Boolean(form.closest('dialog[open]'));
       if (mode === 'attach') await host.afterAttach(saved, live); else await host.afterCreate(saved, live, host.session()?.id === session.id);

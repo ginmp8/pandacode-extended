@@ -2443,7 +2443,7 @@ fn promote_queued_entry_with_receipt(
     queue_message_id: &str,
     text: &str,
     digest: crate::turn_origin::Digest,
-    webview_images: Option<&[String]>,
+    webview_payload: Option<(&[String], &[String])>,
 ) -> Result<Option<Running>> {
     // Validate the exact owner binding, absence from the live queue and native take receipt
     // before changing either the request row or its consumed sidecar.
@@ -2453,9 +2453,9 @@ fn promote_queued_entry_with_receipt(
         .and_then(|mut statement| statement.query_row([queue_message_id], |row| row.get(0)))
         .map_err(|e| e.to_string())?;
     if still_queued { return Err(STILL_QUEUED_ENTRY.into()); }
-    let receipt_matches = match webview_images {
-        Some(images) => crate::turn_origin::taken_receipt_matches(
-            session_id, queue_message_id, digest, text, images,
+    let receipt_matches = match webview_payload {
+        Some((images, moodboards)) => crate::turn_origin::taken_receipt_matches(
+            session_id, queue_message_id, digest, text, images, moodboards,
         ),
         None => crate::turn_origin::native_taken_receipt_matches(
             session_id, queue_message_id, digest, text,
@@ -2476,10 +2476,10 @@ fn promote_with_receipt(
     queue_message_id: &str,
     text: &str,
     digest: crate::turn_origin::Digest,
-    webview_images: Option<&[String]>,
+    webview_payload: Option<(&[String], &[String])>,
 ) -> Result<Option<Running>> {
     let promoted = store.in_transaction_immediate(|| {
-        promote_queued_entry_with_receipt(store, session_id, queue_message_id, text, digest, webview_images)
+        promote_queued_entry_with_receipt(store, session_id, queue_message_id, text, digest, webview_payload)
     })?;
     let id = queue_message_id.to_owned();
     store.after_commit(move || crate::turn_origin::mark_promoted(&id));
@@ -2492,10 +2492,10 @@ fn promote_with_receipt(
 }
 
 /// Promote the exact request bound to a webview-delivered taken queue entry. The caller's
-/// payload digest, delivered text and image ids must match the native `queue_take` receipt
-/// including its exact taken payload; still-queued, replayed, substituted and ambiguous entries
-/// fail without mutating the request or sidecar. Missing binding is not inferred from text:
-/// ordinary queue work validates its receipt and promotes nothing.
+/// payload digest, delivered text, image ids and moodboard ids must match the native
+/// `queue_take` receipt including its exact taken payload; still-queued, replayed, substituted
+/// and ambiguous entries fail without mutating the request or sidecar. Missing binding is not
+/// inferred from text: ordinary queue work validates its receipt and promotes nothing.
 pub(crate) fn promote_webview_taken_entry(
     store: &Store,
     session_id: &str,
@@ -2503,8 +2503,11 @@ pub(crate) fn promote_webview_taken_entry(
     text: &str,
     digest: crate::turn_origin::Digest,
     image_ids: &[String],
+    moodboard_ids: &[String],
 ) -> Result<Option<Running>> {
-    promote_with_receipt(store, session_id, queue_message_id, text, digest, Some(image_ids))
+    promote_with_receipt(
+        store, session_id, queue_message_id, text, digest, Some((image_ids, moodboard_ids)),
+    )
 }
 
 /// No-image webview-fixture promotion helper kept for existing queue ownership tests.
@@ -2516,7 +2519,7 @@ pub(crate) fn promote_queued_entry(
     text: &str,
     digest: crate::turn_origin::Digest,
 ) -> Result<Option<Running>> {
-    promote_with_receipt(store, session_id, queue_message_id, text, digest, Some(&[]))
+    promote_with_receipt(store, session_id, queue_message_id, text, digest, Some((&[], &[])))
 }
 
 /// Native gateway internal take: the caller owns the exact `QueuedMessage` returned by

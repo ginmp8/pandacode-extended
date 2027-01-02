@@ -3716,7 +3716,7 @@ mod tests {
             assert!(body.contains("Origin::Unattended") && !body.contains("Origin::Attended") && !body.contains("from_unattended"), "{head}");
         }
         let start = body_of(lib, "async fn start_task(");
-        assert!(start.contains("architect::architect_start(app, state, session_id, prompt, None, None, None, Some(true), None, None)"), "the board's team Start is `from_task`");
+        assert!(start.contains("architect::architect_start(app, state, session_id, prompt, None, None, None, None, Some(true), None, None)"), "the board's team Start is `from_task`");
         assert!(start.contains("launch_task_in_project(app, state, session_id, None, None, None)"));
         assert!(body_of(architect, "pub async fn architect_start(").contains("if from_task == Some(true) { Origin::Unattended } else { origin }"));
         let firing = include_str!("schedules/firing.rs");

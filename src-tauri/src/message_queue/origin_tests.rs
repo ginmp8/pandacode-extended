@@ -213,7 +213,7 @@ fn webview_and_native_delivery_callers_validate_before_promote_and_launch() {
     let release = send.find("release_promoted(").unwrap();
     let delivered = send.find("crate::turn_origin::delivered(").unwrap();
     assert!(digest < promote && promote < launch_call && launch_call < rollback && rollback < release && release < delivered, "{send}");
-    assert!(send.contains("promote_webview_taken_entry(\n                &store, &session_id, entry_id, &text, digest, image_ids.as_deref().unwrap_or(&[]),\n            )"));
+    assert!(send.contains("promote_webview_taken_entry(\n                &store, &session_id, entry_id, &text, digest,\n                image_ids.as_deref().unwrap_or(&[]), moodboard_ids.as_deref().unwrap_or(&[]),\n            )"));
     assert!(!send.contains("promote_native_taken_entry"));
 
     let architect = include_str!("../architect.rs");
@@ -226,8 +226,8 @@ fn webview_and_native_delivery_callers_validate_before_promote_and_launch() {
     let release = start.find("release_promoted(").unwrap();
     let delivered = start.find("crate::turn_origin::delivered(").unwrap();
     assert!(digest < promote && promote < launch_call && launch_call < rollback && rollback < release && release < delivered, "{start}");
-    assert!(start.contains("queue_entry_digest: Option<String>"));
-    assert!(start.contains("promote_webview_taken_entry(\n            &store, &session_id, entry_id, &text, digest, image_ids.as_deref().unwrap_or(&[]),\n        )"));
+    assert!(start.contains("moodboard_ids: Option<Vec<String>>") && start.contains("queue_entry_digest: Option<String>"));
+    assert!(start.contains("promote_webview_taken_entry(\n            &store, &session_id, entry_id, &text, digest,\n            image_ids.as_deref().unwrap_or(&[]), moodboard_ids.as_deref().unwrap_or(&[]),\n        )"));
     assert!(!start.contains("promote_native_taken_entry"));
 
     let gateway = include_str!("../bots/gateway.rs");

@@ -6596,6 +6596,7 @@ pub async fn architect_start(
     session_id: String,
     text: String,
     image_ids: Option<Vec<String>>,
+    moodboard_ids: Option<Vec<String>>,
     queue_entry_id: Option<String>,
     follow_up: Option<bool>,
     from_task: Option<bool>,
@@ -6614,7 +6615,8 @@ pub async fn architect_start(
     let promoted = if let (Some(entry_id), Some(digest)) = (queue_entry_id.as_deref(), delivery_digest) {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         crate::bots::shared_channels::promote_webview_taken_entry(
-            &store, &session_id, entry_id, &text, digest, image_ids.as_deref().unwrap_or(&[]),
+            &store, &session_id, entry_id, &text, digest,
+            image_ids.as_deref().unwrap_or(&[]), moodboard_ids.as_deref().unwrap_or(&[]),
         )?
     } else { None };
     let rollback_store = state.store.clone();
